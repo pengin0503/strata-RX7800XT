@@ -28,6 +28,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_gdn.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -94,7 +95,7 @@ step_opt(float* __restrict__ state, const float* __restrict__ q, const float* __
     const int head = blockIdx.x;
     const int lane = threadIdx.x;
     const int col = blockIdx.z * blockDim.y + threadIdx.y;
-    const int q_head = head % h_k;
+    const int q_head = STRATA_GDN_QH(head, h_k, h_v);
     float s_shard[4], k_reg[4], q_reg[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
@@ -169,14 +170,10 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
-    static const bool nan_guard = [] {
-        const char* e = std::getenv("STRATA_GDN_NAN_GUARD");
-        return e == nullptr || e[0] != '0';
-    }();
-    static const bool readonly = [] {
-        const char* e = std::getenv("STRATA_GDN_READONLY");
-        return e != nullptr && e[0] == '1';
-    }();
+    const char* ng_env = std::getenv("STRATA_GDN_NAN_GUARD");
+    const bool nan_guard = (ng_env == nullptr || ng_env[0] != '0');
+    const char* ro_env = std::getenv("STRATA_GDN_READONLY");
+    const bool readonly = (ro_env != nullptr && ro_env[0] == '1');
     const dim3 grid(unsigned(shape.h_v), 1, S / 4);
     const dim3 block(32, 4);
     cudaStream_t cs = static_cast<cudaStream_t>(stream);

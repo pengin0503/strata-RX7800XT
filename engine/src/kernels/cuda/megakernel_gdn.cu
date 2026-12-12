@@ -8,6 +8,7 @@
 //   - STRATA_HIP_LDS_BARRIER() for intra-block LDS barriers while preserving agent/global fences & WDDM spin guard.
 //   - 60-CU persistent grid fallback and __ldg read-only cache hints (Delta-KLD = 0).
 #include "strata/kernels/megakernel.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
@@ -295,7 +296,7 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
     static_assert(RG % RGT == 0, "row groups must tile the block");
     const int col = tid % S;
     const int rg0 = tid / S;
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     const int value_dim = S * h_v;
     const int n = T;

@@ -96,7 +96,9 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                        int max_context, int padded_length, float scale, float* __restrict__ out, int32_t* __restrict__ status,
                        const half* __restrict__ mask) {
     const int lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
-    const int head = blockIdx.x, kv = head / 12;
+    static_assert(strata::core::kCompiledGeometry.n_head % 2 == 0, "native_flash_attn requires even n_head");
+    constexpr int kGqaGroup = (int)(strata::core::kCompiledGeometry.n_head / 2);
+    const int head = blockIdx.x, kv = head / kGqaGroup;
     const int width = step[kStepWidth], nkv = step[kStepNKv];
     const bool valid = width >= 1 && width <= max_context && nkv == width &&
                        step[kStepPos] == width - 1 && step[kStepNBid] == width / 4;

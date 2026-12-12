@@ -98,15 +98,12 @@ bool arena_no_register() {
 }
 
 int arena_pin_cap_gib() {
-    static const int cap = []() -> int {
-        const char* e = env_arena_pin_gib();
-        if (e == nullptr || *e == '\0') return -1;
-        if (std::strcmp(e, "none") == 0) return -1;   // 153-igpu: handled by arena_no_register(); no cap otherwise
-        if (std::strcmp(e, "auto") == 0) return -2;   // #243: the Windows shared-memory budget sets the sliced pin's cap
-        const int v = std::atoi(e);
-        return v < 0 ? -1 : v;
-    }();
-    return cap;
+    const char* e = env_arena_pin_gib();
+    if (e == nullptr || *e == '\0') return -1;
+    if (std::strcmp(e, "none") == 0) return -1;   // 153-igpu: handled by arena_no_register(); no cap otherwise
+    if (std::strcmp(e, "auto") == 0) return -2;   // #243: the Windows shared-memory budget sets the sliced pin's cap
+    const int v = std::atoi(e);
+    return v < 0 ? -1 : v;
 }
 
 namespace {

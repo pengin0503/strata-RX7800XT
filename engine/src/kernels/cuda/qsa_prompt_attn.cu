@@ -224,6 +224,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     auto row_of = [&](int c0, int c) -> long long {          // as S.row below; -1 past the chunk's cells
         if (c >= min(CH, n - c0)) return -1;
         const int cell = ids[c0 + c];
+        if (cell < 0) return -1;
         const long long page = (long long) p.page_table[cell / page_size];
         return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
@@ -261,8 +262,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
             long long r = -1;
             if (t < nh) {
                 const int cell = ids[c0 + t];
-                const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (cell >= 0) {
+                    const long long page = (long long) p.page_table[cell / page_size];
+                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
             }
             S.row[t] = r;
         }

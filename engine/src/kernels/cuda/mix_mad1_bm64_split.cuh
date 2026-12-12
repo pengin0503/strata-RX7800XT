@@ -6,7 +6,7 @@
 //   (2/3/4) inside the K-loop and uses STRIDE=136 (34.0 KiB LDS) with full
 //   #pragma unroll, inflating VGPR usage and preventing 2-WG/SIMD occupancy.
 //
-// Optimization (strictly opt-in via STRATA_MIX_BM64_TEMPLATE_SPLIT=1, default 0):
+// Optimization (default ON, zero-loss real-HW winner; opt-out via STRATA_MIX_BM64_TEMPLATE_SPLIT=0):
 //   1. Template specialization on B in {2, 3, 4} removes dead bitwidth paths
 //      from each kernel binary; mixed-bitwidth expert tables are handled cleanly
 //      via early-exit (if (desc.bits != B) return;) across 3 lightweight launches
@@ -191,11 +191,8 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
 }
 
 inline bool mix_bm64_template_split_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_MIX_BM64_TEMPLATE_SPLIT");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
+    const char* v = std::getenv("STRATA_MIX_BM64_TEMPLATE_SPLIT");
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 inline void launch_mix_mad1_moe_prefill_wmma_bm64_split(

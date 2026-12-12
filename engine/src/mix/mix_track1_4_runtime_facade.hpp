@@ -124,10 +124,11 @@ struct ValidationResult {
 };
 
 struct Track14RuntimeConfig {
-  // Strict opt-in feature flags: all default OFF for exact baseline mode.
+  // Feature flags: zero-loss/Gold real-HW winners (composite drafter & quality guards)
+  // default ON (=0/false/off to opt out); remaining flags stay opt-in (default OFF).
   bool enable_lossless_sampler = false;
-  bool enable_composite_drafter = false;
-  bool enable_quality_guards = false;
+  bool enable_composite_drafter = true;
+  bool enable_quality_guards = true;
   bool enable_serve_session = false;
   bool enable_yarn_leansparse = false;
 
@@ -409,7 +410,7 @@ inline EnvParseResult parse_config_from_env(const EnvMap& env) {
     dst = parsed;
   };
 
-  // Opt-in feature flags (default OFF)
+  // Feature flags (composite drafter & quality guards default ON; others default OFF)
   parse_flag("STRATA_MIX_ENABLE_LOSSLESS_SAMPLER", cfg.enable_lossless_sampler);
   parse_flag("STRATA_MIX_ENABLE_COMPOSITE_DRAFTER", cfg.enable_composite_drafter);
   parse_flag("STRATA_MIX_ENABLE_QUALITY_GUARDS", cfg.enable_quality_guards);
@@ -541,13 +542,13 @@ struct VerifyStepResult {
 };
 
 struct RuntimeStatusSummary {
-  // Active opt-in flags
+  // Active feature flags
   bool enable_lossless_sampler = false;
-  bool enable_composite_drafter = false;
-  bool enable_quality_guards = false;
+  bool enable_composite_drafter = true;
+  bool enable_quality_guards = true;
   bool enable_serve_session = false;
   bool enable_yarn_leansparse = false;
-  bool exact_baseline_mode = true;
+  bool exact_baseline_mode = false;
 
   // Quality & session state
   float lora_scale = 0.0f;

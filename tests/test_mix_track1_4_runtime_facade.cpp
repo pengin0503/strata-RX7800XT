@@ -29,17 +29,36 @@ std::vector<float> make_one_hot(std::size_t vocab, int32_t tok) {
 void test_default_off_exact_baseline_mode() {
   Track14RuntimeConfig default_cfg;
   require(!default_cfg.enable_lossless_sampler, "lossless sampler default OFF");
-  require(!default_cfg.enable_composite_drafter, "composite drafter default OFF");
-  require(!default_cfg.enable_quality_guards, "quality guards default OFF");
+  require(default_cfg.enable_composite_drafter, "composite drafter default ON (Gold winner)");
+  require(default_cfg.enable_quality_guards, "quality guards default ON (Gold winner)");
   require(!default_cfg.enable_serve_session, "serve session default OFF");
   require(!default_cfg.enable_yarn_leansparse, "yarn leansparse default OFF");
-  require(default_cfg.is_exact_baseline_mode(), "default config is exact baseline");
+  require(!default_cfg.is_exact_baseline_mode(), "default config has Gold winners ON");
 
   const EnvParseResult empty_env = parse_config_from_env(EnvMap{});
   require(empty_env.validation.ok, "empty env validates cleanly");
-  require(empty_env.config.is_exact_baseline_mode(), "empty env is exact baseline");
+  require(empty_env.config.enable_composite_drafter, "empty env keeps composite drafter ON");
+  require(empty_env.config.enable_quality_guards, "empty env keeps quality guards ON");
+  require(!empty_env.config.is_exact_baseline_mode(), "empty env is not exact baseline");
 
-  Track14RuntimeFacade facade(empty_env.config);
+  // Explicit opt-out (=0 / false / off) restores exact baseline mode cleanly.
+  const EnvParseResult optout_false = parse_config_from_env({
+      {"STRATA_MIX_ENABLE_COMPOSITE_DRAFTER", "false"},
+      {"STRATA_MIX_ENABLE_QUALITY_GUARDS", "off"},
+  });
+  require(optout_false.validation.ok, "false/off opt-out validates cleanly");
+  require(!optout_false.config.enable_composite_drafter, "composite drafter opts out with false");
+  require(!optout_false.config.enable_quality_guards, "quality guards opts out with off");
+  require(optout_false.config.is_exact_baseline_mode(), "false/off opt-out is exact baseline");
+
+  const EnvParseResult baseline_env = parse_config_from_env({
+      {"STRATA_MIX_ENABLE_COMPOSITE_DRAFTER", "0"},
+      {"STRATA_MIX_ENABLE_QUALITY_GUARDS", "0"},
+  });
+  require(baseline_env.validation.ok, "explicit 0 opt-out validates cleanly");
+  require(baseline_env.config.is_exact_baseline_mode(), "explicit 0 opt-out is exact baseline");
+
+  Track14RuntimeFacade facade(baseline_env.config);
   require(facade.is_exact_baseline_mode(), "facade reports exact baseline");
 
   const std::vector<TokenId> prompt = {1, 2, 3, 4, 1, 2, 3};

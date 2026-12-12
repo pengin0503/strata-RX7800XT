@@ -139,11 +139,15 @@ mix_mad1_dequant_to_f16_kernel(
 }
 
 __global__ void __launch_bounds__(256, 4)
-mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n4) {
-    const int base = (static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x)) * 4;
-    if (base + 3 < n4) {
-        const float4* in4 = reinterpret_cast<const float4*>(in) + base;
-        uint4* out4 = reinterpret_cast<uint4*>(out) + (base >> 1);
+mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n) {
+    const int idx = (static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x)) * 16;
+    if (idx >= n) return;
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(in) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    if (aligned16 && idx + 15 < n) {
+        const float4* in4 = reinterpret_cast<const float4*>(in + idx);
+        uint4* out4 = reinterpret_cast<uint4*>(out + idx);
         const float4 v0 = in4[0];
         const float4 v1 = in4[1];
         const float4 v2 = in4[2];
@@ -156,9 +160,12 @@ mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, 
             f32x2_to_f16x2(v3.x, v3.y), f32x2_to_f16x2(v3.z, v3.w));
         return;
     }
-    for (int i = base; i < n4 && i < base + 4; ++i) {
-        const float4 v = reinterpret_cast<const float4*>(in)[i];
-        reinterpret_cast<uint2*>(out)[i] = make_uint2(f32x2_to_f16x2(v.x, v.y), f32x2_to_f16x2(v.z, v.w));
+    const int end = (idx + 16 < n) ? (idx + 16) : n;
+    for (int j = idx; j < end; ++j) {
+        const __half h = __float2half_rn(in[j]);
+        uint16_t u;
+        __builtin_memcpy(&u, &h, sizeof(uint16_t));
+        out[j] = u;
     }
 }
 
@@ -172,6 +179,22 @@ __device__ __forceinline__ mix_h16 mix_wmma_ld16(const uint16_t* p) {
     const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
     const uint4 ab[2] = {a, b};
     return __builtin_bit_cast(mix_h16, ab);
+}
+
+__device__ __forceinline__ uint4 mix_wmma_load_u4_checked(
+    const uint16_t* __restrict__ base, int row, int K, int k_off) {
+    if (k_off + 8 <= K) {
+        return *reinterpret_cast<const uint4*>(base + static_cast<size_t>(row) * K + k_off);
+    }
+    uint16_t tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const uint16_t* p = base + static_cast<size_t>(row) * K;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (k_off + i < K) tmp[i] = p[k_off + i];
+    }
+    uint4 out;
+    __builtin_memcpy(&out, tmp, sizeof(uint4));
+    return out;
 }
 
 __global__ void __launch_bounds__(128, 4)
@@ -374,10 +397,18 @@ static inline bool env_mix_pf_hipblaslt_f16() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+static inline bool env_mix_pf_hipblaslt_autotune() {
+    const char* v = std::getenv("STRATA_MIX_PF_HIPBLASLT_AUTOTUNE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 __global__ void __launch_bounds__(256)
 mix_f16_to_f32_from_tail_kernel(const uint16_t* __restrict__ src_f16, float* __restrict__ dst_f32, size_t n) {
     const size_t i = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
-    if (i + 7 < n) {
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(src_f16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_f32) & 15u) == 0u);
+    if (aligned16 && i + 7 < n) {
         const uint4 v = *reinterpret_cast<const uint4*>(src_f16 + i);
         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
@@ -398,6 +429,22 @@ static bool try_hipblaslt_f16_gemm_to_f32(
     float* d_y_f32,
     int M, int N, int K,
     hipStream_t s) {
+    struct ShapeKey {
+        int M;
+        int N;
+        int K;
+        bool operator==(const ShapeKey& o) const noexcept {
+            return M == o.M && N == o.N && K == o.K;
+        }
+    };
+    struct ShapeKeyHash {
+        size_t operator()(const ShapeKey& k) const noexcept {
+            size_t h = static_cast<size_t>(k.M);
+            h ^= static_cast<size_t>(k.N) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.K) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
     struct LtState {
         hipblasLtHandle_t handle = nullptr;
         hipblasLtMatmulDesc_t desc = nullptr;
@@ -408,39 +455,59 @@ static bool try_hipblaslt_f16_gemm_to_f32(
         size_t tmp_elems = 0;
         bool ok = false;
         struct CachedPlan {
-            hipblasLtMatrixLayout_t layA, layB, layC;
-            hipblasLtMatmulAlgo_t algo;
+            hipblasLtMatrixLayout_t layA = nullptr;
+            hipblasLtMatrixLayout_t layB = nullptr;
+            hipblasLtMatrixLayout_t layC = nullptr;
+            hipblasLtMatmulAlgo_t algo{};
             bool valid = false;
+            void destroy_layouts() noexcept {
+                if (layA) { (void)hipblasLtMatrixLayoutDestroy(layA); layA = nullptr; }
+                if (layB) { (void)hipblasLtMatrixLayoutDestroy(layB); layB = nullptr; }
+                if (layC) { (void)hipblasLtMatrixLayoutDestroy(layC); layC = nullptr; }
+            }
         };
-        std::unordered_map<uint64_t, CachedPlan> cache;
+        std::unordered_map<ShapeKey, CachedPlan, ShapeKeyHash> cache;
         LtState() {
-            if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) return;
-            if (hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) return;
+            if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) {
+                handle = nullptr;
+                return;
+            }
+            if (hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) {
+                desc = nullptr;
+                (void)hipblasLtDestroy(handle);
+                handle = nullptr;
+                return;
+            }
             hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
-            hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-            hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-            if (hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS) return;
-            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+            (void)hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            (void)hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            if (hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS) {
+                pref = nullptr;
+                (void)hipblasLtMatmulDescDestroy(desc);
+                desc = nullptr;
+                (void)hipblasLtDestroy(handle);
+                handle = nullptr;
+                return;
+            }
+            (void)hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
             if (hipMalloc(&ws, ws_bytes) != hipSuccess) { ws = nullptr; ws_bytes = 0; }
             ok = true;
+        }
+        ~LtState() {
+            for (auto& kv : cache) {
+                kv.second.destroy_layouts();
+            }
+            cache.clear();
+            if (pref) { (void)hipblasLtMatmulPreferenceDestroy(pref); pref = nullptr; }
+            if (desc) { (void)hipblasLtMatmulDescDestroy(desc); desc = nullptr; }
+            if (handle) { (void)hipblasLtDestroy(handle); handle = nullptr; }
+            if (ws) { (void)hipFree(ws); ws = nullptr; }
+            if (tmp_f16) { (void)hipFree(tmp_f16); tmp_f16 = nullptr; }
         }
     };
     static LtState st;
     if (!st.ok) return false;
-    const uint64_t key = (static_cast<uint64_t>(M) << 36) ^ (static_cast<uint64_t>(N) << 18) ^ static_cast<uint64_t>(K);
-    auto& plan = st.cache[key];
-    if (!plan.valid) {
-        hipblasLtMatrixLayoutCreate(&plan.layA, HIP_R_16F, K, N, K);
-        hipblasLtMatrixLayoutCreate(&plan.layB, HIP_R_16F, K, M, K);
-        hipblasLtMatrixLayoutCreate(&plan.layC, HIP_R_16F, N, M, N);
-        hipblasLtMatmulHeuristicResult_t heur[1];
-        int returned = 0;
-        if (hipblasLtMatmulAlgoGetHeuristic(st.handle, st.desc, plan.layA, plan.layB, plan.layC, plan.layC, st.pref, 1, heur, &returned) != HIPBLAS_STATUS_SUCCESS || returned <= 0) {
-            return false;
-        }
-        plan.algo = heur[0].algo;
-        plan.valid = true;
-    }
+
     const size_t mn = static_cast<size_t>(M) * static_cast<size_t>(N);
     if (mn > st.tmp_elems) {
         if (st.tmp_f16) (void)hipFree(st.tmp_f16);
@@ -448,6 +515,74 @@ static bool try_hipblaslt_f16_gemm_to_f32(
         st.tmp_elems = 0;
         if (hipMalloc(&st.tmp_f16, mn * sizeof(uint16_t)) != hipSuccess) return false;
         st.tmp_elems = mn;
+    }
+
+    const ShapeKey key{M, N, K};
+    auto& plan = st.cache[key];
+    if (!plan.valid) {
+        if (hipblasLtMatrixLayoutCreate(&plan.layA, HIP_R_16F, K, N, K) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&plan.layB, HIP_R_16F, K, M, K) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&plan.layC, HIP_R_16F, N, M, N) != HIPBLAS_STATUS_SUCCESS) {
+            plan.destroy_layouts();
+            return false;
+        }
+        constexpr int kMaxHeur = 16;
+        hipblasLtMatmulHeuristicResult_t heur[kMaxHeur];
+        int returned = 0;
+        if (hipblasLtMatmulAlgoGetHeuristic(
+                st.handle, st.desc, plan.layA, plan.layB, plan.layC, plan.layC,
+                st.pref, kMaxHeur, heur, &returned) != HIPBLAS_STATUS_SUCCESS || returned <= 0) {
+            plan.destroy_layouts();
+            return false;
+        }
+        int best_idx = 0;
+        if (returned > 1 && env_mix_pf_hipblaslt_autotune()) {
+            hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+            const bool capturing =
+                (hipStreamIsCapturing(s, &cap_status) == hipSuccess) &&
+                (cap_status != hipStreamCaptureStatusNone);
+            if (!capturing) {
+                hipEvent_t ev0 = nullptr, ev1 = nullptr;
+                if (hipEventCreate(&ev0) == hipSuccess && hipEventCreate(&ev1) == hipSuccess) {
+                    const float t_alpha = 1.0f, t_beta = 0.0f;
+                    float best_ms = 1e30f;
+                    int found_idx = -1;
+                    for (int idx = 0; idx < returned; ++idx) {
+                        if (hipblasLtMatmul(
+                                st.handle, st.desc, &t_alpha,
+                                d_w_f16, plan.layA, d_x_f16, plan.layB,
+                                &t_beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
+                                &heur[idx].algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
+                            continue;
+                        }
+                        if (hipEventRecord(ev0, s) != hipSuccess) break;
+                        bool run_ok = true;
+                        for (int it = 0; it < 2; ++it) {
+                            if (hipblasLtMatmul(
+                                    st.handle, st.desc, &t_alpha,
+                                    d_w_f16, plan.layA, d_x_f16, plan.layB,
+                                    &t_beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
+                                    &heur[idx].algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
+                                run_ok = false;
+                                break;
+                            }
+                        }
+                        if (!run_ok) continue;
+                        if (hipEventRecord(ev1, s) != hipSuccess || hipEventSynchronize(ev1) != hipSuccess) break;
+                        float ms = 0.0f;
+                        if (hipEventElapsedTime(&ms, ev0, ev1) == hipSuccess && ms > 0.0f && ms < best_ms) {
+                            best_ms = ms;
+                            found_idx = idx;
+                        }
+                    }
+                    if (found_idx >= 0) best_idx = found_idx;
+                }
+                if (ev0) (void)hipEventDestroy(ev0);
+                if (ev1) (void)hipEventDestroy(ev1);
+            }
+        }
+        plan.algo = heur[best_idx].algo;
+        plan.valid = true;
     }
     const float alpha = 1.0f, beta = 0.0f;
     if (hipblasLtMatmul(st.handle, st.desc, &alpha,
@@ -526,13 +661,13 @@ mix_f16_wmma_gemm_128x128_v3_kernel(
 
     int buf = 0;
     *reinterpret_cast<uint4*>(&sX[0][ld_row0][ld_col]) =
-        vm0 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vm0 ? mix_wmma_load_u4_checked(X, gm0, K, ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sX[0][ld_row1][ld_col]) =
-        vm1 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vm1 ? mix_wmma_load_u4_checked(X, gm1, K, ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sW[0][ld_row0][ld_col]) =
-        vn0 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vn0 ? mix_wmma_load_u4_checked(W, gn0, K, ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sW[0][ld_row1][ld_col]) =
-        vn1 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vn1 ? mix_wmma_load_u4_checked(W, gn1, K, ld_col) : make_uint4(0, 0, 0, 0);
     mix_lds_barrier();
 
     for (int k0 = 0; k0 < K; k0 += BK) {
@@ -541,10 +676,10 @@ mix_f16_wmma_gemm_128x128_v3_kernel(
         uint4 nx0 = make_uint4(0, 0, 0, 0), nx1 = make_uint4(0, 0, 0, 0);
         uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = make_uint4(0, 0, 0, 0);
         if (kn < K) {
-            if (vm0) nx0 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + kn + ld_col);
-            if (vm1) nx1 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + kn + ld_col);
-            if (vn0) nw0 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + kn + ld_col);
-            if (vn1) nw1 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + kn + ld_col);
+            if (vm0) nx0 = mix_wmma_load_u4_checked(X, gm0, K, kn + ld_col);
+            if (vm1) nx1 = mix_wmma_load_u4_checked(X, gm1, K, kn + ld_col);
+            if (vn0) nw0 = mix_wmma_load_u4_checked(W, gn0, K, kn + ld_col);
+            if (vn1) nw1 = mix_wmma_load_u4_checked(W, gn1, K, kn + ld_col);
         }
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
@@ -654,13 +789,13 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
 
     // Prologue: load tile k0 = 0 into LDS
     *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) =
-        vm0 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vm0 ? mix_wmma_load_u4_checked(X, gm0, K, ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) =
-        vm1 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vm1 ? mix_wmma_load_u4_checked(X, gm1, K, ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) =
-        vn0 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vn0 ? mix_wmma_load_u4_checked(W, gn0, K, ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) =
-        vn1 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vn1 ? mix_wmma_load_u4_checked(W, gn1, K, ld_col) : make_uint4(0, 0, 0, 0);
     mix_lds_barrier();
 
     for (int k0 = 0; k0 < K; k0 += BK) {
@@ -668,10 +803,10 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
         uint4 nx0 = make_uint4(0, 0, 0, 0), nx1 = make_uint4(0, 0, 0, 0);
         uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = make_uint4(0, 0, 0, 0);
         if (kn < K) {
-            if (vm0) nx0 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + kn + ld_col);
-            if (vm1) nx1 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + kn + ld_col);
-            if (vn0) nw0 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + kn + ld_col);
-            if (vn1) nw1 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + kn + ld_col);
+            if (vm0) nx0 = mix_wmma_load_u4_checked(X, gm0, K, kn + ld_col);
+            if (vm1) nx1 = mix_wmma_load_u4_checked(X, gm1, K, kn + ld_col);
+            if (vn0) nw0 = mix_wmma_load_u4_checked(W, gn0, K, kn + ld_col);
+            if (vn1) nw1 = mix_wmma_load_u4_checked(W, gn1, K, kn + ld_col);
         }
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
@@ -1012,16 +1147,15 @@ void mix_mad1_dequant_to_f16_f32(
 }
 
 void mix_f32_to_f16_f32(const float* d_in, uint16_t* d_out, int n, void* stream) {
-    const int n4 = n >> 2;
-    if (n4 <= 0 || !d_in || !d_out) return;
+    if (n <= 0 || !d_in || !d_out) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    const int n16 = (n4 + 3) >> 2;
+    const int n16 = (n + 15) >> 4;
     hipLaunchKernelGGL(
         mix_f32_to_f16_kernel,
         dim3(static_cast<unsigned>((n16 + 255) / 256)),
         dim3(256),
         0, s,
-        d_in, d_out, n4);
+        d_in, d_out, n);
 }
 
 void mix_f16_wmma_gemm_f32(

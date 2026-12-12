@@ -313,7 +313,7 @@ public:
     }
     std::string str() {
         const uint64_t n = read<uint64_t>();
-        need((size_t)n);
+        if (n > (uint64_t)(size_ - pos_)) throw std::runtime_error("GGUF: truncated string");
         std::string s(reinterpret_cast<const char*>(base_ + pos_), (size_t)n);
         pos_ += (size_t)n;
         return s;
@@ -540,6 +540,8 @@ private:
             throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
         const uint64_t n_tensors = c.read<uint64_t>();
         const uint64_t n_kv = c.read<uint64_t>();
+        if (n_tensors > (1u << 24) || n_kv > (1u << 24))
+            throw std::runtime_error("GGUF: implausible tensor or metadata count");
 
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();

@@ -507,7 +507,7 @@ public:
         float* qkv_dst = (do_verify && !gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
         gemv_dense(W.qkv, xr, N, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
+        const bool eager_verify_opt = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
         if (N <= 4 || ((eager_verify_opt || mixers_wave32_enabled()) && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
@@ -595,7 +595,7 @@ public:
         if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        // Wave 10: write QKV directly into g.vb.qkv so gdn_verify skips 30x D2D copies/step (kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1).
+        // Wave 10: write QKV directly into g.vb.qkv during verify so gdn_verify skips 30x D2D copies/step (kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1).
         float* qkv_dst = (!gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
         gemv_dense(W.qkv, xr, n, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);

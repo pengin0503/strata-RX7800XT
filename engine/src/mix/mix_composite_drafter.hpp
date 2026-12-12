@@ -269,9 +269,11 @@ class SuffixV3Drafter {
       return;
     }
     const std::size_t max_keys = config_.max_index_keys;
+    const std::size_t target_keys =
+        (max_keys > 0) ? std::max<std::size_t>(1, max_keys / 2) : history_.size();
     const std::size_t start_pos =
-        (max_keys > 0 && history_.size() > max_keys)
-            ? std::max(config_.min_match_len - 1, history_.size() - max_keys)
+        (max_keys > 0 && history_.size() > target_keys)
+            ? std::max(config_.min_match_len - 1, history_.size() - target_keys)
             : (config_.min_match_len - 1);
     for (std::size_t p = start_pos; p < history_.size(); ++p) {
       const uint64_t k = hash_suffix_ending_at(p);

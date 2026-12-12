@@ -495,8 +495,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         long long r = -1;
         if (t < min(CH, n)) {
             const int cell = ids[t];
-            const long long page = (long long) p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (cell >= 0) {
+                const long long page = (long long) p.page_table[cell / page_size];
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            }
         }
         S.row[0][t] = r;
     }
@@ -739,8 +741,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             const int idx = c0 + CH + t;
             if (idx < n) {
                 const int cell = ids[idx];
-                const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (cell >= 0) {
+                    const long long page = (long long) p.page_table[cell / page_size];
+                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
             }
             S.row[rbuf ^ 1][t] = r;
         }

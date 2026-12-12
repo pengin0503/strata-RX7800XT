@@ -55,6 +55,7 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
     static_assert(sizeof(sX) + sizeof(sW) == 32768u, "bm64 split LDS must stay exact 32 KiB for 2-WG/CU occupancy");
 
     const Mix1PrefillTask tk = tasks[blockIdx.y];
+    if (tk.count == 0) return;
     const Mix1ExpertDesc desc = table[tk.expert];
     // Handle mixed-bitwidth MoE tables safely without host-side task sorting.
     const int eff_bits = (desc.bits == 2 || desc.bits == 3) ? desc.bits : 4;
@@ -207,7 +208,8 @@ inline void launch_mix_mad1_moe_prefill_wmma_bm64_split(
     uint32_t mad_b,
     hipStream_t s,
     const int32_t* d_n_tasks = nullptr) {
-    if (n_tasks <= 0 || N_out < 64) return;
+    if (n_tasks <= 0 || N_out < 64 || K <= 0 || (K % kBlockK) != 0 ||
+        !d_table || !d_tasks || !d_x_f16 || !d_out_f32) return;
     const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
     hipLaunchKernelGGL(
         (mix_mad1_moe_prefill_wmma_bm64_split_kernel<2>),

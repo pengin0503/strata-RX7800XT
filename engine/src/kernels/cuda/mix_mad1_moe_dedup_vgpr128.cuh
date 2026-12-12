@@ -46,7 +46,7 @@ moe_dedup_gate_up_small_c_kernel(
     const int g = static_cast<int>(blockIdx.y);
     const Mix1DedupGroup grp = plan->groups[g];
     const int cnt = static_cast<int>(grp.count);
-    if (cnt <= 0 || cnt > 2) return;
+    if (cnt <= 0 || cnt > 2 || grp.eid < 0) return;
 
     const Mix1ExpertDesc desc = table[grp.eid];
     const int eff_bits = (desc.bits == 2 || desc.bits == 3) ? desc.bits : 4;
@@ -93,7 +93,7 @@ moe_dedup_gate_up_mid_c_kernel(
     const int g = static_cast<int>(blockIdx.y);
     const Mix1DedupGroup grp = plan->groups[g];
     const int cnt = static_cast<int>(grp.count);
-    if (cnt < 3 || cnt > 4) return;
+    if (cnt < 3 || cnt > 4 || grp.eid < 0) return;
 
     const Mix1ExpertDesc desc = table[grp.eid];
     const int eff_bits = (desc.bits == 2 || desc.bits == 3) ? desc.bits : 4;
@@ -155,7 +155,7 @@ moe_dedup_down_small_c_kernel(
     const int g = static_cast<int>(blockIdx.y);
     const Mix1DedupGroup grp = plan->groups[g];
     const int cnt = static_cast<int>(grp.count);
-    if (cnt <= 0 || cnt > 2) return;
+    if (cnt <= 0 || cnt > 2 || grp.eid < 0) return;
 
     const Mix1ExpertDesc desc = table[grp.eid];
     const int eff_bits = (desc.bits == 2 || desc.bits == 3) ? desc.bits : 4;
@@ -203,7 +203,7 @@ moe_dedup_down_mid_c_kernel(
     const int g = static_cast<int>(blockIdx.y);
     const Mix1DedupGroup grp = plan->groups[g];
     const int cnt = static_cast<int>(grp.count);
-    if (cnt < 3 || cnt > 4) return;
+    if (cnt < 3 || cnt > 4 || grp.eid < 0) return;
 
     const Mix1ExpertDesc desc = table[grp.eid];
     const int eff_bits = (desc.bits == 2 || desc.bits == 3) ? desc.bits : 4;

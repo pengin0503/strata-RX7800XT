@@ -740,7 +740,7 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
     __shared__ int pick[1];
     __shared__ float prob[1];
     warp_copy_and_merge(cand, lists, n_blocks, kpart, k, nv, sel_ids, sel_logit);
-    if (p.greedy || p.temperature <= 0.0f) {
+    if (p.greedy || !(p.temperature > 0.0f) || !isfinite(p.temperature)) {
         if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
     } else {
         sampled_tail_warp<true>(sel_ids, sel_logit, k, p, 0, pick, ex, prob, sub_to_id);
@@ -774,7 +774,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
     __shared__ float prob[1];
     warp_copy_and_merge(cand, lists, n_blocks, kpart, k, nv, sel_ids, sel_logit);
     int n_keep = 1;
-    if (p.greedy || p.temperature <= 0.0f) {
+    if (p.greedy || !(p.temperature > 0.0f) || !isfinite(p.temperature)) {
         if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
         __syncwarp();
     } else {
@@ -1108,7 +1108,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     }
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;
-    if (p.greedy || p.temperature <= 0.0f) {
+    if (p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature)) {
 #if !defined(__HIPCC__)
         const char* v_multi = std::getenv("STRATA_ARGMAX_MULTI");
         const bool multi = !v_multi || std::atoi(v_multi) != 0;
@@ -1178,7 +1178,7 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
         if (n_tokens < 1 || n_q < 0 || n_q > n_tokens || (n_q > 0 && qbuf == nullptr) ||
             (n_tokens > 1 && dtok == nullptr)) return false;
     }
-    if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || p.temperature <= 0.0f) return false;
+    if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature)) return false;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
     const int k = sampled_k(p.top_k, n_vocab);
     const int n_blocks = coupled_blocks(n_vocab);

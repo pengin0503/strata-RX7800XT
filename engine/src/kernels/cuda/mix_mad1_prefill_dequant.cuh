@@ -371,7 +371,7 @@ mix_f16_wmma_gemm_128x128_kernel(
 // while preserving 20 KiB LDS (2 WG/CU occupancy) and bit-exact FP16 WMMA outputs.
 static inline bool env_mix_pf_hipblaslt_f16() {
     const char* v = std::getenv("STRATA_MIX_PF_HIPBLASLT_F16");
-    return v && v[0] == '1' && v[1] == '\0';
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 __global__ void __launch_bounds__(256)
@@ -463,10 +463,10 @@ static bool try_hipblaslt_f16_gemm_to_f32(
 
 static inline bool env_mix_pf_wmma_v3() {
     const char* v = std::getenv("STRATA_MIX_PF_WMMA_V3");
-    return v && v[0] == '1' && v[1] == '\0';
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
-// Wave 12: Double-buffered LDS 128x128 WMMA GEMM (STRATA_MIX_PF_WMMA_V3=1, default OFF).
+// Wave 12: Double-buffered LDS 128x128 WMMA GEMM (STRATA_MIX_PF_WMMA_V3, default ON, =0 opt-out).
 // Cuts __syncthreads() in half (1 barrier per BK=32 tile instead of 2) using 40 KiB ping-pong LDS.
 __global__ void __launch_bounds__(256, 1)
 mix_f16_wmma_gemm_128x128_v3_kernel(

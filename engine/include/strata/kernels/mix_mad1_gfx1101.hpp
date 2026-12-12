@@ -878,4 +878,16 @@ void mix_mad1_moe_prefill_wmma_bm64_dev_f32(
     uint32_t mad_b,
     void* stream);
 
+/// Wave 13B: Token-confidence-gated dynamic Top-K pruning (ACE/BEAM).
+/// Keeps top experts until cumulative softmax mass >= mass_thresh (at least min_k experts),
+/// sets pruned slots to eid = -1 and weight = 0.0f, and renormalizes surviving weights to 1.0f.
+void mix_router_prune_mass_f32(
+    int32_t* d_ridx,
+    float* d_rw,
+    int N,
+    int top_k,
+    int min_k,
+    float mass_thresh,
+    void* stream);
+
 }  // namespace strata::kernels

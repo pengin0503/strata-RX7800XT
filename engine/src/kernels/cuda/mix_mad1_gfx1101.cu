@@ -400,7 +400,9 @@ moe_batched_gate_up_kernel(
     const int slot = blockIdx.y;
     const int tid = threadIdx.x;
 
-    const Mix1ExpertDesc desc = table[top_ids[slot]];
+    const int32_t eid = top_ids[slot];
+    if (eid < 0) return;
+    const Mix1ExpertDesc desc = table[eid];
     float val = 0.0f;
     switch (desc.bits) {
         case 2:
@@ -440,7 +442,9 @@ moe_batched_down_combine_kernel(
 
     float total = 0.0f;
     for (int slot = 0; slot < top_k; ++slot) {
-        const Mix1ExpertDesc desc = table[top_ids[slot]];
+        const int32_t eid = top_ids[slot];
+        if (eid < 0) continue;
+        const Mix1ExpertDesc desc = table[eid];
         const float* h_ptr = d_h_rot + static_cast<size_t>(slot) * n_ff;
         float val = 0.0f;
         switch (desc.bits) {
@@ -986,6 +990,75 @@ void mix_hc_up_mix_bf16_f32(
                            dim3(static_cast<unsigned>(D)), dim3(128), 0, s,
                            d_w_up, d_t, d_hn, d_x, hc, D);
     }
+}
+
+__global__ void mix_router_prune_mass_kernel(
+    int32_t* __restrict__ d_ridx,
+    float* __restrict__ d_rw,
+    int N,
+    int top_k,
+    int min_k,
+    float mass_thresh) {
+    const int t = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (t >= N || top_k <= 1 || top_k > 16) return;
+    int32_t ids[16];
+    float ws[16];
+    const int base = t * top_k;
+    for (int k = 0; k < top_k; ++k) {
+        ids[k] = d_ridx[base + k];
+        ws[k] = d_rw[base + k];
+    }
+    for (int i = 1; i < top_k; ++i) {
+        const float kw = ws[i];
+        const int32_t ki = ids[i];
+        int j = i - 1;
+        while (j >= 0 && ws[j] < kw) {
+            ws[j + 1] = ws[j];
+            ids[j + 1] = ids[j];
+            --j;
+        }
+        ws[j + 1] = kw;
+        ids[j + 1] = ki;
+    }
+    float cum = 0.0f;
+    int keep = 0;
+    for (int k = 0; k < top_k; ++k) {
+        cum += ws[k];
+        keep = k + 1;
+        if (keep >= min_k && cum >= mass_thresh) break;
+    }
+    const float inv_cum = (cum > 1e-12f) ? (1.0f / cum) : 1.0f;
+    for (int k = 0; k < top_k; ++k) {
+        if (k < keep) {
+            d_ridx[base + k] = ids[k];
+            d_rw[base + k] = ws[k] * inv_cum;
+        } else {
+            d_ridx[base + k] = -1;
+            d_rw[base + k] = 0.0f;
+        }
+    }
+}
+
+void mix_router_prune_mass_f32(
+    int32_t* d_ridx,
+    float* d_rw,
+    int N,
+    int top_k,
+    int min_k,
+    float mass_thresh,
+    void* stream) {
+    if (!d_ridx || !d_rw || N <= 0 || top_k <= 1 || mass_thresh <= 0.0f || mass_thresh >= 0.9999f) return;
+    if (min_k < 1) min_k = 1;
+    if (min_k >= top_k) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int threads = 32;
+    const int blocks = (N + threads - 1) / threads;
+    hipLaunchKernelGGL(
+        mix_router_prune_mass_kernel,
+        dim3(static_cast<unsigned>(blocks)),
+        dim3(static_cast<unsigned>(threads)),
+        0, s,
+        d_ridx, d_rw, N, top_k, min_k, mass_thresh);
 }
 
 }  // namespace strata::kernels

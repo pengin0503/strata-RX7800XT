@@ -78,7 +78,7 @@ moe_dedup_plan_kernel(
     s_ids[tid] = my_eid;
     mix_dedup_lds_barrier();
 
-    bool is_rep = (tid < M);
+    bool is_rep = (tid < M && my_eid >= 0);
     if (is_rep) {
         for (int j = 0; j < tid; ++j) {
             if (s_ids[j] == my_eid) {

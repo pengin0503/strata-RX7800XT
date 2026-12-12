@@ -26,10 +26,9 @@ inline bool dev_is_warp32(int dev) {
     return ok;
 }
 
-// ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset) + Wave64-safe guard
+// ---- RDNA3 gfx1101 Wave32 toggle (default ON, ΔKLD = 0.0, STRATA_Q4_SPEC_WAVE32=0 disables) + Wave64-safe guard
 inline bool spec_wave32_enabled() {
-    static const bool env_on = env_is_one("STRATA_Q4_SPEC_WAVE32");
-    if (!env_on) return false;
+    if (!env_default_on("STRATA_Q4_SPEC_WAVE32")) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     return dev_is_warp32(dev);

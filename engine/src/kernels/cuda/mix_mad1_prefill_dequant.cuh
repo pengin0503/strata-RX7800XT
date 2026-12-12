@@ -183,11 +183,11 @@ __device__ __forceinline__ mix_h16 mix_wmma_ld16(const uint16_t* p) {
 
 __device__ __forceinline__ uint4 mix_wmma_load_u4_checked(
     const uint16_t* __restrict__ base, int row, int K, int k_off) {
-    if (k_off + 8 <= K) {
-        return *reinterpret_cast<const uint4*>(base + static_cast<size_t>(row) * K + k_off);
+    const uint16_t* p = base + static_cast<size_t>(row) * K;
+    if (k_off + 8 <= K && ((reinterpret_cast<uintptr_t>(p + k_off) & 15u) == 0u)) {
+        return *reinterpret_cast<const uint4*>(p + k_off);
     }
     uint16_t tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    const uint16_t* p = base + static_cast<size_t>(row) * K;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         if (k_off + i < K) tmp[i] = p[k_off + i];
@@ -240,16 +240,16 @@ mix_f16_wmma_gemm_kernel(
         const int gm0 = m0 + ld_row0;
         const int gm1 = m0 + ld_row1;
         *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) =
-            (gm0 < M) ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+            (gm0 < M) ? mix_wmma_load_u4_checked(X, gm0, K, k0 + ld_col) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) =
-            (gm1 < M) ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+            (gm1 < M) ? mix_wmma_load_u4_checked(X, gm1, K, k0 + ld_col) : make_uint4(0, 0, 0, 0);
 
         const int gn0 = n0 + ld_row0;
         const int gn1 = n0 + ld_row1;
         *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) =
-            (gn0 < N) ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+            (gn0 < N) ? mix_wmma_load_u4_checked(W, gn0, K, k0 + ld_col) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) =
-            (gn1 < N) ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+            (gn1 < N) ? mix_wmma_load_u4_checked(W, gn1, K, k0 + ld_col) : make_uint4(0, 0, 0, 0);
 
         mix_lds_barrier();
 
@@ -335,16 +335,16 @@ mix_f16_wmma_gemm_128x128_kernel(
         const int gm0 = m0 + ld_row0;
         const int gm1 = m0 + ld_row1;
         *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) =
-            (gm0 < M) ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+            (gm0 < M) ? mix_wmma_load_u4_checked(X, gm0, K, k0 + ld_col) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) =
-            (gm1 < M) ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+            (gm1 < M) ? mix_wmma_load_u4_checked(X, gm1, K, k0 + ld_col) : make_uint4(0, 0, 0, 0);
 
         const int gn0 = n0 + ld_row0;
         const int gn1 = n0 + ld_row1;
         *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) =
-            (gn0 < N) ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+            (gn0 < N) ? mix_wmma_load_u4_checked(W, gn0, K, k0 + ld_col) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) =
-            (gn1 < N) ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+            (gn1 < N) ? mix_wmma_load_u4_checked(W, gn1, K, k0 + ld_col) : make_uint4(0, 0, 0, 0);
 
         mix_lds_barrier();
 
@@ -505,12 +505,23 @@ static bool try_hipblaslt_f16_gemm_to_f32(
             if (tmp_f16) { (void)hipFree(tmp_f16); tmp_f16 = nullptr; }
         }
     };
+    static std::mutex st_mu;
+    std::lock_guard<std::mutex> lock(st_mu);
     static LtState st;
     if (!st.ok) return false;
 
+    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+    const bool capturing =
+        (hipStreamIsCapturing(s, &cap_status) == hipSuccess) &&
+        (cap_status != hipStreamCaptureStatusNone);
+
     const size_t mn = static_cast<size_t>(M) * static_cast<size_t>(N);
     if (mn > st.tmp_elems) {
-        if (st.tmp_f16) (void)hipFree(st.tmp_f16);
+        if (capturing) return false;
+        if (st.tmp_f16) {
+            (void)hipStreamSynchronize(s);
+            (void)hipFree(st.tmp_f16);
+        }
         st.tmp_f16 = nullptr;
         st.tmp_elems = 0;
         if (hipMalloc(&st.tmp_f16, mn * sizeof(uint16_t)) != hipSuccess) return false;
@@ -536,50 +547,50 @@ static bool try_hipblaslt_f16_gemm_to_f32(
             return false;
         }
         int best_idx = 0;
-        if (returned > 1 && env_mix_pf_hipblaslt_autotune()) {
-            hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
-            const bool capturing =
-                (hipStreamIsCapturing(s, &cap_status) == hipSuccess) &&
-                (cap_status != hipStreamCaptureStatusNone);
-            if (!capturing) {
-                hipEvent_t ev0 = nullptr, ev1 = nullptr;
-                if (hipEventCreate(&ev0) == hipSuccess && hipEventCreate(&ev1) == hipSuccess) {
-                    const float t_alpha = 1.0f, t_beta = 0.0f;
-                    float best_ms = 1e30f;
-                    int found_idx = -1;
-                    for (int idx = 0; idx < returned; ++idx) {
+        if (returned > 1 && env_mix_pf_hipblaslt_autotune() && !capturing) {
+            hipEvent_t ev0 = nullptr, ev1 = nullptr;
+            bool tune_ran = false;
+            int found_idx = -1;
+            if (hipEventCreate(&ev0) == hipSuccess && hipEventCreate(&ev1) == hipSuccess) {
+                tune_ran = true;
+                const float t_alpha = 1.0f, t_beta = 0.0f;
+                float best_ms = 1e30f;
+                for (int idx = 0; idx < returned; ++idx) {
+                    if (hipblasLtMatmul(
+                            st.handle, st.desc, &t_alpha,
+                            d_w_f16, plan.layA, d_x_f16, plan.layB,
+                            &t_beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
+                            &heur[idx].algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
+                        continue;
+                    }
+                    if (hipEventRecord(ev0, s) != hipSuccess) break;
+                    bool run_ok = true;
+                    for (int it = 0; it < 2; ++it) {
                         if (hipblasLtMatmul(
                                 st.handle, st.desc, &t_alpha,
                                 d_w_f16, plan.layA, d_x_f16, plan.layB,
                                 &t_beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
                                 &heur[idx].algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
-                            continue;
-                        }
-                        if (hipEventRecord(ev0, s) != hipSuccess) break;
-                        bool run_ok = true;
-                        for (int it = 0; it < 2; ++it) {
-                            if (hipblasLtMatmul(
-                                    st.handle, st.desc, &t_alpha,
-                                    d_w_f16, plan.layA, d_x_f16, plan.layB,
-                                    &t_beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
-                                    &heur[idx].algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
-                                run_ok = false;
-                                break;
-                            }
-                        }
-                        if (!run_ok) continue;
-                        if (hipEventRecord(ev1, s) != hipSuccess || hipEventSynchronize(ev1) != hipSuccess) break;
-                        float ms = 0.0f;
-                        if (hipEventElapsedTime(&ms, ev0, ev1) == hipSuccess && ms > 0.0f && ms < best_ms) {
-                            best_ms = ms;
-                            found_idx = idx;
+                            run_ok = false;
+                            break;
                         }
                     }
-                    if (found_idx >= 0) best_idx = found_idx;
+                    if (!run_ok) continue;
+                    if (hipEventRecord(ev1, s) != hipSuccess || hipEventSynchronize(ev1) != hipSuccess) break;
+                    float ms = 0.0f;
+                    if (hipEventElapsedTime(&ms, ev0, ev1) == hipSuccess && ms > 0.0f && ms < best_ms) {
+                        best_ms = ms;
+                        found_idx = idx;
+                    }
                 }
-                if (ev0) (void)hipEventDestroy(ev0);
-                if (ev1) (void)hipEventDestroy(ev1);
             }
+            if (ev0) (void)hipEventDestroy(ev0);
+            if (ev1) (void)hipEventDestroy(ev1);
+            if (tune_ran && found_idx < 0) {
+                plan.destroy_layouts();
+                return false;
+            }
+            if (found_idx >= 0) best_idx = found_idx;
         }
         plan.algo = heur[best_idx].algo;
         plan.valid = true;
@@ -589,6 +600,8 @@ static bool try_hipblaslt_f16_gemm_to_f32(
                         d_w_f16, plan.layA, d_x_f16, plan.layB,
                         &beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
                         &plan.algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
+        plan.valid = false;
+        plan.destroy_layouts();
         return false;
     }
     const unsigned blocks = static_cast<unsigned>((mn + 2047u) / 2048u);
@@ -1071,6 +1084,7 @@ mix_pf_moe_combine_hc_inject_kernel(
     for (int k = 0; k < top_k; ++k) {
         const int slot = tok_slots[base_k + k];
         const float w = rw[base_k + k];
+        if (slot < 0 || w == 0.0f) continue;
         const float4 v = reinterpret_cast<const float4*>(dn_out + static_cast<size_t>(slot) * D)[d4];
         sx = fmaf(w, v.x, sx);
         sy = fmaf(w, v.y, sy);
@@ -1109,6 +1123,14 @@ mix_bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ o
     const float f2 = bf16_to_f32(static_cast<uint16_t>(b.y & 0xFFFFu));
     const float f3 = bf16_to_f32(static_cast<uint16_t>(b.y >> 16));
     reinterpret_cast<uint2*>(out)[i] = make_uint2(f32x2_to_f16x2(f0, f1), f32x2_to_f16x2(f2, f3));
+}
+
+__global__ void __launch_bounds__(256, 4)
+mix_bf16_to_f16_scalar_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int n) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float f = bf16_to_f32(in[i]);
+    out[i] = static_cast<uint16_t>(f32x2_to_f16x2(f, 0.0f) & 0xFFFFu);
 }
 
 }  // namespace
@@ -1285,15 +1307,25 @@ void mix_pf_moe_combine_hc_inject_f32(
 }
 
 void mix_bf16_to_f16_f32(const uint16_t* d_in, uint16_t* d_out, int n, void* stream) {
-    const int n4 = n >> 2;
-    if (n4 <= 0 || !d_in || !d_out) return;
+    if (n <= 0 || !d_in || !d_out) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(
-        mix_bf16_to_f16_kernel,
-        dim3(static_cast<unsigned>((n4 + 255) / 256)),
-        dim3(256),
-        0, s,
-        d_in, d_out, n4);
+    const bool aligned8 = (((reinterpret_cast<uintptr_t>(d_in) | reinterpret_cast<uintptr_t>(d_out)) & 7u) == 0u);
+    if (aligned8 && (n & 3) == 0) {
+        const int n4 = n >> 2;
+        hipLaunchKernelGGL(
+            mix_bf16_to_f16_kernel,
+            dim3(static_cast<unsigned>((n4 + 255) / 256)),
+            dim3(256),
+            0, s,
+            d_in, d_out, n4);
+    } else {
+        hipLaunchKernelGGL(
+            mix_bf16_to_f16_scalar_kernel,
+            dim3(static_cast<unsigned>((n + 255) / 256)),
+            dim3(256),
+            0, s,
+            d_in, d_out, n);
+    }
 }
 
 }  // namespace strata::kernels

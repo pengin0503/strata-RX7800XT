@@ -212,7 +212,7 @@ bool cached_hip_dev_arch(int device, std::string& arch_base_out, char* arch_raw_
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 inline bool hipblaslt_verbose() {
-    static const bool on = std::getenv("STRATA_HIPBLASLT_VERBOSE") != nullptr;
+    const bool on = std::getenv("STRATA_HIPBLASLT_VERBOSE") != nullptr;
     return on;
 }
 
@@ -399,14 +399,14 @@ std::string own_tuning_dir() {
 
 std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t workspace_bytes) {
     std::string path_own;
-    static const std::string env_lt_tuning = [] {
+    const std::string env_lt_tuning = [] {
         const char* v = std::getenv("STRATA_HIPBLASLT_TUNING");
         return v ? std::string(v) : std::string();
     }();
     const char* path = env_lt_tuning.empty() ? nullptr : env_lt_tuning.c_str();
     bool from_package = false, table_forced = false;
     if (!path || !*path) {
-        static const int table_mode = [] {                           // 0 auto, 1 off, 2 on/forced
+        const int table_mode = [] {                                  // 0 auto, 1 off, 2 on/forced
             const char* sw = std::getenv("STRATA_HIPBLASLT_TABLE");
             std::string low = sw != nullptr ? sw : "";
             while (!low.empty() && std::isspace((unsigned char) low.back())) low.pop_back();
@@ -465,7 +465,7 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
 #endif
 
     if (from_package) {
-        static const bool off11_disabled = [] {
+        const bool off11_disabled = [] {
             const char* v = std::getenv("STRATA_GFX11_DEFAULTS");
             return v != nullptr && v[0] == '0';
         }();
@@ -663,7 +663,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 
 #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
 inline bool rocblas_verbose() {
-    static const bool on = std::getenv("STRATA_ROCBLAS_VERBOSE") != nullptr;
+    const bool on = std::getenv("STRATA_ROCBLAS_VERBOSE") != nullptr;
     return on;
 }
 
@@ -700,7 +700,7 @@ struct RocBlasState {
 };
 
 std::unique_ptr<RocBlasState> create_rocblas_state(void* stream, void* workspace = nullptr, size_t ws_bytes = 0) {
-    static const std::string env_rb_tuning = [] {
+    const std::string env_rb_tuning = [] {
         const char* v = std::getenv("STRATA_ROCBLAS_TUNING");
         return v ? std::string(v) : std::string();
     }();
@@ -829,7 +829,7 @@ bool prompt_f16() {
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxDev) { (void) hipGetLastError(); return false; }
     if (const int8_t c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
     struct CachedEnv { bool set; std::string val; };
-    static const CachedEnv env_pf16 = [] {
+    const CachedEnv env_pf16 = [] {
         const char* v = std::getenv("STRATA_HIP_PROMPT_F16");
         return v != nullptr ? CachedEnv{true, std::string(v)} : CachedEnv{false, {}};
     }();
@@ -885,7 +885,7 @@ bool gemm_dequant_side() {
 #if defined(__HIPCC__)
     return false;
 #else
-    static const bool on = [] { const char* v = std::getenv("STRATA_DEQUANT_SIDE"); return v && v[0] == '1'; }();
+    const bool on = [] { const char* v = std::getenv("STRATA_DEQUANT_SIDE"); return v && v[0] == '1'; }();
     return on;
 #endif
 }

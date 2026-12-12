@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(256, 4) add_bcast_w32_kernel(const float* __re
     }
 }
 __global__ void __launch_bounds__(256, 2) clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = ids[i] < limit ? ids[i] : 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = (ids[i] >= 0 && ids[i] < limit) ? ids[i] : 0;
 }
 __global__ void __launch_bounds__(32, 1) gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];

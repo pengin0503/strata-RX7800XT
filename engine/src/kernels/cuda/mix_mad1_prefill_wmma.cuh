@@ -90,12 +90,17 @@ mix_quantize_i8_to_q4_indexed_kernel(
         const uint16_t hi = quant_blk(blk2 * 2 + 1);
         row_q4_u32[blk2 * 32 + lane] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
     }
+    if ((nkb & 1) != 0) {
+        uint16_t* row_q4_u16 = reinterpret_cast<uint16_t*>(q4_codes + static_cast<size_t>(dst_row) * (K >> 1));
+        row_q4_u16[nkb2 * 64 + lane] = quant_blk(nkb - 1);
+    }
 }
 
 __global__ void __launch_bounds__(32)
-mix_remap_token_id_kernel(int32_t* __restrict__ d_arg, const int32_t* __restrict__ row_ids) {
+mix_remap_token_id_kernel(int32_t* __restrict__ d_arg, const int32_t* __restrict__ row_ids, int N_sub) {
     if (threadIdx.x == 0) {
-        d_arg[0] = row_ids[d_arg[0]];
+        const int idx = d_arg[0];
+        d_arg[0] = (idx >= 0 && idx < N_sub) ? row_ids[idx] : 0;
     }
 }
 }  // namespace
@@ -109,6 +114,8 @@ void mix_quantize_i8_to_q4_indexed_f32(
     int N_sub,
     int K,
     void* stream) {
+    if (!d_i8_codes || !d_i8_scale_bf16 || !d_row_ids || !d_q4_codes || !d_q4_scale_bf16 ||
+        N_sub <= 0 || K <= 0 || (K % kBlockK) != 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N_sub + 3) / 4));
     hipLaunchKernelGGL(
@@ -119,9 +126,10 @@ void mix_quantize_i8_to_q4_indexed_f32(
         d_i8_codes, d_i8_scale_bf16, d_row_ids, d_q4_codes, d_q4_scale_bf16, N_sub, K);
 }
 
-void mix_remap_token_id_f32(int32_t* d_arg, const int32_t* d_row_ids, void* stream) {
+void mix_remap_token_id_f32(int32_t* d_arg, const int32_t* d_row_ids, int N_sub, void* stream) {
+    if (!d_arg || !d_row_ids || N_sub <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(mix_remap_token_id_kernel, dim3(1), dim3(32), 0, s, d_arg, d_row_ids);
+    hipLaunchKernelGGL(mix_remap_token_id_kernel, dim3(1), dim3(32), 0, s, d_arg, d_row_ids, N_sub);
 }
 
 namespace {
@@ -410,12 +418,21 @@ template <int B, int STRIDE = 136, bool SWIZZLE = false>
 __device__ __forceinline__ void dequant_mad1_run16_to_lds(
     const uint8_t* __restrict__ codes,
     int row_base,
+    int N_out,
     int blk_k,
     int K,
     uint32_t mad_a,
     uint32_t mad_b,
     int lane,
     uint16_t sW_wave[16][STRIDE]) {
+    if (row_base >= N_out) {
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int dst_col = SWIZZLE ? ((lane * 4) ^ ((r & 7) << 3)) : (lane * 4);
+            reinterpret_cast<uint2*>(&sW_wave[r][dst_col])[0] = make_uint2(0, 0);
+        }
+        return;
+    }
     const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) / 8u;
     constexpr size_t kBlkBytes = (kBlockK * B) / 8;
     constexpr uint32_t kCodeMask = (1u << B) - 1u;
@@ -485,6 +502,7 @@ mix_mad1_moe_prefill_wmma_kernel(
 
     const int n0 = static_cast<int>(blockIdx.x) * BN;
     const Mix1PrefillTask tk = tasks[blockIdx.y];
+    if (tk.count == 0) return;
     const Mix1ExpertDesc desc = table[tk.expert];
     const int eo = tk.offset;
     const int m_len = tk.count;
@@ -527,9 +545,9 @@ mix_mad1_moe_prefill_wmma_kernel(
         }
 
         switch (desc.bits) {
-            case 2: dequant_mad1_run16_to_lds<2>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
-            case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
-            default: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            case 2: dequant_mad1_run16_to_lds<2>(desc.codes, wave_row_base, N_out, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, N_out, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            default: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, N_out, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
         }
         mix_lds_barrier();
 
@@ -596,6 +614,7 @@ mix_mad1_moe_prefill_wmma_bm64_kernel(
 
     const int n0 = static_cast<int>(blockIdx.x) * BN;
     const Mix1PrefillTask tk = tasks[blockIdx.y];
+    if (tk.count == 0) return;
     const Mix1ExpertDesc desc = table[tk.expert];
     const int eo = tk.offset;
     const int m_len = tk.count;
@@ -635,9 +654,9 @@ mix_mad1_moe_prefill_wmma_bm64_kernel(
         if (m_len > 48) load_strip(48);
 
         switch (desc.bits) {
-            case 2: dequant_mad1_run16_to_lds<2>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
-            case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
-            default: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            case 2: dequant_mad1_run16_to_lds<2>(desc.codes, wave_row_base, N_out, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, N_out, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            default: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, N_out, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
         }
         mix_lds_barrier();
 
@@ -1069,9 +1088,10 @@ void mix_mad1_moe_prefill_wmma_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (n_tasks <= 0 || N_out <= 0 || K <= 0) return;
+    if (n_tasks <= 0 || N_out <= 0 || K <= 0 || (K % kBlockK) != 0 ||
+        !d_table || !d_tasks || !d_x_f16 || !d_out_f32) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
+    const dim3 grid(static_cast<unsigned>((N_out + 63) / 64), static_cast<unsigned>(n_tasks));
     hipLaunchKernelGGL(
         mix_mad1_moe_prefill_wmma_kernel,
         grid,
@@ -1092,9 +1112,10 @@ void mix_mad1_moe_prefill_wmma_dev_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (max_tasks <= 0 || N_out <= 0 || K <= 0) return;
+    if (max_tasks <= 0 || N_out <= 0 || K <= 0 || (K % kBlockK) != 0 ||
+        !d_table || !d_tasks || !d_x_f16 || !d_out_f32) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(max_tasks));
+    const dim3 grid(static_cast<unsigned>((N_out + 63) / 64), static_cast<unsigned>(max_tasks));
     hipLaunchKernelGGL(
         mix_mad1_moe_prefill_wmma_kernel,
         grid,
@@ -1114,14 +1135,15 @@ void mix_mad1_moe_prefill_wmma_bm64_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (n_tasks <= 0 || N_out <= 0 || K <= 0) return;
+    if (n_tasks <= 0 || N_out <= 0 || K <= 0 || (K % kBlockK) != 0 ||
+        !d_table || !d_tasks || !d_x_f16 || !d_out_f32) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (mix_bm64_template_split_enabled()) {
         launch_mix_mad1_moe_prefill_wmma_bm64_split(
             d_table, d_tasks, n_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b, s, nullptr);
         return;
     }
-    const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
+    const dim3 grid(static_cast<unsigned>((N_out + 63) / 64), static_cast<unsigned>(n_tasks));
     hipLaunchKernelGGL(
         mix_mad1_moe_prefill_wmma_bm64_kernel,
         grid,
@@ -1142,14 +1164,15 @@ void mix_mad1_moe_prefill_wmma_bm64_dev_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (max_tasks <= 0 || N_out <= 0 || K <= 0) return;
+    if (max_tasks <= 0 || N_out <= 0 || K <= 0 || (K % kBlockK) != 0 ||
+        !d_table || !d_tasks || !d_x_f16 || !d_out_f32) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (mix_bm64_template_split_enabled()) {
         launch_mix_mad1_moe_prefill_wmma_bm64_split(
             d_table, d_tasks, max_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b, s, d_n_tasks);
         return;
     }
-    const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(max_tasks));
+    const dim3 grid(static_cast<unsigned>((N_out + 63) / 64), static_cast<unsigned>(max_tasks));
     hipLaunchKernelGGL(
         mix_mad1_moe_prefill_wmma_bm64_kernel,
         grid,

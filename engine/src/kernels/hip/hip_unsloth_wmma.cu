@@ -464,9 +464,8 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 4) hip_wmma_q80_mmvq_kernel(
         const int wd_bits = __float_as_int(wd);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const float wdk = __int_as_float(
-                hi ? __builtin_amdgcn_readlane(wd_bits, 2 * k + 1)
-                   : __builtin_amdgcn_readlane(wd_bits, 2 * k));
+            const int src_lane = wmma_d_row(k, hi);
+            const float wdk = __int_as_float(__builtin_amdgcn_readlane(wd_bits, src_lane));
             acc[k] = fmaf(wdk * xd, static_cast<float>(ci[k]), acc[k]);
         }
         if (blk + 1 < nb) hip_lds_barrier();

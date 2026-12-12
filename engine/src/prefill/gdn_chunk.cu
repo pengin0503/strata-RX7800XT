@@ -24,6 +24,7 @@
 #include <mutex>
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 
 namespace strata::prefill {
 namespace {
@@ -134,7 +135,7 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_kkt_kernel(float* __restrict
     extern __shared__ float sh[];
     float* ks = sh;
     float* qs = sh + CH * SP;
-    const int hh = blockIdx.y, ch = blockIdx.x, qh = hh % HK;
+    const int hh = blockIdx.y, ch = blockIdx.x, qh = STRATA_GDN_QH(hh, HK, HV);
     const int64_t base = (size_t) ch * CH;
     const float* kh = h + base * C + (size_t) HK * S + (size_t) qh * S;
     const float* qh_ = h + base * C + (size_t) qh * S;
@@ -190,7 +191,7 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(float* __restrict
                                                                const float* __restrict__ gcum,
                                                                const float* __restrict__ A,
                                                                const float* __restrict__ P, int nchunks) {
-    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = STRATA_GDN_QH(hh, HK, HV);
     const int w = threadIdx.x >> 5, c = threadIdx.x & (kWarpSize - 1), col = j0 + c;
     // red is double-buffered by token parity (one barrier per token, no reader/writer race)
     __shared__ __align__(16) float red[2][2][4][NS], dlt[CH][NS], As[CH][CH], Ps[CH][CH], ex[CH][2];
@@ -294,7 +295,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
     float* dlt = (float*) (Ps + CH * CH);                          // [CH][NS]
     __half* dlt16 = (__half*) (dlt + CH * NS);                     // [CH][NS]
 
-    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = STRATA_GDN_QH(hh, HK, HV);
     const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
     for (int i = threadIdx.x; i < S * NS; i += blockDim.x) {
         const int r = i / NS, j = i % NS;

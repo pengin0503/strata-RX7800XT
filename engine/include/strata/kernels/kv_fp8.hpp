@@ -29,7 +29,7 @@
 
 namespace strata::kernels {
 
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
 inline constexpr bool kKvFp8Built = true;
 inline bool& kv_fp8_flag() {
     static bool on = false;
@@ -85,7 +85,7 @@ STRATA_KVF8_HD uint8_t kv_fp8_from_f32(float x) {
 }  // namespace strata::kernels
 
 // An extra kernel parameter / launch argument / test that exists only in the builds that have the format.
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
 #define STRATA_KVF8_PARAM(name) , bool name = false
 #define STRATA_KVF8_ARG , ::strata::kernels::kv_fp8_enabled()
 #define STRATA_KVF8_ARG3 , 0, 0, ::strata::kernels::kv_fp8_enabled()

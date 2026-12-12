@@ -97,7 +97,7 @@ if(Q4LITE_HIP)
   file(TO_CMAKE_PATH "${_hc}/cuda_runtime.h" _hc_force)
   file(TO_CMAKE_PATH "${_hc}/cuda_fp16.h" _hc_force_fp16)
   target_compile_options(q4lite_hip_rt INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_hc_force}>"
-                                              "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_hc_force}>" "$<$<COMPILE_LANGUAGE:HIP>:-w>")
+                                              "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_hc_force}>" "$<$<COMPILE_LANGUAGE:HIP>:-mno-wavefrontsize64>" "$<$<COMPILE_LANGUAGE:HIP>:-w>")
   target_link_libraries(q4lite_hip_rt INTERFACE hip::host)
   set(_q4_rt q4lite_hip_rt)
 else()

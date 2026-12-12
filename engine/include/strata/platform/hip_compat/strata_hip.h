@@ -212,7 +212,7 @@ static __device__ __forceinline__ unsigned int strata_ballot32(int pred) {
     const unsigned long long b = __ballot(pred);
     return (unsigned int) (b >> (__lane_id() & 32u));
 }
-#define __ballot_sync(mask, pred) strata_ballot32(pred)
+#define __ballot_sync(mask, pred) (strata_ballot32(pred) & static_cast<unsigned int>(mask))
 #define __activemask() ((unsigned int) (__ballot(1) >> (__lane_id() & 32u)))
 
 static __device__ __forceinline__ void strata_syncwarp() {

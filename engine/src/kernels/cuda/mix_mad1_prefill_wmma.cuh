@@ -948,6 +948,7 @@ mix_moe_lora_down_r2_add_f16_kernel(
     const int slot = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int e = top_ids[slot];
+    if (e < 0) return;
 
     // Wave 0 computes z[0], z[1] = A[e] @ (silu(gate) * up)
     if (tid < 32) {

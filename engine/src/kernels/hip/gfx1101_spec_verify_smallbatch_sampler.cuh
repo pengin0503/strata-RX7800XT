@@ -203,7 +203,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                 while (c2 < actual_k && sh_top_pr[c2] >= static_cast<double>(sp.min_p)) ++c2;
                 if (c2 < cut) cut = c2;
             }
-            if (sp.top_p < 1.0f) {
+            if (sp.top_p < 1.0f && z > 0.0 && isfinite(z)) {
                 double acc = 0.0;
                 for (int i = 0; i < cut; ++i) {
                     acc += sh_top_pr[i] / z;
@@ -212,7 +212,11 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
             }
             double zc = 0.0;
             for (int i = 0; i < cut; ++i) zc += sh_top_pr[i];
-            for (int i = 0; i < cut; ++i) sh_top_pr[i] /= zc;
+            if (zc > 0.0 && isfinite(zc)) {
+                for (int i = 0; i < cut; ++i) sh_top_pr[i] /= zc;
+            } else {
+                for (int i = 0; i < cut; ++i) sh_top_pr[i] = (i == 0) ? 1.0 : 0.0;
+            }
             sh_cut = cut;
         }
         gfx11_lds_barrier();
@@ -279,8 +283,9 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                 for (int i = 0; i < cut; ++i) {
                     if (sh_top_id[i] == d) { p_d = sh_top_pr[i]; break; }
                 }
-                const double q_d = q_row ? static_cast<double>(q_row[d]) : 1.0;
-                const double alpha = (q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
+                const bool d_ok = (d >= 0 && d < V);
+                const double q_d = (q_row && d_ok) ? static_cast<double>(q_row[d]) : (d_ok ? 1.0 : 0.0);
+                const double alpha = (d_ok && isfinite(p_d) && p_d > 0.0 && isfinite(q_d) && q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
                 const double u_acc = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j));
                 if (u_acc < alpha) {
                     sh_mask |= (1 << j);
@@ -318,9 +323,10 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
             reduce_full_softmax_z(row, mx);
             if (tid == 0) {
                 const double Z   = sh_sum[0];
-                const double p_d = exp((static_cast<double>(row[d]) - mx) * inv_t) / Z;
-                const double q_d = q_row ? static_cast<double>(q_row[d]) : 1.0;
-                const double alpha = (q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
+                const bool d_ok = (d >= 0 && d < V);
+                const double p_d = (d_ok && Z > 0.0 && isfinite(Z)) ? (exp((static_cast<double>(row[d]) - mx) * inv_t) / Z) : 0.0;
+                const double q_d = (q_row && d_ok) ? static_cast<double>(q_row[d]) : (d_ok ? 1.0 : 0.0);
+                const double alpha = (d_ok && isfinite(p_d) && p_d > 0.0 && isfinite(q_d) && q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
                 const double u_acc = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j));
                 if (u_acc < alpha) {
                     sh_mask |= (1 << j);
@@ -377,4 +383,3 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
         for (int i = 0; i < 4; ++i) out->top1_conf[i] = 1.0f;
     }
 }
-

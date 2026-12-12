@@ -130,8 +130,7 @@ __device__ __forceinline__ int hip_ld_b4(const void* ptr, int i32) {
 
 // Wave32 DPP butterfly sum (5 instructions on RDNA2/3/4, zero LDS traffic).
 __device__ __forceinline__ float hip_wsum32(float v) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
-    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
@@ -147,8 +146,7 @@ __device__ __forceinline__ float hip_wsum32(float v) {
 }
 
 __device__ __forceinline__ float hip_wmax32(float v) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
-    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
@@ -217,8 +215,9 @@ __device__ __forceinline__ float hip_q8_1_finite(float v) {
 }
 
 __device__ __forceinline__ int8_t hip_q8_1_quant(float xi, float d, float amax) {
-    if (amax == 0.0f) return 0;
+    if (amax == 0.0f || !(d > 0.0f) || !isfinite(d)) return 0;
     const float q = roundf(xi / d);
+    if (!isfinite(q)) return 0;
     return static_cast<int8_t>(q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 

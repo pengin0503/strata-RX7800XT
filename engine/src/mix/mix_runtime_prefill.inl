@@ -1,7 +1,7 @@
 // Extracted from mix_main.cpp (MixRuntime chunked prefill pipeline).
     void prefill_chunks(const int32_t* ids, int total_n, int max_chunk) {
         if (!ids || total_n <= 0) return;
-        static const bool env_dyn_ubatch = []() {
+        const bool env_dyn_ubatch = []() {
             const char* v = std::getenv("STRATA_MIX_DYNAMIC_UBATCH");
             return v && std::atoi(v) != 0;
         }();
@@ -11,7 +11,7 @@
             size_t free_b = 0, total_b = 0;
             if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
                 const size_t used_b = (total_b > free_b) ? (total_b - free_b) : 0;
-                static const size_t cap_mib = []() -> size_t {
+                const size_t cap_mib = []() -> size_t {
                     size_t cap = 15360;
                     if (const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB")) {
                         const long long v = std::atoll(cap_env);
@@ -66,11 +66,11 @@
             const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
             return !(v && std::atoi(v) == 0);
         }();
-        static const bool use_pf_async_ple = []() {
+        const bool use_pf_async_ple = []() {
             const char* v = std::getenv("STRATA_MIX_PF_ASYNC_PLE");
             return v && std::atoi(v) != 0;
         }();
-        static const bool use_pf_gpu_route_plan = []() {
+        const bool use_pf_gpu_route_plan = []() {
             const char* v = std::getenv("STRATA_MIX_PF_GPU_ROUTE_PLAN");
             return v && v[0] == '1' && v[1] == '\0';
         }();
@@ -210,11 +210,11 @@
         alignas(64) int exp_off[kNExp + 1];
         alignas(64) int exp_cur[kNExp];
 
-        static const bool use_wmma_64x32 = []() {
+        const bool use_wmma_64x32 = []() {
             const char* v = std::getenv("STRATA_MIX_WMMA_64X32");
             return v && std::atoi(v) != 0;
         }();
-        static const bool use_pf_hc_fuse = []() {
+        const bool use_pf_hc_fuse = []() {
             const char* v = std::getenv("STRATA_MIX_PF_HC_FUSE");
             return v && std::atoi(v) != 0;
         }();
@@ -294,9 +294,9 @@
                 strata::kernels::mix_bf16_to_f16_f32(hw.down.d_w, p_w_bf16, kHcRank * kHD, stream);
                 f16_gemm_pre(p_w_bf16, p_x_bf16, p_t, M_rows, kHcRank, kHD);
                 strata::kernels::mix_hc_down_act_f16(p_t, p_x_bf16, M_rows, kHcRank, kHc, stream);
-                if (hw.inject.d_w) bf16_gemm(hw.inject.d_w, p_hn, p_raw, M_rows, kHc, kHD);
                 strata::kernels::mix_bf16_to_f16_f32(hw.up.d_w, p_w_bf16, kHD * kHcRank, stream);
                 f16_gemm_pre(p_w_bf16, p_x_bf16, p_u, M_rows, kHD, kHcRank);
+                if (hw.inject.d_w) bf16_gemm(hw.inject.d_w, p_hn, p_raw, M_rows, kHc, kHD);
                 strata::q4lite::gpu::hc_mix(p_u, p_hn, M_rows, kHc, kD, p_x, stream);
                 return;
             }
@@ -312,7 +312,7 @@
             const char* v = std::getenv("STRATA_MIX_PF_WMMA_V2");
             return !(v && std::atoi(v) == 0);
         }();
-        static const bool use_pf_wmma_router = []() {
+        const bool use_pf_wmma_router = []() {
             const char* v = std::getenv("STRATA_MIX_PF_WMMA_ROUTER");
             return v && std::atoi(v) != 0;
         }();
@@ -333,6 +333,11 @@
             }
         };
 
+        hipEvent_t ev_h2d[2] = {nullptr, nullptr};
+        bool h2d_recorded[2] = {false, false};
+        check_hip(hipEventCreateWithFlags(&ev_h2d[0], hipEventDisableTiming), "pf ev_h2d[0]");
+        check_hip(hipEventCreateWithFlags(&ev_h2d[1], hipEventDisableTiming), "pf ev_h2d[1]");
+
         std::thread prefetch_thr;
         int cur_buf = 0;
         if (use_pf_async_ple && total_n > 0) {
@@ -344,6 +349,7 @@
             if (use_pf_async_ple) {
                 if (prefetch_thr.joinable()) prefetch_thr.join();
             } else {
+                if (h2d_recorded[0]) check_hip(hipEventSynchronize(ev_h2d[0]), "pf wait h2d[0]");
                 prep_chunk_host(off0, n, 0);
                 cur_buf = 0;
             }
@@ -351,10 +357,13 @@
             if (has_ple) {
                 check_hip(hipMemcpyAsync(p_ple_emb, h_ple_p[cur_buf], static_cast<size_t>(n) * kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "pf ple H2D");
             }
+            check_hip(hipEventRecord(ev_h2d[cur_buf], stream), "pf record ev_h2d");
+            h2d_recorded[cur_buf] = true;
             const int next_off = off0 + Cmax;
             if (use_pf_async_ple && next_off < total_n) {
                 const int next_n = std::min(Cmax, total_n - next_off);
                 const int next_buf = cur_buf ^ 1;
+                if (h2d_recorded[next_buf]) check_hip(hipEventSynchronize(ev_h2d[next_buf]), "pf wait next h2d");
                 prefetch_thr = std::thread(prep_chunk_host, next_off, next_n, next_buf);
             }
 
@@ -667,6 +676,8 @@
         check_hip(hipStreamSynchronize(stream), "pf final sync");
 
         // Free temporary prefill workspace (1 hipHostFree + 1 hipFree)
+        if (ev_h2d[0]) (void)hipEventDestroy(ev_h2d[0]);
+        if (ev_h2d[1]) (void)hipEventDestroy(ev_h2d[1]);
         (void)hipblasDestroy(blas);
         if (h_pf_pinned_arena) { (void)hipHostFree(h_pf_pinned_arena); h_pf_pinned_arena = nullptr; }
         if (pf_arena) { (void)hipFree(pf_arena); pf_arena = nullptr; }

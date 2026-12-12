@@ -395,12 +395,11 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep_q8(const float* qg, c
     const float v0 = i < HD ? src[i] : 0.f;
     const float s = block_sum(v0 * v0, sh);
     const float r = rsqrtf(s / (float) HD + eps);
-    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    buf[i] = i < HD ? v0 * r * (isq ? qw[i] : kw[i]) : 0.f;
     q36_lds_barrier();
-    if (i >= HD) return;
-    float v = buf[i];
+    float v = i < HD ? buf[i] : 0.f;
     const int half = n_rot / 2;
-    if (i < n_rot) {
+    if (i < n_rot && i < HD) {
         const int p = i < half ? i : i - half;
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
         const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
@@ -409,20 +408,22 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep_q8(const float* qg, c
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
-        q[((size_t) t * H + head) * HD + i] = v;
-        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+        if (i < HD) {
+            q[((size_t) t * H + head) * HD + i] = v;
+            gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+        }
     } else {
         const int kh = head - H;
         const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
         const size_t sl = (size_t) kh * ctx + pos;
-        const float vv = vx[((size_t) t * HKV + kh) * HD + i];
+        const float vv = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
         float sk = block_max(fabsf(v), sh);
         sk = sk > 0.f ? sk / 127.f : 1.f;
-        kc[idx] = (int8_t) __float2int_rn(v / sk);
+        if (i < HD) kc[idx] = (int8_t) __float2int_rn(v / sk);
         if (i == 0) ksc[sl] = sk;
         float sv = block_max(fabsf(vv), sh);
         sv = sv > 0.f ? sv / 127.f : 1.f;
-        vc[idx] = (int8_t) __float2int_rn(vv / sv);
+        if (i < HD) vc[idx] = (int8_t) __float2int_rn(vv / sv);
         if (i == 0) vsc[sl] = sv;
     }
 }
@@ -452,12 +453,11 @@ __global__ void __launch_bounds__(kThreads, 2) k_attn_prep_q4(const float* qg, c
     const float v0 = i < HD ? src[i] : 0.f;
     const float s = block_sum(v0 * v0, sh);
     const float r = rsqrtf(s / (float) HD + eps);
-    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    buf[i] = i < HD ? v0 * r * (isq ? qw[i] : kw[i]) : 0.f;
     q36_lds_barrier();
-    if (i >= HD) return;
-    float v = buf[i];
+    float v = i < HD ? buf[i] : 0.f;
     const int half = n_rot / 2;
-    if (i < n_rot) {
+    if (i < n_rot && i < HD) {
         const int p = i < half ? i : i - half;
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
         const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
@@ -466,12 +466,14 @@ __global__ void __launch_bounds__(kThreads, 2) k_attn_prep_q4(const float* qg, c
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
-        q[((size_t) t * H + head) * HD + i] = v;
-        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+        if (i < HD) {
+            q[((size_t) t * H + head) * HD + i] = v;
+            gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+        }
     } else {
         const int kh = head - H, lane = i & 31;
-        kb[i] = v;
-        vb[i] = vx[((size_t) t * HKV + kh) * HD + i];
+        kb[i] = i < HD ? v : 0.f;
+        vb[i] = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
         // always, for both: unrotated 4-bit codes are not offered.  K and V are rotated here, the query the same
         // way (<Hq,Hk> = <q,k>), and the output (a mix of rotated V) is rotated back on the way out.
         fwht256_row(kb);
@@ -484,15 +486,15 @@ __global__ void __launch_bounds__(kThreads, 2) k_attn_prep_q4(const float* qg, c
         const float sk = amk > 0.f ? amk / 7.f : 1.f;
         const int qk = max(-8, min(7, __float2int_rn(v / sk)));
         const int qkp = q36_warp_pair_hi_i32(qk);
-        if ((lane & 1) == 0) kc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qk & 0xF) | ((qkp & 0xF) << 4));
-        if (lane == 0) ksc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sk);
+        if (i < HD && (lane & 1) == 0) kc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qk & 0xF) | ((qkp & 0xF) << 4));
+        if (i < HD && lane == 0) ksc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sk);
         float amv = fabsf(vv);
         amv = q36_warp_max_f32(amv);
         const float sv = amv > 0.f ? amv / 7.f : 1.f;
         const int qv = max(-8, min(7, __float2int_rn(vv / sv)));
         const int qvp = q36_warp_pair_hi_i32(qv);
-        if ((lane & 1) == 0) vc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qv & 0xF) | ((qvp & 0xF) << 4));
-        if (lane == 0) vsc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sv);
+        if (i < HD && (lane & 1) == 0) vc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qv & 0xF) | ((qvp & 0xF) << 4));
+        if (i < HD && lane == 0) vsc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sv);
     }
 }
 
@@ -724,15 +726,19 @@ __global__ void __launch_bounds__(256, 4) k_attn_merge(const float* pacc, const 
     constexpr int HD = 256;
     const int row = blockIdx.x, t = t0 + row / H, h = row % H, d = threadIdx.x;
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
-    const int nc = (npos + kChunkCells - 1) / kChunkCells;
+    const int nc = min(n_chunk, max(0, (npos + kChunkCells - 1) / kChunkCells));
     float M = -INFINITY;
     for (int c = 0; c < nc; ++c) M = fmaxf(M, pm[(size_t) row * n_chunk + c]);
     float num = 0.f, den = 0.f;
-    for (int c = 0; c < nc; ++c) {
-        const size_t o = (size_t) row * n_chunk + c;
-        const float w = expf(pm[o] - M);
-        num = fmaf(w, pacc[o * HD + d], num);
-        den = fmaf(w, pl[o], den);
+    if (isfinite(M)) {
+        for (int c = 0; c < nc; ++c) {
+            const size_t o = (size_t) row * n_chunk + c;
+            const float pm_c = pm[o];
+            if (!isfinite(pm_c)) continue;
+            const float w = expf(pm_c - M);
+            num = fmaf(w, pacc[o * HD + d], num);
+            den = fmaf(w, pl[o], den);
+        }
     }
     const size_t gi = ((size_t) t * H + h) * HD + d;
     out[gi] = den > 0.f ? (num / den) * sigm(gate[gi]) : 0.f;

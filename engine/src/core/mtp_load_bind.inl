@@ -114,7 +114,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // and arena initialization run asynchronously on cs_ without stalling unrelated streams.
     bool prio = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
+    const char* prio_v = std::getenv("STRATA_MTP_PRIORITY");
+    const bool hi_prio = (prio_v == nullptr || std::atoi(prio_v) != 0);
     int prio_lo = 0, prio_hi = 0;
     if (force_on_ && hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
         prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
@@ -626,7 +627,7 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     }
     if (spec_prob_env() &&
         !mapped((size_t) max_t_ * (size_t) kSpecQStride * sizeof(int32_t), (void**) &h_q_, (void**) &m_q_)) {
-        err = "mtp: the draft distributions' buffer does not fit";
+        err = "mtp: the draft distributions' buffer do not fit";
         return false;
     }
     cudaMemsetAsync(cring_, 0xff, ring, cs_);   // -1: no token

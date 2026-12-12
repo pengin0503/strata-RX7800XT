@@ -931,5 +931,29 @@ class Track7DynamicLoraRoutingTests(unittest.TestCase):
             build_auto_tune_super_lora_cli_command(os_profile="unknown_os")
 
 
+    def test_linux_rocm_default_on_winners_respect_explicit_zero_opt_out(self) -> None:
+        plan_default = build_mix_serve_plan(
+            binary_path="/opt/strata/strata-mix",
+            model_path="/mnt/k-drive/mix-s.mix",
+            ple_path="/mnt/k-drive/ple.gguf",
+            os_profile="linux-display",
+        )
+        self.assertEqual(plan_default.env.get("HIP_FORCE_DEV_KERNARG"), "1")
+        self.assertEqual(plan_default.env.get("HSA_NO_SCRATCH_RECLAIM"), "1")
+
+        plan_optout = build_mix_serve_plan(
+            binary_path="/opt/strata/strata-mix",
+            model_path="/mnt/k-drive/mix-s.mix",
+            ple_path="/mnt/k-drive/ple.gguf",
+            os_profile="linux-headless",
+            base_env={
+                "HIP_FORCE_DEV_KERNARG": "0",
+                "HSA_NO_SCRATCH_RECLAIM": "0",
+            },
+        )
+        self.assertEqual(plan_optout.env.get("HIP_FORCE_DEV_KERNARG"), "0")
+        self.assertEqual(plan_optout.env.get("HSA_NO_SCRATCH_RECLAIM"), "0")
+
+
 if __name__ == "__main__":
     unittest.main()

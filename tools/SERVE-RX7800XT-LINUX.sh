@@ -339,6 +339,8 @@ detect_gfx1101_hip_device() {
 
 # Common Linux ROCm base invariants (hardware-safe across all profiles)
 add_env "HIP_VISIBLE_DEVICES" "$(detect_gfx1101_hip_device)"
+add_env "HIP_FORCE_DEV_KERNARG" "${HIP_FORCE_DEV_KERNARG:-1}"
+add_env "HSA_NO_SCRATCH_RECLAIM" "${HSA_NO_SCRATCH_RECLAIM:-1}"
 add_env "STRATA_HIP_SAFE_CAP_MIB" "${HIP_SAFE_CAP_MIB}"
 add_env "STRATA_PREFILL_CPU_SHARE" "0"
 add_env "STRATA_PLE_AUTO_RAM" "0"
@@ -354,7 +356,7 @@ apply_wave_stu_flags() {
   add_env "STRATA_PF_KQ_OCC" "1"
   add_env "STRATA_DP4A_K_USE_DSY" "1"
   add_env "STRATA_Q8_WAVE" "1"
-  add_env "STRATA_ATTN_RDNA3_DPP" "1"
+  add_env "STRATA_ATTN_RDNA3_DPP" "0"  # Confirmed real-HW dead end (-6.1%)
   add_env "STRATA_AVG_BLOB_SIZING" "1"
   add_env "STRATA_KV_GROW_COLD_VICTIM" "1"
   add_env "STRATA_SHADOW_SAM" "1"
@@ -430,7 +432,7 @@ apply_wave_x_flags() {
   add_env "STRATA_Q4_CONV_TILE" "1"
   add_env "STRATA_Q4_ROUTER_N" "1"
   add_env "STRATA_Q4_EAGER_VERIFY_OPT" "1"
-  add_env "STRATA_MIX_MOE_DEDUP_VGPR128" "1"
+  add_env "STRATA_MIX_MOE_DEDUP_VGPR128" "0"  # Confirmed real-HW dead end (-11.4%)
   add_env "STRATA_MIX_BM64_TEMPLATE_SPLIT" "1"
   add_env "STRATA_MIX_PF_GPU_ROUTE_PLAN" "1"
   # Wave 18 Muse Windows->Linux parity: GDN conv-fold (H16, ~+1.7% prefill) + lossless SPEC_PROB sampling

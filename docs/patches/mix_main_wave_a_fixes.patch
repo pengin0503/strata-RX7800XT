@@ -1,0 +1,432 @@
+diff --git a/engine/src/mix/mix_main.cpp b/engine/src/mix/mix_main.cpp
+index 0ac582e..004bef2 100644
+--- a/engine/src/mix/mix_main.cpp
++++ b/engine/src/mix/mix_main.cpp
+@@ -97,6 +97,7 @@ struct BpeByteDecoder {
+         out.reserve(tok.size());
+         size_t i = 0;
+         while (i < tok.size()) {
++            const size_t start = i;
+             uint32_t cp = 0;
+             const uint8_t c0 = static_cast<uint8_t>(tok[i]);
+             if (c0 < 0x80) {
+@@ -126,7 +127,7 @@ struct BpeByteDecoder {
+                 out.push_back(static_cast<char>(it->second));
+             } else {
+                 // Pass through literal UTF-8 bytes
+-                out.append(tok.substr(i - 1, 1));
++                out.append(tok, start, i - start);
+             }
+         }
+         return out;
+@@ -351,6 +352,8 @@ struct MixRuntime {
+         if (d_ple_hist) {
+             check_hip(hipMemsetAsync(d_ple_hist, 0, sizeof(float) * 8192 * 9, stream), "reset ple_hist");
+         }
++        ple_ctx[0] = 248044;
++        ple_ctx[1] = 248044;
+         pos = 0;
+         check_hip(hipStreamSynchronize(stream), "reset sync");
+     }
+@@ -611,9 +614,9 @@ struct MixRuntime {
+         alloc_f(&d_gu, N * kTopK * 2 * kIMoe, "d_gu");
+         alloc_f(&d_hrot, N * kTopK * kIMoe, "d_hrot");
+         alloc_f(&d_moe_out, N * kD, "d_moe_out");
++        alloc_f(&d_down_tmp, N * kTopK * kD, "d_down_tmp");
++        check_hip(hipMalloc(&d_dedup_plan, sizeof(strata::kernels::Mix1DedupPlan)), "d_dedup_plan");
+         if (enable_spec) {
+-            alloc_f(&d_down_tmp, N * kTopK * kD, "d_down_tmp");
+-            check_hip(hipMalloc(&d_dedup_plan, sizeof(strata::kernels::Mix1DedupPlan)), "d_dedup_plan");
+             const char* env_dedup = std::getenv("STRATA_MIX_DEDUP_MOE");
+             use_dedup_moe = !(env_dedup && std::atoi(env_dedup) == 0);
+             const char* env_fuse_dense = std::getenv("STRATA_MIX_FUSE_DENSE_PROJ");
+@@ -794,54 +797,23 @@ struct MixRuntime {
+     void apply_moe_down_lora(const LayerLoraGpu& layer, const float* d_gu_buf,
+                              const int32_t* d_ids, float* d_dn_buf,
+                              int T, int top_k, hipStream_t st) const {
+-        strata::kernels::StrataMixLoraQ8SlotArg q8_slots[strata::kernels::kMixLoraBatchMaxSlots];
+-        int n_q8 = 0;
+-        auto flush_q8 = [&]() {
+-            if (n_q8 >= 2) {
+-                strata::kernels::launch_mix_lora_batch_3d_moe_q8_0(
+-                    q8_slots, n_q8, d_gu_buf, d_ids, d_dn_buf,
+-                    T, top_k, kD, kIMoe, st,
+-                    /*broadcast_x=*/false, /*y_stride=*/kD, /*y_col_offset=*/0);
+-            } else if (n_q8 == 1) {
+-                const auto& s0 = q8_slots[0];
+-                strata::kernels::mix_moe_lora_down_general_add_q8_0_f32(
+-                    static_cast<const uint8_t*>(s0.A_q8), static_cast<const uint8_t*>(s0.B_q8),
+-                    d_gu_buf, d_ids, d_dn_buf,
+-                    T, top_k, kIMoe, kD, s0.rank, s0.eff_scale, st);
+-            }
+-            n_q8 = 0;
+-        };
+-        strata::kernels::StrataMixLoraSlotArg f16_slots[strata::kernels::kMixLoraBatchMaxSlots];
+-        int n_f16 = 0;
+-        auto flush_f16 = [&]() {
+-            if (n_f16 >= 2) {
+-                strata::kernels::launch_mix_lora_batch_3d_moe_f16(
+-                    f16_slots, n_f16, d_gu_buf, d_ids, d_dn_buf,
+-                    T, top_k, kD, kIMoe, st, /*broadcast_x=*/false);
+-            } else if (n_f16 == 1) {
+-                const auto& s0 = f16_slots[0];
+-                strata::kernels::mix_moe_lora_down_general_add_f16_f32(
+-                    s0.A_f16, s0.B_f16, d_gu_buf, d_ids, d_dn_buf,
+-                    T, top_k, kIMoe, kD, s0.rank, s0.eff_scale, st);
+-            }
+-            n_f16 = 0;
+-        };
++        // d_gu_buf holds pre-SwiGLU [gate, up] pairs of width 2 * kIMoe, so all adapters
++        // (including stacked Multi-LoRA >= 2) must dispatch through SwiGLU-aware down kernels.
+         for (const auto& mp : layer.moe_down) {
+             if (mp.scale == 0.0f || mp.rank < 1 || mp.rank > 64) continue;
+             if (mp.is_q8_0) {
+                 if (!mp.A_q8 || !mp.B_q8) continue;
+-                if (n_q8 == strata::kernels::kMixLoraBatchMaxSlots) flush_q8();
+-                q8_slots[n_q8++] = strata::kernels::StrataMixLoraQ8SlotArg{
+-                    mp.A_q8, mp.B_q8, mp.rank, mp.scale, mp.n_exp};
++                strata::kernels::mix_moe_lora_down_general_add_q8_0_f32(
++                    static_cast<const uint8_t*>(mp.A_q8), static_cast<const uint8_t*>(mp.B_q8),
++                    d_gu_buf, d_ids, d_dn_buf,
++                    T, top_k, kIMoe, kD, mp.rank, mp.scale, st);
+             } else {
+                 if (!mp.A || !mp.B) continue;
+-                if (n_f16 == strata::kernels::kMixLoraBatchMaxSlots) flush_f16();
+-                f16_slots[n_f16++] = strata::kernels::StrataMixLoraSlotArg{
+-                    mp.A, mp.B, mp.rank, mp.scale, mp.n_exp};
++                strata::kernels::mix_moe_lora_down_general_add_f16_f32(
++                    mp.A, mp.B, d_gu_buf, d_ids, d_dn_buf,
++                    T, top_k, kIMoe, kD, mp.rank, mp.scale, st);
+             }
+         }
+-        flush_q8();
+-        flush_f16();
+     }
+ 
+     bool load_lora(const std::string& lhl_path, float user_scale, std::string& err) {
+@@ -1088,6 +1060,7 @@ struct MixRuntime {
+                 std::fprintf(stderr, "  [warn] skipped %zu unsupported tensors (first: %s)\n",
+                              g.skipped_tensors.size(), g.skipped_tensors.front().c_str());
+             }
++            invalidate_graphs();
+             return true;
+         }
+         strata::kernels::lm_head_lora::LmHeadLora lora;
+@@ -1135,6 +1108,7 @@ struct MixRuntime {
+         loaded_loras.push_back({lhl_path, user_scale, entry.rank, 2});
+         ++loaded_lora_count;
+         lora_mib += static_cast<double>(added_bytes) / 1048576.0;
++        invalidate_graphs();
+         return true;
+     }
+ 
+@@ -1441,12 +1415,19 @@ struct MixRuntime {
+                  has_active_lora(layer_loras[il].moe_up) ||
+                  has_active_lora(layer_loras[il].moe_down));
+             if ((use_dedup_moe && N >= 2 && N <= 4) || (vc_has_moe_lora && N >= 1 && N <= kMaxN)) {
+-                strata::kernels::mix_mad1_moe_topk_dedup_batch_f32(
+-                    L.d_gate_up_table, L.d_down_table, d_ridx, /*d_x=*/nullptr, d_xr,
+-                    d_gu, d_hrot, d_down_tmp, d_dedup_plan, N, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
+                 if (vc_has_moe_lora) {
++                    strata::kernels::mix_mad1_moe_topk_dedup_gate_up_batch_f32(
++                        L.d_gate_up_table, d_ridx, /*d_x=*/nullptr, d_xr,
++                        d_gu, d_dedup_plan, N, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
+                     apply_moe_gate_up_lora(layer_loras[il], d_x, d_ridx, d_gu, N, eff_top_k, stream);
++                    strata::kernels::mix_mad1_moe_topk_dedup_down_batch_f32(
++                        L.d_down_table, d_gu, d_hrot, d_down_tmp, d_dedup_plan,
++                        N, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
+                     apply_moe_down_lora(layer_loras[il], d_gu, d_ridx, d_down_tmp, N, eff_top_k, stream);
++                } else {
++                    strata::kernels::mix_mad1_moe_topk_dedup_batch_f32(
++                        L.d_gate_up_table, L.d_down_table, d_ridx, /*d_x=*/nullptr, d_xr,
++                        d_gu, d_hrot, d_down_tmp, d_dedup_plan, N, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
+                 }
+ 
+                 (void)hipStreamWaitEvent(stream, ev_join, 0);
+@@ -1685,10 +1666,13 @@ struct MixRuntime {
+                  has_active_lora(layer_loras[il].moe_up) ||
+                  has_active_lora(layer_loras[il].moe_down));
+             if (dec_has_moe_lora) {
+-                strata::kernels::mix_mad1_moe_topk_dedup_batch_f32(
+-                    L.d_gate_up_table, L.d_down_table, d_ridx, /*d_x=*/nullptr, d_xr,
+-                    d_gu, d_hrot, d_down_tmp, d_dedup_plan, 1, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
++                strata::kernels::mix_mad1_moe_topk_dedup_gate_up_batch_f32(
++                    L.d_gate_up_table, d_ridx, /*d_x=*/nullptr, d_xr,
++                    d_gu, d_dedup_plan, 1, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
+                 apply_moe_gate_up_lora(layer_loras[il], d_x, d_ridx, d_gu, 1, eff_top_k, stream);
++                strata::kernels::mix_mad1_moe_topk_dedup_down_batch_f32(
++                    L.d_down_table, d_gu, d_hrot, d_down_tmp, d_dedup_plan,
++                    1, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
+                 apply_moe_down_lora(layer_loras[il], d_gu, d_ridx, d_down_tmp, 1, eff_top_k, stream);
+                 (void)hipStreamWaitEvent(stream, ev_join, 0);
+                 strata::kernels::mix_moe_combine_shared_hc_inject_batch_f32(
+@@ -2002,19 +1986,27 @@ struct MixRuntime {
+             if (!d_A_f16 || !d_B_f16 || R <= 0 || scale == 0.0f) return;
+             strata::kernels::mix_f32_to_f16_f32(d_in_f32, p_x_bf16, M_rows * K_in, stream);
+             const float a1 = 1.0f, b0 = 0.0f, b1 = 1.0f;
+-            hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
++            hipblasStatus_t st_a = hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                           R, M_rows, K_in, &a1,
+                           d_A_f16, HIP_R_16F, K_in,
+                           p_x_bf16, HIP_R_16F, K_in, &b0,
+                           p_lora_z, HIP_R_32F, R,
+                           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
++            if (st_a != HIPBLAS_STATUS_SUCCESS) {
++                std::fprintf(stderr, "ERROR: pf_dense_lora_add hipblasGemmEx(A) failed (%d)\n", static_cast<int>(st_a));
++                std::exit(1);
++            }
+             strata::kernels::mix_f32_to_f16_f32(p_lora_z, p_lora_z16, M_rows * R, stream);
+-            hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
++            hipblasStatus_t st_b = hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                           N_out, M_rows, R, &scale,
+                           d_B_f16, HIP_R_16F, R,
+                           p_lora_z16, HIP_R_16F, R, &b1,
+                           d_out_f32, HIP_R_32F, N_out,
+                           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
++            if (st_b != HIPBLAS_STATUS_SUCCESS) {
++                std::fprintf(stderr, "ERROR: pf_dense_lora_add hipblasGemmEx(B) failed (%d)\n", static_cast<int>(st_b));
++                std::exit(1);
++            }
+         };
+         auto pf_dense_lora_list = [&](const std::vector<DenseLoraGpu>& list,
+                                       const float* d_in_f32, float* d_out_f32,
+@@ -2037,9 +2029,9 @@ struct MixRuntime {
+                 strata::kernels::mix_bf16_to_f16_f32(hw.down.d_w, p_w_bf16, kHcRank * kHD, stream);
+                 f16_gemm_pre(p_w_bf16, p_x_bf16, p_t, M_rows, kHcRank, kHD);
+                 strata::kernels::mix_hc_down_act_f16(p_t, p_x_bf16, M_rows, kHcRank, kHc, stream);
+-                if (hw.inject.d_w) bf16_gemm(hw.inject.d_w, p_hn, p_raw, M_rows, kHc, kHD);
+                 strata::kernels::mix_bf16_to_f16_f32(hw.up.d_w, p_w_bf16, kHD * kHcRank, stream);
+                 f16_gemm_pre(p_w_bf16, p_x_bf16, p_u, M_rows, kHD, kHcRank);
++                if (hw.inject.d_w) bf16_gemm(hw.inject.d_w, p_hn, p_raw, M_rows, kHc, kHD);
+                 strata::q4lite::gpu::hc_mix(p_u, p_hn, M_rows, kHc, kD, p_x, stream);
+                 return;
+             }
+@@ -2078,6 +2070,11 @@ struct MixRuntime {
+             }
+         };
+ 
++        hipEvent_t ev_h2d[2] = {nullptr, nullptr};
++        bool h2d_recorded[2] = {false, false};
++        check_hip(hipEventCreateWithFlags(&ev_h2d[0], hipEventDisableTiming), "pf ev_h2d[0]");
++        check_hip(hipEventCreateWithFlags(&ev_h2d[1], hipEventDisableTiming), "pf ev_h2d[1]");
++
+         std::thread prefetch_thr;
+         int cur_buf = 0;
+         if (use_pf_async_ple && total_n > 0) {
+@@ -2089,6 +2086,7 @@ struct MixRuntime {
+             if (use_pf_async_ple) {
+                 if (prefetch_thr.joinable()) prefetch_thr.join();
+             } else {
++                if (h2d_recorded[0]) check_hip(hipEventSynchronize(ev_h2d[0]), "pf wait h2d[0]");
+                 prep_chunk_host(off0, n, 0);
+                 cur_buf = 0;
+             }
+@@ -2096,10 +2094,13 @@ struct MixRuntime {
+             if (has_ple) {
+                 check_hip(hipMemcpyAsync(p_ple_emb, h_ple_p[cur_buf], static_cast<size_t>(n) * kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "pf ple H2D");
+             }
++            check_hip(hipEventRecord(ev_h2d[cur_buf], stream), "pf record ev_h2d");
++            h2d_recorded[cur_buf] = true;
+             const int next_off = off0 + Cmax;
+             if (use_pf_async_ple && next_off < total_n) {
+                 const int next_n = std::min(Cmax, total_n - next_off);
+                 const int next_buf = cur_buf ^ 1;
++                if (h2d_recorded[next_buf]) check_hip(hipEventSynchronize(ev_h2d[next_buf]), "pf wait next h2d");
+                 prefetch_thr = std::thread(prep_chunk_host, next_off, next_n, next_buf);
+             }
+ 
+@@ -2367,6 +2368,8 @@ struct MixRuntime {
+         check_hip(hipStreamSynchronize(stream), "pf final sync");
+ 
+         // Free temporary prefill workspace
++        if (ev_h2d[0]) (void)hipEventDestroy(ev_h2d[0]);
++        if (ev_h2d[1]) (void)hipEventDestroy(ev_h2d[1]);
+         (void)hipblasDestroy(blas);
+         auto freeh = [](auto*& p) { if (p) { (void)hipHostFree(p); p = nullptr; } };
+         freeh(h_emb_p[0]); freeh(h_emb_p[1]); freeh(h_ple_p[0]); freeh(h_ple_p[1]);
+@@ -2689,30 +2692,33 @@ int main(int argc, char** argv) {
+             return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+         };
+ 
+-        std::atomic<bool> stop_flag{false};
+-        std::mutex in_mu;
+-        std::condition_variable in_cv;
+-        std::deque<std::string> in_lines;
+-        bool in_eof = false;
+-        std::thread reader_thread([&]() {
++        struct ServeInputState {
++            std::atomic<bool> stop_flag{false};
++            std::mutex in_mu;
++            std::condition_variable in_cv;
++            std::deque<std::string> in_lines;
++            bool in_eof = false;
++        };
++        auto input_state = std::make_shared<ServeInputState>();
++        std::thread reader_thread([input_state]() {
+             std::string line;
+             while (std::getline(std::cin, line)) {
+                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                 if (line == "STOP") {
+-                    stop_flag.store(true);
++                    input_state->stop_flag.store(true, std::memory_order_relaxed);
+                     continue;
+                 }
+                 {
+-                    std::lock_guard<std::mutex> lk(in_mu);
+-                    in_lines.push_back(std::move(line));
++                    std::lock_guard<std::mutex> lk(input_state->in_mu);
++                    input_state->in_lines.push_back(std::move(line));
+                 }
+-                in_cv.notify_one();
++                input_state->in_cv.notify_one();
+             }
+             {
+-                std::lock_guard<std::mutex> lk(in_mu);
+-                in_eof = true;
++                std::lock_guard<std::mutex> lk(input_state->in_mu);
++                input_state->in_eof = true;
+             }
+-            in_cv.notify_one();
++            input_state->in_cv.notify_one();
+         });
+         reader_thread.detach();
+ 
+@@ -2727,11 +2733,11 @@ int main(int argc, char** argv) {
+         while (true) {
+             std::string line;
+             {
+-                std::unique_lock<std::mutex> lk(in_mu);
+-                in_cv.wait(lk, [&]() { return !in_lines.empty() || in_eof; });
+-                if (in_lines.empty() && in_eof) break;
+-                line = std::move(in_lines.front());
+-                in_lines.pop_front();
++                std::unique_lock<std::mutex> lk(input_state->in_mu);
++                input_state->in_cv.wait(lk, [&]() { return !input_state->in_lines.empty() || input_state->in_eof; });
++                if (input_state->in_lines.empty() && input_state->in_eof) break;
++                line = std::move(input_state->in_lines.front());
++                input_state->in_lines.pop_front();
+             }
+             if (line.empty()) continue;
+             if (line == "QUIT") break;
+@@ -2794,6 +2800,7 @@ int main(int argc, char** argv) {
+                     }
+                     mtp.invalidate_graphs();
+                 }
++                resident.clear();
+                 proto("OK LORA_SCALE idx=%d scale=%.6f", idx, new_scale);
+                 continue;
+             }
+@@ -2849,6 +2856,7 @@ int main(int argc, char** argv) {
+                     proto("ERR invalid_layer_range");
+                     continue;
+                 }
++                resident.clear();
+                 proto("OK LORA_LAYER_MASK idx=%d start=%d end=%d scale=%.6f", idx, start_layer, end_layer, new_scale);
+                 continue;
+             }
+@@ -2857,7 +2865,7 @@ int main(int argc, char** argv) {
+                 continue;
+             }
+ 
+-            stop_flag.store(false);
++            input_state->stop_flag.store(false, std::memory_order_relaxed);
+             std::istringstream iss(line);
+             std::string cmd;
+             int req_max_new = 256;
+@@ -2898,6 +2906,7 @@ int main(int argc, char** argv) {
+             }
+             if (reused == 0) {
+                 rt.reset();
++                if (enable_spec) mtp.reset();
+                 resident.clear();
+             } else {
+                 proto("RESUME %zu", reused);
+@@ -2923,7 +2932,7 @@ int main(int argc, char** argv) {
+                 }
+             } else {
+                 for (size_t i = reused; i < req_ids.size(); ++i) {
+-                    if (stop_flag.load()) break;
++                    if (input_state->stop_flag.load(std::memory_order_relaxed)) break;
+                     const bool is_last = (i + 1 == req_ids.size());
+                     next_tok = rt.step(req_ids[i], is_last, false);
+                     if (enable_spec) {
+@@ -2944,24 +2953,31 @@ int main(int argc, char** argv) {
+             const double prefill_tps = (prompt_ms > 0.0) ? (new_n / (prompt_ms / 1000.0)) : 0.0;
+             proto("PP %zu %zu %.1f %.1f", new_n, new_n, prompt_ms, prefill_tps);
+ 
+-            resident = req_ids;
++            const bool prefill_cancelled = input_state->stop_flag.load(std::memory_order_relaxed);
++            if (prefill_cancelled) {
++                rt.reset();
++                if (enable_spec) mtp.reset();
++                resident.clear();
++            } else {
++                resident = req_ids;
++            }
+             const double td0 = now_s();
+             int made = 0;
+             const char* reason = "length";
+             auto is_stop_tok = [&](int tok) {
+                 return tok == eos_id || tok == eot_id || tok == pad_id || tok == 248046 || tok == 248044;
+             };
+-            if (stop_flag.load()) {
++            if (prefill_cancelled || input_state->stop_flag.load(std::memory_order_relaxed)) {
+                 reason = "cancel";
+             } else if (!enable_spec) {
+                 for (int step_i = 0; step_i < req_max_new; ++step_i) {
+-                    if (stop_flag.load()) { reason = "cancel"; break; }
++                    if (input_state->stop_flag.load(std::memory_order_relaxed)) { reason = "cancel"; break; }
+                     if (rt.pos + 1 >= rt.max_ctx) { reason = "length"; break; }
+                     const int tok = next_tok;
+                     if (is_stop_tok(tok)) { reason = "stop"; break; }
+                     proto("T %d", tok);
+                     ++made;
+-                    if (step_i + 1 < req_max_new && !stop_flag.load()) {
++                    if (step_i + 1 < req_max_new && !input_state->stop_flag.load(std::memory_order_relaxed)) {
+                         resident.push_back(tok);
+                         next_tok = rt.step(tok, /*want_next=*/true, false);
+                     }
+@@ -2975,7 +2991,7 @@ int main(int argc, char** argv) {
+                     ++made;
+                     float ema_acc = 0.70f;
+                     bool done_gen = (made >= req_max_new);
+-                    while (!done_gen && !stop_flag.load()) {
++                    while (!done_gen && !input_state->stop_flag.load(std::memory_order_relaxed)) {
+                         if (rt.pos + srv_k + 2 >= rt.max_ctx) { reason = "length"; break; }
+                         const int N = srv_k + 1;
+                         int32_t win[5] = {next_tok, srv_draft[0], srv_draft[1], srv_draft[2], srv_draft[3]};
+@@ -2983,7 +2999,7 @@ int main(int argc, char** argv) {
+                         int keep = 1;
+                         const int pos_before = rt.pos;
+                         rt.verify_step(win, N, am, keep);
+-                        resident.push_back(next_tok);
++                        for (int j = 0; j < keep; ++j) resident.push_back(win[j]);
+                         for (int j = 0; j < keep; ++j) {
+                             const int32_t tok = am[j];
+                             if (is_stop_tok(tok)) {
+@@ -2993,15 +3009,14 @@ int main(int argc, char** argv) {
+                             }
+                             proto("T %d", tok);
+                             ++made;
+-                            if (j + 1 < keep) resident.push_back(tok);
+                             if (made >= req_max_new) {
+                                 reason = "length";
+                                 done_gen = true;
+                                 break;
+                             }
+                         }
+-                        if (done_gen || stop_flag.load()) {
+-                            if (stop_flag.load()) reason = "cancel";
++                        if (done_gen || input_state->stop_flag.load(std::memory_order_relaxed)) {
++                            if (input_state->stop_flag.load(std::memory_order_relaxed)) reason = "cancel";
+                             break;
+                         }
+                         if (spec_auto) {
+@@ -3137,6 +3152,7 @@ int main(int argc, char** argv) {
+         }
+         bool stopped = (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id);
+         while (!stopped && static_cast<int>(gen_ids.size()) < max_tokens) {
++            if (rt.pos + cur_k + 2 >= rt.max_ctx) break;
+             const int N = cur_k + 1;
+             int32_t win[5] = {next_tok, draft[0], draft[1], draft[2], draft[3]};
+             int32_t am[5] = {};

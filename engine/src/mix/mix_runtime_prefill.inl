@@ -62,9 +62,9 @@
         // and a single 64B-aligned pinned host arena (eliminates ~35 hipMalloc/hipFree
         // + up to 6 hipHostMalloc/hipHostFree calls and page-rounding VRAM waste).
         const size_t C = static_cast<size_t>(Cmax);
-        static const bool use_pf_combine = []() {
+        const bool use_pf_combine = []() {
             const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
-            return v && std::atoi(v) != 0;
+            return !(v && std::atoi(v) == 0);
         }();
         static const bool use_pf_async_ple = []() {
             const char* v = std::getenv("STRATA_MIX_PF_ASYNC_PLE");
@@ -308,9 +308,9 @@
             strata::q4lite::gpu::hc_mix(p_u, p_hn, M_rows, kHc, kD, p_x, stream);
         };
 
-        static const bool use_pf_wmma_v2 = []() {
+        const bool use_pf_wmma_v2 = []() {
             const char* v = std::getenv("STRATA_MIX_PF_WMMA_V2");
-            return v && std::atoi(v) != 0;
+            return !(v && std::atoi(v) == 0);
         }();
         static const bool use_pf_wmma_router = []() {
             const char* v = std::getenv("STRATA_MIX_PF_WMMA_ROUTER");

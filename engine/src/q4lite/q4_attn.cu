@@ -211,6 +211,10 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
 
 bool attn_set_kv_format(int fmt) {
     if (fmt < kKvFp16 || fmt > kKvQ4 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
+    if (fmt == kKvFp8) {
+        const char* fp8_env = std::getenv("STRATA_KV_FP8");
+        if (fp8_env != nullptr && fp8_env[0] == '0') return false;
+    }
     g_kv_fmt = fmt;
     K::kv_set_fp8(fmt == kKvFp8);
     return true;

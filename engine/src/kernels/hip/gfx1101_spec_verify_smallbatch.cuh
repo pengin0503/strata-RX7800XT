@@ -390,8 +390,9 @@ quantize_q8_1_smallbatch_kernel(const float* __restrict__ X, VerifyBlockQ8_1* __
         dst->ds = __halves2half2(__float2half(df), __float2half(sf));
     }
     int8_t q = 0;
-    if (amax > 0.0f) {
-        const float qf = rintf(x / d);
+    if (amax > 0.0f && d > 0.0f && isfinite(d)) {
+        float qf = rintf(x / d);
+        if (!isfinite(qf)) qf = 0.0f;
         q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
     }
     dst->qs[lane] = q;
@@ -840,7 +841,7 @@ inline bool launch_verify_rejection_sampler(const float* target_logits,
     if (!smallbatch_verify_enabled(tau) || !target_logits || !win_ids || N < 2 || N > kMaxSmallBatchN || V <= 0 || !d_out) {
         return false;
     }
-    if (sp.temperature <= 0.0f) {
+    if (!(sp.temperature > 0.0f) || !std::isfinite(sp.temperature)) {
         detail::verify_greedy_fused_w32_kernel<<<1, 512, 0, stream>>>(
             target_logits, win_ids, N, V, /*compute_top1_conf=*/(tau > 0.0f), d_out);
     } else {

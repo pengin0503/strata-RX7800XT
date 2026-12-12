@@ -620,7 +620,7 @@ mix_bf16_gemv_batch_kernel(
                 sum[t] = fmaf(w7, xb.w, sum[t]);
             }
         }
-    } else {
+    } else if ((K & 3) == 0) {
         const uint2* row_w4 = reinterpret_cast<const uint2*>(w_bf16 + static_cast<size_t>(row) * K);
         const int k4 = K >> 2;
         for (int i = lane; i < k4; i += 32) {
@@ -638,8 +638,8 @@ mix_bf16_gemv_batch_kernel(
                 sum[t] = fmaf(w3, xv.w, sum[t]);
             }
         }
-        const int k_tail = k4 << 2;
-        for (int i = k_tail + lane; i < K; i += 32) {
+    } else {
+        for (int i = lane; i < K; i += 32) {
             const float w0 = bf16_to_f32(w_bf16[static_cast<size_t>(row) * K + i]);
 #pragma unroll
             for (int t = 0; t < T; ++t) {
@@ -1081,7 +1081,7 @@ void mix_hc_down_inject_bf16_batch_f32(
     int hc,
     int D,
     void* stream) {
-    if (!d_w_down || !d_hn || !d_t || T <= 0 || hc_rank <= 0 || hc <= 0 || D <= 0) return;
+    if (!d_w_down || !d_hn || !d_t || (d_w_inject && !d_raw) || T <= 0 || hc_rank <= 0 || hc <= 0 || D <= 0) return;
     if (T <= 1) {
         mix_hc_down_inject_bf16_f32(d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, D, stream);
         return;

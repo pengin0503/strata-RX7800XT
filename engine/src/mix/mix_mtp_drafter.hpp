@@ -386,8 +386,7 @@ struct MixMtpDrafter {
         const char* env_fr = std::getenv("STRATA_MTP_FRSPEC_48K");
         const char* env_fr_prof = std::getenv("STRATA_MTP_FRSPEC_PROFILE");
         const std::string fr_profile = env_fr_prof ? std::string(env_fr_prof) : std::string("default");
-        use_frspec_48k = (env_fr && std::atoi(env_fr) != 0) ||
-                         (fr_profile == "ja" || fr_profile == "48k-ja" || fr_profile == "balanced");
+        use_frspec_48k = !(env_fr && std::atoi(env_fr) == 0);
         const char* env_q4 = std::getenv("STRATA_MTP_LMHEAD_Q4");
         use_q4_lmhead = (env_q4 && std::atoi(env_q4) != 0);
 

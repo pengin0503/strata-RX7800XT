@@ -556,6 +556,11 @@ def build_mix_serve_plan(
     env["STRATA_HIP_SAFE_CAP_MIB"] = str(budget.safe_cap_mib)
     env["STRATA_MIX_PREFILL_CHUNK"] = str(budget.prefill_chunk)
 
+    # Zero-loss Linux/ROCm runtime winners (default ON; respect explicit =0 in base_env).
+    if budget.os_profile.startswith("linux"):
+        env.setdefault("HIP_FORCE_DEV_KERNARG", "1")
+        env.setdefault("HSA_NO_SCRATCH_RECLAIM", "1")
+
     # Verified RX 7800 XT (gfx1101) fast decode & prefill flags (all ΔKLD=0 / <=0.005).
     for _k, _v in (
         ("STRATA_MIX_DEDUP_MOE", "1"),

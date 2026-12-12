@@ -137,8 +137,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_verify requires RDNA3 
 
 __device__ __forceinline__ int warp_reduce_sum_i32(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && \
-    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
-     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     v += __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     v += __builtin_amdgcn_mov_dpp(v, 0x168, 0xF, 0xF, false);

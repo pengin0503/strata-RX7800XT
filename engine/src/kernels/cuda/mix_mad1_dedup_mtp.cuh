@@ -69,7 +69,7 @@ moe_dedup_plan_kernel(
     Mix1DedupPlan* __restrict__ plan,
     int T,
     int top_k) {
-    const int M = min(T * top_k, 64);  // bounded to s_ids/s_rep capacity
+    const int M = min(T * top_k, 40);  // bounded to Mix1DedupPlan::groups[40] capacity
     if (M <= 0) return;
     const int tid = static_cast<int>(threadIdx.x);
     __shared__ int32_t s_ids[64];
@@ -532,15 +532,12 @@ mix_moe_combine_shared_hc_inject_batch_kernel(
 #include "mix_mad1_moe_dedup_vgpr128.cuh"
 namespace strata::kernels {
 
-void mix_mad1_moe_topk_dedup_batch_f32(
+void mix_mad1_moe_topk_dedup_gate_up_batch_f32(
     const Mix1ExpertDesc* d_gate_up_table,
-    const Mix1ExpertDesc* d_down_table,
     const int32_t* d_top_ids,
     const float* d_x,
     float* d_x_rot,
     float* d_gu,
-    float* d_h_rot,
-    float* d_down_tmp,
     Mix1DedupPlan* d_plan,
     int T,
     int top_k,
@@ -549,8 +546,9 @@ void mix_mad1_moe_topk_dedup_batch_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (!d_gate_up_table || !d_down_table || !d_top_ids || !d_x_rot || !d_gu || !d_h_rot || !d_down_tmp || !d_plan ||
-        T <= 0 || top_k <= 0 || T * top_k > 64 || n_embd <= 0 || n_ff <= 0) return;
+    if (!d_gate_up_table || !d_top_ids || !d_x_rot || !d_gu || !d_plan ||
+        T <= 0 || T > 5 || top_k <= 0 || T * top_k > 40 || n_embd <= 0 || n_ff <= 0 ||
+        (n_embd % kBlockK) != 0 || (n_ff % kBlockK) != 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int M = T * top_k;
     const int n_gu = 2 * n_ff;
@@ -572,7 +570,6 @@ void mix_mad1_moe_topk_dedup_batch_f32(
         d_top_ids, d_plan, T, top_k);
 
     const bool use_dpp = env_mix_dpp_reduce();
-    const bool use_down_w2 = env_mix_moe_down_w2();
     auto launch_gu = [&](auto max_c_tag) {
         constexpr int MC = decltype(max_c_tag)::value;
         const dim3 grid_gu(static_cast<unsigned>(n_gu / 16), static_cast<unsigned>(M));
@@ -584,6 +581,53 @@ void mix_mad1_moe_topk_dedup_batch_f32(
                                d_gate_up_table, d_plan, d_x_rot, d_gu, n_gu, n_embd, mad_a, mad_b);
         }
     };
+    const bool use_vgpr128 = mix_moe_dedup_vgpr128_enabled() && (T >= 1 && T <= 4);
+    if (use_vgpr128) {
+        if (use_dpp) {
+            launch_moe_dedup_gate_up_vgpr128<true>(
+                d_gate_up_table, d_plan, d_x_rot, d_gu, T, M, n_gu, n_embd, mad_a, mad_b, s);
+        } else {
+            launch_moe_dedup_gate_up_vgpr128<false>(
+                d_gate_up_table, d_plan, d_x_rot, d_gu, T, M, n_gu, n_embd, mad_a, mad_b, s);
+        }
+    } else {
+        switch (T) {
+            case 2: launch_gu(std::integral_constant<int, 2>{}); break;
+            case 3: launch_gu(std::integral_constant<int, 3>{}); break;
+            case 4: launch_gu(std::integral_constant<int, 4>{}); break;
+            default: launch_gu(std::integral_constant<int, 5>{}); break;
+        }
+    }
+}
+
+void mix_mad1_moe_topk_dedup_down_batch_f32(
+    const Mix1ExpertDesc* d_down_table,
+    const float* d_gu,
+    float* d_h_rot,
+    float* d_down_tmp,
+    const Mix1DedupPlan* d_plan,
+    int T,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream) {
+    if (!d_down_table || !d_gu || !d_h_rot || !d_down_tmp || !d_plan ||
+        T <= 0 || T > 5 || top_k <= 0 || T * top_k > 40 || n_embd <= 0 || n_ff <= 0 ||
+        (n_embd % kBlockK) != 0 || (n_ff % kBlockK) != 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int M = T * top_k;
+
+    hipLaunchKernelGGL(
+        moe_swiglu_fwht128_kernel,
+        dim3(static_cast<unsigned>(n_ff / kBlockK), static_cast<unsigned>(M)),
+        dim3(32),
+        0, s,
+        d_gu, d_h_rot, n_ff);
+
+    const bool use_dpp = env_mix_dpp_reduce();
+    const bool use_down_w2 = env_mix_moe_down_w2();
     auto launch_dn = [&](auto max_c_tag) {
         constexpr int MC = decltype(max_c_tag)::value;
         const dim3 grid_dn(static_cast<unsigned>(n_embd / 16), static_cast<unsigned>(M));
@@ -606,30 +650,6 @@ void mix_mad1_moe_topk_dedup_batch_f32(
         }
     };
     const bool use_vgpr128 = mix_moe_dedup_vgpr128_enabled() && (T >= 1 && T <= 4);
-    if (use_vgpr128) {
-        if (use_dpp) {
-            launch_moe_dedup_gate_up_vgpr128<true>(
-                d_gate_up_table, d_plan, d_x_rot, d_gu, T, M, n_gu, n_embd, mad_a, mad_b, s);
-        } else {
-            launch_moe_dedup_gate_up_vgpr128<false>(
-                d_gate_up_table, d_plan, d_x_rot, d_gu, T, M, n_gu, n_embd, mad_a, mad_b, s);
-        }
-    } else {
-        switch (T) {
-            case 2: launch_gu(std::integral_constant<int, 2>{}); break;
-            case 3: launch_gu(std::integral_constant<int, 3>{}); break;
-            case 4: launch_gu(std::integral_constant<int, 4>{}); break;
-            default: launch_gu(std::integral_constant<int, 5>{}); break;
-        }
-    }
-
-    hipLaunchKernelGGL(
-        moe_swiglu_fwht128_kernel,
-        dim3(static_cast<unsigned>(n_ff / kBlockK), static_cast<unsigned>(M)),
-        dim3(32),
-        0, s,
-        d_gu, d_h_rot, n_ff);
-
     if (use_vgpr128) {
         if (use_down_w2) {
             if (use_dpp) {
@@ -656,6 +676,32 @@ void mix_mad1_moe_topk_dedup_batch_f32(
             default: launch_dn(std::integral_constant<int, 5>{}); break;
         }
     }
+}
+
+void mix_mad1_moe_topk_dedup_batch_f32(
+    const Mix1ExpertDesc* d_gate_up_table,
+    const Mix1ExpertDesc* d_down_table,
+    const int32_t* d_top_ids,
+    const float* d_x,
+    float* d_x_rot,
+    float* d_gu,
+    float* d_h_rot,
+    float* d_down_tmp,
+    Mix1DedupPlan* d_plan,
+    int T,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream) {
+    if (!d_gate_up_table || !d_down_table || !d_top_ids || !d_x_rot || !d_gu || !d_h_rot || !d_down_tmp || !d_plan ||
+        T <= 0 || T > 5 || top_k <= 0 || T * top_k > 40 || n_embd <= 0 || n_ff <= 0 ||
+        (n_embd % kBlockK) != 0 || (n_ff % kBlockK) != 0) return;
+    mix_mad1_moe_topk_dedup_gate_up_batch_f32(
+        d_gate_up_table, d_top_ids, d_x, d_x_rot, d_gu, d_plan, T, top_k, n_embd, n_ff, mad_a, mad_b, stream);
+    mix_mad1_moe_topk_dedup_down_batch_f32(
+        d_down_table, d_gu, d_h_rot, d_down_tmp, d_plan, T, top_k, n_embd, n_ff, mad_a, mad_b, stream);
 }
 
 void mix_moe_combine_shared_hc_inject_batch_f32(
@@ -1056,6 +1102,7 @@ mix_gdn_ab_gates_batch_kernel(
 
 void mix_swiglu_fwht128_batch_f32(
     const float* d_gate, const float* d_up, float* d_out_rot, int T, int K, void* stream) {
+    if (!d_gate || !d_up || !d_out_rot || T <= 0 || K <= 0 || (K % kBlockK) != 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_swiglu_fwht128_batch_f32_kernel,
@@ -1065,6 +1112,7 @@ void mix_swiglu_fwht128_batch_f32(
 
 void mix_swiglu_fwht128_batch_f16(
     const float* d_gate, const float* d_up, uint16_t* d_out_rot_f16, int T, int K, void* stream) {
+    if (!d_gate || !d_up || !d_out_rot_f16 || T <= 0 || K <= 0 || (K % kBlockK) != 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_swiglu_fwht128_batch_f16_kernel,
@@ -1074,6 +1122,7 @@ void mix_swiglu_fwht128_batch_f16(
 
 void mix_fwht128_batch_to_f16(
     const float* d_x, float* d_x_rot_f32, uint16_t* d_x_rot_f16, int T, int K, void* stream) {
+    if (!d_x || !d_x_rot_f16 || T <= 0 || K <= 0 || (K % kBlockK) != 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_fwht128_batch_to_f16_kernel,
@@ -1083,8 +1132,9 @@ void mix_fwht128_batch_to_f16(
 
 void mix_gather_rows_f32_to_f16(
     const float* d_src, const int* d_idx, uint16_t* d_dst_f16, int M, int D, void* stream) {
-    hipStream_t s = static_cast<hipStream_t>(stream);
     const int D4 = D >> 2;
+    if (!d_src || !d_idx || !d_dst_f16 || M <= 0 || D4 <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_gather_rows_f32_to_f16_kernel,
         dim3(static_cast<unsigned>((D4 + 255) / 256), static_cast<unsigned>(M)),

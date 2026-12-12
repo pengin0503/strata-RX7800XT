@@ -114,6 +114,7 @@
             }
             if (reused == 0) {
                 rt.reset();
+                if (enable_spec) mtp.reset();
                 resident.clear();
             } else {
                 proto("RESUME %zu", reused);
@@ -163,6 +164,7 @@
 
             if (prefill_cancelled) {
                 rt.reset();
+                if (enable_spec) mtp.reset();
                 resident.clear();
             } else {
                 resident.reserve(req_ids.size() + static_cast<size_t>(req_max_new));
@@ -208,7 +210,7 @@
                         int keep = 1;
                         const int pos_before = rt.pos;
                         rt.verify_step(win, N, am, keep);
-                        resident.push_back(next_tok);
+                        for (int j = 0; j < keep; ++j) resident.push_back(win[j]);
                         for (int j = 0; j < keep; ++j) {
                             const int32_t tok = am[j];
                             if (is_stop_tok(tok)) {
@@ -218,7 +220,6 @@
                             }
                             proto("T %d", tok);
                             ++made;
-                            if (j + 1 < keep) resident.push_back(tok);
                             if (made >= req_max_new) {
                                 reason = "length";
                                 done_gen = true;

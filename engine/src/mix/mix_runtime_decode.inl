@@ -562,7 +562,7 @@
 
         // Wave 15a: For want_next==false (eager prefill), guard pinned H2D buffers with a
         // lightweight event instead of stalling the entire GPU stream on every token.
-        static const bool eager_step_sync = (getenv_int("STRATA_MIX_EAGER_STEP_SYNC", 0) != 0);
+        const bool eager_step_sync = (getenv_int("STRATA_MIX_EAGER_STEP_SYNC", 0) != 0);
         if (!want_next && !eager_step_sync && ev_step_h2d) {
             check_hip(hipEventRecord(ev_step_h2d, stream), "step record h2d");
             step_h2d_inflight = true;

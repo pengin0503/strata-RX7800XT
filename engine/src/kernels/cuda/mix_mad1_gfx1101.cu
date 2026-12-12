@@ -12,6 +12,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hipblaslt/hipblaslt.h>
+#include <mutex>
 #include <unordered_map>
 #include <cmath>
 #include <cstdint>
@@ -84,11 +85,8 @@ inline bool env_mix_pf_wmma_v2() {
 }
 
 inline bool env_mix_wmma_64x32() {
-    static const bool enabled = []() {
-        const char* v = std::getenv("STRATA_MIX_WMMA_64X32");
-        return v && std::atoi(v) != 0;
-    }();
-    return enabled;
+    const char* v = std::getenv("STRATA_MIX_WMMA_64X32");
+    return v && std::atoi(v) != 0;
 }
 
 __device__ __forceinline__ float mad1_decode_q(uint32_t state, uint32_t mad_a, uint32_t mad_b) {
@@ -650,28 +648,37 @@ mix_hc_up_mix_bf16_kernel(
     const float* __restrict__ hn,
     float* __restrict__ x_out,
     int hc,
-    int D) {
+    int D,
+    int hc_rank) {
     __shared__ float s_acc[4];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int d = static_cast<int>(blockIdx.x);
 
-    // Read t[0..255] (1 KiB, L0/L1-resident) directly to avoid 4-way LDS bank conflicts & extra barrier
-    const float4* t4 = reinterpret_cast<const float4*>(t_in);
     if (warp < hc) {
         const size_t row = static_cast<size_t>(warp) * D + d;
-        const uint4 w = reinterpret_cast<const uint4*>(w_up + row * 256u)[lane];
-        const float4 xa = t4[lane * 2];
-        const float4 xb = t4[lane * 2 + 1];
-        float sum = bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)) * xa.x;
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x >> 16)), xa.y, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xa.z, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xa.w, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z & 0xFFFFu)), xb.x, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z >> 16)), xb.y, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
+        float sum = 0.0f;
+        if (hc_rank == 256) {
+            // Read t[0..255] (1 KiB, L0/L1-resident) directly to avoid 4-way LDS bank conflicts & extra barrier
+            const float4* t4 = reinterpret_cast<const float4*>(t_in);
+            const uint4 w = reinterpret_cast<const uint4*>(w_up + row * 256u)[lane];
+            const float4 xa = t4[lane * 2];
+            const float4 xb = t4[lane * 2 + 1];
+            sum = bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)) * xa.x;
+            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x >> 16)), xa.y, sum);
+            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xa.z, sum);
+            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xa.w, sum);
+            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z & 0xFFFFu)), xb.x, sum);
+            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z >> 16)), xb.y, sum);
+            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
+            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
+        } else {
+            const uint16_t* row_w = w_up + row * static_cast<size_t>(hc_rank);
+            for (int i = lane; i < hc_rank; i += 32) {
+                sum = fmaf(bf16_to_f32(row_w[i]), t_in[i], sum);
+            }
+        }
         if constexpr (USE_DPP) {
             sum = wave32_sum_dpp(sum);
         } else {
@@ -969,17 +976,16 @@ void mix_hc_up_mix_bf16_f32(
     int D,
     int hc_rank,
     void* stream) {
-    (void)hc_rank;
-    if (hc <= 0 || hc > 4 || D <= 0 || !d_w_up || !d_t || !d_hn || !d_x) return;
+    if (hc <= 0 || hc > 4 || D <= 0 || hc_rank <= 0 || !d_w_up || !d_t || !d_hn || !d_x) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (env_mix_dpp_reduce()) {
         hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<true>),
                            dim3(static_cast<unsigned>(D)), dim3(128), 0, s,
-                           d_w_up, d_t, d_hn, d_x, hc, D);
+                           d_w_up, d_t, d_hn, d_x, hc, D, hc_rank);
     } else {
         hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<false>),
                            dim3(static_cast<unsigned>(D)), dim3(128), 0, s,
-                           d_w_up, d_t, d_hn, d_x, hc, D);
+                           d_w_up, d_t, d_hn, d_x, hc, D, hc_rank);
     }
 }
 

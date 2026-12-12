@@ -439,7 +439,9 @@ moe_batched_gate_up_batch_kernel(
     const int tok = flat_slot / top_k;
     const int tid = threadIdx.x;
 
-    const Mix1ExpertDesc desc = table[top_ids[flat_slot]];
+    const int32_t eid = top_ids[flat_slot];
+    if (eid < 0) return;
+    const Mix1ExpertDesc desc = table[eid];
     const float* xr = x_rot + static_cast<size_t>(tok) * n_embd;
     float val = 0.0f;
     switch (desc.bits) {
@@ -484,7 +486,9 @@ moe_batched_down_combine_batch_kernel(
 
     float total = 0.0f;
     for (int slot = 0; slot < top_k; ++slot) {
-        const Mix1ExpertDesc desc = table[tids[slot]];
+        const int32_t eid = tids[slot];
+        if (eid < 0) continue;
+        const Mix1ExpertDesc desc = table[eid];
         const float* h_ptr = h_base + static_cast<size_t>(slot) * n_ff;
         float val = 0.0f;
         switch (desc.bits) {

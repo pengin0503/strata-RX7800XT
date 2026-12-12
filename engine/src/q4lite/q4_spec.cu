@@ -9,17 +9,17 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
-// ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset) + Wave64-safe guard
+// ---- RDNA3 gfx1101 Wave32 toggle (default ON, ΔKLD = 0.0, STRATA_Q4_SPEC_WAVE32=0 disables) + Wave64-safe guard
 inline bool spec_wave32_enabled() {
-    static const bool on = [] {
-        if (!env_is_one("STRATA_Q4_SPEC_WAVE32")) return false;
+    if (!env_default_on("STRATA_Q4_SPEC_WAVE32")) return false;
+    static const bool dev_warp32 = [] {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return false;
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
         return true;
     }();
-    return on;
+    return dev_warp32;
 }
 
 inline bool is_aligned16(const void* p) {

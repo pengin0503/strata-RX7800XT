@@ -260,12 +260,12 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         return launch_ok(err, "gdn_run(decode)");
     }
 #if defined(STRATA_USE_HIP)
-    // Wave 18 (Muse #5 GDN conv-fold, opt-in default OFF): STRATA_Q4_GDN_CONV_FOLD=1 (or STRATA_GDN_FUSE_GFX11=1)
+    // Wave 18 (Muse #5 GDN conv-fold, default ON on HIP; STRATA_Q4_GDN_CONV_FOLD=0 disables):
     // folds conv+SiLU+L2 into compact FP16 hbuf (2x lower h VRAM bandwidth) + H16 WMMA prep/scan for full 64-token chunks.
-    static const bool conv_fold = [] {
+    const bool conv_fold = [] {
         const int v = env_int("STRATA_Q4_GDN_CONV_FOLD", -1);
         if (v >= 0) return v != 0;
-        return env_int("STRATA_GDN_FUSE_GFX11", 0) != 0;
+        return env_int("STRATA_GDN_FUSE_GFX11", 1) != 0;
     }();
     static const bool hip_no_chunk_cf = env_set("STRATA_Q4_HIP_NO_CHUNK");
     static const bool hip_tc_scan_cf = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;

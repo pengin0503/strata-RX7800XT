@@ -319,7 +319,7 @@ struct MixMtpDrafter {
             M * 2 * c.q_dim(), M * c.kv_dim(), M * c.kv_dim(), M * as.ix_width(), M * c.q_dim(),
             M * c.n_exp, M * c.top_k, M * c.I_shared, M * c.I_shared, M * c.I_shared,
             M * D, M, M * c.top_k * 2 * c.I_moe, M * c.top_k * c.I_moe, M * c.top_k * D,
-            static_cast<size_t>(kV)
+            static_cast<size_t>(target->lm_head().N > 0 ? target->lm_head().N : kV)
         };
         float** fp[] = {
             &d_E, &d_en, &d_e2, &d_HN, &d_H2,
@@ -501,6 +501,7 @@ struct MixMtpDrafter {
             lora_rank = rank;
             lora_eff_scale = eff_scale;
         }
+        invalidate_graphs();
     }
 
     void add_lora_q8_0(const void* d_A_q8, const void* d_B_q8, int rank, float eff_scale) {
@@ -524,6 +525,7 @@ struct MixMtpDrafter {
         }
 
         lm_head_loras_q8.push_back(LmHeadLoraQ8Ref{d_A_q8, d_B_q8, rank, eff_scale});
+        invalidate_graphs();
     }
 
     void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
@@ -540,6 +542,7 @@ struct MixMtpDrafter {
         d_lora_B_fr = nullptr;
         lora_rank = 0;
         lora_eff_scale = 0.0f;
+        invalidate_graphs();
         add_lora(d_A, d_B, rank, eff_scale);
     }
 
@@ -549,6 +552,7 @@ struct MixMtpDrafter {
         if (idx == 0) {
             lora_eff_scale = eff_scale;
         }
+        invalidate_graphs();
     }
 
     void apply_loras(int rows, int K, bool use_frspec) {
@@ -573,6 +577,13 @@ struct MixMtpDrafter {
                     d_x, d_lora_z, d_lg, 1, rows, lp.rank, K, lp.eff_scale, stream);
             }
         }
+    }
+
+    void reset() {
+        if (!loaded) return;
+        strata::q4lite::attn_state_reset(as, ast, stream);
+        has_saved_tail = false;
+        if (stream) check(hipStreamSynchronize(stream), "mtp reset sync");
     }
 
     void invalidate_graphs() {
@@ -676,15 +687,15 @@ struct MixMtpDrafter {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, frspec_rows, head.K, stream);
                 apply_loras(frspec_rows, head.K, true);
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, frspec_rows, d_arg, 16, stream);
-                strata::kernels::mix_remap_token_id_f32(d_arg, d_fr_ids, stream);
+                strata::kernels::mix_remap_token_id_f32(d_arg, d_fr_ids, frspec_rows, stream);
             } else if (use_q4_lmhead && d_lm_q4) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, head.N, head.K, stream);
                 apply_loras(head.N, head.K, false);
-                strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
+                strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, head.N, d_arg, 16, stream);
             } else {
                 strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_lg, head.N, head.K, stream);
                 apply_loras(head.N, head.K, false);
-                strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
+                strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, head.N, d_arg, 16, stream);
             }
         }
     }
@@ -694,6 +705,7 @@ struct MixMtpDrafter {
     // commit_kv = false : speculative chain step (writes KV at pos0 without advancing indexer tail).
     // If want_next: runs final mixer + target lm_head on the last row and returns its greedy token.
     int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
+        if (!loaded || !d_R || !host_toks || n < 1 || n > kMaxN) return 0;
         for (int i = 0; i < n; ++i) {
             target->embed_row_f32(host_toks[i], h_embed_pinned + static_cast<size_t>(i) * kD);
         }

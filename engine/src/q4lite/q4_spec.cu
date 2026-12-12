@@ -362,7 +362,7 @@ __global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* _
             mx = fmaxf(mx, x);
         }
     }
-    if (__ballot_sync(0xffffffffu, has_nan) != 0u && lane == 0) atomicOr(&sh_nan, 1);
+    if (w32_ballot(has_nan) != 0u && lane == 0) atomicOr(&sh_nan, 1);
     mx = w32_reduce_max(mx);
     if (lane == 0) sh_max[warp] = mx;
     __syncthreads();
@@ -385,7 +385,7 @@ __global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* _
         const int i = base_i + tid;
         const float x = (i < V) ? row_lg[i] : 0.0f;
         const int pass = (i < V && x >= thresh) ? 1 : 0;
-        const unsigned mask = __ballot_sync(0xffffffffu, pass);
+        const unsigned mask = w32_ballot(pass);
         if (mask != 0u) {
             const int wcnt = __popc(mask);
             int base = 0;

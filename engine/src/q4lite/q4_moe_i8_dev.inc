@@ -100,7 +100,7 @@ __global__ void __launch_bounds__(256) k_split_act_i8(const float* __restrict__ 
     float am = fmaxf(fabsf(v.x), fabsf(v.y));
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
-    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+    const float inv = (am > 1e-30f && isfinite(am)) ? 127.0f / am : 0.0f;
     const float u0 = v.x * inv, u1 = v.y * inv;
     const float r0 = rintf(u0), r1 = rintf(u1);
     const uint32_t h = (static_cast<uint32_t>(static_cast<int>(r0)) & 0xFFu) | ((static_cast<uint32_t>(static_cast<int>(r1)) & 0xFFu) << 8);

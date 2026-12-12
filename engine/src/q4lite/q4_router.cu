@@ -843,7 +843,7 @@ __global__ void __launch_bounds__(256, 2) k_gemv_pair_bf16_n(const uint16_t* __r
 
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = env_default_on("STRATA_Q4_D_ROUTER");
-    static const bool router_n_opt_in = env_is_one("STRATA_Q4_ROUTER_N");
+    const bool router_n_opt_in = env_default_on("STRATA_Q4_ROUTER_N");
     const int ntk = norm_topk ? 1 : 0;
     if (fast && router_n_opt_in) {
         switch (N) {
@@ -862,7 +862,7 @@ void router_fused(const float* gate, const float* x, const float* sgw, int E, in
 
 void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
     static const bool fast = env_default_on("STRATA_Q4_D_ROUTER");
-    static const bool router_n_opt_in = env_is_one("STRATA_Q4_ROUTER_N");
+    const bool router_n_opt_in = env_default_on("STRATA_Q4_ROUTER_N");
     const int gx = (2 * rows_each + 7) / 8;
     if (fast && router_n_opt_in) {
         switch (N) {
@@ -884,7 +884,7 @@ bool router_bf16_enabled() { return bf16_router_enabled(); }
 
 void router_fused_bf16(const uint16_t* gate, const float* x, const uint16_t* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = env_default_on("STRATA_Q4_D_ROUTER");
-    static const bool router_n_opt_in = env_is_one("STRATA_Q4_ROUTER_N");
+    const bool router_n_opt_in = env_default_on("STRATA_Q4_ROUTER_N");
     const int ntk = norm_topk ? 1 : 0;
     if (fast && router_n_opt_in) {
         switch (N) {
@@ -904,7 +904,7 @@ void router_fused_bf16(const uint16_t* gate, const float* x, const uint16_t* sgw
 void gemv_bf16_pair(const uint16_t* A, const uint16_t* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
     if (rows_each <= 0 || N <= 0) return;
     static const bool fast = env_default_on("STRATA_Q4_D_ROUTER");
-    static const bool router_n_opt_in = env_is_one("STRATA_Q4_ROUTER_N");
+    const bool router_n_opt_in = env_default_on("STRATA_Q4_ROUTER_N");
     const int gx = (2 * rows_each + 7) / 8;
     if (fast && router_n_opt_in) {
         switch (N) {

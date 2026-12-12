@@ -69,27 +69,18 @@ __device__ __forceinline__ float wave32_sum_dpp(float v) {
 }
 
 inline bool env_mix_dpp_reduce() {
-    static const bool enabled = []() {
-        const char* v = std::getenv("STRATA_MIX_DPP_REDUCE");
-        return v && std::atoi(v) != 0;
-    }();
-    return enabled;
+    const char* v = std::getenv("STRATA_MIX_DPP_REDUCE");
+    return !(v && std::atoi(v) == 0);
 }
 
 inline bool env_mix_moe_down_w2() {
-    static const bool enabled = []() {
-        const char* v = std::getenv("STRATA_MIX_MOE_DOWN_W2");
-        return v && std::atoi(v) != 0;
-    }();
-    return enabled;
+    const char* v = std::getenv("STRATA_MIX_MOE_DOWN_W2");
+    return !(v && std::atoi(v) == 0);
 }
 
 inline bool env_mix_pf_wmma_v2() {
-    static const bool enabled = []() {
-        const char* v = std::getenv("STRATA_MIX_PF_WMMA_V2");
-        return v && std::atoi(v) != 0;
-    }();
-    return enabled;
+    const char* v = std::getenv("STRATA_MIX_PF_WMMA_V2");
+    return !(v && std::atoi(v) == 0);
 }
 
 inline bool env_mix_wmma_64x32() {

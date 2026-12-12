@@ -269,18 +269,18 @@
             alloc_f(&d_down_tmp, N * kTopK * kD, "d_down_tmp");
             check_hip(hipMalloc(&d_dedup_plan, sizeof(strata::kernels::Mix1DedupPlan)), "d_dedup_plan");
             const char* env_dedup = std::getenv("STRATA_MIX_DEDUP_MOE");
-            use_dedup_moe = (env_dedup && std::atoi(env_dedup) != 0);
+            use_dedup_moe = !(env_dedup && std::atoi(env_dedup) == 0);
         }
         // Wave 13a: parse fusion flags unconditionally so prefill_chunks() and N=1 decode
         // honor STRATA_MIX_PF_FUSE / STRATA_MIX_FUSE_DENSE_PROJ / STRATA_MIX_MICRO_FUSE
         // even when speculative decoding is disabled.
         {
             const char* env_fuse_dense = std::getenv("STRATA_MIX_FUSE_DENSE_PROJ");
-            use_fuse_dense_proj = (env_fuse_dense && std::atoi(env_fuse_dense) != 0);
+            use_fuse_dense_proj = !(env_fuse_dense && std::atoi(env_fuse_dense) == 0);
             const char* env_micro = std::getenv("STRATA_MIX_MICRO_FUSE");
-            use_micro_fuse = (env_micro && std::atoi(env_micro) != 0);
+            use_micro_fuse = !(env_micro && std::atoi(env_micro) == 0);
             const char* env_pf = std::getenv("STRATA_MIX_PF_FUSE");
-            use_pf_fuse = (env_pf && std::atoi(env_pf) != 0);
+            use_pf_fuse = !(env_pf && std::atoi(env_pf) == 0);
         }
         alloc_f(&d_sh_g, N * kIShared, "d_sh_g");
         alloc_f(&d_sh_u, N * kIShared, "d_sh_u");

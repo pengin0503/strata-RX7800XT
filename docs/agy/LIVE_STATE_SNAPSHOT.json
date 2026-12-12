@@ -1,6 +1,6 @@
 {
   "schema_version": "2.0.0",
-  "updated_at": "2026-12-12T22:15:00+09:00",
+  "updated_at": "2026-12-12T22:35:00+09:00",
   "purpose": "Lightweight live checkpoint updated for agy (Antigravity) handoff on PR #27 so compacted or fresh sessions stay 100% grounded without re-reading large logs.",
   "branch": "feat/phase-c-track1-4-hardware-free-pack",
   "base_branch": "rx7800xt-opt",
@@ -47,7 +47,8 @@
     "PR27_KNOB_AB_MATRIX_VERIFIED (WINNERS: STRATA_MIX_BM64_TEMPLATE_SPLIT=1 +5.5% 16K 2,846.1 / 3,085.9 RECORD bit-exact dKLD=0.000000, HIP_FORCE_DEV_KERNARG=1 +8.2% 134.20, HSA_NO_SCRATCH_RECLAIM=1 +5.3% 130.55, STRATA_MIX_ENABLE_COMPOSITE_DRAFTER=1 +8.0% 139.16, STRATA_MIX_PLE_ROW_CACHE=1 +3.8% 133.77, STRATA_MIX_ENABLE_QUALITY_GUARDS=1 +0.6%, 256K 100%-VRAM q4_0 101.70 tok/s 0-SSD PASS; DEAD ENDS: MOE_DEDUP_VGPR128=-11.4%, DPP_ARGMAX=-3.0%, AUTOSAM=-8.6%, HSA_ENABLE_SDMA=0 -1.2%)",
     "PR27_LONGCTX_YARN_AND_256K_Q4_NEEDLE_PASS (STRATA_MIX_ENABLE_YARN_LEANSPARSE=1 512K Hybrid k8v4 109.09->111.30 tok/s +2.0% & 1M ColdQ4 87.81 tok/s 0-SSD PASS; REAL 256K 259,998-tok 100%-VRAM --kv q4_0 Needle-in-a-Haystack 3/3 PASS '7392, 4816, 9524' at 871.0 tok/s Prefill +16.2% vs Wave 10B, 14,594 MiB VRAM / 1,774 MiB free, 99.9% experts VRAM, 0-SSD PASS)",
     "PR27_SOTA_PLANNERS_WIRED_TO_STRATA_MIX (mix_pr27_sota_bridge.hpp + mix_main.cpp: wired 6 opt-in PR #27 SOTA planners — EntropyAdaptiveSpecController, HipGraphBucketPlanner, AdvancedSamplerPipeline, DynamicRopeNtkYarnPlanner, ThermalSustainGovernor, ChunkedPrefillScheduler; final PLE-Q8_0 verified: Code 138.89-139.42, JA+LoRA 102.47, 16K Safe 2,840.5-2,851.6 / Peak 3,069.4-3,085.9, 512K Hybrid 122.84, 0-SSD PASS, CI 8/8 PASS)",
-    "DEFAULT_ON_GOLD_WINNERS_PROMOTED (Promoted zero-loss/Gold <=0.001 dKLD real-HW winners to default-ON with =0 opt-out: STRATA_MIX_BM64_TEMPLATE_SPLIT dynamic, STRATA_MIX_PF_HIPBLASLT_F16, STRATA_MIX_PF_WMMA_V3, STRATA_MIX_ENABLE_COMPOSITE_DRAFTER, STRATA_MIX_ENABLE_QUALITY_GUARDS, HIP_FORCE_DEV_KERNARG=1 & HSA_NO_SCRATCH_RECLAIM=1 via setdefault/${VAR:-1}; disabled confirmed dead ends STRATA_MIX_MOE_DEDUP_VGPR128=0 & STRATA_ATTN_RDNA3_DPP=0 in SERVE-RX7800XT-LINUX.sh; PLE row cache already default ON at 1<<20 rows in PleIoOptions; lossy MoE pruning stays default OFF)"
+    "DEFAULT_ON_GOLD_WINNERS_PROMOTED (Promoted zero-loss/Gold <=0.001 dKLD real-HW winners to default-ON with =0 opt-out: STRATA_MIX_BM64_TEMPLATE_SPLIT dynamic, STRATA_MIX_PF_HIPBLASLT_F16, STRATA_MIX_PF_WMMA_V3, STRATA_MIX_ENABLE_COMPOSITE_DRAFTER, STRATA_MIX_ENABLE_QUALITY_GUARDS, HIP_FORCE_DEV_KERNARG=1 & HSA_NO_SCRATCH_RECLAIM=1 via setdefault/${VAR:-1}; disabled confirmed dead ends STRATA_MIX_MOE_DEDUP_VGPR128=0 & STRATA_ATTN_RDNA3_DPP=0 in SERVE-RX7800XT-LINUX.sh; PLE row cache already default ON at 1<<20 rows in PleIoOptions; lossy MoE pruning stays default OFF)",
+    "DEFAULT_ON_GOLD_WINNERS_ROUND2_PROMOTED (Promoted 13 additional proven real-HW zero-loss/Gold <=0.001 dKLD winners to default-ON with dynamic =0 opt-out: STRATA_MIX_DEDUP_MOE, STRATA_MIX_FUSE_DENSE_PROJ, STRATA_MIX_MICRO_FUSE, STRATA_MIX_PF_FUSE, STRATA_MIX_PF_COMBINE, STRATA_MIX_PF_WMMA_V2, STRATA_MIX_DPP_REDUCE, STRATA_MIX_MOE_DOWN_W2, STRATA_MTP_FRSPEC_48K, STRATA_Q4_ROUTER_N, STRATA_Q4_SPEC_WAVE32, STRATA_Q4_GDN_CONV_FOLD, STRATA_Q4_EAGER_VERIFY_OPT; kept lossy STRATA_MIX_PF_WMMA_ROUTER [dKLD=0.00471], conditional STRATA_SPEC_PROB, dead ends, and unmeasured flags default OFF)"
   ],
   "active_node": "AGY_REAL_HW_AND_DESKTOP_STABILIZATION_ON_PR27",
   "next_ready_real_hw_nodes": [
@@ -86,7 +87,36 @@
     "kept_default_off": [
       "STRATA_MIX_TOPK_MID",
       "STRATA_MIX_TOPK_CAP",
-      "STRATA_MIX_TOPK_MASS"
+      "STRATA_MIX_TOPK_MASS",
+      "STRATA_MIX_PF_WMMA_ROUTER",
+      "STRATA_SPEC_PROB",
+      "STRATA_MIX_L2_PF",
+      "STRATA_MIX_PF_ASYNC_PLE",
+      "STRATA_MIX_PF_GPU_ROUTER",
+      "STRATA_MIX_PF_GPU_ROUTE_PLAN",
+      "STRATA_Q4_CONV_TILE",
+      "STRATA_MIX_ENABLE_YARN_LEANSPARSE",
+      "STRATA_MIX_WMMA_64X32",
+      "STRATA_MIX_PF_HC_FUSE",
+      "STRATA_MIX_MOE_DEDUP_VGPR128",
+      "STRATA_ATTN_RDNA3_DPP",
+      "STRATA_MTP_AUTOSAM"
+    ],
+    "round2_promoted_at": "2026-12-12T22:35:00+09:00",
+    "round2_promoted_flags": [
+      "STRATA_MIX_DEDUP_MOE",
+      "STRATA_MIX_FUSE_DENSE_PROJ",
+      "STRATA_MIX_MICRO_FUSE",
+      "STRATA_MIX_PF_FUSE",
+      "STRATA_MIX_PF_COMBINE",
+      "STRATA_MIX_PF_WMMA_V2",
+      "STRATA_MIX_DPP_REDUCE",
+      "STRATA_MIX_MOE_DOWN_W2",
+      "STRATA_MTP_FRSPEC_48K",
+      "STRATA_Q4_ROUTER_N",
+      "STRATA_Q4_SPEC_WAVE32",
+      "STRATA_Q4_GDN_CONV_FOLD",
+      "STRATA_Q4_EAGER_VERIFY_OPT"
     ]
   }
 }

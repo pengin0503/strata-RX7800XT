@@ -304,6 +304,35 @@ struct Mix1DedupPlan {
 /// Deduplicates experts shared across verify tokens so each unique expert's gate_up and down
 /// weights are loaded and decoded ONCE, writing per-slot down outputs to d_down_tmp[M, n_embd].
 /// Follow with mix_moe_combine_shared_hc_inject_batch_f32 for bit-exact weighted sum + HC inject.
+void mix_mad1_moe_topk_dedup_gate_up_batch_f32(
+    const Mix1ExpertDesc* d_gate_up_table,
+    const int32_t* d_top_ids,
+    const float* d_x,
+    float* d_x_rot,
+    float* d_gu,
+    Mix1DedupPlan* d_plan,
+    int T,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+void mix_mad1_moe_topk_dedup_down_batch_f32(
+    const Mix1ExpertDesc* d_down_table,
+    const float* d_gu,
+    float* d_h_rot,
+    float* d_down_tmp,
+    const Mix1DedupPlan* d_plan,
+    int T,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
 void mix_mad1_moe_topk_dedup_batch_f32(
     const Mix1ExpertDesc* d_gate_up_table,
     const Mix1ExpertDesc* d_down_table,
@@ -436,7 +465,7 @@ void mix_quantize_i8_to_q4_indexed_f32(
     void* stream);
 
 /// Remap a single device argmax index in [0..N_sub-1] back to the full vocabulary ID via d_row_ids.
-void mix_remap_token_id_f32(int32_t* d_arg, const int32_t* d_row_ids, void* stream);
+void mix_remap_token_id_f32(int32_t* d_arg, const int32_t* d_row_ids, int N_sub, void* stream);
 
 /// Broadcast add for MTP: R[t][c][d] = h2[t][c][d] + e2[t][d] (128-bit float4 I/O).
 void mix_add_bcast_f32(

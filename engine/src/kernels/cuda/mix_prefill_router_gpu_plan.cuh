@@ -56,10 +56,9 @@ mix_pf_router_hist_scan_kernel(
     __syncthreads();
 
     for (int s = tid; s < M_slots; s += 256) {
-        const int e = p_ridx[s];
-        if (e >= 0 && e < E) {
-            atomicAdd(&s_cnt[e], 1);
-        }
+        int e = p_ridx[s];
+        if (e < 0 || e >= E) e = 0;
+        atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
 
@@ -114,8 +113,8 @@ mix_pf_router_scatter_slots_kernel(
     int top_k) {
     const int s = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (s >= M_slots) return;
-    const int e = p_ridx[s];
-    if (e < 0 || e >= E) return;
+    int e = p_ridx[s];
+    if (e < 0 || e >= E) e = 0;
     const int dst = atomicAdd(&d_exp_cur[e], 1);
     p_gather[dst] = s / top_k;
     if (p_tok_slots) p_tok_slots[s] = dst;
@@ -147,11 +146,8 @@ mix_pf_router_emit_tasks_kernel(
 }
 
 inline bool mix_pf_gpu_route_plan_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_MIX_PF_GPU_ROUTE_PLAN");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
+    const char* v = std::getenv("STRATA_MIX_PF_GPU_ROUTE_PLAN");
+    return v && v[0] == '1' && v[1] == '\0';
 }
 
 /// Launches the 3-kernel GPU routing plan pipeline on stream `s` using a single flat
@@ -175,6 +171,8 @@ inline void launch_mix_pf_router_build_plan_gpu(
     int top_k,
     int moe_tile,
     hipStream_t s) {
+    if (E <= 0 || E > 256 || M_slots < 0 || top_k <= 0 || moe_tile <= 0 ||
+        !p_ridx || !d_plan_buf || !p_gather || !p_tasks) return;
     int32_t* d_n_tasks  = d_plan_buf;
     int32_t* d_exp_cnt  = d_plan_buf + 1;
     int32_t* d_exp_off  = d_exp_cnt + E;

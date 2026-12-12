@@ -676,9 +676,9 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     const size_t hist_bytes = (I.ple_hist && m_->cfg.ple_conv_k > 1 && m_->cfg.ngram > 0) ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * static_cast<size_t>(m_->cfg.ple_conv_k - 1) * static_cast<size_t>(m_->cfg.ngram) : 0;
     if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple snapshot", err)) return false;
     I.mix->checkpoint();
-    // Opt-in STRATA_Q4_EAGER_VERIFY_OPT=1 (default OFF, Delta-KLD=0): enable fused window GEMV/HC/router
+    // STRATA_Q4_EAGER_VERIFY_OPT (default ON, Delta-KLD=0, =0 disables): enable fused window GEMV/HC/router
     // paths on eager forward_spec (STRATA_HIP_GRAPH=0) for N=2..16, saving up to 514 launches at N=5..8.
-    static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
+    const bool eager_verify_opt = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
     if (eager_verify_opt) { I.win_mode = true; g_win_gemv = true; }
     const bool fwd_ok = forward(ids, N, N, nullptr, err, argmax_out);
     if (eager_verify_opt) { I.win_mode = false; g_win_gemv = false; }
@@ -694,7 +694,7 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     if (!I.spec_open) { err = "spec_commit: no open window"; return false; }
     if (n_keep < 1 || n_keep > I.spec_n) { err = "spec_commit: n_keep out of range"; return false; }
     I.spec_open = false;
-    static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
+    const bool eager_verify_opt = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
     const bool rb_ok = eager_verify_opt ? I.mix->rollback_async(I.spec_pos0, n_keep, I.s, err)
                                         : I.mix->rollback(I.spec_pos0, n_keep, err);
     if (!rb_ok) return false;

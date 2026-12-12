@@ -156,7 +156,13 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             close();
             return false;
         }
+        constexpr uint64_t kMaxManifestBytes = 64ULL << 20;
         if (rsize != ZSTD_CONTENTSIZE_UNKNOWN) {
+            if (rsize > kMaxManifestBytes) {
+                err = "Section 0 manifest exceeds 64 MiB safety limit";
+                close();
+                return false;
+            }
             manifest_json_.resize(static_cast<size_t>(rsize));
             size_t const dsize = ZSTD_decompress(manifest_json_.data(), manifest_json_.size(), s0.data(), s0.size());
             if (ZSTD_isError(dsize)) {
@@ -168,6 +174,11 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         } else {
             // Streaming decompress fallback
             ZSTD_DCtx* dctx = ZSTD_createDCtx();
+            if (!dctx) {
+                err = "ZSTD_createDCtx failed";
+                close();
+                return false;
+            }
             ZSTD_inBuffer in_b{s0.data(), s0.size(), 0};
             std::vector<char> chunk(1 << 20);
             while (in_b.pos < in_b.size) {
@@ -175,6 +186,12 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
                 size_t ret = ZSTD_decompressStream(dctx, &out_b, &in_b);
                 if (ZSTD_isError(ret)) {
                     err = std::string("ZSTD stream decompress failed: ") + ZSTD_getErrorName(ret);
+                    ZSTD_freeDCtx(dctx);
+                    close();
+                    return false;
+                }
+                if (out_b.pos > kMaxManifestBytes || manifest_json_.size() > kMaxManifestBytes - out_b.pos) {
+                    err = "Section 0 manifest stream exceeds 64 MiB safety limit";
                     ZSTD_freeDCtx(dctx);
                     close();
                     return false;
@@ -276,11 +293,21 @@ bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& 
         return false;
     }
     const auto& e = experts_[dir_index];
+    const auto& s4 = hdr_.sections[4];
+    if (e.body_offset > s4.byte_length || e.body_bytes > s4.byte_length - e.body_offset) {
+        err = "Expert body extends past Section 4 bounds";
+        return false;
+    }
+    const uint64_t abs_off = s4.file_offset + e.body_offset;
+    if (file_size_ != 0 && (abs_off > file_size_ || e.body_bytes > file_size_ - abs_off)) {
+        err = "Expert body extends past EOF";
+        return false;
+    }
     out.resize(e.body_bytes);
 #if !defined(_WIN32)
     advise_hugepage_buffer(out.data(), out.size());
 #endif
-    return read_at(hdr_.sections[4].file_offset + e.body_offset, out.data(), e.body_bytes, err);
+    return read_at(abs_off, out.data(), e.body_bytes, err);
 }
 
 }  // namespace strata::artifact

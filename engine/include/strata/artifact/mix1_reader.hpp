@@ -155,9 +155,9 @@ public:
         int fd = ::open(path_.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("Mix1Reader: cannot open " + path_);
         struct stat st{};
-        if (fstat(fd, &st) != 0) {
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) {
             ::close(fd);
-            throw std::runtime_error("Mix1Reader: fstat failed");
+            throw std::runtime_error("Mix1Reader: fstat failed or empty file");
         }
         size_ = (uint64_t)st.st_size;
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -278,7 +278,7 @@ private:
         }
         str_off_ = sec_off[0];
         str_bytes_ = sec_cnt[0];
-        if (str_bytes_ == 0 || str_off_ + str_bytes_ > size_) {
+        if (str_bytes_ == 0 || str_off_ > size_ || str_bytes_ > size_ - str_off_) {
             throw std::runtime_error("Mix1Reader: invalid string section");
         }
 
@@ -291,7 +291,7 @@ private:
         // Parse encodings (section 4)
         const uint64_t enc_off = sec_off[4];
         const uint64_t enc_cnt = sec_cnt[4];
-        if (enc_cnt > 0 && (enc_off > size_ || enc_cnt * kMix1EncSize > size_ - enc_off)) {
+        if (enc_cnt > 0 && (enc_off > size_ || enc_cnt > (size_ - enc_off) / kMix1EncSize)) {
             throw std::runtime_error("Mix1Reader: encoding section out of bounds");
         }
         encodings_.resize((size_t)enc_cnt);
@@ -324,10 +324,10 @@ private:
         const uint64_t dir_cnt = sec_cnt[2];
         const uint64_t pl_off = sec_off[3];
         const uint64_t pl_cnt = sec_cnt[3];
-        if (dir_cnt > 0 && (dir_off > size_ || dir_cnt * kMix1EntrySize > size_ - dir_off)) {
+        if (dir_cnt > 0 && (dir_off > size_ || dir_cnt > (size_ - dir_off) / kMix1EntrySize)) {
             throw std::runtime_error("Mix1Reader: directory section out of bounds");
         }
-        if (pl_cnt > 0 && (pl_off > size_ || pl_cnt * kMix1PlaneSize > size_ - pl_off)) {
+        if (pl_cnt > 0 && (pl_off > size_ || pl_cnt > (size_ - pl_off) / kMix1PlaneSize)) {
             throw std::runtime_error("Mix1Reader: plane section out of bounds");
         }
         entries_.resize((size_t)dir_cnt);
@@ -354,7 +354,7 @@ private:
             const uint64_t pfirst = read_at<uint64_t>(b + 96);
             e.offset = read_at<uint64_t>(b + 104);
             e.nbytes = read_at<uint64_t>(b + 112);
-            if (pfirst + n_pl > pl_cnt) {
+            if (pfirst > pl_cnt || n_pl > pl_cnt - pfirst) {
                 throw std::runtime_error("Mix1Reader: plane span out of range for " + e.name);
             }
             e.planes.resize(n_pl);
@@ -394,7 +394,7 @@ private:
         // Parse profile (section 6)
         const uint64_t prof_off = sec_off[6];
         const uint64_t prof_cnt = sec_cnt[6];
-        if (prof_cnt > 0 && (prof_off > size_ || prof_cnt * kMix1ProfSize > size_ - prof_off)) {
+        if (prof_cnt > 0 && (prof_off > size_ || prof_cnt > (size_ - prof_off) / kMix1ProfSize)) {
             throw std::runtime_error("Mix1Reader: profile section out of bounds");
         }
         profile_.resize((size_t)prof_cnt);

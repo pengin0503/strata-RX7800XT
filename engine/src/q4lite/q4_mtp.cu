@@ -91,10 +91,8 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     cudaStream_t s = I.s;
     const int run_k = std::max(1, std::min(I.K, I.max_ctx - pn + 1));
     if (run_k > 1 && !I.ensure_kv(pn + run_k - 1, err)) return false;
-    static const bool legacy_scalar_h2d = []() {
-        const char* e = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
-        return e && e[0] == '1';
-    }();
+    const char* lsh_env = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
+    const bool legacy_scalar_h2d = (lsh_env != nullptr && lsh_env[0] == '1');
     if (!legacy_scalar_h2d) {
         // Wave 8: coalesce 3 tiny stack-sourced 4B H2D DMA copies into 1 kernarg launch (bit-identical)
         gpu::spec_prime_init(I.d_conf, I.d_pn, I.d_dr, 1.0f, pn, d1, s);
@@ -218,11 +216,8 @@ struct Dist {
 };
 
 inline bool spec_sample_legacy_enabled() {
-    static const bool legacy = [] {
-        const char* e = std::getenv("STRATA_Q4_SPEC_SAMPLE_LEGACY");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
-    }();
-    return legacy;
+    const char* e = std::getenv("STRATA_Q4_SPEC_SAMPLE_LEGACY");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
 void apply_pen_window(float* lg, int V, const SpecSampling& q, const int* seq_data, int seq_n, const int* extra_data, int extra_n, std::vector<int>& scratch) {
@@ -283,7 +278,7 @@ void finalize_dist(const float* val, int n, const SpecSampling& q, Dist& d, floa
 
 void make_dist_from_logits(const float* lg, int V, const SpecSampling& q, Dist& d, float eff_temp) {
     if (!lg || V <= 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
-    if (eff_temp <= 0.0f) {
+    if (!(eff_temp > 0.0f) || !std::isfinite(eff_temp)) {
         int best = 0;
         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
         d.n = 1; d.idx[0] = best; d.pr[0] = 1.0;
@@ -340,7 +335,7 @@ void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q
     const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
     const int cnt = row.count;
     if (cnt <= 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
-    if (eff_temp <= 0.0f) {
+    if (!(eff_temp > 0.0f) || !std::isfinite(eff_temp)) {
         int best_id = row.ids[0];
         float best_v = row.vals[0];
         for (int i = 1; i < cnt; ++i) {
@@ -458,10 +453,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (sp.has_penalty() && sp.pen_last_n != 0) {
         scratch.reserve(static_cast<size_t>(sp.pen_last_n > 0 ? sp.pen_last_n : 256));
     }
-    static const bool lf_env_on = [] {
-        const char* e = std::getenv("STRATA_Q4_LOGITS_FILTER_GPU");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
-    }();
+    const char* lf_env = std::getenv("STRATA_Q4_LOGITS_FILTER_GPU");
+    const bool lf_env_on = (lf_env != nullptr && lf_env[0] == '1' && lf_env[1] == '\0');
     const bool use_gpu_filter = sampled && lf_env_on && !(sp.has_penalty() && sp.pen_last_n != 0);
     const bool legacy_spec_sample = spec_sample_legacy_enabled();
     float filter_max_temp = std::max(0.0f, sp.temperature);

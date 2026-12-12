@@ -291,7 +291,7 @@ moe_dedup_gate_up_batch_kernel(
     const int g = static_cast<int>(blockIdx.y);
     const Mix1DedupGroup grp = plan->groups[g];
     const int cnt = static_cast<int>(grp.count);
-    if (cnt == 0) return;
+    if (cnt <= 0 || grp.eid < 0) return;
 
     __shared__ float smem16[4][16][2];
     constexpr int kSmem8C = (MAX_C >= 3 ? (MAX_C | 1) : 1);  // odd inner stride reduces LDS bank conflicts at MAX_C=4
@@ -389,7 +389,7 @@ moe_dedup_down_batch_kernel(
     const int g = static_cast<int>(blockIdx.y);
     const Mix1DedupGroup grp = plan->groups[g];
     const int cnt = static_cast<int>(grp.count);
-    if (cnt == 0) return;
+    if (cnt <= 0 || grp.eid < 0) return;
 
     __shared__ float smem16[NUM_WAVES][16][2];
     constexpr int kSmem8C = (MAX_C >= 3 ? (MAX_C | 1) : 1);  // odd inner stride reduces LDS bank conflicts at MAX_C=4
@@ -496,6 +496,7 @@ mix_moe_combine_shared_hc_inject_batch_kernel(
     float4 routed = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int slot = 0; slot < top_k; ++slot) {
         const float w = tw[slot];
+        if (w == 0.0f) continue;  // skip pruned slots (eid == -1) to avoid 0 * stale NaN/Inf
         const float4 v = down4[static_cast<size_t>(slot) * D4 + d4];
         routed.x = fmaf(w, v.x, routed.x);
         routed.y = fmaf(w, v.y, routed.y);

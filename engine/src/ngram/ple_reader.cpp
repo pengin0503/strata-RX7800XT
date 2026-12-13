@@ -1037,9 +1037,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
-    impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     impl_->free_slots.reserve(max_inflight);
+    impl_->inflight.assign(max_inflight, Job{});
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
     impl_->cache.init(cache_rows, row_bytes);
     impl_->error.clear();
@@ -1082,7 +1082,9 @@ void PleReader::close() {
     // Outstanding reads must finish before their buffers are released (caller-thread mode, or a worker that
     // stopped on an error).
     if (m.file.is_open()) {
-        while (m.free_slots.size() < m.max_inflight) {
+        // An open may fail after file.open but before the slot pool exists.
+        // Delayed completions have also already left DirectFile's queue.
+        while (m.free_slots.size() + m.delayed.size() < m.inflight.size()) {
             Completion c[64];
             const int n = m.file.wait(c, 64, -1);
             if (n == 0) break;
@@ -1144,10 +1146,18 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (!m.error.empty()) {
         return Ticket{id};
     }
-    if (n > 0 && (rows == nullptr || out_raw == nullptr)) {
-        m.error = "PleReader: null rows or output buffer";
+    // Errors are sticky: pump() will never submit work remaining on the
+    // queue. Retire those jobs now, but never release an in-flight ticket
+    // until its final read has finished writing into the caller's buffer.
+    const auto reject = [&](const char* message) {
+        m.error = message;
+        m.cancel_queued();
+        if (m.threaded) m.cv_done.notify_all();
         return Ticket{id};
-    }
+    };
+    if (!is_open()) return reject("PleReader: reader is not open");
+    if (n > 0 && (rows == nullptr || out_raw == nullptr)) return reject("PleReader: null rows or output buffer");
+    if (n > UINT32_MAX) return reject("PleReader: more than UINT32_MAX rows in one issue");
     if (m.cp2_table != nullptr) {
         const uint8_t* cp2 = m.cp2_table;
         const uint64_t n_rows = m.n_rows;
@@ -1228,10 +1238,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // as before.  Measured, the sort of every miss loses to the hash there when many rows share a page, so the stack path is
     // kept to the size it wins at.  Nothing here outlives the call, so concurrent issuers (they hold m.mu when threaded)
     // share no scratch.
-    if (n > UINT32_MAX) {
-        m.error = "PleReader: more than 2^32 rows in one issue";
-        return Ticket{id};
-    }
     constexpr size_t kStackMisses = 64;
     uint32_t n_jobs = 0;
     // Both planners emit one sorted job per distinct starting page. Only

@@ -87,6 +87,20 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     endif()
   endforeach()
 
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${_strata_hf_repo_root}/engine/tests/ple_lifecycle_test.cpp")
+    add_executable(ple_lifecycle_test
+      "${_strata_hf_repo_root}/engine/tests/ple_lifecycle_test.cpp"
+      "${_strata_hf_repo_root}/engine/src/ngram/ple_reader.cpp"
+      "${_strata_hf_repo_root}/engine/src/platform/direct_file.cpp")
+    target_compile_features(ple_lifecycle_test PRIVATE cxx_std_17)
+    target_include_directories(ple_lifecycle_test PRIVATE "${_strata_hf_repo_root}/engine/include")
+    target_link_libraries(ple_lifecycle_test PRIVATE Threads::Threads)
+    foreach(_case short closed caller worker)
+      add_test(NAME ple_lifecycle_${_case} COMMAND ple_lifecycle_test ${_case})
+      set_tests_properties(ple_lifecycle_${_case} PROPERTIES LABELS hardware_free TIMEOUT 15)
+    endforeach()
+  endif()
+
   if(TEST gdn_rolling_test)
     add_executable(gdn_rolling_grouped_test "${_strata_hf_repo_root}/engine/tests/gdn_rolling_test.cpp")
     target_compile_features(gdn_rolling_grouped_test PRIVATE cxx_std_17)

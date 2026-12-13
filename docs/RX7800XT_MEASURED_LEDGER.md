@@ -388,3 +388,28 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
         - **16K Prefill (`--prefill 16384`, `--expert-cache 8200`)**: **`3,866.58 tok/s`** (`4,237.1 ms`, `0-SSD PASS`, `2.32×` faster than `strata-mix`).
         - **Cap Limit Recorded**: `--expert-cache 9000` (`4,110 + 11,548 = 15,658 MiB`) cleanly rejected by `15360 MiB` guard (`rc=1`); max safe `linux-display` value is `8700` (`9,949 slots`).
       - **`rocprofv3` Bottleneck Profile (`wait for rings 13.87 ms` vs Win11 `12.00 ms`)**: `native_gu_lds_kernel<21/22>` & `native_down_lds_kernel<21>` confirmed active; top non-MoE decode hotspots on Linux ROCm 10.2 are `native_q6_k_packed_kernel` (`2.79 ms/rnd` verify+MTP), `rdna_gr_up/down` (`2.22 ms/rnd`), `router_top10_fast_kernel` (`1.30 ms/rnd`), and `copy_rows_from_mapped_kernel` (`0.81 ms/rnd`).
+
+## 2026-12-13 [Linux-ROCm10.2-display] mix-s + PLE Q8_0 shared router
+
+**HOLD / quality gate REJECT, OS-specific observation**. Branch `codex/mix-s-ple-q8`, candidate `dd9fa0287`, control uses `680b1c9dc`'s q4_router.cu with the same fresh build, HIP merge fix and other objects. No deployment. Hardware at stock settings, gfx1101 display, 15360 MiB cap, 10240/10240 experts in VRAM. All runs reported zero swap deltas, 8 GiB swap configured but unused. Post-init VRAM 13626–13642 MiB (peak not measured). [Individual runs](bench-results/2026-12-13-mix-s-ple-q8/paired.csv) and [file hashes](bench-results/2026-12-13-mix-s-ple-q8/models.sha256).
+
+- Removed four HIP shared-memory top-k loops in favor of register-held winners, a Wave32 max then minimum tied ID, and parallel output stores. CUDA branch retained. Shared QSA merge fix ensures U=8 in both HIP compilation passes. CMake now builds the actual MIX executable. The old prebuilt objects produced different results and were excluded from this comparison.
+- AB/BA/AB, fresh process, graph 1, int8 KV, MTP PTQ e45bb952 spec 3, no LoRA. Each 29-token prompt generated 256 tokens. Median JA decode 91.09 [90.50–91.22] → 91.51 [91.39–91.57] tok/s (+0.46%), code 149.66 [149.55–149.68] → 150.15 [149.92–150.33] (+0.33%). Median prompt 50.2 → 50.6 and 50.1 → 50.4 tok/s. Generated text and all 248320 first-step logits identical per prompt, paired KLD 0. Full CI 10/10 and q4_router_wave_test passed.
+- 32,512-token JA, 224 generated, auto chunk 1536, AB/BA. Needle 3/3 in each run. Paired first-step KLD 0.049030 and 0.036319 exceed 0.006. Control vs control 0.044293, candidate vs candidate 0.019196. The same WMMA prefill router on both sides still produced KLD 0.030404 (one pair, both Needle 3/3). Root cause undetermined. No long-context speed claim or sustained stability pass.
+
+Build as in NEXT_ACTION. Reproduce the control by compiling the original router with the same Ninja flags and placing its object before libq4lite_gpu.a on the link line. Compare the raw float32 logits using KL(softmax(control) || softmax(candidate)). Run with arm set to mix-base or strata-mix and prompt set to JA, CODE or NEEDLE.
+
+```bash
+unset STRATA_DRIVE_TEMP
+export HIP_VISIBLE_DEVICES=0 STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_Q4_ROUTER_N=1 LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib
+p=$HOME/models/qwen4-mix-s/Qwen4-35B-A3B
+arm=strata-mix
+prompt=JA
+build-mix-router/$arm --mix "$p-mix-s.mix" --ple "$p-PLE-Q8_0.gguf" --mtp "$p-MTP-ptq-e45bb9529f2e.strata" --spec 3 --kv int8 --max-ctx 32768 --graph 1 --ids-file /tmp/mix-$prompt.txt --max-tokens 256 --dump-logits /tmp/$arm-$prompt.bin
+```
+
+JA IDs: `248045,846,198,30576,18602,48213,210812,153178,247555,160026,19054,97990,96724,28452,96044,149657,247359,15685,161736,247206,172808,1710,248046,198,248045,74455,198,248068,248069`
+
+CODE IDs: `248045,846,198,7734,264,12654,436,34810,6297,523,440,615,321,2113,5245,11,913,31144,321,4821,6813,13,248046,198,248045,74455,198,248068,248069`
+
+NEEDLE uses the Japanese fixture from tools/BENCH-LONGCTX-RX7800XT-LINUX.sh lines 614–674, Qwen4 special token parsing enabled, assistant prefix extended by `<think></think>`, target_tokens=32512. Set `--prefill-chunk auto --max-tokens 224`. For the separate WMMA pair set `STRATA_MIX_PF_WMMA_ROUTER=1` on both arms.

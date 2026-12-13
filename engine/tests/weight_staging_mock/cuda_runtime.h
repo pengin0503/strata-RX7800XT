@@ -8,6 +8,7 @@
 namespace staging_mock {
 struct Copy { void* dst; const void* src; size_t bytes; };
 inline std::deque<Copy> queue;
+inline bool fail_record = false;
 inline size_t pinned = 0, copies = 0, done = 0;
 inline void flush(size_t end) {
     while (done < end) {
@@ -40,7 +41,11 @@ inline int cudaStreamDestroy(cudaStream_t) { return 0; }
 inline int cudaStreamSynchronize(cudaStream_t) { staging_mock::flush(staging_mock::copies); return 0; }
 inline int cudaEventCreateWithFlags(cudaEvent_t* e, int) { *e = new size_t(0); return 0; }
 inline int cudaEventDestroy(cudaEvent_t e) { delete e; return 0; }
-inline int cudaEventRecord(cudaEvent_t e, cudaStream_t) { *e = staging_mock::copies; return 0; }
+inline int cudaEventRecord(cudaEvent_t e, cudaStream_t) {
+    if (staging_mock::fail_record) return 1;
+    *e = staging_mock::copies;
+    return 0;
+}
 inline int cudaEventSynchronize(cudaEvent_t e) { staging_mock::flush(*e); return 0; }
 inline int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int, cudaStream_t) {
     staging_mock::queue.push_back({dst, src, bytes});

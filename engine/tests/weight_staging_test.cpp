@@ -67,8 +67,34 @@ int main() {
     const Bytes src{0,0,128,63, 0,0,0,64, 1,2, 3,4, 0,60, 5,6};
     const Bytes expected{128,63, 0,64, 1,2, 3,4, 0,0,128,63, 5,6};
     CHECK(load(mixed, src, expected.size()));
-    CHECK(arena == expected && copies == 6 && pinned <= 4096);
+    std::printf("mixed: %zu pinned bytes, %zu uploads\n", pinned, copies);
+    CHECK(arena == expected && copies == 1 && pinned <= 4096);
+    CHECK(table.find("wide")->data == arena.data() + 6 && table.find("fp")->data == arena.data() + 2);
     CHECK(table.report().re_rounded == 2 && table.report().tensors == 4);
+    // A gap in the destination must stay untouched. The CPU float writer
+    // must also restart at an aligned slot even with byte-aligned pack codes.
+    CHECK(load("x 0 0 0 1 0 1 1 1 0 0 0 0 0 0 0 0 0 0\n"
+               "y 0 0 1 1 4 1 1 1 0 0 0 0 0 0 0 0 0 0\n", {5,6}, 5));
+    CHECK(arena == Bytes({5,0xcd,0xcd,0xcd,6}) && copies == 2);
+    CHECK(load("odd 0 0 0 3 0 5 1 1 0 0 0 0 0 1 4 0 1 0\n", {9,0,60}, 5));
+    CHECK(arena == Bytes({9,0,0,128,63}) && copies == 2);
+    // Many small aligned tensors: wrap both 256-byte upload slots repeatedly,
+    // then flush the last partial slot. Source order need not match device order.
+    std::string index;
+    Bytes packed(32 * 35), reversed;
+    for (size_t i = 0; i < packed.size(); ++i) packed[i] = (unsigned char) (i * 13 + i / 32);
+    for (size_t i = 0; i < 35; ++i) {
+        const size_t at = (34 - i) * 32;
+        index += "t" + std::to_string(i) + " 0 0 " + std::to_string(at) + " 32 " +
+            std::to_string(i * 32) + " 32 1 1 0 0 0 0 0 0 0 0 0 0\n";
+        reversed.insert(reversed.end(), packed.begin() + at, packed.begin() + at + 32);
+    }
+    CHECK(load(index, packed, packed.size()));
+    std::printf("small tensors: %zu pinned bytes, %zu uploads\n", pinned, copies);
+    CHECK(arena == reversed && pinned == 512 && copies == 5 && queue.empty());
+    fail_record = true;
+    CHECK(!load(mixed, src, expected.size()) && copies == 1 && queue.empty());
+    fail_record = false;
     const std::set<std::string> skip{"bf", "fp", "wide"};
     CHECK(load(mixed, src, 256, &skip));
     CHECK(copies == 1 && arena[0] == 1 && arena[1] == 2 && !table.find("wide")->resident);

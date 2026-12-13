@@ -222,7 +222,7 @@ strata / q4_lite 経路を対象とする。ソースにスイッチがあって
 | T1-3 commit / wait | 既存 mapped commit、multi copy、wait/hit、one-token、early PLE を各々比較。 | 対応する窓での発火・ビット一致。既定 ON 項目は切り分け試験。 |
 | T1-4 shared / mixer | 既存 shared stream、side mixer、HC 量子化融合を比較。 | 単一 GPU の対象 verify 窓でイベント依存と実時間を測定。 |
 | T1-5 resident router | 従来の 512×10 とは別に、Swift 256×8 の常駐優先を実装。7・8位だけを近接 logit の未選択常駐 expert と交換。 | 出力が変わるため KLD・Needle・CPU miss 数。 |
-| T1-6 nibble | 従来は CUDA/GP100・全 expert 常駐前提。Swift 2048×512 の HIP 専用経路を分ける必要がある。 | 生スロット、CPU/PCIe、prefill と予算の両立。 |
+| T1-6 nibble | Swift 2048×512 向けに [1層の GU ミラー](STRATA_SWIFT_GFX1101_NIBBLE_MIRROR.md) を実装。既存スロットを残すため CPU/PCIe と prefill はそのまま。 | 生スロット、CPU/PCIe、prefill と予算の両立。 |
 | T2-1 draft head | [Q4_0 packed Wave32](SWIFT_MTP_Q4_PACKED.md) を Swift のドラフトに配線。 | generic Q4 対 packed Q4、それとは別に元の Q6 との比較。 |
 | T2-2 dense MMVQ | [同一入力の GDN/QSA/共有射影を融合](SWIFT_DENSE_MMVQ_T2_2.md)。 | Swift の型・形状での発火と出力一致。 |
 | T2-3 Auto-SAM | Swift の suffix lookup を有界 4-token インデックスに置換できる。 | 索引メモリ、提案率・受理率と最終 tok/s を別々に計測。 |
@@ -235,6 +235,6 @@ strata / q4_lite 経路を対象とする。ソースにスイッチがあって
 | T4-3 DPP Attention | 既存 NC=4 Wave32 DPP を Swift で選択。 | B の発火と 32K〜192K の長文測定。 |
 | T4-4 PLE 転送 | Swift Q8_0 direct は generic copy stream。IQ4_NL compact には切り替えない。 | pinned バッファ、複数 prefill chunk、転送重畳と出力。 |
 | T4-5 WMMA Swizzle | 既存の RDNA3 Swizzle を Swift で比較。 | decode と prefill を混ぜず、対象 GEMM/GDN が発火したか確認。 |
-| T4-6 MALL | 既存 128-byte 経路は残すが既定 OFF。過去の 0.006608 は KLD 上限を超過。 | 同じ失敗経路を再採用しない。変更機構・固定参照と対象の CPU 待ちが条件。 |
+| T4-6 MALL | 従来の無条件モードの再試行ではなく、CPU miss があり完了待ちの時だけ 128-byte prefetch を行う新経路を追加。既定 OFF。 | 同じ失敗経路を再採用しない。変更機構・固定参照と対象の CPU 待ちが条件。 |
 | T4-7 expert profile | Swift 専用の採取ツールで、入力・保存先・保持プロンプトを分ける。 | GPU 上で計測して初めて候補ファイルができる。 |
 | T4-8 draft head 蒸留 | [Swift 教師データ採取・Q4_0 出力スケール自己蒸留・検証付き読み込み](SWIFT_MTP_DISTILL.md) を実装。全 MTP ブロック再学習ではない。 | 実モデルから学習し、品質・受理率・速度を別々に確認。 |

@@ -13,7 +13,10 @@
 
 - **Only supported pair** is `~/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix` with `Qwen4-35B-A3B-PLE-Q8_0.gguf` in the same directory.
 - **Experimental executable** is `build-mix-router/strata-mix`. Use the CMake command below. Do not substitute a prebuilt executable for the same-source control.
-- **Router experiment** with MTP e45bb952, spec 3, int8 KV, no LoRA and 32K capacity measured JA 91.09 → 91.51 and code 149.66 → 150.15 tok/s (3 pairs each). Hold adoption. The 32K KLD gate failed, including old-router self-comparison.
+- **32K Determinism Fixed + Model/Quant-Agnostic Decode & Prefill Gains** (`codex/mix-s-ple-q8`, stock `auto` profile, MTP e45bb952, spec 3, int8 KV, no LoRA, 32K ctx, `0-SSD PASS`):
+  - **Priority 1 RESOLVED**: Making `STRATA_MIX_PF_HIPBLASLT_AUTOTUNE` opt-in (default OFF) restored **100% byte-exact 32K Needle repeatability (`KLD = 0.000000`, `max_abs_diff = 0.0`)**. Fixed double-sigmoid bug in `mix_router_topk_sg_kernel`.
+  - **Decode (3-run median, exact `KLD = 0.000000`)**: JA **`91.09 → 92.73 tok/s` (+1.80%)**, Code **`149.66 → 152.08 tok/s` (+1.62%)** via Wave32 router + fused BF16 MTP (`fc_hid` single-pass, quad `qkv+ix`, triple `sh_g/u/gate`, event-synced H2D).
+  - **Opt-in Prefill Accelerators**: `STRATA_MIX_SHORT_BATCH_PF=1` (29-tok prompt `51 → 138–185 tok/s`, full MTP KV preserved, `KLD <= 0.00026` Gold), `STRATA_MIX_PF_FP32_ROUTER=1` (`2,140 tok/s` 32K / `2,209 tok/s` 16K), `STRATA_QSA_PREFILL_FUSE_GFX11=1` (`2,855 tok/s` 16K / `2,588 tok/s` 32K).
 
 ## 1. Strictly Separated OS VRAM Profiles (Never Mix Across OSes)
 

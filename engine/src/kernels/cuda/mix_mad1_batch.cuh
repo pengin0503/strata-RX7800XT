@@ -664,6 +664,90 @@ __global__ void __launch_bounds__(128, 4)
 #else
 __global__ void __launch_bounds__(128)
 #endif
+mix_bf16_gemv_multi_batch_kernel(
+    const uint16_t* __restrict__ w0, int N0, float* __restrict__ y0,
+    const uint16_t* __restrict__ w1, int N1, float* __restrict__ y1,
+    const uint16_t* __restrict__ w2, int N2, float* __restrict__ y2,
+    const uint16_t* __restrict__ w3, int N3, float* __restrict__ y3,
+    const float* __restrict__ x,
+    int K) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g_row = static_cast<int>(blockIdx.x) * 4 + warp;
+
+    const uint16_t* w_bf16 = nullptr;
+    float* y = nullptr;
+    int N = 0;
+    int row = 0;
+    if (g_row < N0) {
+        w_bf16 = w0; y = y0; N = N0; row = g_row;
+    } else if (g_row < N0 + N1) {
+        w_bf16 = w1; y = y1; N = N1; row = g_row - N0;
+    } else if (g_row < N0 + N1 + N2) {
+        w_bf16 = w2; y = y2; N = N2; row = g_row - (N0 + N1);
+    } else if (g_row < N0 + N1 + N2 + N3) {
+        w_bf16 = w3; y = y3; N = N3; row = g_row - (N0 + N1 + N2);
+    } else {
+        return;
+    }
+
+    float sum[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) sum[t] = 0.0f;
+
+    if ((K & 7) == 0) {
+        const uint4* row_w8 = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(row) * K);
+        const int k8 = K >> 3;
+        for (int i = lane; i < k8; i += 32) {
+            const uint4 w = row_w8[i];
+            const float fw0 = bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu));
+            const float fw1 = bf16_to_f32(static_cast<uint16_t>(w.x >> 16));
+            const float fw2 = bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu));
+            const float fw3 = bf16_to_f32(static_cast<uint16_t>(w.y >> 16));
+            const float fw4 = bf16_to_f32(static_cast<uint16_t>(w.z & 0xFFFFu));
+            const float fw5 = bf16_to_f32(static_cast<uint16_t>(w.z >> 16));
+            const float fw6 = bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu));
+            const float fw7 = bf16_to_f32(static_cast<uint16_t>(w.w >> 16));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K);
+                const float4 xa = x4[i * 2];
+                const float4 xb = x4[i * 2 + 1];
+                sum[t] = fmaf(fw0, xa.x, sum[t]);
+                sum[t] = fmaf(fw1, xa.y, sum[t]);
+                sum[t] = fmaf(fw2, xa.z, sum[t]);
+                sum[t] = fmaf(fw3, xa.w, sum[t]);
+                sum[t] = fmaf(fw4, xb.x, sum[t]);
+                sum[t] = fmaf(fw5, xb.y, sum[t]);
+                sum[t] = fmaf(fw6, xb.z, sum[t]);
+                sum[t] = fmaf(fw7, xb.w, sum[t]);
+            }
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) {
+            const float fw = bf16_to_f32(w_bf16[static_cast<size_t>(row) * K + i]);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                sum[t] = fmaf(fw, x[static_cast<size_t>(t) * K + i], sum[t]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float s_val = mix_batch_wave32_sum(sum[t]);
+        if (lane == 0) {
+            y[static_cast<size_t>(t) * N + row] = s_val;
+        }
+    }
+}
+
+template <int T>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void __launch_bounds__(128, 4)
+#else
+__global__ void __launch_bounds__(128)
+#endif
 mix_hc_down_inject_bf16_batch_kernel(
     const uint16_t* __restrict__ w_down,
     const uint16_t* __restrict__ w_inject,
@@ -1067,12 +1151,57 @@ void mix_bf16_gemv_batch_f32(
         case 3: hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<3>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K); break;
         case 4: hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<4>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K); break;
         case 5: hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<5>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K); break;
+        case 8: hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<8>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K); break;
+        case 12: hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<12>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K); break;
+        case 16: hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<16>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K); break;
         default:
-            for (int t = 0; t < T; ++t) {
-                mix_bf16_gemv_f32(d_w_bf16, d_x + static_cast<size_t>(t) * K, d_y + static_cast<size_t>(t) * N, N, K, stream);
+            for (int t = 0; t < T; ) {
+                const int rem = T - t;
+                const int step = (rem >= 4) ? 4 : rem;
+                mix_bf16_gemv_batch_f32(d_w_bf16, d_x + static_cast<size_t>(t) * K, d_y + static_cast<size_t>(t) * N, step, N, K, stream);
+                t += step;
             }
             break;
     }
+}
+
+void mix_bf16_gemv_quad_batch_f32(
+    const uint16_t* d_w0, int N0, float* d_y0,
+    const uint16_t* d_w1, int N1, float* d_y1,
+    const uint16_t* d_w2, int N2, float* d_y2,
+    const uint16_t* d_w3, int N3, float* d_y3,
+    const float* d_x,
+    int T,
+    int K,
+    void* stream) {
+    const int Ntot = N0 + N1 + N2 + N3;
+    if (!d_x || T <= 0 || K <= 0 || Ntot <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((Ntot + 3) / 4));
+    switch (T) {
+        case 1: hipLaunchKernelGGL((mix_bf16_gemv_multi_batch_kernel<1>), grid, dim3(128), 0, s, d_w0, N0, d_y0, d_w1, N1, d_y1, d_w2, N2, d_y2, d_w3, N3, d_y3, d_x, K); break;
+        case 2: hipLaunchKernelGGL((mix_bf16_gemv_multi_batch_kernel<2>), grid, dim3(128), 0, s, d_w0, N0, d_y0, d_w1, N1, d_y1, d_w2, N2, d_y2, d_w3, N3, d_y3, d_x, K); break;
+        case 3: hipLaunchKernelGGL((mix_bf16_gemv_multi_batch_kernel<3>), grid, dim3(128), 0, s, d_w0, N0, d_y0, d_w1, N1, d_y1, d_w2, N2, d_y2, d_w3, N3, d_y3, d_x, K); break;
+        case 4: hipLaunchKernelGGL((mix_bf16_gemv_multi_batch_kernel<4>), grid, dim3(128), 0, s, d_w0, N0, d_y0, d_w1, N1, d_y1, d_w2, N2, d_y2, d_w3, N3, d_y3, d_x, K); break;
+        case 5: hipLaunchKernelGGL((mix_bf16_gemv_multi_batch_kernel<5>), grid, dim3(128), 0, s, d_w0, N0, d_y0, d_w1, N1, d_y1, d_w2, N2, d_y2, d_w3, N3, d_y3, d_x, K); break;
+        default:
+            if (N0 > 0) mix_bf16_gemv_batch_f32(d_w0, d_x, d_y0, T, N0, K, stream);
+            if (N1 > 0) mix_bf16_gemv_batch_f32(d_w1, d_x, d_y1, T, N1, K, stream);
+            if (N2 > 0) mix_bf16_gemv_batch_f32(d_w2, d_x, d_y2, T, N2, K, stream);
+            if (N3 > 0) mix_bf16_gemv_batch_f32(d_w3, d_x, d_y3, T, N3, K, stream);
+            break;
+    }
+}
+
+void mix_bf16_gemv_triple_batch_f32(
+    const uint16_t* d_w0, int N0, float* d_y0,
+    const uint16_t* d_w1, int N1, float* d_y1,
+    const uint16_t* d_w2, int N2, float* d_y2,
+    const float* d_x,
+    int T,
+    int K,
+    void* stream) {
+    mix_bf16_gemv_quad_batch_f32(d_w0, N0, d_y0, d_w1, N1, d_y1, d_w2, N2, d_y2, nullptr, 0, nullptr, d_x, T, K, stream);
 }
 
 void mix_hc_down_inject_bf16_batch_f32(

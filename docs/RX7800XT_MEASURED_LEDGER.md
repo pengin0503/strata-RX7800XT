@@ -413,3 +413,22 @@ JA IDs: `248045,846,198,30576,18602,48213,210812,153178,247555,160026,19054,9799
 CODE IDs: `248045,846,198,7734,264,12654,436,34810,6297,523,440,615,321,2113,5245,11,913,31144,321,4821,6813,13,248046,198,248045,74455,198,248068,248069`
 
 NEEDLE uses the Japanese fixture from tools/BENCH-LONGCTX-RX7800XT-LINUX.sh lines 614–674, Qwen4 special token parsing enabled, assistant prefix extended by `<think></think>`, target_tokens=32512. Set `--prefill-chunk auto --max-tokens 224`. For the separate WMMA pair set `STRATA_MIX_PF_WMMA_ROUTER=1` on both arms.
+
+## 2026-12-13 [Linux-ROCm10.2-display] Priority 1–3: 32K Determinism Fix + Model/Quant-Agnostic MTP/Prefill Optimizations
+
+**PASS / ADOPTED (on `codex/mix-s-ple-q8`)**. Stock RX 7800 XT (`auto` power profile, `linux-display`, `15360 MiB` cap), `Qwen4-35B-A3B-mix-s.mix` + `PLE-Q8_0` + `MTP-ptq-e45bb9529f2e`, `--spec 3 --kv int8 --max-ctx 32768 --graph 1`, no LoRA, `0-SSD PASS` (`pswpin_delta=0, pswpout_delta=0`), `q4_router_wave_test` PASS, `ci_hardware_free_all.py --quick` 8/8 PASS.
+
+1. **Priority 1 — 32K Long-Prompt Determinism Root-Cause & Fix (`mix_mad1_prefill_dequant.cuh`)**:
+   - Bisected non-determinism to Layer 0 `l0_qkv` (`hipBLASLt` GEMM): `STRATA_MIX_PF_HIPBLASLT_AUTOTUNE` defaulted ON, running a live timing race across 16 Tensile algorithms on every fresh launch and picking different kernels (different reduction orders) run-to-run, causing 32K self-comparison `KLD = 0.044293`.
+   - Made `STRATA_MIX_PF_HIPBLASLT_AUTOTUNE` opt-in (default OFF, deterministic `heur[0]`). **32,512-token NEEDLE self-comparison is now 100% byte-identical (`max_abs_diff = 0.0`, `KLD = 0.000000`)** across all 248,320 logits (`0-SSD PASS`).
+2. **Latent Double-Sigmoid Fix in `mix_router_topk_sg_kernel` (`mix_mad1_prefill_wmma.cuh`)**:
+   - `mix_router_topk_sg_kernel` wrote `sigmoid(dot(sgw, x))` to `sg_out`, which `mix_pf_moe_combine_hc_inject_f32` then passed through `sigmoid` a second time (matching `q4_router.cu`'s raw logit contract). Fixed to write raw `sg_acc`, cutting batched short-prompt KLD by ~3,000× (`0.226342 → 0.000072` JA, `0.730063 → 0.000260` Code).
+3. **Model- & Quant-Agnostic Decode Fusions (`mix_mad1_batch.cuh`, `mix_mtp_drafter.hpp`)**:
+   - Added single-pass `mix_bf16_gemv_batch_kernel<8/12/16>` for batched MTP `fc_hid` (reads `fc_hid` once instead of `n` times), fused `mix_bf16_gemv_quad_batch_f32` (`wq+wk+wv+w_ix`) & `mix_bf16_gemv_triple_batch_f32` (`sh_g+sh_u+sh_gate`) (`-20` launches/verify round), and replaced blocking `hipStreamSynchronize` on `want_next=false` with lightweight `hipEvent_t ev_emb_h2d`.
+   - **JA Decode (3-run median)**: `91.09` (base) / `91.51` (router) → **`92.73 tok/s`** (`+1.80%` vs base / `+1.33%` vs router, `KLD = 0.000000`).
+   - **Code Decode (3-run median)**: `149.66` (base) / `150.15` (router) → **`152.08 tok/s`** (`+1.62%` vs base / `+1.29%` vs router, `KLD = 0.000000`).
+4. **Priority 2 & 3 Opt-In Model/Quant-Agnostic Prefill Accelerators (`mix_main.cpp`)**:
+   - Cached `hipblasHandle_t pf_blas` on `MixRuntime` (eliminates per-call `hipblasCreate/Destroy`), enabled universal `use_pf_fuse` outside `enable_spec`.
+   - **`STRATA_MIX_SHORT_BATCH_PF=1` (opt-in, preserves 100% MTP KV history via `on_chunk_h` callback)**: 29-tok prompt prefill **`51.0 → 138.0–185.0 tok/s` (`2.7×–3.6×` faster TTFT)**, `JA KLD = 0.000072` (Gold), `Code KLD = 0.000260` (Gold), `top1` exact.
+   - **`STRATA_MIX_PF_FP32_ROUTER=1` (opt-in)**: FP32 `hipblasSgemm` prefill router (`2,056 → 2,140 tok/s` at 32K, `+4.1%`, `16K = 2,209 tok/s`, `self_exact = True`).
+   - **`STRATA_QSA_PREFILL_FUSE_GFX11=1` (opt-in)**: RDNA 3 WMMA QSA prompt attention (`16K = 2,854.9 tok/s`, `32K = 2,587.7–2,823.9 tok/s`, `+26%–37%`, `self_exact = True`).

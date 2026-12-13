@@ -252,6 +252,26 @@ void mix_bf16_gemv_batch_f32(
     int K,
     void* stream);
 
+// Model- & quant-agnostic multi-output BF16 GEMV sharing input d_x[T, K] in a single launch.
+void mix_bf16_gemv_triple_batch_f32(
+    const uint16_t* d_w0, int N0, float* d_y0,
+    const uint16_t* d_w1, int N1, float* d_y1,
+    const uint16_t* d_w2, int N2, float* d_y2,
+    const float* d_x,
+    int T,
+    int K,
+    void* stream);
+
+void mix_bf16_gemv_quad_batch_f32(
+    const uint16_t* d_w0, int N0, float* d_y0,
+    const uint16_t* d_w1, int N1, float* d_y1,
+    const uint16_t* d_w2, int N2, float* d_y2,
+    const uint16_t* d_w3, int N3, float* d_y3,
+    const float* d_x,
+    int T,
+    int K,
+    void* stream);
+
 void mix_hc_down_inject_bf16_batch_f32(
     const uint16_t* d_w_down,
     const uint16_t* d_w_inject,

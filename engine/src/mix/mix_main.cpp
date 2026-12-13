@@ -33,6 +33,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
+#include <functional>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -592,6 +593,7 @@ struct MixRuntime {
 
     hipStream_t stream = nullptr;
     hipStream_t stream2 = nullptr;
+    hipblasHandle_t pf_blas = nullptr;
     hipEvent_t ev_fork = nullptr;
     hipEvent_t ev_join = nullptr;
     hipEvent_t ev_step_h2d = nullptr;
@@ -624,6 +626,11 @@ struct MixRuntime {
         const int alloc_n = enable_spec ? kMaxN : 1;
         check_hip(hipStreamCreate(&stream), "hipStreamCreate");
         check_hip(hipStreamCreateWithFlags(&stream2, hipStreamNonBlocking), "hipStreamCreate2");
+        if (hipblasCreate(&pf_blas) != HIPBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "ERROR: hipblasCreate failed\n");
+            std::exit(1);
+        }
+        (void)hipblasSetStream(pf_blas, stream);
         check_hip(hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming), "ev_fork");
         check_hip(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "ev_join");
         check_hip(hipEventCreateWithFlags(&ev_step_h2d, hipEventDisableTiming), "ev_step_h2d");
@@ -884,6 +891,10 @@ struct MixRuntime {
         alloc_f(&d_moe_out, N * kD, "d_moe_out");
         alloc_f(&d_down_tmp, N * kTopK * kD, "d_down_tmp");
         check_hip(hipMalloc(&d_dedup_plan, sizeof(strata::kernels::Mix1DedupPlan)), "d_dedup_plan");
+        {
+            const char* env_pf = std::getenv("STRATA_MIX_PF_FUSE");
+            use_pf_fuse = !(env_pf && std::atoi(env_pf) == 0);
+        }
         if (enable_spec) {
             const char* env_dedup = std::getenv("STRATA_MIX_DEDUP_MOE");
             use_dedup_moe = !(env_dedup && std::atoi(env_dedup) == 0);
@@ -891,8 +902,6 @@ struct MixRuntime {
             use_fuse_dense_proj = !(env_fuse_dense && std::atoi(env_fuse_dense) == 0);
             const char* env_micro = std::getenv("STRATA_MIX_MICRO_FUSE");
             use_micro_fuse = !(env_micro && std::atoi(env_micro) == 0);
-            const char* env_pf = std::getenv("STRATA_MIX_PF_FUSE");
-            use_pf_fuse = !(env_pf && std::atoi(env_pf) == 0);
         }
         alloc_f(&d_sh_g, N * kIShared, "d_sh_g");
         alloc_f(&d_sh_u, N * kIShared, "d_sh_u");
@@ -2104,7 +2113,11 @@ struct MixRuntime {
     // Batched Prefill (Wave 4E): chunked C<=2048 tokens using mix.mad1 -> FP16 dequant + RDNA3 WMMA GEMM.
     // Allocates temporary workspace on entry and frees it immediately on exit so decode VRAM is untouched.
     // Supports Avalon dynamic ubatch (STRATA_MIX_DYNAMIC_UBATCH=1 or max_chunk == -1) clamped to OS safe cap.
-    void prefill_chunks(const int32_t* ids, int total_n, int max_chunk) {
+    void prefill_chunks(
+        const int32_t* ids,
+        int total_n,
+        int max_chunk,
+        const std::function<void(const float* d_h_chunk, int off0, int n)>& on_chunk_h = nullptr) {
         if (total_n <= 0) return;
         const bool use_pf_combine = []() {
             const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
@@ -2168,11 +2181,7 @@ struct MixRuntime {
         }
         const int Cmax = std::min(total_n, std::max(1, eff_chunk));
 
-        hipblasHandle_t blas = nullptr;
-        if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "ERROR: hipblasCreate failed\n");
-            std::exit(1);
-        }
+        hipblasHandle_t blas = pf_blas;
         (void)hipblasSetStream(blas, stream);
 
         // Temporary prefill buffers (freed at end of prefill_chunks)
@@ -2404,6 +2413,10 @@ struct MixRuntime {
             const char* v = std::getenv("STRATA_MIX_PF_WMMA_ROUTER");
             return v && std::atoi(v) != 0;
         }();
+        const bool use_pf_fp32_sgemm_router = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_FP32_ROUTER");
+            return v && std::atoi(v) != 0;
+        }();
         const int moe_tile = use_pf_wmma_v2 ? 64 : 32;
         std::string err;
         constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
@@ -2595,6 +2608,19 @@ struct MixRuntime {
                     f16_gemm_pre(p_w_bf16, p_x_bf16, p_rlog, n, kNExp, kD);
                     strata::kernels::mix_router_topk_sg_f32(
                         p_rlog, p_x, L.moe.sh_gate_w, p_sg, p_ridx, p_rw, n, kNExp, kD, pf_top_k, /*norm_topk=*/true, stream);
+                } else if (use_pf_fp32_sgemm_router && n >= 16) {
+                    // Model- & quant-agnostic FP32 SGEMM router: ~10x faster than scalar k_router
+                    // while preserving full FP32 logit precision (Gold KLD gate).
+                    hipblasStatus_t st = hipblasSgemm(
+                        blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                        kNExp, n, kD, &alpha,
+                        L.moe.gate, kD, p_x, kD, &beta, p_rlog, kNExp);
+                    if (st != HIPBLAS_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "ERROR: hipblasSgemm router failed (%d)\n", static_cast<int>(st));
+                        std::exit(1);
+                    }
+                    strata::kernels::mix_router_topk_sg_f32(
+                        p_rlog, p_x, L.moe.sh_gate_w, p_sg, p_ridx, p_rw, n, kNExp, kD, pf_top_k, /*norm_topk=*/true, stream);
                 } else {
                     strata::q4lite::gpu::router_fused(L.moe.gate, p_x, L.moe.sh_gate_w,
                                                       kNExp, kD, pf_top_k, /*norm_topk=*/true, n,
@@ -2723,6 +2749,9 @@ struct MixRuntime {
                     strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(p_h, p_moe_out, p_shy, p_sg, p_raw, n, kHc, kD, stream);
                 }
             }
+            if (on_chunk_h) {
+                on_chunk_h(p_h, off0, n);
+            }
             pos += n;
             if (use_pf_async_ple) cur_buf ^= 1;
         }
@@ -2738,10 +2767,9 @@ struct MixRuntime {
         }
         check_hip(hipStreamSynchronize(stream), "pf final sync");
 
-        // Free temporary prefill workspace
+        // Free temporary prefill workspace (pf_blas is cached on MixRuntime)
         if (ev_h2d[0]) (void)hipEventDestroy(ev_h2d[0]);
         if (ev_h2d[1]) (void)hipEventDestroy(ev_h2d[1]);
-        (void)hipblasDestroy(blas);
         auto freeh = [](auto*& p) { if (p) { (void)hipHostFree(p); p = nullptr; } };
         freeh(h_emb_p[0]); freeh(h_emb_p[1]); freeh(h_ple_p[0]); freeh(h_ple_p[1]);
         freeh(h_ridx_p); freeh(h_rw_p); freeh(h_gather_p); freeh(h_tok_slots_p);
@@ -2773,6 +2801,7 @@ struct MixRuntime {
         if (ev_step_h2d) (void)hipEventDestroy(ev_step_h2d);
         if (ev_fork) (void)hipEventDestroy(ev_fork);
         if (ev_join) (void)hipEventDestroy(ev_join);
+        if (pf_blas) { (void)hipblasDestroy(pf_blas); pf_blas = nullptr; }
         if (stream2) (void)hipStreamDestroy(stream2);
         if (stream) (void)hipStreamDestroy(stream);
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
@@ -3323,7 +3352,23 @@ int main(int argc, char** argv) {
             int srv_k = spec_k;
             if (new_n > 1 && prefill_chunk != 0) {
                 const int batch_n = static_cast<int>(new_n) - 1;
-                rt.prefill_chunks(req_ids.data() + reused, batch_n, prefill_chunk);
+                const bool feed_mtp_kv = enable_spec && (req_ids.size() <= 64);
+                rt.prefill_chunks(
+                    req_ids.data() + reused,
+                    batch_n,
+                    prefill_chunk,
+                    feed_mtp_kv
+                        ? std::function<void(const float*, int, int)>([&](const float* d_h_chunk, int off0, int n_c) {
+                              for (int i = 0; i < n_c; ) {
+                                  const int step_n = std::min(4, n_c - i);
+                                  const int abs_pos = static_cast<int>(reused) + off0 + i;
+                                  mtp.step(d_h_chunk + static_cast<size_t>(i) * rt.kHD,
+                                           req_ids.data() + abs_pos + 1,
+                                           step_n, abs_pos, /*commit_kv=*/true, /*want_next=*/false);
+                                  i += step_n;
+                              }
+                          })
+                        : std::function<void(const float*, int, int)>{});
                 next_tok = rt.step(req_ids.back(), /*want_next=*/true, false);
                 if (enable_spec) {
                     const int32_t mtp_tok = next_tok;
@@ -3479,13 +3524,35 @@ int main(int argc, char** argv) {
     const auto tp0 = std::chrono::steady_clock::now();
     int next_tok = -1;
     int32_t draft[5] = {};
+    const bool short_batch_pf = []() {
+        const char* v = std::getenv("STRATA_MIX_SHORT_BATCH_PF");
+        return v && std::atoi(v) != 0;
+    }();
     const bool use_batch_prefill =
         (prefill_chunk != 0) &&
         (prompt_ids.size() > 1) &&
-        (!enable_spec || prompt_ids.size() > 64);
+        (!enable_spec || prompt_ids.size() > 64 || (short_batch_pf && prompt_ids.size() >= 4));
     if (use_batch_prefill) {
         const int batch_n = static_cast<int>(prompt_ids.size()) - 1;
-        rt.prefill_chunks(prompt_ids.data(), batch_n, prefill_chunk);
+        // For short prompts (<= 64 tokens) with MTP, feed all chunk hidden states into
+        // MTP in batched slices of 4 so drafter KV history is 100% preserved while
+        // eliminating the serial 1-token prompt loop (5x+ faster TTFT).
+        const bool feed_mtp_kv = enable_spec && (prompt_ids.size() <= 64);
+        rt.prefill_chunks(
+            prompt_ids.data(),
+            batch_n,
+            prefill_chunk,
+            feed_mtp_kv
+                ? std::function<void(const float*, int, int)>([&](const float* d_h_chunk, int off0, int n_c) {
+                      for (int i = 0; i < n_c; ) {
+                          const int step_n = std::min(4, n_c - i);
+                          mtp.step(d_h_chunk + static_cast<size_t>(i) * rt.kHD,
+                                   prompt_ids.data() + off0 + i + 1,
+                                   step_n, off0 + i, /*commit_kv=*/true, /*want_next=*/false);
+                          i += step_n;
+                      }
+                  })
+                : std::function<void(const float*, int, int)>{});
         next_tok = rt.step(prompt_ids.back(), /*want_next=*/true, debug);
         if (enable_spec) {
             const int32_t mtp_tok = next_tok;

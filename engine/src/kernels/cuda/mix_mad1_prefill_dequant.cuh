@@ -402,9 +402,12 @@ static inline bool env_mix_pf_hipblaslt_f16() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// Default OFF: live timing autotune across 16 hipBLASLt heuristic algorithms selects
+// different Tensile kernels (with different reduction order) across runs, breaking
+// long-context determinism (32K self-comparison KLD = 0.044). Keep opt-in (=1).
 static inline bool env_mix_pf_hipblaslt_autotune() {
     const char* v = std::getenv("STRATA_MIX_PF_HIPBLASLT_AUTOTUNE");
-    return !(v && v[0] == '0' && v[1] == '\0');
+    return v && v[0] == '1' && v[1] == '\0';
 }
 
 __global__ void __launch_bounds__(256)

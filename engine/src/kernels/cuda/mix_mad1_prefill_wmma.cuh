@@ -800,7 +800,8 @@ mix_router_topk_sg_kernel(
     const int tok = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
 
-    // 1. Shared-expert gate: sg = sigmoid(dot(sgw, x[tok]))
+    // 1. Shared-expert gate raw logit: sg = dot(sgw, x[tok])
+    // (Matches q4_router.cu; sigmoid is applied downstream in mix_pf_moe_combine_hc_inject_f32.)
     const float* x_row = x + static_cast<size_t>(tok) * D;
     const bool sg_aligned =
         (((reinterpret_cast<uintptr_t>(x_row) | reinterpret_cast<uintptr_t>(sgw)) & 15u) == 0u);
@@ -821,7 +822,7 @@ mix_router_topk_sg_kernel(
     }
     sg_acc = wave32_sum_dpp(sg_acc);
     if (lane == 0) {
-        sg_out[tok] = 1.0f / (1.0f + __expf(-sg_acc));
+        sg_out[tok] = sg_acc;
     }
 
     // 2. Softmax over E <= 256 logits (8 elements per lane)

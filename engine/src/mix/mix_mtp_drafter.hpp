@@ -135,6 +135,8 @@ struct MixMtpDrafter {
 
     float* h_embed_pinned = nullptr;
     int* h_arg_pinned = nullptr;
+    hipEvent_t ev_emb_h2d = nullptr;
+    bool emb_h2d_inflight = false;
 
     hipStream_t stream = nullptr;
     const strata::core::Mix1GpuModel* target = nullptr;
@@ -382,6 +384,8 @@ struct MixMtpDrafter {
         }
         check(hipHostMalloc(&h_embed_pinned, static_cast<size_t>(kMaxN) * static_cast<size_t>(c.D) * sizeof(float)), "mtp h_embed");
         check(hipHostMalloc(&h_arg_pinned, sizeof(int)), "mtp h_arg");
+        check(hipEventCreateWithFlags(&ev_emb_h2d, hipEventDisableTiming), "mtp ev_emb_h2d");
+        emb_h2d_inflight = false;
 
         const char* env_fr = std::getenv("STRATA_MTP_FRSPEC_48K");
         const char* env_fr_prof = std::getenv("STRATA_MTP_FRSPEC_PROFILE");
@@ -649,21 +653,18 @@ struct MixMtpDrafter {
 
         // h2 = fc_hid @ RMSNorm_flat(R; 1 + hid_n) per stream; Rm = h2 + e2
         strata::q4lite::gpu::hc_norm(d_R_ptr, hid_n, n, 1, HD, c.eps, d_HN, stream);
-        for (int i = 0; i < n; ++i) {
-            strata::kernels::mix_bf16_gemv_batch_f32(
-                fc_hid,
-                d_HN + static_cast<size_t>(i) * HD,
-                d_H2 + static_cast<size_t>(i) * HD,
-                c.hc, D, D, stream);
-        }
+        // Single batched GEMV over all (n * c.hc) rows reads fc_hid once instead of n times
+        strata::kernels::mix_bf16_gemv_batch_f32(fc_hid, d_HN, d_H2, n * c.hc, D, D, stream);
         strata::kernels::mix_add_bcast_f32(d_H2, d_e2, d_Rm, n, c.hc, D, stream);
 
-        // Attention half
+        // Attention half (fused quad BF16 projection: wq + wk + wv + w_ix in 1 launch)
         hc_read(ahc, d_Rm, n);
-        strata::kernels::mix_bf16_gemv_batch_f32(wq, d_x, d_pq, n, 2 * c.q_dim(), D, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(wk, d_x, d_pk, n, c.kv_dim(), D, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(wv, d_x, d_pv, n, c.kv_dim(), D, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(w_ix, d_x, d_pix, n, as.ix_width(), D, stream);
+        strata::kernels::mix_bf16_gemv_quad_batch_f32(
+            wq, 2 * c.q_dim(), d_pq,
+            wk, c.kv_dim(), d_pk,
+            wv, c.kv_dim(), d_pv,
+            w_ix, as.ix_width(), d_pix,
+            d_x, n, D, stream);
 
         if (use_dev_pos) {
             if (commit_kv) {
@@ -690,15 +691,17 @@ struct MixMtpDrafter {
         strata::kernels::mix_bf16_gemv_batch_f32(wo, d_po, d_y, n, D, c.q_dim(), stream);
         strata::q4lite::gpu::hc_inject(d_Rm, d_y, d_raw, n, c.hc, D, stream);
 
-        // MoE half
+        // MoE half (fused triple BF16 projection: sh_g + sh_u + sh_gate in 1 launch)
         hc_read(mhc, d_Rm, n);
         strata::kernels::mix_bf16_gemv_batch_f32(router, d_x, d_rlog, n, c.n_exp, D, stream);
         strata::q4lite::gpu::route_topk(d_rlog, n, c.n_exp, c.top_k, c.norm_topk, d_ridx, d_rw, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(sh_g, d_x, d_shg, n, c.I_shared, D, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(sh_u, d_x, d_shu, n, c.I_shared, D, stream);
+        strata::kernels::mix_bf16_gemv_triple_batch_f32(
+            sh_g, c.I_shared, d_shg,
+            sh_u, c.I_shared, d_shu,
+            sh_gate, 1, d_sg,
+            d_x, n, D, stream);
         strata::kernels::mix_swiglu_mul_f32(d_shg, d_shu, d_sha, n * c.I_shared, stream);
         strata::kernels::mix_bf16_gemv_batch_f32(sh_d, d_sha, d_shy, n, D, c.I_shared, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(sh_gate, d_x, d_sg, n, 1, D, stream);
 
         strata::q4lite::gpu::fwht128(d_x, d_xr, n, D, stream);
         strata::q4lite::gpu::moe_gu(sec4, d_experts, 0, d_ridx, n, c.top_k, c.n_exp, D, c.I_moe, d_xr, false, d_gu, stream, slab_tab);
@@ -738,10 +741,18 @@ struct MixMtpDrafter {
         if (pos0 < 0 || pos0 + n > max_ctx) return -1;
         const size_t row_d = static_cast<size_t>(c.D);
         const size_t row_hd = static_cast<size_t>(c.hcD());
+        if (emb_h2d_inflight && ev_emb_h2d) {
+            check(hipEventSynchronize(ev_emb_h2d), "mtp wait emb h2d");
+            emb_h2d_inflight = false;
+        }
         for (int i = 0; i < n; ++i) {
             target->embed_row_f32(host_toks[i], h_embed_pinned + static_cast<size_t>(i) * row_d);
         }
         check(hipMemcpyAsync(d_E, h_embed_pinned, static_cast<size_t>(n) * row_d * sizeof(float), hipMemcpyHostToDevice, stream), "mtp emb h2d");
+        if (ev_emb_h2d) {
+            check(hipEventRecord(ev_emb_h2d, stream), "mtp record emb h2d");
+            emb_h2d_inflight = true;
+        }
 
         if (use_graph && want_next && has_saved_tail && !commit_kv && n == 1 && d_R == d_Rsel) {
             strata::q4lite::attn_win_set_pos(as, win, pos0, 1, stream);
@@ -788,11 +799,11 @@ struct MixMtpDrafter {
         }
 
         if (!want_next) {
-            check(hipStreamSynchronize(stream), "mtp step sync");
             return -1;
         }
         check(hipMemcpyAsync(h_arg_pinned, d_arg, sizeof(int), hipMemcpyDeviceToHost, stream), "mtp arg d2h");
         check(hipStreamSynchronize(stream), "mtp step sync");
+        emb_h2d_inflight = false;
         return *h_arg_pinned;
     }
 
@@ -841,6 +852,7 @@ struct MixMtpDrafter {
         freep(w_f32_arena); freep(w_bf16_arena);
         freep(sec4); freep(d_experts); freep(slab_tab);
         freep(arena);
+        if (ev_emb_h2d) (void)hipEventDestroy(ev_emb_h2d);
         if (h_embed_pinned) (void)hipHostFree(h_embed_pinned);
         if (h_arg_pinned) (void)hipHostFree(h_arg_pinned);
         if (h_mtp_kv_pinned) (void)hipHostFree(h_mtp_kv_pinned);

@@ -30,6 +30,7 @@ XESTRATA_LOOP_GUARD / STRATA_LOOP_GUARD or request/config ``loop_guard``.
 from __future__ import annotations
 
 import math
+from collections import deque
 import os
 import re
 from typing import Any, Callable, Mapping, NamedTuple
@@ -163,8 +164,10 @@ class LoopDetector:
         in copies that were already sent, and a new loop needs copies of its own."""
         self.n, self.hold = 0, 0
         self.seen: dict[int, list[int]] = {}
+        self.recent = deque()  # chronological ids, including singletons that never occur again
         self.runs: dict[int, int] = {}
-        tokens = list(tokens)[-3 * self.p_max:]
+        limit = 3 * self.p_max
+        tokens = tokens[-limit:] if isinstance(tokens, (list, tuple)) else deque(tokens, maxlen=limit)
         for t in tokens:
             self.push(t)                        # (a prefix of what was checked token by token: no loop in it)
         self.runs, self.hold = {}, 0
@@ -178,11 +181,6 @@ class LoopDetector:
         if q is None:
             self.seen[t] = [i]
         else:
-            lo, k = i - self.p_max, 0
-            while k < len(q) and q[k] < lo:
-                k += 1
-            if k:
-                del q[:k]
             old, need, p_min = self.runs, self.need_think if thinking else self.need, self.p_min
             for j in q:                         # (oldest first: the periods from the longest down)
                 p = i - j
@@ -195,6 +193,15 @@ class LoopDetector:
                 if r >= need[p]:
                     best = p                    # the shortest that is a loop: its fundamental period
             q.append(i)
+        # Evict AFTER matching: a token exactly p_max back is still valid.
+        if i >= self.p_max:
+            expired = self.recent.popleft()
+            positions = self.seen[expired]
+            if len(positions) == 1:
+                del self.seen[expired]
+            else:
+                del positions[0]
+        self.recent.append(t)
         self.runs, self.hold = runs, hold
         return Loop(best, runs[best]) if best else None
 

@@ -55,6 +55,17 @@ inline bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string
     return parse_i64_range(s, s ? std::strlen(s) : 0, out, err);
 }
 
+// After validation the verifier callbacks and the request can share one
+// immutable prompt owner. Avoid retaining excess parser reserve (a padded
+// CSV can be much larger than its ID count) beyond the old copy high water.
+inline void adopt_prompt_ids(std::vector<int64_t>& current, std::vector<int64_t>& parsed) {
+    if (parsed.capacity() <= std::max(current.capacity(), parsed.size()))
+        current.swap(parsed);
+    else
+        current = parsed;
+    std::vector<int64_t>().swap(parsed);  // release old owner or oversized parse buffer now
+}
+
 // idsuffix1 on an ordered, single-writer pipe. @serial:base:total:csv
 // either installs a full text prompt (base=0), or appends to the exact
 // preceding prompt. Never a KV handle: generation still sees every ID.

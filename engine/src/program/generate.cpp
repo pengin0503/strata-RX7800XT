@@ -18578,7 +18578,7 @@ int main(int argc, char** argv) {
                 char* gap = std::strchr(endp, ' ');
                 if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
             }
-            std::vector<int64_t> ids;
+            std::vector<int64_t> parsed_ids;
             std::string pe;
             if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
                 (geni && emb_path.empty())) {
@@ -18589,7 +18589,7 @@ int main(int argc, char** argv) {
             if (suffix_enabled && !geni && !bgen_rewritten && !req_prefill_only &&
                 (*endp == '@' || (prefix_enabled && *endp == '^'))) {
                 using Result = strata::program::PromptWire::Result;
-                const auto result = prompt_wire.parse(endp, ids, pe, prefix_enabled);
+                const auto result = prompt_wire.parse(endp, parsed_ids, pe, prefix_enabled);
                 if (result == Result::miss) {
                     std::printf("ERR %s miss %llu\n", *endp == '^' ? "idprefix2" : "idsuffix1",
                                 (unsigned long long) prompt_wire.serial());
@@ -18602,12 +18602,12 @@ int main(int argc, char** argv) {
                 }
             } else {
                 prompt_wire.clear();
-                if (!parse_i64_list(endp, ids, pe)) {
+                if (!parse_i64_list(endp, parsed_ids, pe)) {
                     std::printf("ERR bad request: %s\n", pe.c_str());
                     continue;
                 }
             }
-            const int64_t n = (int64_t) ids.size();
+            const int64_t n = (int64_t) parsed_ids.size();
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -18616,7 +18616,7 @@ int main(int argc, char** argv) {
                 else if (d == "dflash2" || d == "df2") req_df2 = true;
                 else if (d == "learn") {   // what this kind of request (its first prompt tokens: the system prompt of the app) did best so far, with some exploring
                     bandit_key = 1469598103934665603ull;
-                    for (int64_t i = 1; i < std::min<int64_t>(n, 33); ++i) bandit_key = (bandit_key ^ (uint64_t) ids[(size_t) i]) * 1099511628211ull;
+                    for (int64_t i = 1; i < std::min<int64_t>(n, 33); ++i) bandit_key = (bandit_key ^ (uint64_t) parsed_ids[(size_t) i]) * 1099511628211ull;
                     DraftBandit& b = bandit[bandit_key];
                     const int64_t r = b.reqs++;
                     if (b.n[1] < 2) req_df2 = true;
@@ -18686,7 +18686,7 @@ int main(int argc, char** argv) {
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {
-                        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
+                        if (parsed_ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
                         if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
                         const Img& im = imgs[k++];
                         {   // what the conversation cache compares: a picture is its grid and its embeddings
@@ -18699,7 +18699,7 @@ int main(int argc, char** argv) {
                             req_imgs.push_back({i, h});
                         }
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
-                            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
+                            if (i + j >= n || parsed_ids[(size_t) (i + j)] != kImagePad)
                                 ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
                                      " rows but fewer <|image_pad|> tokens";
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
@@ -18711,7 +18711,7 @@ int main(int argc, char** argv) {
                         p += std::max(im.nx, im.ny);
                     }
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
-                    if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
+                    if (ve.empty() && n > 0 && parsed_ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
                 tr("positions built", (long long) img_rows.size());
@@ -18743,7 +18743,7 @@ int main(int argc, char** argv) {
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
             bool bad = false;
-            for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
+            for (int64_t t : parsed_ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
@@ -18760,7 +18760,10 @@ int main(int argc, char** argv) {
                 begin_before[(size_t) r] = remote_experts[(size_t) r].ms_begin();
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
-            cur = ids;
+            // Keep the session-owned vector alive through all callbacks and
+            // joined reader workers. Only the next validated request replaces it.
+            strata::program::adopt_prompt_ids(cur, parsed_ids);
+            const auto& ids = cur;
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");

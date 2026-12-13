@@ -74,6 +74,20 @@ int main() {
         CHECK(bad.parse("@1:0:3:1,2,3", ids, err) == Result::ok);
         CHECK(bad.parse(frame, ids, err, true) == Result::bad && ids.empty());
     }
+    // A full continuation moves the parser storage. An over-reserved
+    // legacy line must not inflate the resident prompt at rest.
+    std::vector<int64_t> current(17, 9), parsed(262144, 13);
+    const auto* incoming = parsed.data();
+    adopt_prompt_ids(current, parsed);
+    CHECK(current.data() == incoming && parsed.capacity() == 0 && current.back() == 13);
+    parsed.reserve(524288);
+    parsed.assign(3, 7);
+    adopt_prompt_ids(current, parsed);
+    CHECK(current == std::vector<int64_t>({7, 7, 7}) && current.capacity() <= 262144 && parsed.capacity() == 0);
+    parsed.assign(4096, 11);
+    incoming = parsed.data();
+    adopt_prompt_ids(current, parsed);
+    CHECK(current.data() == incoming && current.back() == 11 && parsed.capacity() == 0);
     PromptWire fresh;
     CHECK(fresh.parse("@2:1:2:1", ids, err) == Result::miss && ids.empty());
     for (auto s : {"", "1", "@0:0:1:1", "@1:x:1:1", "@1:0:524289:3", "@1:0:0:", "@1:0:1:-1", "@1:0:1:4,5",

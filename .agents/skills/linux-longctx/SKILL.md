@@ -43,4 +43,4 @@ headless RX 7800 XT `15872 MiB` (`15.50 GiB`) profile on Ubuntu 24.04.5 LTS + ap
 - Strict `0-SSD` invariant: `/proc/vmstat` `pswpin` + `pswpout` delta MUST equal `0`.
 - Reject any candidate with `KLD > 0.006` or Needle `< 3/3`.
 - Keep `[Linux-ROCm10.2-headless]` strictly separated from `[Win11-WDDM-ROCm10.2]`.
-- Never run `amdgpu-install`, never set `HSA_OVERRIDE_GFX_VERSION`, never edit `engine/src/q4lite/*.cu`.
+- Never run `amdgpu-install`, never set `HSA_OVERRIDE_GFX_VERSION`; engine changes are permitted under AGENTS.md.

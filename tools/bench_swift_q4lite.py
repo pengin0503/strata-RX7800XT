@@ -30,6 +30,10 @@ from gguf_reader import GGUFFile  # noqa: E402
 # FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
 ARMS = {
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
+    "gdn-rolling": ("GDN_ROLLING_COMMIT", "0", "1",
+                    {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_FUSE_HISTORY": "0"}),
+    "gdn-history": ("GDN_FUSE_HISTORY", "0", "1",
+                    {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_ROLLING_COMMIT": "1"}),
     "guard": ("VERIFY_FUSED_GUARD", "0", "1", {"ARGMAX_ROWS": "1", "NAN_GUARD": "1"}),
     "commit-batch": ("COMMIT_BATCH", "0", "1", {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1"}),
     "mtp-copy": ("MTP_MULTI_COPY", "0", "1", {}),
@@ -50,10 +54,13 @@ ARMS = {
     "swizzle": ("RDNA3_WMMA_SWIZZLE", "0", "1", {}),
     "dense-fusion": ("FUSE_DENSE_PROJ", "0", "1", {}),
     "autosam": ("MTP_AUTOSAM", "0", "1", {"MTP_AUTOSAM_MIN_MATCH": "4"}),
+    "topk-mid": ("SWIFT_TOPK_MID", None, "6", {"VERIFY_DEVICE_HITS": "1"}),
+    "topk-mass": ("SWIFT_TOPK_MASS", None, "0.92", {"VERIFY_DEVICE_HITS": "1"}),
     "q4-head": (None, None, None, {"MTP_Q4_PACKED": "0"}),
     "q4-packed": ("MTP_Q4_PACKED", "0", "1", {}),
     "profile": (None, None, None, {}),
 }
+PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass"}
 LIMIT = 0.006
 
 
@@ -157,6 +164,8 @@ def command(a, side):
     extra = ["--suffix-draft", 4 if a.arm == "autosam" else 3]
     if a.arm == "q4-packed" or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
+    if a.arm in PARTIAL_DEVICE_HITS_ARMS:
+        extra += ["--pcie-frac", 0]
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
                           "--expert-profile", profile, "--expert-cache", "auto",
@@ -255,6 +264,9 @@ def run(a):
                     (a.arm == "q4-packed" and side == "B"), "wrong draft head path")
         if side == "B" and a.arm == "dpp":
             require("RDNA3 Wave32 DPP NC=4 kernel active" in diagnostic, "DPP not active")
+        if side == "B" and a.arm in {"topk-mid", "topk-mass"}:
+            require("experimental Swift top-k layers 6..33" in diagnostic,
+                    "Swift Top-K not active (requires partial residency and device-hit plan)")
         require("upload stream could not be created" not in diagnostic, "PLE stream unavailable")
         ids, metrics = parse(log.read_text(), prompt, count)
         require(min(ids) >= 0 and max(ids) < vocab, "out-of-range output ID")

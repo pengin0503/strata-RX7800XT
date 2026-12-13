@@ -115,6 +115,27 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
         self.assertEqual(b["STRATA_RDNA_KQ_ALL"], "1")
         self.assertEqual(a["STRATA_RDNA_Q6K"], "1")
 
+    def test_swift_core_optins_dry_run(self):
+        for arm, flag, value, common in (
+            ("gdn-rolling", "GDN_ROLLING_COMMIT", "1", {"GDN_COMMIT_SPLIT": "1", "GDN_FUSE_HISTORY": "0"}),
+            ("gdn-history", "GDN_FUSE_HISTORY", "1", {"GDN_ROLLING_COMMIT": "1"}),
+            ("topk-mid", "SWIFT_TOPK_MID", "6", {"VERIFY_DEVICE_HITS": "1"}),
+            ("topk-mass", "SWIFT_TOPK_MASS", "0.92", {"VERIFY_DEVICE_HITS": "1"}),
+        ):
+            with self.subTest(arm=arm):
+                self.stdout.seek(0)
+                self.stdout.truncate()
+                self.assertEqual(self.run_bench("--dry-run", "--arm", arm), 0)
+                report = json.loads(self.stdout.getvalue())
+                self.assertNotEqual(report["env"]["A"].get("STRATA_" + flag), value)
+                self.assertEqual(report["env"]["B"]["STRATA_" + flag], value)
+                for key, val in common.items():
+                    self.assertEqual(report["env"]["A"]["STRATA_" + key], val)
+                    self.assertEqual(report["env"]["B"]["STRATA_" + key], val)
+                if arm.startswith("topk"):
+                    for args in report["commands"].values():
+                        self.assertEqual(args[args.index("--pcie-frac") + 1], "0")
+
     def test_deny_mix_s_and_stale_pack(self):
         for field, name in (("binary", "strata-mix"), ("native", "Swift-mix-s.gguf"), ("ple", "PLE-Q5_1.gguf"),
                             ("mtp", "mix_s"), ("pack", "MIX-S-pack")):

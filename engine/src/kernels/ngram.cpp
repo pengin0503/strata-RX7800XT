@@ -134,11 +134,15 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
     // Exact 64-bit reciprocal modulo via 128-bit multiply (Zen 5 BMI2 `mulx`: 3c latency vs ~35c `div`).
     // For inv = floor((2^64 - 1) / d), rem = x - floor(x * inv / 2^64) * d is strictly in [0, 2*d - 1]
     // for every uint64_t x and every d >= 1, so one branchless subtraction is bit-exact.
-    uint64_t inv[PLE_N_HEADS];
-    const bool use_fast_mod = (n_tokens >= 4);
-    if (use_fast_mod) {
+    // Verify/decode usually calls this with one token but the same moduli
+    // for the whole session. Key by all values, not the address of a reloadable
+    // PleConsts. Offsets and multipliers are always taken from the current call.
+    static thread_local uint64_t moduli[PLE_N_HEADS] = {};
+    static thread_local uint64_t inv[PLE_N_HEADS] = {};
+    if (std::memcmp(moduli, c.vocab, sizeof(moduli)) != 0) {
         for (int h = 0; h < PLE_N_HEADS; ++h) {
-            inv[h] = c.vocab[h] > 0 ? (~uint64_t{0}) / c.vocab[h] : 0;
+            moduli[h] = c.vocab[h];
+            inv[h] = moduli[h] ? (~uint64_t{0}) / moduli[h] : 0;
         }
     }
 #endif
@@ -163,23 +167,21 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
             mixed ^= (uint64_t) ctx[n - 1] * c.mult[n - 1];
             const int base = (n - 2) * HEADS_PER_NGRAM;
 #if defined(__SIZEOF_INT128__)
-            if (use_fast_mod) {
-                for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
-                    const int h = base + g;
-                    const uint64_t d = c.vocab[h];
-                    if (d == 0) { dst[h] = (uint32_t) c.offset[h]; continue; }
-                    const uint64_t q = static_cast<uint64_t>((static_cast<__uint128_t>(mixed) * inv[h]) >> 64);
-                    uint64_t rem = mixed - q * d;
-                    if (rem >= d) rem -= d;
-                    dst[h] = (uint32_t) (rem + c.offset[h]);
-                }
-                continue;
+            for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
+                const int h = base + g;
+                const uint64_t d = c.vocab[h];
+                if (d == 0) { dst[h] = (uint32_t) c.offset[h]; continue; }
+                const uint64_t q = static_cast<uint64_t>((static_cast<__uint128_t>(mixed) * inv[h]) >> 64);
+                uint64_t rem = mixed - q * d;
+                if (rem >= d) rem -= d;
+                dst[h] = (uint32_t) (rem + c.offset[h]);
             }
-#endif
+#else
             for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
                 const int h = base + g;
                 dst[h] = (uint32_t) ((c.vocab[h] > 0 ? mixed % c.vocab[h] : 0) + c.offset[h]);
             }
+#endif
         }
     }
 }

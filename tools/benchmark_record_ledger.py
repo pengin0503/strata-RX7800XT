@@ -324,7 +324,8 @@ def _extract_entry_summary(kind: str, record: Dict[str, Any]) -> Dict[str, Any]:
     if kind == KIND_ROCPD:
         m = record.get("metrics") or {}
         return {
-            "verdict": "BLOCKED" if _is_rocpd_zero_read(record) else "OK",
+            "verdict": ("BLOCKED" if _is_rocpd_zero_read(record) else
+                        "UNMEASURED" if _rocpd_incomplete(record) else "OK"),
             "l2_hit_pct": m.get("L2_hit_rate_pct"),
             "bw_gbs": m.get("effective_bw_gbs"),
             "zero_read_trap": bool(_is_rocpd_zero_read(record)),
@@ -442,6 +443,20 @@ def ingest_record(
         "sha256": digest,
         "ledger_entries": len(existing) + 1,
     }
+
+
+def _rocpd_incomplete(record: Dict[str, Any]) -> bool:
+    if record.get("status") == "UNMEASURED":
+        return True
+    if "trace" not in record:
+        return False  # legacy summary
+    metrics = record.get("metrics") or {}
+    return record.get("status") != "MEASURED" or any(
+        _safe_float(metrics.get(name)) is None for name in (
+            "L2_hit_rate_pct", "effective_bw_gbs", "bw_util_pct",
+            "total_hip_launches_per_tok", "host_dispatch_gap_pct", "hip_sync_stall_ms",
+        )
+    )
 
 
 def _is_rocpd_zero_read(record: Dict[str, Any]) -> bool:
@@ -768,6 +783,10 @@ def audit_bundle(
                 gate_flags["rocpd_ok"] = False
                 if profiling_claim:
                     block_reasons.append("rocpd_zero_read_trap_STABLE_STD_required")
+            elif _rocpd_incomplete(record):
+                gate_flags["rocpd_ok"] = False
+                if profiling_claim:
+                    block_reasons.append("rocpd_incomplete_trace")
 
     # Deduplicate reasons preserving order
     def _dedup(seq: List[str]) -> List[str]:

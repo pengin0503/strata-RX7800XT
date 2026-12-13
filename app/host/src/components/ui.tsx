@@ -161,6 +161,48 @@ export function Seg<T extends string>({ value, options, onChange, ariaLabel, pan
         </button>)))}
     </div>);
 }
+/* ------------------------------------------------------------------ slider */
+/**
+ * A labelled range slider with a live readout of the current value.
+ *
+ * Built on the native `<input type="range">`, so arrow keys, Home/End and
+ * screen readers work without extra code; the readout is announced through
+ * `aria-valuetext` while the visible `<output>` stays aria-hidden.
+ *
+ * Two modes: detent (`steps`) snaps the thumb to a list of values (slider
+ * position is the index; a value between steps shows at its nearest step but
+ * keeps its true readout, and choosing a position yields that step), or
+ * continuous (`min`/`max`/`step`). Follows the kit's `.st-slider` styling.
+ */
+export function Slider({ value, steps, min = 0, max = 100, step = 1, onChange, formatValue, ariaLabel, disabled = false, className }: {
+    value: number;
+    /** Detent values; when given, `min`/`max`/`step` are ignored. */
+    steps?: readonly number[];
+    min?: number;
+    max?: number;
+    step?: number;
+    onChange: (value: number) => void;
+    formatValue?: (value: number) => string;
+    ariaLabel?: string;
+    disabled?: boolean;
+    className?: string;
+}) {
+    const field = useContext(FieldContext);
+    const detentSteps = steps && steps.length ? steps : undefined;
+    const lo = detentSteps ? 0 : min;
+    const hi = detentSteps ? detentSteps.length - 1 : Math.max(min, max);
+    const position = detentSteps
+        ? detentSteps.reduce((best, s, i) => (Math.abs(s - value) < Math.abs(detentSteps[best] - value) ? i : best), 0)
+        : Math.min(hi, Math.max(lo, value));
+    const label = formatValue ? formatValue(value) : String(value);
+    return (<div className={cx('st-slider-field', className)}>
+      <input type="range" className="st-slider" disabled={disabled} aria-label={tr(ariaLabel)} aria-labelledby={ariaLabel ? undefined : field?.label} aria-describedby={field?.description} aria-valuetext={label} min={lo} max={hi} step={detentSteps ? 1 : step} value={position} onChange={e => {
+            const n = Number(e.target.value);
+            onChange(detentSteps ? detentSteps[Math.min(detentSteps.length - 1, Math.max(0, Math.round(n)))] : n);
+        }}/>
+      <output className="st-slider__readout" aria-hidden="true">{tr(label)}</output>
+    </div>);
+}
 /* ------------------------------------------------------------------- steps */
 export interface StepDef {
     n: number;

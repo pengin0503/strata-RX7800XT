@@ -2,13 +2,15 @@ import { tr } from '../lib/i18n';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { measureFrame, placeAnchored } from '../lib/overlay-place';
-export function FloatingMenu({ anchor, title, onClose, children, width = 232, side = false }: {
+export function FloatingMenu({ anchor, title, onClose, children, width = 232, side = false, interactive = false }: {
     anchor: HTMLElement | null;
     title: string;
     onClose: () => void;
     children: React.ReactNode;
     width?: number;
     side?: boolean;
+    /** Popovers with native controls use dialog focus and keyboard behavior, not menu navigation. */
+    interactive?: boolean;
 }) {
     const ref = useRef<HTMLDivElement>(null);
     const restoreFocus = useRef(true);
@@ -26,7 +28,7 @@ export function FloatingMenu({ anchor, title, onClose, children, width = 232, si
             setPlaced({ left: p.left, top: p.top, maxWidth: p.maxWidth, maxHeight: p.maxHeight });
         };
         place();
-        ref.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)')?.focus();
+        ref.current?.querySelector<HTMLElement>(interactive ? 'input:not(:disabled), button:not(:disabled), summary' : '[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)')?.focus();
         const resize = new ResizeObserver(place);
         if (ref.current)
             resize.observe(ref.current);
@@ -46,9 +48,10 @@ export function FloatingMenu({ anchor, title, onClose, children, width = 232, si
             if (restoreFocus.current && anchor?.isConnected)
                 anchor.focus({ preventScroll: true });
         };
-    }, [anchor, width, side]);
-    return createPortal(<div className="menu" role="menu" aria-label={tr(title)} ref={ref} style={{ ...placed, zIndex: anchor?.closest('[role="dialog"]') ? 'var(--layer-dialog-popover)' : 'var(--layer-popover)', width, maxWidth: placed.maxWidth ?? 'calc(100dvw - 24px)', maxHeight: placed.maxHeight ?? 'calc(100dvh - 24px)', overflowY: 'auto' }} onKeyDown={e => {
+    }, [anchor, width, side, interactive]);
+    return createPortal(<div className="menu" role={interactive ? 'dialog' : 'menu'} aria-label={tr(title)} ref={ref} style={{ ...placed, zIndex: anchor?.closest('[role="dialog"]') ? 'var(--layer-dialog-popover)' : 'var(--layer-popover)', width, maxWidth: placed.maxWidth ?? 'calc(100dvw - 24px)', maxHeight: placed.maxHeight ?? 'calc(100dvh - 24px)', overflowY: 'auto' }} onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (interactive && e.key !== 'Escape') return;
             const nodes = Array.from(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)') ?? []);
             const at = nodes.indexOf(document.activeElement as HTMLElement);
             if (['Escape', 'Tab'].includes(e.key)) {
@@ -62,5 +65,10 @@ export function FloatingMenu({ anchor, title, onClose, children, width = 232, si
                 e.preventDefault();
                 nodes[e.key === 'Home' ? 0 : e.key === 'End' ? nodes.length - 1 : (at + (e.key === 'ArrowDown' ? 1 : -1) + nodes.length) % nodes.length]?.focus();
             }
-        }}>{tr(children)}</div>, document.body);
+        }} onBlur={interactive ? e => {
+            if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) && !anchor?.contains(e.relatedTarget)) {
+                restoreFocus.current = false;
+                onClose();
+            }
+        } : undefined}>{tr(children)}</div>, document.body);
 }

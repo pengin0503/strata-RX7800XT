@@ -77,10 +77,23 @@ test('a default changes new chats only: a conversation already started keeps its
   assert.deepEqual(after.preferences.mode, 'plan', 'the next one takes the new default');
 });
 
-test('a stored value the composer cannot offer falls back instead of showing a dead choice', async () => {
+test('out-of-range stored defaults clamp to the nearest valid bound instead of resetting', async () => {
   const { store } = await load({ [PREFS_KEY]: JSON.stringify({ chatDefaults: { mode: 'everything-goes', thinking: 'Enormous', thinkingBudget: 999999 } }) });
   const chat = store.newSession();
   assert.deepEqual(chat.preferences.mode, 'manual');
   assert.deepEqual(chat.preferences.thinking, 'Medium');
-  assert.deepEqual(chat.preferences.thinkingBudget, 0);
+  // 999999 is above the slider's top step: it clamps to 32768 (it used to reset to 0).
+  assert.deepEqual(chat.preferences.thinkingBudget, 32768);
+});
+
+test('a stored thinking budget of 768 (a slider step) survives a reload, and effort values are unchanged', async () => {
+  const { store } = await load({ [PREFS_KEY]: JSON.stringify({ chatDefaults: { mode: 'manual', thinking: 'High', thinkingBudget: 768 } }) });
+  const chat = store.newSession();
+  assert.deepEqual(chat.preferences.thinking, 'High');
+  assert.deepEqual(chat.preferences.thinkingBudget, 768, '768 is a budget slider step and must not reset to No limit');
+  assert.ok(store.CHAT_BUDGET_STEPS.includes(768), 'the budget step list includes 768');
+  assert.deepEqual(store.CHAT_EFFORT_CHOICES, ['Off', 'Low', 'Medium', 'High', 'Max'], 'effort values are unchanged');
+  assert.equal(store.formatThinkingBudget(0), 'No limit');
+  assert.equal(store.formatThinkingBudget(768), '768');
+  assert.equal(store.formatThinkingBudget(2048), '2K');
 });

@@ -16,7 +16,7 @@ import http from 'node:http';
 import https from 'node:https';
 
 /** The thinking budgets the composer offers (0 = no limit is not a budget). */
-export const BUDGETS = Object.freeze([2048, 8192, 32768]);
+export const BUDGETS = Object.freeze([256, 512, 768, 1024, 2048, 4096, 8192, 16384, 32768]);
 const NATIVE_AGENT_COMPLETION_FLOOR = 1024;
 const MAX_PROXY_BODY_BYTES = 64 * 1024 * 1024;
 /** The offered budget nearest to what a chat asks for (0 stays 0). */

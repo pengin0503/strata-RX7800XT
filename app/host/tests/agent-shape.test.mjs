@@ -27,7 +27,7 @@ test('only the Expert settings that differ from their defaults are sent; the thi
   assert.equal(shapeBody({ ...body, max_tokens: 100 }, { sampling: { max_tokens: 500 } }).max_tokens, 100);
   assert.equal(shapeBody({ ...body, temperature: 1 }, { sampling: { temperature: 0.2 } }).temperature, 1, 'a field the request already has wins');
   assert.equal(shapeBody({ ...body, chat_template_kwargs: { enable_thinking: false } }, { budget: 8192 }).reasoning_budget_tokens, undefined, 'thinking off: no budget');
-  assert.deepEqual(BUDGETS, [2048, 8192, 32768]); assert.equal(nearestBudget(0), 0); assert.equal(nearestBudget(5000), 2048); assert.equal(nearestBudget(7000), 8192); assert.equal(nearestBudget('32768'), 32768);
+  assert.deepEqual(BUDGETS, [256, 512, 768, 1024, 2048, 4096, 8192, 16384, 32768]); assert.equal(nearestBudget(0), 0); assert.equal(nearestBudget(768), 768, 'a composer-chosen 768 reaches the engine unchanged'); assert.equal(nearestBudget(5000), 4096); assert.equal(nearestBudget(7000), 8192); assert.equal(nearestBudget('32768'), 32768);
 });
 
 test('only this computer and private networks are shaped, never a cloud address', () => {
@@ -59,7 +59,7 @@ test('the profile adds a response-settings copy of each shapeable route (local, 
     proxyBase: 'http://127.0.0.1:8791/api/internal/agent-llm',
   });
   const local = profile.routes.find(r => r.kind === 'local');
-  assert.deepEqual(Object.keys(local.shaped), ['0', '2048', '8192', '32768']);
+  assert.deepEqual(Object.keys(local.shaped), ['0', '256', '512', '768', '1024', '2048', '4096', '8192', '16384', '32768']);
   assert.equal(local.shaped[8192], 'strata-local~s8192');
   assert.deepEqual(Object.keys(profile.shapeTargets).sort(), [...Object.values(local.shaped), ...Object.values(profile.routes.find(r => r.connectionId === 'lan').shaped)].sort());
   assert.equal(profile.shapeTargets['strata-local~s0'], 'http://127.0.0.1:9001');

@@ -6588,6 +6588,29 @@ input[type='checkbox']:checked,
 .chat-defaults-row > span {
   min-width: 0;
 }
+/* Shared Slider (ui.tsx): range + live readout, using kit tokens only. */
+.st-slider-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.st-slider-field > .st-slider {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+.st-slider__readout {
+  flex: none;
+  min-width: 4ch;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  color: var(--st-accent-text);
+}
+.st-slider:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
 .dialog-surface--sheet {
   min-height: 0;
   height: auto;
@@ -7095,3 +7118,5 @@ input[type='checkbox']:checked,
 
 
 
+.composer-slider-endpoints{display:flex;justify-content:space-between;color:var(--st-text-muted);font-size:var(--st-font-size-sm)}
+.native-budget-field{display:flex;flex-direction:column;gap:4px;min-width:0}

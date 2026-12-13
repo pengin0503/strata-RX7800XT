@@ -1712,9 +1712,9 @@ class MixLoraMergeTests(unittest.TestCase):
         ref_py = merger._knots_merge_deltas([d1, d2, d3], density=0.7, force_pure_python=True)
         perm_py = merger._knots_merge_deltas([d3, d1, d2], density=0.7, force_pure_python=True)
 
-        self.assertLess(_max_abs_diff(ref_np.tolist(), perm_np.tolist()), 1e-10)
+        self.assertLess(_max_abs_diff(ref_np.tolist() if hasattr(ref_np, 'tolist') else ref_np, perm_np.tolist() if hasattr(perm_np, 'tolist') else perm_np), 1e-10)
         self.assertLess(_max_abs_diff(ref_py, perm_py), 1e-10)
-        self.assertLess(_max_abs_diff(ref_np.tolist(), ref_py), 1e-8)
+        self.assertLess(_max_abs_diff(ref_np.tolist() if hasattr(ref_np, 'tolist') else ref_np, ref_py), 1e-8)
 
         # Constructive vs destructive interference:
         # On [0, 0], d1=2.0 and d2=1.6 agree (+) while d3=-0.8 opposes (-).

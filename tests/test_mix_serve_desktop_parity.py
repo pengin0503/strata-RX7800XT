@@ -73,7 +73,7 @@ class MixServeDesktopParityTests(unittest.TestCase):
 
         self.assertTrue(TSX_CHAT_PICKER.is_file())
         chat_picker_src = TSX_CHAT_PICKER.read_text(encoding="utf-8")
-        self.assertIn("saveLastLoadedModel(", chat_picker_src)
+        self.assertIn("saveLastLoadedModel(model)", chat_picker_src)
 
         self.assertTrue(TSX_REASONING.is_file())
         reasoning_src = TSX_REASONING.read_text(encoding="utf-8")

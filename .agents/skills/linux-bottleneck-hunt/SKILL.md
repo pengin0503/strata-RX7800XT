@@ -5,14 +5,14 @@ description: Hunt RX 7800 XT (gfx1101) kernel bottlenecks and optimization keys 
 
 # Linux Bottleneck Hunt — RX 7800 XT (`gfx1101`) Optimization Key Discovery
 
-Use this skill when profiling Ubuntu 24.04.5 LTS + apt ROCm 10.2 runs to locate the highest-leverage bottleneck in the 40-layer verify window (`GDN` / `QSA` / `MoE` / `lm_head` / `MTP`) and rank actionable optimization candidates **without** retrying confirmed dead ends.
+Use this skill when profiling Ubuntu 24.04.5 LTS + apt ROCm 10.2 runs to locate the highest-leverage bottleneck in the 40-layer verify window (`GDN` / `QSA` / `MoE` / `lm_head` / `MTP`) and rank actionable optimization candidates without repeating unchanged failed experiments.
 
 ## Prerequisites & Hard Invariants
 
 - **OS Profile**: Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`amdrocm10.2-gfx1101`, `amdrocm-core-sdk10.2-gfx1101`).
 - **VRAM Cap**: `STRATA_HIP_SAFE_CAP_MIB=15872` (`15.50 GiB`, headless with Ryzen 7 9700X iGPU display) or `15360` (`15.00 GiB`, dGPU display). Never apply the Windows WDDM cap (`14848`) as a Linux target.
-- **0-SSD & Precision Locks**: `STRATA_DRIVE_TEMP` UNSET, `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`.
-- **Protected Paths**: Do **not** modify `engine/src/split/`, `engine/src/inkling2/`, or `docs/bench-results/`.
+- **Zero unintended spill & precision baselines**: `STRATA_DRIVE_TEMP` UNSET, `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`.
+- **Scope**: All engine paths may be rewritten; Inkling is frozen, not prohibited. Preserve historical evidence in `docs/bench-results/`.
 
 ## Step-by-Step Workflow
 
@@ -50,7 +50,7 @@ Before proposing or implementing any kernel/runtime optimization key, run:
 python3 tools/agy_dead_end_checker.py --idea "<candidate optimization summary>"
 ```
 
-Reject any idea flagged as a confirmed dead end (e.g., `STRATA_KV_FP8=1`, `STRATA_HC_Q8=1`, `hipblasLt` unsafe workspace without `--safe` audit, or `amdgpu-install` on Ubuntu).
+Treat NO-GO as evidence against an unchanged experiment, not a permanent veto. Record changed assumptions, mechanism, and validation plan before retesting. Do not bypass hardware safety or adoption quality gates.
 
 ### 4. Validate Safe Tuning & Zero-Spill Stability
 

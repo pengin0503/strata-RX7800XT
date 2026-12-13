@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed-baseline KLD, Needle 3/3, and 0-SSD regression guard for Strata PR #24."""
+"""KLD, Needle and zero-swap regression guard for Strata."""
 
 from __future__ import annotations
 
@@ -17,11 +17,11 @@ class GuardResult:
     verdict: str  # PASS | WARN_PASS | REJECT
     reasons: list[str]
     kld: float | None
-    needle_passed: int
+    needle_passed: int | None
     needle_total: int
     ppl_delta_pct: float | None
-    swap_in_delta: int
-    swap_out_delta: int
+    swap_in_delta: int | None
+    swap_out_delta: int | None
     os_tag: str
     context_len: str
 
@@ -29,11 +29,11 @@ class GuardResult:
 def evaluate_record(
     *,
     kld: float | None,
-    needle_passed: int,
+    needle_passed: int | None,
     needle_total: int = 3,
     ppl_delta_pct: float | None = None,
-    swap_in_delta: int = 0,
-    swap_out_delta: int = 0,
+    swap_in_delta: int | None = None,
+    swap_out_delta: int | None = None,
     max_kld: float = 0.006,
     warn_kld: float = 0.004,
     max_ppl_delta_pct: float = 1.5,
@@ -50,10 +50,13 @@ def evaluate_record(
     def _is_strict_int(val: Any) -> bool:
         return isinstance(val, int) and not isinstance(val, bool)
 
-    if not (_is_finite_num(max_kld) and max_kld >= 0.0 and _is_finite_num(warn_kld) and warn_kld >= 0.0):
+    if not (_is_finite_num(max_kld) and 0.0 <= max_kld <= 0.006 and _is_finite_num(warn_kld) and 0.0 <= warn_kld <= max_kld):
         rejected = True
         reasons.append(f"Invalid KLD thresholds: warn_kld={warn_kld!r}, max_kld={max_kld!r}")
-    elif kld is not None:
+    elif kld is None:
+        rejected = True
+        reasons.append("Missing measured KLD")
+    else:
         if not _is_finite_num(kld) or kld < 0.0:
             rejected = True
             reasons.append(f"Invalid KLD value: {kld!r}")
@@ -65,7 +68,7 @@ def evaluate_record(
             reasons.append(f"KLD {kld:.6f} in warn zone ({warn_kld:.6f}..{max_kld:.6f})")
 
     if (not _is_strict_int(needle_passed) or not _is_strict_int(needle_total)
-            or needle_total <= 0 or needle_passed < 0 or needle_passed != needle_total):
+            or needle_total < 3 or needle_passed < 0 or needle_passed != needle_total):
         rejected = True
         reasons.append(f"Needle parity failed: {needle_passed}/{needle_total}")
 
@@ -119,11 +122,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Strata KLD + Needle 3/3 + 0-SSD regression guard.")
     p.add_argument("--input", type=Path, help="JSON or JSONL batch of records to evaluate")
     p.add_argument("--kld", type=float, default=None)
-    p.add_argument("--needle-passed", type=int, default=3)
+    p.add_argument("--needle-passed", type=int, default=None)
     p.add_argument("--needle-total", type=int, default=3)
     p.add_argument("--ppl-delta-pct", type=float, default=None)
-    p.add_argument("--swap-in-delta", type=int, default=0)
-    p.add_argument("--swap-out-delta", type=int, default=0)
+    p.add_argument("--swap-in-delta", type=int, default=None)
+    p.add_argument("--swap-out-delta", type=int, default=None)
     p.add_argument("--max-kld", type=float, default=0.006)
     p.add_argument("--warn-kld", type=float, default=0.004)
     p.add_argument("--max-ppl-delta-pct", type=float, default=1.5)
@@ -142,21 +145,16 @@ def main(argv: list[str] | None = None) -> int:
             return val
         return float(val)
 
-    def _req_int(val: Any) -> Any:
-        if isinstance(val, bool):
-            return val
-        return int(val)
-
     if args.input:
         for rec in load_batch(args.input):
             results.append(
                 evaluate_record(
                     kld=_opt_float(rec.get("kld")),
-                    needle_passed=_req_int(rec.get("needle_passed", 3)),
-                    needle_total=_req_int(rec.get("needle_total", 3)),
+                    needle_passed=rec.get("needle_passed"),
+                    needle_total=rec.get("needle_total", 3),
                     ppl_delta_pct=_opt_float(rec.get("ppl_delta_pct")),
-                    swap_in_delta=_req_int(rec.get("swap_in_delta", 0)),
-                    swap_out_delta=_req_int(rec.get("swap_out_delta", 0)),
+                    swap_in_delta=rec.get("swap_in_delta"),
+                    swap_out_delta=rec.get("swap_out_delta"),
                     max_kld=args.max_kld,
                     warn_kld=args.warn_kld,
                     max_ppl_delta_pct=args.max_ppl_delta_pct,
@@ -199,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
             kld_s = f"{r.kld:.6f}" if r.kld is not None else "N/A"
             lines.append(
                 f"| `{r.os_tag}` | {r.context_len} | {kld_s} | {r.needle_passed}/{r.needle_total} | "
-                f"{r.swap_in_delta + r.swap_out_delta} | **{r.verdict}** | {'; '.join(r.reasons)} |"
+                f"{(r.swap_in_delta, r.swap_out_delta)} | **{r.verdict}** | {'; '.join(r.reasons)} |"
             )
         sys.stdout.write("\n".join(lines) + "\n")
 

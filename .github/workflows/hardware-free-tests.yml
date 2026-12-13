@@ -38,7 +38,7 @@ jobs:
             echo "=== Compiling ${src} ==="
             g++ -std=c++17 -O2 -Wall -Wextra -Werror \
               -fsanitize=address,undefined -fno-omit-frame-pointer \
-              -I. "${src}" -o "${bin}"
+              -I. -Iengine/include -Iengine/src/mix "${src}" -o "${bin}"
             echo "=== Running ${bin} ==="
             "${bin}"
           done

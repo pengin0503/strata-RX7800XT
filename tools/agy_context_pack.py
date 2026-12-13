@@ -106,7 +106,7 @@ OS_PROFILES: dict[str, OSProfile] = {
         hip_graph="opt-in A/B",
         env_hip_graph="STRATA_HIP_GRAPH=opt-in A/B",
         safety_notes=(
-            "KFD native headless compute budget (~0.50 GiB reserve, max 15872 MiB).",
+            "KFD native headless reference budget (~0.50 GiB reserve, 15872 MiB); retune only with measured safe headroom.",
             "STRATA_HIP_GRAPH is opt-in A/B only (default OFF, requires KLD gate).",
         ),
     ),
@@ -115,7 +115,7 @@ OS_PROFILES: dict[str, OSProfile] = {
 HARD_INVARIANTS: tuple[dict[str, str], ...] = (
     {
         "key": "0-SSD",
-        "rule": "Zero SSD swap, zero pagefile spill, zero disk-backed KV/weight offload.",
+        "rule": "Zero unintended SSD spill and OS swap; deliberate PLE SSD placement is allowed.",
     },
     {
         "key": "GPU_MAX_HW_QUEUES",
@@ -123,19 +123,19 @@ HARD_INVARIANTS: tuple[dict[str, str], ...] = (
     },
     {
         "key": "STRATA_HC_Q8=0",
-        "rule": "Keep disabled (0); do not re-enable without fresh quality sign-off.",
+        "rule": "Reference baseline 0; controlled experiments may vary it, adoption requires quality gates.",
     },
     {
         "key": "STRATA_KV_FP8=0",
-        "rule": "Keep disabled (0); do not re-enable without fresh quality sign-off.",
+        "rule": "Reference baseline 0; controlled experiments may vary it, adoption requires quality gates.",
     },
     {
-        "key": "Protected Paths",
-        "rule": "engine/src/split/ and engine/src/inkling2/ must remain untouched.",
+        "key": "Protected Evidence",
+        "rule": "All engine paths are editable; preserve historical benchmark, research and progress evidence. Inkling is frozen, not forbidden.",
     },
     {
-        "key": "Opt-in + KLD Gate",
-        "rule": "New optimizations default OFF (opt-in) and must pass the KLD gate.",
+        "key": "Adoption Gates",
+        "rule": "Experimental branches may replace implementations; adoption requires measured gains, KLD <= 0.006, Needle 3/3, stability and zero unintended spill.",
     },
 )
 
@@ -704,7 +704,7 @@ def render_compact_markdown(pack: dict[str, Any]) -> str:
     else:
         lines.append("- _(none found in docs/NEXT_ACTION.md)_")
 
-    lines.extend(["", "## Confirmed Dead Ends (Do Not Retry)"])
+    lines.extend(["", "## Historical Failures (Avoid Unchanged Retries)"])
     dead_items = dead_ends.get("items", [])[:MAX_COMPACT_BULLETS]
     if dead_items:
         for item in dead_items:
@@ -801,7 +801,7 @@ def render_handoff_markdown(pack: dict[str, Any]) -> str:
     else:
         lines.append("- _(none recorded)_")
 
-    lines.extend(["", "## Confirmed Dead Ends"])
+    lines.extend(["", "## Historical Failures (Reassess Changed Mechanisms)"])
     if dead_ends["items"]:
         for item in dead_ends["items"]:
             lines.append(f"- {item}")

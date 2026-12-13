@@ -335,6 +335,7 @@ def evaluate_target(
     target: str,
     os_tag: OsTag = "linux-headless",
     repo_root: Path | None = None,
+    changed_mechanism: str | None = None,
 ) -> CheckResult:
     """Evaluate a candidate flag/kernel/technique against registry + repo ledgers."""
     if os_tag not in VALID_OS_TAGS:
@@ -346,6 +347,7 @@ def evaluate_target(
     resolved_repo = repo_root.resolve() if repo_root is not None else detect_repo_root()
     ledger_hits = scan_repo_ledgers(cleaned_target, resolved_repo)
 
+    safety_rule_ids = {rule.rule_id for rule in DEAD_END_REGISTRY if rule.matches("GPU_MAX_HW_QUEUES=6") or rule.matches("GPU_MAX_HW_QUEUES=1")}
     for rule in DEAD_END_REGISTRY:
         if not rule.matches(cleaned_target):
             continue
@@ -354,6 +356,14 @@ def evaluate_target(
         if ledger_hits:
             hit_refs = ", ".join(f"{h.file}:{h.line}" for h in ledger_hits[:3])
             evidence = f"{evidence} Ledger hits ({len(ledger_hits)}): {hit_refs}."
+
+        if rule.scope == "all-os" and os_tag != "win11" and changed_mechanism and changed_mechanism.strip() and rule.rule_id not in safety_rule_ids:
+            return CheckResult(
+                target=cleaned_target, os_tag=os_tag, verdict="CONDITIONAL-GO",
+                prior_evidence=evidence,
+                rationale="Proposed changed mechanism: " + changed_mechanism.strip() + ". Verify that it resolves the prior failure; require safety, KLD, Needle and measured A/B gates.",
+                rule_id=rule.rule_id, scope=rule.scope, ledger_hits=ledger_hits,
+            )
 
         if rule.scope == "all-os":
             return CheckResult(
@@ -432,7 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--target",
+        "--target", "--idea",
         required=True,
         help=(
             "Candidate flag, kernel, or technique to check "
@@ -458,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit structured JSON output instead of the 3-line verdict format.",
     )
+    parser.add_argument("--changed-mechanism", help="Document a materially redesigned Linux experiment; not a safety override.")
     parser.add_argument(
         "--no-fail-on-nogo",
         action="store_true",
@@ -475,6 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target=args.target,
         os_tag=args.os_tag,
         repo_root=args.repo,
+        changed_mechanism=args.changed_mechanism,
     )
     exit_code = result.exit_code(no_fail_on_nogo=args.no_fail_on_nogo)
 

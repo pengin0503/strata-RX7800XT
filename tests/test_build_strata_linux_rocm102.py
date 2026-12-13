@@ -17,8 +17,9 @@ class TestBuildStrataLinuxRocm102(unittest.TestCase):
         r = subprocess.run(["bash", str(SCRIPT), "--dry-run", "--clean"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("DAMDGPU_TARGETS=gfx1101", r.stdout)
-        self.assertIn("DSTRATA_ENABLE_HIP=ON", r.stdout)
         self.assertIn("DSTRATA_ENABLE_CUDA=OFF", r.stdout)
+        self.assertIn("DSTRATA_ENABLE_HIP=ON", r.stdout)
+        self.assertIn("DCMAKE_HIP_ARCHITECTURES=gfx1101", r.stdout)
 
 
 if __name__ == "__main__":

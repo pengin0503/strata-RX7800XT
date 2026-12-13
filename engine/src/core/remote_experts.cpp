@@ -448,7 +448,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     if (spin) {
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
-            strata::platform::cpu_relax();
+            strata_cpu_pause();
         }
         if (!check(e, "finish", err, device_)) return false;
     } else if (!check(cudaStreamSynchronize(stream_), "finish", err, device_)) {

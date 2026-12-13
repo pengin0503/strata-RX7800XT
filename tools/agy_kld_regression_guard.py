@@ -17,11 +17,11 @@ class GuardResult:
     verdict: str  # PASS | WARN_PASS | REJECT
     reasons: list[str]
     kld: float | None
-    needle_passed: int
+    needle_passed: int | None
     needle_total: int
     ppl_delta_pct: float | None
-    swap_in_delta: int
-    swap_out_delta: int
+    swap_in_delta: int | None
+    swap_out_delta: int | None
     os_tag: str
     context_len: str
 
@@ -29,11 +29,11 @@ class GuardResult:
 def evaluate_record(
     *,
     kld: float | None,
-    needle_passed: int,
+    needle_passed: int | None,
     needle_total: int = 3,
     ppl_delta_pct: float | None = None,
-    swap_in_delta: int = 0,
-    swap_out_delta: int = 0,
+    swap_in_delta: int | None = None,
+    swap_out_delta: int | None = None,
     max_kld: float = 0.006,
     warn_kld: float = 0.004,
     max_ppl_delta_pct: float = 1.5,

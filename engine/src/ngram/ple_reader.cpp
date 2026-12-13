@@ -15,7 +15,8 @@
 #include <limits>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
+#include <memory>
+#include <stdexcept>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define STRATA_PLE_X86 1
@@ -282,7 +283,7 @@ struct RowCache {
     uint64_t set_mask = 0;                // non-zero when sets is a power of two > 1
     uint32_t rb = ROW_BYTES;              // bytes per row
     std::vector<uint32_t> keys;           // sets * WAYS
-    std::vector<uint8_t> data;            // sets * WAYS * rb
+    std::unique_ptr<uint8_t[]> data;      // sets * WAYS * rb, readable only after a key match
     std::vector<uint8_t> next;            // per-set CLOCK hand (0..7)
     mutable std::vector<uint8_t> ref_bits;// 1 byte per set = 8 reference bits for 8 ways
     uint64_t used = 0;
@@ -291,7 +292,7 @@ struct RowCache {
         sets = 0;
         set_mask = 0;
         keys.clear();
-        data.clear();
+        data.reset();
         next.clear();
         ref_bits.clear();
         used = 0;
@@ -308,7 +309,13 @@ struct RowCache {
         }
         set_mask = (sets > 1 && (sets & (sets - 1)) == 0) ? (sets - 1) : 0;
         keys.assign(static_cast<size_t>(sets * WAYS), EMPTY);
-        data.assign(static_cast<size_t>(sets * WAYS * rb), 0);
+        const size_t capacity = static_cast<size_t>(sets * WAYS * rb);
+        data.reset(new uint8_t[capacity]);
+        // The complete row is written before its non-EMPTY key is published.
+        // Optional first-touch avoids dirtying unused pages; still budget the
+        // whole configured cache, since it can fill later in a session.
+        const char* lazy = std::getenv("STRATA_PLE_LAZY_ROW_CACHE");
+        if (!lazy || std::strcmp(lazy, "1") != 0) std::memset(data.get(), 0, capacity);
         next.assign(static_cast<size_t>(sets), 0);
         ref_bits.assign(static_cast<size_t>(sets), 0);
         used = 0;
@@ -397,9 +404,9 @@ struct RowCache {
             ref_bits[s] = bits;
             next[s] = static_cast<uint8_t>((w + 1u) & 7u);
         }
+        std::memcpy(&data[(base + w) * rb], bytes, rb);
         keys[base + w] = row;
         ref_bits[s] |= static_cast<uint8_t>(1u << w);
-        std::memcpy(&data[(base + w) * rb], bytes, rb);
     }
 };
 
@@ -433,6 +440,42 @@ struct Job {
     void clear_uses() {
         has_inline_use = false;
         extra_uses.clear();
+    }
+};
+
+// Large direct-read batches only. Store indices into the existing unsorted
+// jobs, not pointers: vector growth cannot invalidate an index. Every hit
+// compares the complete page offset. No node alloc/free per distinct page.
+struct PageIndex {
+    std::vector<uint32_t> slots;
+
+    void clear() { slots.clear(); }
+    size_t probe(uint64_t page, const std::vector<Job>& jobs) const {
+        const size_t mask = slots.size() - 1;
+        const uint64_t x = (page / PAGE) * 0x9E3779B97F4A7C15ull;
+        size_t i = static_cast<size_t>(x ^ (x >> 32)) & mask;
+        while (slots[i] != EMPTY && jobs[slots[i]].offset != page) i = (i + 1) & mask;
+        return i;
+    }
+    void reset(size_t estimate) {
+        size_t n = 128;
+        while (n / 2 < estimate) n *= 2;  // estimate <= 4096
+        slots.assign(n, EMPTY);
+    }
+    // Returns jobs.size() when the caller must append the new job.
+    size_t index(uint64_t page, const std::vector<Job>& jobs) {
+        size_t i = probe(page, jobs);
+        if (slots[i] != EMPTY) return slots[i];
+        if (jobs.size() >= slots.size() / 2) {
+            if (slots.size() > slots.max_size() / 2) throw std::length_error("PleReader page index");
+            slots.assign(slots.size() * 2, EMPTY);
+            for (size_t j = 0; j < jobs.size(); ++j)
+                slots[probe(jobs[j].offset, jobs)] = static_cast<uint32_t>(j);
+            i = probe(page, jobs);
+        }
+        // issue rejects n > UINT32_MAX, so the last legal index is EMPTY-1.
+        slots[i] = static_cast<uint32_t>(jobs.size());
+        return jobs.size();
     }
 };
 
@@ -477,7 +520,7 @@ struct PleReader::Impl {
     std::vector<Job> queue;               // not yet submitted (consumed from queue_head; reset when drained)
     size_t queue_head = 0;
     std::vector<TicketSlot> tickets;      // flat active tickets (pre-reserved; zero heap alloc on issue/collect)
-    std::unordered_map<uint64_t, size_t> scratch_by_page; // reusable page dedup map (zero-alloc steady state)
+    PageIndex scratch_by_page;
     std::vector<Job> scratch_jobs;        // reusable batch job buffer (zero-alloc steady state)
     uint32_t next_ticket = 1;
     RowCache cache;
@@ -657,13 +700,18 @@ struct PleReader::Impl {
             free_slots.push_back(s);
             return false;
         }
+        uint32_t last_cached = EMPTY;
         if (j.has_inline_use) {
             std::memcpy(j.inline_use.dst, buf + j.inline_use.in_page, row_bytes);
             cache.insert(j.inline_use.row, buf + j.inline_use.in_page);
+            last_cached = j.inline_use.row;
         }
         for (const Use& u : j.extra_uses) {
             std::memcpy(u.dst, buf + u.in_page, row_bytes);
-            cache.insert(u.row, buf + u.in_page);
+            // A consecutive repeat can only set the same CLOCK reference
+            // bit again. Never skip across another insert (possible eviction).
+            if (u.row != last_cached) cache.insert(u.row, buf + u.in_page);
+            last_cached = u.row;
         }
         dec_ticket_pending(j.ticket);
         j.clear_uses();
@@ -1255,10 +1303,9 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     } else {
         auto& by_page = m.scratch_by_page;                // aligned offset -> index in `jobs`
         auto& jobs = m.scratch_jobs;
-        by_page.clear();
         jobs.clear();
         const size_t est = std::min<size_t>(n, 4096u);
-        if (by_page.bucket_count() < est) by_page.reserve(est);
+        by_page.reset(est);
         if (jobs.capacity() < est) jobs.reserve(est);
         const uint32_t rb = m.row_bytes;
         for (size_t i = 0; i < n; ++i) {
@@ -1276,15 +1323,14 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
-            auto f = by_page.find(first);
-            if (f != by_page.end()) {
-                Job& j = jobs[f->second];
+            const size_t index = by_page.index(first, jobs);
+            if (index != jobs.size()) {
+                Job& j = jobs[index];
                 j.length = std::max(j.length, length);
                 j.add_use(Use{rows[i], (uint32_t) (at - first), dst});
                 ++m.stats.dedup_rows;
                 continue;
             }
-            by_page.emplace(first, jobs.size());
             Job j;
             j.offset = first;
             j.length = length;

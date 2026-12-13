@@ -94,6 +94,17 @@
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
+            const bool swift_mid = dev_hits && swift_topk_.enabled() && SwiftMidTopK::middle(l);
+#if defined(STRATA_USE_HIP)
+            if (swift_mid) {
+                if (l == 6 && grp == 0)
+                    std::fprintf(stderr, "strata verify: experimental Swift top-k layers 6..33, mass=%g (0=fixed 6), T=%d, changes output\n",
+                                 (double) swift_topk_.mass, T);
+                swift_mid_hits_plan(ids_ + tb * K, w_ + tb * K, swift_topk_.mass, n,
+                                    hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+            } else
+#endif
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -111,7 +122,8 @@
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
+            // Swift publishes the actual post-pruning zeroes; host and GPU never decide K independently.
+            if (remote_opt_ || always_publish_ || swift_mid)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {

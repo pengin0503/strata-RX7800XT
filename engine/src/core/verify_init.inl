@@ -787,6 +787,20 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         had_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_embd), (int) g.n_embd);
         had_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_ff), (int) g.n_ff);
     }
+#if defined(STRATA_USE_HIP)
+    // Freeze the policy before any graph is captured. No per-step environment lookups;
+    // device_hits_active() additionally enforces the single-GPU, zero-PCIe execution path.
+    swift_topk_ = {};
+    const auto requested = SwiftMidTopK::from_env();
+    if (requested.enabled() && device_hits_ && lb_ == 0 && le_ == g.n_layers &&
+        SwiftMidTopK::geometry(g.n_layers, g.n_expert, ss.k, g.n_embd, g.n_ff) &&
+        !ColdDynamicTopKConfig::from_env().enabled && tail_skip_rank() == 0 &&
+        !std::getenv("STRATA_MOE_DECOUPLED_K1") && !std::getenv("STRATA_MOE_DECOUPLED_K2")) {
+        cudaDeviceProp props{};
+        if (cudaGetDeviceProperties(&props, device_) == cudaSuccess && strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101"))
+            swift_topk_ = requested;
+    }
+#endif
     sink_.staging = (unsigned long long) staging_;
     sink_.staging_cap = kStagingBlobs;
     (void) TS;

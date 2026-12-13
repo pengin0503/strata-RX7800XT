@@ -55,6 +55,9 @@ void Verifier::set_plan_slot(int grp) {
     sink_.device_hits_only = !last_batch_ && device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
+    // The host reads this only on layers where the graph publishes weights. The
+    // same slot and device_hits_active() predicate select both sides of the ring.
+    sink_.swift_weights = sink_.device_hits_only && swift_topk_.enabled() ? h_w_ + (size_t) tb * 8 : nullptr;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
     // buffer over P2P (expert_pool_dispatch_multi); unset, they come back through the host as before.
     const char* p2p_scatter_env = std::getenv("STRATA_P2P_DECODE_SCATTER");

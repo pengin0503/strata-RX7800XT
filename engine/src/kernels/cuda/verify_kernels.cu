@@ -9,6 +9,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/swift_mid_topk.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 stores divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
@@ -532,12 +533,12 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
 }
 
-template <int NT>
-__global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
-                                                                const int32_t* __restrict__ res, int n_expert,
-                                                                const uint8_t* cache_base,
-                                                                const unsigned long long* slot_off, long long blob,
-                                                                int32_t* __restrict__ pl, long long capx) {
+template <int NT, bool Swift>
+__device__ __forceinline__ void resident_hits_plan_impl(const int32_t* __restrict__ ids, int n, int k,
+                                                         const int32_t* __restrict__ res, int n_expert,
+                                                         const uint8_t* cache_base, const unsigned long long* slot_off,
+                                                         long long blob, int32_t* __restrict__ pl, long long capx,
+                                                         const float* weights) {
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
@@ -548,7 +549,8 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
     int32_t slot = -1;
     if (tid < n) {
         eid = ids[tid];
-        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+        const bool dropped = Swift && strata::core::SwiftMidTopK::skip(weights, tid);
+        slot = (!dropped && eid >= 0 && eid < n_expert) ? res[eid] : -1;
         s_ids[tid] = slot >= 0 ? eid : -1;
     } else {
         s_ids[tid] = -1;
@@ -621,6 +623,29 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
         counts[2] = 0;
     }
 }
+
+template <int NT>
+__global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
+                                                                const int32_t* __restrict__ res, int n_expert,
+                                                                const uint8_t* cache_base,
+                                                                const unsigned long long* slot_off, long long blob,
+                                                                int32_t* __restrict__ pl, long long capx) {
+    resident_hits_plan_impl<NT, false>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, nullptr);
+}
+
+#if defined(STRATA_USE_HIP)
+template <int NT>
+__global__ void __launch_bounds__(NT) swift_mid_hits_plan_kernel(const int32_t* ids, float* weights, float mass, int n_tok,
+                                                                 const int32_t* res, const uint8_t* cache_base,
+                                                                 const unsigned long long* slot_off, long long blob,
+                                                                 int32_t* pl, long long capx) {
+    // Same CTA as the existing plan. Publish each token's weights before the
+    // per-entry lanes pick their slots; no extra graph node or device buffer.
+    if ((int) threadIdx.x < n_tok) strata::core::SwiftMidTopK{mass}.prune(weights + threadIdx.x * 8);
+    __syncthreads();
+    resident_hits_plan_impl<NT, true>(ids, n_tok * 8, 8, res, 256, cache_base, slot_off, blob, pl, capx, weights);
+}
+#endif
 
 template <int NT>
 __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __restrict__ ids, float* __restrict__ w,
@@ -788,6 +813,22 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
     }
     check("resident_hits_plan");
 }
+#if defined(STRATA_USE_HIP)
+void swift_mid_hits_plan(const int32_t* ids, float* weights, float mass, int n_tok, const int32_t* res_layer,
+                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                         int32_t* plan, long long capx, void* stream) {
+    static_assert(kVerifyMaxT * 8 <= kResidentPlanMax, "Swift hit plan must fit a verify group");
+    if (n_tok < 1 || n_tok > kVerifyMaxT || capx < n_tok * 8) {
+        std::fprintf(stderr, "swift_mid_hits_plan: invalid window: %d tokens, capacity %lld\n", n_tok, capx);
+        std::exit(1);
+    }
+    constexpr int nt = kVerifyMaxT * 8 <= kResidentPlanNarrow ? kResidentPlanNarrow : kResidentPlanMax;
+    swift_mid_hits_plan_kernel<nt><<<1, nt, 0, (cudaStream_t) stream>>>(
+        ids, weights, mass, n_tok, res_layer, cache_base, slot_off, blob, plan, capx);
+    check("swift_mid_hits_plan");
+}
+#endif
+
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream) {
     const int n_entries = n_tok * k;

@@ -145,6 +145,12 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
+#if defined(STRATA_USE_HIP)
+/// Fused Swift pruning + resident hit plan (256 experts, K=8). IDs and activation row offsets stay intact.
+void swift_mid_hits_plan(const int32_t* ids, float* weights, float mass, int n_tok, const int32_t* res_layer,
+                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                         int32_t* plan, long long capx, void* stream);
+#endif
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
 /// weights so their sum equals the row's original router weight sum.

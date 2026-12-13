@@ -4,9 +4,12 @@
 Evaluates JSONL output from tools/UBUNTU-ROCM102-AB-MATRIX-RUNNER.sh (or any
 matching benchmark JSONL) against RX 7800 XT hard invariants:
   - Strict 0-SSD (pswpin_delta == pswpout_delta == pgmajfault_delta == 0)
-  - Quality gate (single delta_kld <= 0.005, cumulative <= 0.01, needle == 3/3)
+  - Quality gate (single delta_kld <= 0.005, cumulative <= 0.006, needle == 3/3)
   - Power-efficiency gate (Red-Team P2 #10: tok/J guard for interrupt_off)
   - Speedup ranking vs baseline
+Exit 3 means evidence is incomplete; timing-only runs cannot authorize adoption.
+Both arms require measured peak_ram_mib, peak_vram_mib, decode_ms_per_token,
+stable (boolean), delta_kld, needle_pass and all three integer VM deltas.
 """
 
 from __future__ import annotations
@@ -16,17 +19,18 @@ import dataclasses
 import json
 import math
 import pathlib
+import re
 import sys
 from typing import Any
 
 SINGLE_KLD_LIMIT = 0.005
-CUMULATIVE_KLD_LIMIT = 0.010
+CUMULATIVE_KLD_LIMIT = 0.006
 
 
 @dataclasses.dataclass
 class AbCaseJudgment:
     case: str
-    verdict: str  # "BASELINE" | "ADOPT" | "HOLD" | "REJECT"
+    verdict: str  # "BASELINE" | "ADOPT" | "HOLD" | "REJECT" | "UNMEASURED"
     decode_tok_s: float | None
     prefill_tok_s: float | None
     avg_power_w: float | None
@@ -47,34 +51,49 @@ def _safe_float(val: Any) -> float | None:
         return None
     try:
         fval = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return fval if math.isfinite(fval) else None
 
 
-def _safe_int(val: Any, default: int = 0) -> int:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        if isinstance(val, float):
-            return int(val) if math.isfinite(val) else default
-        return int(val)
-    except (TypeError, ValueError):
-        return default
+def parse_mix_metrics(log: str) -> dict[str, Any]:
+    """Only parse the final strata-mix timing block, never generated text."""
+    _, marker, tail = log.rpartition("--- METRICS ---")
+    if not marker:
+        return {}
+    num = r"(\d+(?:\.\d+)?)"
+    pf = re.search(rf"^Prefill\s*:\s*(\d+) toks in {num} ms \({num} ms/tok, {num} tok/s\)$", tail, re.M)
+    dec = re.search(rf"^Decode\s*:\s*(\d+) toks \((\d+) steps\) in {num} ms \({num} ms/tok, {num} tok/s\)$", tail, re.M)
+    result: dict[str, Any] = {}
+    if pf and int(pf[1]) > 0:
+        result.update(prefill_tokens=int(pf[1]), prefill_ms=_safe_float(pf[2]), prefill_tok_s=_safe_float(pf[4]))
+    # The first generated token belongs to prefill. The engine clamps the
+    # denominator to 1 for a single output token: that is not a decode sample.
+    if dec and int(dec[1]) > 1 and int(dec[2]) == int(dec[1]) - 1:
+        result.update(decode_steps=int(dec[2]), decode_ms=_safe_float(dec[3]),
+                      decode_ms_per_token=_safe_float(dec[4]), decode_tok_s=_safe_float(dec[5]))
+    return result
 
 
-def _safe_bool(val: Any, default: bool = True) -> bool:
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in {"false", "0", "no", "off", ""}:
-            return False
-        if low in {"true", "1", "yes", "on"}:
-            return True
-    return bool(val)
+def _missing_evidence(rec: dict[str, Any]) -> list[str]:
+    missing = []
+    for key in ("decode_tok_s", "prefill_tok_s", "decode_ms_per_token", "peak_ram_mib", "peak_vram_mib"):
+        if (_safe_float(rec.get(key)) or 0) <= 0:
+            missing.append(key)
+    for key in ("pswpin_delta", "pswpout_delta", "pgmajfault_delta"):
+        if type(rec.get(key)) is not int:
+            missing.append(key)
+    if "zero_ssd_ok" in rec and not isinstance(rec["zero_ssd_ok"], bool):
+        missing.append("zero_ssd_ok")
+    if not isinstance(rec.get("stable"), bool):
+        missing.append("stable")
+    if _safe_float(rec.get("delta_kld")) is None:
+        missing.append("delta_kld")
+    if "cumulative_delta_kld" in rec and _safe_float(rec["cumulative_delta_kld"]) is None:
+        missing.append("cumulative_delta_kld")
+    if not rec.get("needle_pass"):
+        missing.append("needle_pass")
+    return missing
 
 
 def _total_gpu_power(rec: dict[str, Any]) -> float | None:
@@ -102,7 +121,15 @@ def judge_records(
     if not records:
         return []
 
-    base_rec = next((r for r in records if r.get("case") == "baseline"), records[0])
+    baselines = [r for r in records if r.get("case") == "baseline"]
+    base_rec = baselines[0] if len(baselines) == 1 else {}
+    base_ready = not _missing_evidence(base_rec) and (
+        base_rec["stable"] and base_rec.get("zero_ssd_ok", True)
+        and all(base_rec[k] == 0 for k in ("pswpin_delta", "pswpout_delta", "pgmajfault_delta"))
+        and base_rec["needle_pass"] == "3/3"
+        and float(base_rec["delta_kld"]) <= SINGLE_KLD_LIMIT
+        and float(base_rec.get("cumulative_delta_kld", 0)) <= CUMULATIVE_KLD_LIMIT
+    )
     base_dec = _safe_float(base_rec.get("decode_tok_s"))
     base_pre = _safe_float(base_rec.get("prefill_tok_s"))
     base_pwr = _total_gpu_power(base_rec)
@@ -124,12 +151,10 @@ def judge_records(
             else None
         )
 
-        d_in = _safe_int(rec.get("pswpin_delta", 0))
-        d_out = _safe_int(rec.get("pswpout_delta", 0))
-        d_maj = _safe_int(rec.get("pgmajfault_delta", 0))
-        zero_ssd_ok = (d_in == 0 and d_out == 0 and d_maj == 0) and _safe_bool(
-            rec.get("zero_ssd_ok", True), default=True
-        )
+        missing = _missing_evidence(rec)
+        deltas = [rec.get(k) for k in ("pswpin_delta", "pswpout_delta", "pgmajfault_delta")]
+        spill = rec.get("zero_ssd_ok") is False or any(type(d) is int and d != 0 for d in deltas)
+        zero_ssd_ok = not spill and all(type(d) is int for d in deltas) and "zero_ssd_ok" not in missing
 
         delta_kld = _safe_float(rec.get("delta_kld"))
         cum_kld = _safe_float(rec.get("cumulative_delta_kld"))
@@ -138,10 +163,10 @@ def judge_records(
         reasons: list[str] = []
         quality_ok = True
 
-        if not zero_ssd_ok:
-            reasons.append(
-                f"0-SSD_VIOLATION (pswpin={d_in}, pswpout={d_out}, pgmajfault={d_maj})"
-            )
+        if spill:
+            reasons.append(f"0-SSD_VIOLATION (pswpin, pswpout, pgmajfault)={deltas}")
+        if rec.get("stable") is False:
+            reasons.append("UNSTABLE")
         if delta_kld is not None and delta_kld > SINGLE_KLD_LIMIT:
             quality_ok = False
             reasons.append(f"SINGLE_KLD_EXCEEDED ({delta_kld:.6f} > {SINGLE_KLD_LIMIT})")
@@ -150,7 +175,7 @@ def judge_records(
             reasons.append(
                 f"CUMULATIVE_KLD_EXCEEDED ({cum_kld:.6f} > {CUMULATIVE_KLD_LIMIT})"
             )
-        if needle is not None and str(needle) != "3/3":
+        if needle and str(needle) != "3/3":
             quality_ok = False
             reasons.append(f"NEEDLE_REGRESSION ({needle} != 3/3)")
 
@@ -158,14 +183,20 @@ def judge_records(
         pre_gain = _pct_delta(pre, base_pre)
         tpj_delta = _pct_delta(tpj, base_tpj)
 
-        if name == "baseline":
-            verdict = "BASELINE"
-            if not zero_ssd_ok or not quality_ok:
-                verdict = "REJECT"
-            else:
-                reasons.append("reference exact baseline")
-        elif not zero_ssd_ok or not quality_ok:
+        if name == "candidate" and any(
+            rec.get(key) != base_rec.get(key) for key in ("model", "ids_file", "prefill_tokens", "flags")
+        ):
+            missing.append("matched build inputs")
+        if name == "interrupt_off" and tpj_delta is None:
+            missing.append("power")
+        if spill or not quality_ok or rec.get("stable") is False:
             verdict = "REJECT"
+        elif missing or not base_ready:
+            verdict = "UNMEASURED"
+            reasons.append("missing/invalid: " + (", ".join(missing) if missing else "valid unique baseline"))
+        elif name == "baseline":
+            verdict = "BASELINE"
+            reasons.append("reference exact baseline")
         else:
             best_gain = max(
                 g for g in (dec_gain, pre_gain) if g is not None
@@ -199,7 +230,7 @@ def judge_records(
                 prefill_gain_pct=pre_gain,
                 tok_per_joule_delta_pct=tpj_delta,
                 zero_ssd_ok=zero_ssd_ok,
-                quality_ok=quality_ok,
+                quality_ok=quality_ok and delta_kld is not None and needle == "3/3" and "cumulative_delta_kld" not in missing,
                 reasons=reasons,
             )
         )
@@ -277,7 +308,9 @@ def main(argv: list[str] | None = None) -> int:
         print(format_markdown(judgments))
 
     has_baseline_fail = any(j.case == "baseline" and j.verdict == "REJECT" for j in judgments)
-    return 2 if has_baseline_fail else 0
+    if has_baseline_fail:
+        return 2
+    return 3 if not judgments or any(j.verdict == "UNMEASURED" for j in judgments) else 0
 
 
 if __name__ == "__main__":

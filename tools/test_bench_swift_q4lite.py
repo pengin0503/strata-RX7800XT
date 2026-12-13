@@ -169,6 +169,16 @@ class SwiftBench(SwiftFiles):
             self.assertEqual(command[command.index("--kv-resident") + 1], "16384")
         self.assertNotEqual(self.run_bench(*args, "--kv-resident", "65536"), 0)
 
+    def test_compute_profile_wraps_only_explicit_treatment(self):
+        self.assertNotEqual(self.run_bench("--dry-run", "--arm", "compute-profile"), 0)
+        self.assertNotEqual(self.run_bench("--dry-run", "--arm", "compute-profile", "--compute-card", "../card2"), 0)
+        self.assertEqual(self.run_bench("--dry-run", "--arm", "compute-profile", "--compute-card", "card2"), 0)
+        report = json.loads(self.stdout.getvalue())
+        a, b = (report["commands"][side] for side in "AB")
+        self.assertTrue(b[1].endswith("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"))
+        self.assertEqual(b[2:6], ["--gpu-profile-only", "--card", "card2", "--"])
+        self.assertEqual(b[6:], a)
+
     def test_deny_mix_s_and_stale_pack(self):
         for field, name in (("binary", "strata-mix"), ("native", "Swift-mix-s.gguf"), ("ple", "PLE-Q5_1.gguf"),
                             ("mtp", "mix_s"), ("pack", "MIX-S-pack")):
@@ -246,6 +256,8 @@ class SwiftBench(SwiftFiles):
                 table = self.paths["profile"].with_name("lt.txt")
                 table.write_text("STRATA_HIPBLASLT_TUNING_V1 gfx1101 100500\nf16 8192 2048 8192 8192 42\n")
                 opts.extend(["--lt-tuning", str(table)])
+            if arm == "compute-profile":
+                opts.extend(["--compute-card", "card2"])
             if arm == "ple-copy":
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
@@ -256,8 +268,8 @@ class SwiftBench(SwiftFiles):
             a, b = (plan["commands"][side] for side in "AB")
             self.assertEqual("--mtp-q4" in a, arm == "q4-packed")
             self.assertEqual("--mtp-q4" in b, arm in ("q4-packed", "q4-head"))
-            self.assertEqual(a == b, arm not in ("profile", "q4-head"))
-            self.assertEqual(plan["env"]["A"] == plan["env"]["B"], arm in ("profile", "q4-head"))
+            self.assertEqual(a == b, arm not in ("profile", "q4-head", "compute-profile"))
+            self.assertEqual(plan["env"]["A"] == plan["env"]["B"], arm in ("profile", "q4-head", "compute-profile"))
             self.assertNotIn("STRATA_MTP_ROOM_MIN", plan["env"]["A"])
             self.assertNotIn("--kv-grow", a)
 

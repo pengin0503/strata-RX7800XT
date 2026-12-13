@@ -74,6 +74,7 @@ controlled environment settings. Use the same binary containing the relevant por
 | T2-4 | `topk-mid`, `topk-mass` | Fixed K=6 or mass 0.92 on Swift middle layers, only on the partial-residency device-hit plan; both arms use `--pcie-frac 0` |
 | T2-5 | `kv-hot`, `kv-cold-q4` | First compare INT8 CLOCK → 8192 recent + 16 sink cells; separately compare INT8 → Q4_64 cold prompt pages with the same hot policy. Use a longer prompt and an explicit streaming window, e.g. `--max-context 131072 --kv-resident 32768` |
 | T3-2 | [`lt-warm`](research/SWIFT_HIPBLASLT_WARM.md) | `--lt-tuning` calibrated on gfx1101, same file on both sides; lazy → pre-resolved Lt descriptors |
+| T3-2 | `compute-profile` | Supply `--compute-card cardN` explicitly; only B temporarily applies the driver's COMPUTE mode and the runner verifies restoration |
 | T4-1 | `q6k`, `q6k-v2`, `kquant-all` | Q6_K switch, V2 with Q6_K enabled, or KQ_ALL **unset**→1 with Q6_K enabled |
 | T4-2/3 | `swiglu`, `dpp` | fused shared SwiGLU or attention DPP 0→1 |
 | T4-4/5 | `ple-copy`, `swizzle` | generic PLE copy (Q8_0, not compact IQ4_NL; >16,385 prompt IDs) or WMMA swizzle |
@@ -91,8 +92,9 @@ touching no experts is not a performance experiment.
 ## Evidence and limits
 
 For T3-2 power-profile comparisons, keep stock clocks and use
-`tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh --gpu-profile-only --card cardN -- <command>`
-only for the COMPUTE treatment. Confirm the RX 7800 XT card number first. The wrapper
+`--arm compute-profile --compute-card cardN`. Confirm the RX 7800 XT card number first.
+The runner invokes the wrapper only for B and reads the original profile before and
+after both arms. The wrapper
 requires readable Navi32 profile controls, resolves the driver-advertised COMPUTE ID,
 and restores the actual starting GPU/DPM settings. It does not change CPU EPP,
 affinity, niceness or clocks; the control arm runs the same command without it.

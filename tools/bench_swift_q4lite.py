@@ -63,12 +63,14 @@ ARMS = {
     "resident-router": ("SWIFT_RESIDENT_MARGIN", None, "0.125", {"VERIFY_DEVICE_HITS": "1"}),
     "kv-hot": ("KV_HOT_RECENT", None, "8192", {"KV_HOT_SINK": "16"}),
     "kv-cold-q4": ("KV_COLD_Q4", None, "1", {"KV_HOT_RECENT": "8192", "KV_HOT_SINK": "16"}),
+    "compute-profile": (None, None, None, {}),
     "q4-head": (None, None, None, {"MTP_Q4_PACKED": "0"}),
     "q4-packed": ("MTP_Q4_PACKED", "0", "1", {}),
     "profile": (None, None, None, {}),
 }
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"}
+COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
 
 
@@ -197,6 +199,9 @@ def read_prompt(path, vocab, max_new, max_context=32768):
 
 def validate(a):
     require((a.arm == "lt-warm") == bool(a.lt_tuning), "--lt-tuning is required only for --arm lt-warm")
+    require((a.arm == "compute-profile") == bool(a.compute_card),
+            "--compute-card is required only for --arm compute-profile")
+    require(not a.compute_card or re.fullmatch(r"card\d+", a.compute_card), "--compute-card must name a DRM card")
     require((a.arm == "profile") == bool(a.candidate_profile),
             "--candidate-profile is required only for --arm profile")
     files, vocab, draft = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
@@ -228,7 +233,20 @@ def command(a, side):
         extra += ["--mtp-q4", "head"]
     if a.arm in PARTIAL_DEVICE_HITS_ARMS:
         extra += ["--pcie-frac", 0]
-    return engine_command(a, profile, extra) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
+    cmd = engine_command(a, profile, extra) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
+    if a.arm == "compute-profile" and side == "B":
+        return ["bash", str(COMPUTE_WRAPPER), "--gpu-profile-only", "--card", a.compute_card, "--", *cmd]
+    return cmd
+
+
+def compute_profile_plan(card):
+    p = subprocess.run(["bash", str(COMPUTE_WRAPPER), "--dry-run", "--gpu-profile-only", "--card", card],
+                       text=True, capture_output=True, timeout=10)
+    require(p.returncode == 0, f"unsafe or unavailable GPU power profile: {p.stderr.strip()}")
+    ids = re.search(r"^GPU profile (\d+) -> (\d+) -> \1", p.stdout, re.M)
+    require(ids and ids[1] != ids[2] and "DPM auto -> manual -> auto" in p.stdout,
+            "COMPUTE control must start in auto DPM, not already in COMPUTE")
+    return ids.groups()
 
 
 def swap():
@@ -298,6 +316,9 @@ def run(a):
         print(json.dumps(report, indent=2))
         return
 
+    power = compute_profile_plan(a.compute_card) if a.compute_card else None
+    if power:
+        report["gpu_power_profile"] = {"card": a.compute_card, "A": power[0], "B": power[1]}
     a.out.mkdir(parents=True, exist_ok=False)
     dest = a.out / "report.json"
 
@@ -314,6 +335,8 @@ def run(a):
         err = a.out / (label + ".stderr")
         if headless:
             require(detect_vram() == vram, f"{label}: headless evidence changed; restart with display cap")
+        if power:
+            require(compute_profile_plan(a.compute_card) == power, "starting power profile changed")
         before = swap()
         with log.open("w") as stdout, err.open("w") as stderr:
             started = time.perf_counter()
@@ -322,6 +345,8 @@ def run(a):
         elapsed = time.perf_counter() - started
         after = swap()
         require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")
+        if power:
+            require(compute_profile_plan(a.compute_card) == power, "GPU power profile was not restored")
         require(before == after, f"{label}: swap changed: {before} -> {after}")
         diagnostic = err.read_text(errors="replace")
         require(f"draft head over {draft} tokens " in diagnostic, "draft subset not confirmed")
@@ -398,6 +423,7 @@ def main(argv=None):
     parser.add_argument("--max-context", type=int, default=32768)
     parser.add_argument("--kv-resident", type=int, default=0, help="explicit K/V streaming window, in cells")
     parser.add_argument("--lt-tuning", type=Path, help="gfx1101 calibration shared by both lt-warm runs")
+    parser.add_argument("--compute-card", help="explicit cardN for the compute-profile arm only (may require privileges)")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--arm", choices=ARMS, required=True)
     parser.add_argument("--vram-profile", choices=("display", "auto"), default="display",

@@ -2336,7 +2336,7 @@ struct MixRuntime {
         }();
         const bool use_pf_hc_fuse = []() {
             const char* v = std::getenv("STRATA_MIX_PF_HC_FUSE");
-            return v && std::atoi(v) != 0;
+            return !(v && std::atoi(v) == 0);
         }();
         const float alpha = 1.0f, beta = 0.0f;
         auto f16_gemm_pre = [&](const uint16_t* d_w_f16, const uint16_t* d_in_f16, float* d_out_f32, int M_rows, int N_out, int K_in) {
@@ -2451,11 +2451,11 @@ struct MixRuntime {
         }();
         const bool use_pf_wmma_router = []() {
             const char* v = std::getenv("STRATA_MIX_PF_WMMA_ROUTER");
-            return v && std::atoi(v) != 0;
+            return !(v && std::atoi(v) == 0);
         }();
         const bool use_pf_fp32_sgemm_router = []() {
             const char* v = std::getenv("STRATA_MIX_PF_FP32_ROUTER");
-            return v && std::atoi(v) != 0;
+            return !(v && std::atoi(v) == 0);
         }();
         const int moe_tile = use_pf_wmma_v2 ? 64 : 32;
         std::string err;
@@ -3703,15 +3703,15 @@ int main(int argc, char** argv) {
             if (spec_auto) {
                 const float r = static_cast<float>(keep - 1) / static_cast<float>(cur_k);
                 ema_acc = 0.78f * ema_acc + 0.22f * r;
-                if (cur_k == 1 && ema_acc > 0.74f) {
+                if (cur_k == 1 && ema_acc > 0.28f) {
                     cur_k = 2;
-                } else if (cur_k == 2 && ema_acc > 0.78f) {
+                } else if (cur_k == 2 && ema_acc > 0.62f) {
                     cur_k = 3;
                 } else if (cur_k == 3 && ema_acc > 0.92f) {
                     cur_k = 4;
-                } else if (cur_k == 2 && ema_acc < 0.56f) {
+                } else if (cur_k == 2 && ema_acc < 0.16f) {
                     cur_k = 1;
-                } else if (cur_k == 3 && ema_acc < 0.66f) {
+                } else if (cur_k == 3 && ema_acc < 0.48f) {
                     cur_k = 2;
                 } else if (cur_k == 4 && ema_acc < 0.84f) {
                     cur_k = 3;

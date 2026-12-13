@@ -116,52 +116,52 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
             return __builtin_bit_cast(mix_h16, ab);
         };
         if (m_len > 48) {
-#pragma unroll 2
+#pragma unroll 1
             for (int kk = 0; kk < 128; kk += 16) {
                 const int sk0 = kk ^ swz_sub;
                 const int sk1 = (kk + 8) ^ swz_sub;
-                const mix_h16 b  = ld16_swz(sW[wave_id][sub], sk0, sk1);
-                const mix_h16 a0 = ld16_swz(sX[sub], sk0, sk1);
-                const mix_h16 a1 = ld16_swz(sX[16 + sub], sk0, sk1);
-                const mix_h16 a2 = ld16_swz(sX[32 + sub], sk0, sk1);
-                const mix_h16 a3 = ld16_swz(sX[48 + sub], sk0, sk1);
-                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
-                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
-                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b, acc2);
-                acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b, acc3);
+                const mix_h16 b = ld16_swz(sW[wave_id][sub], sk0, sk1);
+                mix_h16 a = ld16_swz(sX[sub], sk0, sk1);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc0);
+                a = ld16_swz(sX[16 + sub], sk0, sk1);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc1);
+                a = ld16_swz(sX[32 + sub], sk0, sk1);
+                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc2);
+                a = ld16_swz(sX[48 + sub], sk0, sk1);
+                acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc3);
             }
         } else if (m_len > 32) {
-#pragma unroll 2
+#pragma unroll 1
             for (int kk = 0; kk < 128; kk += 16) {
                 const int sk0 = kk ^ swz_sub;
                 const int sk1 = (kk + 8) ^ swz_sub;
-                const mix_h16 b  = ld16_swz(sW[wave_id][sub], sk0, sk1);
-                const mix_h16 a0 = ld16_swz(sX[sub], sk0, sk1);
-                const mix_h16 a1 = ld16_swz(sX[16 + sub], sk0, sk1);
-                const mix_h16 a2 = ld16_swz(sX[32 + sub], sk0, sk1);
-                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
-                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
-                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b, acc2);
+                const mix_h16 b = ld16_swz(sW[wave_id][sub], sk0, sk1);
+                mix_h16 a = ld16_swz(sX[sub], sk0, sk1);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc0);
+                a = ld16_swz(sX[16 + sub], sk0, sk1);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc1);
+                a = ld16_swz(sX[32 + sub], sk0, sk1);
+                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc2);
             }
         } else if (m_len > 16) {
-#pragma unroll 2
+#pragma unroll 1
             for (int kk = 0; kk < 128; kk += 16) {
                 const int sk0 = kk ^ swz_sub;
                 const int sk1 = (kk + 8) ^ swz_sub;
-                const mix_h16 b  = ld16_swz(sW[wave_id][sub], sk0, sk1);
-                const mix_h16 a0 = ld16_swz(sX[sub], sk0, sk1);
-                const mix_h16 a1 = ld16_swz(sX[16 + sub], sk0, sk1);
-                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
-                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
+                const mix_h16 b = ld16_swz(sW[wave_id][sub], sk0, sk1);
+                mix_h16 a = ld16_swz(sX[sub], sk0, sk1);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc0);
+                a = ld16_swz(sX[16 + sub], sk0, sk1);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc1);
             }
         } else {
-#pragma unroll 2
+#pragma unroll 1
             for (int kk = 0; kk < 128; kk += 16) {
                 const int sk0 = kk ^ swz_sub;
                 const int sk1 = (kk + 8) ^ swz_sub;
-                const mix_h16 b  = ld16_swz(sW[wave_id][sub], sk0, sk1);
-                const mix_h16 a0 = ld16_swz(sX[sub], sk0, sk1);
-                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
+                const mix_h16 b = ld16_swz(sW[wave_id][sub], sk0, sk1);
+                const mix_h16 a = ld16_swz(sX[sub], sk0, sk1);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc0);
             }
         }
 #endif
@@ -196,6 +196,60 @@ inline bool mix_bm64_template_split_enabled() noexcept {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+__global__ void __launch_bounds__(256, 2)
+mix_bucket_prefill_tasks_kernel(
+    const Mix1ExpertDesc* __restrict__ table,
+    const Mix1PrefillTask* __restrict__ tasks,
+    int max_tasks,
+    const int32_t* __restrict__ d_n_tasks,
+    Mix1PrefillTask* __restrict__ out_b2,
+    Mix1PrefillTask* __restrict__ out_b3,
+    Mix1PrefillTask* __restrict__ out_b4,
+    int32_t* __restrict__ out_cnts) {
+    const int n_total = d_n_tasks ? min(d_n_tasks[0], max_tasks) : max_tasks;
+    if (threadIdx.x == 0) {
+        out_cnts[0] = 0;
+        out_cnts[1] = 0;
+        out_cnts[2] = 0;
+    }
+    __syncthreads();
+    for (int i = static_cast<int>(threadIdx.x); i < n_total; i += 256) {
+        const Mix1PrefillTask tk = tasks[i];
+        if (tk.count == 0) continue;
+        const int b = table[tk.expert].bits;
+        if (b == 2) {
+            const int pos = atomicAdd(&out_cnts[0], 1);
+            out_b2[pos] = tk;
+        } else if (b == 3) {
+            const int pos = atomicAdd(&out_cnts[1], 1);
+            out_b3[pos] = tk;
+        } else {
+            const int pos = atomicAdd(&out_cnts[2], 1);
+            out_b4[pos] = tk;
+        }
+    }
+}
+
+struct MixBm64BucketBuf {
+    Mix1PrefillTask* d_buf = nullptr;
+    int32_t* d_cnts = nullptr;
+    int cap_per_bucket = 0;
+    bool ensure(int n_tasks) {
+        if (n_tasks <= cap_per_bucket && d_buf && d_cnts) return true;
+        if (d_buf) { (void)hipFree(d_buf); d_buf = nullptr; }
+        if (d_cnts) { (void)hipFree(d_cnts); d_cnts = nullptr; }
+        cap_per_bucket = (n_tasks < 1024) ? 1024 : n_tasks;
+        if (hipMalloc(&d_buf, static_cast<size_t>(cap_per_bucket) * 3u * sizeof(Mix1PrefillTask)) != hipSuccess ||
+            hipMalloc(&d_cnts, 3u * sizeof(int32_t)) != hipSuccess) {
+            if (d_buf) { (void)hipFree(d_buf); d_buf = nullptr; }
+            if (d_cnts) { (void)hipFree(d_cnts); d_cnts = nullptr; }
+            cap_per_bucket = 0;
+            return false;
+        }
+        return true;
+    }
+};
+
 inline void launch_mix_mad1_moe_prefill_wmma_bm64_split(
     const Mix1ExpertDesc* d_table,
     const Mix1PrefillTask* d_tasks,
@@ -210,7 +264,30 @@ inline void launch_mix_mad1_moe_prefill_wmma_bm64_split(
     const int32_t* d_n_tasks = nullptr) {
     if (n_tasks <= 0 || N_out <= 0 || K <= 0 || (K % kBlockK) != 0 ||
         !d_table || !d_tasks || !d_x_f16 || !d_out_f32) return;
+    static MixBm64BucketBuf g_bkt;
     const dim3 grid(static_cast<unsigned>((N_out + 63) / 64), static_cast<unsigned>(n_tasks));
+    if (g_bkt.ensure(n_tasks)) {
+        Mix1PrefillTask* b2 = g_bkt.d_buf;
+        Mix1PrefillTask* b3 = g_bkt.d_buf + g_bkt.cap_per_bucket;
+        Mix1PrefillTask* b4 = g_bkt.d_buf + 2 * g_bkt.cap_per_bucket;
+        hipLaunchKernelGGL(
+            mix_bucket_prefill_tasks_kernel,
+            dim3(1), dim3(256), 0, s,
+            d_table, d_tasks, n_tasks, d_n_tasks, b2, b3, b4, g_bkt.d_cnts);
+        hipLaunchKernelGGL(
+            (mix_mad1_moe_prefill_wmma_bm64_split_kernel<2>),
+            grid, dim3(128), 0, s,
+            d_table, b2, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b, g_bkt.d_cnts + 0);
+        hipLaunchKernelGGL(
+            (mix_mad1_moe_prefill_wmma_bm64_split_kernel<3>),
+            grid, dim3(128), 0, s,
+            d_table, b3, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b, g_bkt.d_cnts + 1);
+        hipLaunchKernelGGL(
+            (mix_mad1_moe_prefill_wmma_bm64_split_kernel<4>),
+            grid, dim3(128), 0, s,
+            d_table, b4, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b, g_bkt.d_cnts + 2);
+        return;
+    }
     hipLaunchKernelGGL(
         (mix_mad1_moe_prefill_wmma_bm64_split_kernel<2>),
         grid, dim3(128), 0, s,

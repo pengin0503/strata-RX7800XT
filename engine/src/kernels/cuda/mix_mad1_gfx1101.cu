@@ -105,9 +105,20 @@ __device__ __forceinline__ uint32_t load_raw_word(const uint8_t* __restrict__ bl
     } else if constexpr (B == 4) {
         return static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(blk_row_ptr)[lane]);
     } else if constexpr (B == 3) {
-        return (lane < 12) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
+        // Direct unaligned 16-bit load: 12 bits always fit inside 2 bytes [byte_off..byte_off+1] (max 47 < 48).
+        // Eliminates 2x ds_bpermute (__shfl) per row on gfx1101!
+        const uint32_t byte_off = (static_cast<uint32_t>(lane) * 3u) >> 1;
+        uint16_t v;
+        __builtin_memcpy(&v, blk_row_ptr + byte_off, sizeof(uint16_t));
+        return static_cast<uint32_t>(v) >> ((lane & 1) << 2);
     } else if constexpr (B == 5) {
-        return (lane < 20) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
+        // Direct 32-bit load: 20 bits fit in 4 bytes [byte_off..byte_off+3] (lane 31 loads at 76, >>12).
+        // Eliminates 2x ds_bpermute (__shfl) per row on gfx1101!
+        const uint32_t byte_off = (lane < 31) ? ((static_cast<uint32_t>(lane) * 5u) >> 1) : 76u;
+        const uint32_t sh = (lane < 31) ? static_cast<uint32_t>((lane & 1) << 2) : 12u;
+        uint32_t v;
+        __builtin_memcpy(&v, blk_row_ptr + byte_off, sizeof(uint32_t));
+        return v >> sh;
     } else {
         const uint32_t bit_pos = static_cast<uint32_t>(lane) * (4u * B);
         const uint32_t byte_off = bit_pos >> 3;
@@ -120,6 +131,25 @@ __device__ __forceinline__ uint32_t load_raw_word(const uint8_t* __restrict__ bl
 
 template <int B>
 __device__ __forceinline__ uint32_t unpack_4codes(uint32_t w_raw, int lane) {
+    (void)lane;
+    return w_raw;
+}
+
+// Prefill LDS-dequant variant: coalesced 32-bit loads + ds_bpermute avoids unaligned L0 pressure
+// alongside heavy LDS stores in mix_mad1_moe_prefill_wmma_bm64_split_kernel.
+template <int B>
+__device__ __forceinline__ uint32_t load_raw_word_prefill(const uint8_t* __restrict__ blk_row_ptr, int lane) {
+    if constexpr (B == 3) {
+        return (lane < 12) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
+    } else if constexpr (B == 5) {
+        return (lane < 20) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
+    } else {
+        return load_raw_word<B>(blk_row_ptr, lane);
+    }
+}
+
+template <int B>
+__device__ __forceinline__ uint32_t unpack_4codes_prefill(uint32_t w_raw, int lane) {
     if constexpr (B == 3) {
         const uint32_t bit_pos = static_cast<uint32_t>(lane) * 12u;
         const int wi = static_cast<int>(bit_pos >> 5);

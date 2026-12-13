@@ -278,7 +278,7 @@ __device__ __forceinline__ void dispatch_dedup_bits(
 }
 
 template <int MAX_C, bool USE_DPP = false>
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(128, 4)
 moe_dedup_gate_up_batch_kernel(
     const Mix1ExpertDesc* __restrict__ table,
     const Mix1DedupPlan* __restrict__ plan,
@@ -311,11 +311,14 @@ moe_dedup_gate_up_batch_kernel(
         const float* x_ptrs[2] = {
             x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
             x_rot + static_cast<size_t>(grp.toks[1]) * n_embd};
-        float out_vals[2];
-        dispatch_dedup_bits<4, 16, 2, 2, USE_DPP>(desc, x_ptrs, chunk_base, n_embd, mad_a, mad_b, smem16, out_vals, tid);
-        if (tid < 16) {
-            d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + tid] = out_vals[0];
-            d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + tid] = out_vals[1];
+        for (int sub = 0; sub < 2; ++sub) {
+            float out_vals[2];
+            dispatch_dedup_bits<4, 8, 2, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
+            if (tid < 8) {
+                d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
+                d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
+            }
+            if (sub == 0) mix_dedup_lds_barrier();
         }
     } else if constexpr (MAX_C >= 3) {
         if (cnt == 3 || MAX_C == 3) {
@@ -376,7 +379,7 @@ moe_dedup_gate_up_batch_kernel(
 }
 
 template <int MAX_C, int NUM_WAVES = 4, bool USE_DPP = false>
-__global__ void __launch_bounds__(NUM_WAVES * 32, 2)
+__global__ void __launch_bounds__(NUM_WAVES * 32, 4)
 moe_dedup_down_batch_kernel(
     const Mix1ExpertDesc* __restrict__ table,
     const Mix1DedupPlan* __restrict__ plan,
@@ -410,11 +413,14 @@ moe_dedup_down_batch_kernel(
         const size_t s0 = grp.slots[0];
         const size_t s1 = grp.slots[1];
         const float* x_ptrs[2] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff};
-        float out_vals[2];
-        dispatch_dedup_bits<NUM_WAVES, 16, 2, 2, USE_DPP>(desc, x_ptrs, chunk_base, n_ff, mad_a, mad_b, smem16, out_vals, tid);
-        if (tid < 16) {
-            d_down_tmp[s0 * n_embd + chunk_base + tid] = out_vals[0];
-            d_down_tmp[s1 * n_embd + chunk_base + tid] = out_vals[1];
+        for (int sub = 0; sub < 2; ++sub) {
+            float out_vals[2];
+            dispatch_dedup_bits<NUM_WAVES, 8, 2, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
+            if (tid < 8) {
+                d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
+                d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
+            }
+            if (sub == 0) mix_dedup_lds_barrier();
         }
     } else if constexpr (MAX_C >= 3) {
         if (cnt == 3 || MAX_C == 3) {

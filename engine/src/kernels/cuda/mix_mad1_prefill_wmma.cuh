@@ -490,7 +490,7 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
         const int r_in_run = (chunk_in_run - m + kRunRows) & (kRunRows - 1);
         const int r_abs = run_base + r_in_run;
         w_warm[kSpan - 1 - m] = (r_abs < N_out)
-            ? load_raw_word<B>(codes + static_cast<size_t>(r_abs) * row_bytes + blk_byte_off, lane)
+            ? load_raw_word_prefill<B>(codes + static_cast<size_t>(r_abs) * row_bytes + blk_byte_off, lane)
             : 0u;
     }
     uint32_t w_pipe[4];
@@ -498,14 +498,14 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
     for (int p = 0; p < 4; ++p) {
         const int r_abs = row_base + p;
         w_pipe[p] = (r_abs < N_out)
-            ? load_raw_word<B>(codes + static_cast<size_t>(r_abs) * row_bytes + blk_byte_off, lane)
+            ? load_raw_word_prefill<B>(codes + static_cast<size_t>(r_abs) * row_bytes + blk_byte_off, lane)
             : 0u;
     }
 
     uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 #pragma unroll
     for (int m = 0; m < kSpan - 1; ++m) {
-        const uint32_t c4 = unpack_4codes<B>(w_warm[m], lane);
+        const uint32_t c4 = unpack_4codes_prefill<B>(w_warm[m], lane);
         s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
         s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
         s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
@@ -514,11 +514,11 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
 
 #pragma unroll
     for (int r = 0; r < 16; ++r) {
-        const uint32_t c4 = unpack_4codes<B>(w_pipe[r & 3], lane);
+        const uint32_t c4 = unpack_4codes_prefill<B>(w_pipe[r & 3], lane);
         if (r + 4 < 16) {
             const int r_pf = row_base + r + 4;
             w_pipe[r & 3] = (r_pf < N_out)
-                ? load_raw_word<B>(codes + static_cast<size_t>(r_pf) * row_bytes + blk_byte_off, lane)
+                ? load_raw_word_prefill<B>(codes + static_cast<size_t>(r_pf) * row_bytes + blk_byte_off, lane)
                 : 0u;
         }
         s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;

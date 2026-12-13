@@ -458,3 +458,29 @@ NEEDLE uses the Japanese fixture from tools/BENCH-LONGCTX-RX7800XT-LINUX.sh line
    - `k_router_n` 64-thread (`129` blocks): `+48.58 ms` (`4×` atomic contention + 2-pass serial `wave_topk`). Kept `256`-thread (`33` blocks) + fused `dedup_plan`.
    - `mix_hc_up_mix` 1-col/block (`2048` blocks) & `mix_hc_down_inject` 2-wave (`64` threads): `+9.05 ms` / `+10.02 ms` regression. Reverted.
    - `STRATA_GDN_ROLLING_COMMIT=1` & `STRATA_GDN_FUSE_HISTORY=1`: neutral (`92.95–93.00` JA / `152.33–152.92` Code). Kept opt-in.
+
+## 2026-12-13 (Sprint 2) [Linux-ROCm10.2-display] Zero-`ds_bpermute` MAD1 Unpack, Reduced-VGPR MoE/BM64, GPU Bit-Bucket Compaction & Fast Prefill Defaults
+
+**PASS / ADOPTED (on `rx7800xt-opt`)**. Stock RX 7800 XT (`auto` power profile, `linux-display`, `15360 MiB` cap), `Qwen4-35B-A3B-mix-s.mix` + `PLE-Q8_0` + `MTP-ptq-e45bb9529f2e`, `--spec 3 --kv int8 --graph 1`, no LoRA, `0-SSD PASS` (`pswpin_delta=0, pswpout_delta=0`), `q4_router_wave_test` PASS, `ci_hardware_free_all.py --quick` 8/8 PASS.
+
+1. **Merged `origin/dot/correctness-pass` (`dd9714ce1`) & `origin/dot/inference-review` (`b32797a4e`)**:
+   - PLE lifecycle wait fix, PLE spec-mismatch prefetch reuse, QSA Wave32 butterfly deduplication & MALL lane-cell fix, framed prompt allocation.
+2. **Zero-`ds_bpermute` Direct MAD1 Unpack (`engine/src/kernels/cuda/mix_mad1_gfx1101.cu`, `mix_mad1_prefill_wmma.cuh`)**:
+   - Replaced `2× __shfl` (`ds_bpermute`) per row in decode `load_raw_word<3>` / `<5>` with direct in-bounds 16-bit (`B=3`) and 32-bit (`B=5`) loads; retained `load_raw_word_prefill` for prefill LDS dequant so prefill avoids unaligned L0/LDS contention. 100% bit-exact (`KLD = 0.000000`).
+3. **Reduced-VGPR `moe_dedup` (`engine/src/kernels/cuda/mix_mad1_dedup_mtp.cuh`)**:
+   - Split `cnt == 2` from `CHUNK_ROWS=16` (`32` acc VGPRs) to `2×8` (`16` acc VGPRs) and raised `__launch_bounds__` occupancy hints (`(128, 4)` / `(NUM_WAVES*32, 4)`), cutting `moe_dedup_gate_up` `359.9 → 338.2 ms` (`-21.7 ms`) and `moe_dedup_down` `252.3 → 227.8 ms` (`-24.5 ms`) with 100% bit-exact parity.
+4. **Prefill Breakthroughs (`mix_mad1_bm64_split.cuh`, `qsa_prompt_attn_wmma.cuh`, `mix_main.cpp`)**:
+   - Enabled `STRATA_QSA_PREFILL_FUSE_GFX11=1`, `STRATA_MIX_PF_WMMA_ROUTER=1`, and `STRATA_MIX_PF_HC_FUSE=1` by default (still opt-out via `=0`).
+   - Added GPU bit-bucket compaction (`mix_bucket_prefill_tasks_kernel`) and sequential `mix_h16` register reuse (`#pragma unroll 1`) in `mix_mad1_bm64_split.cuh` to eliminate 2/3 wasted `tasks[]`/`table[]` VRAM reads and lower live VGPR pressure.
+5. **Real-HW Verified Results (`rx7800xt-opt`, stock `auto`, `0-SSD PASS`)**:
+   - **JA Decode (`29+256`, `--spec 3`, 3-run median, bit-exact)**: `91.09` → `94.69` → **`96.88 tok/s`** (`96.99 / 96.88 / 96.82`, **`+6.36%` vs base**); **`--spec 2` = `103.92 tok/s`** (`+14.1%`).
+   - **Code Decode (`29+256`, `--spec 3`, 3-run median, bit-exact)**: `149.66` → `155.15` → **`158.87 tok/s`** (`159.12 / 158.87 / 158.59`, peak `160.03`, **`+6.15%` vs base**).
+   - **16K Prefill (default auto)**: `1,064.0` → `2,115` → **`2,878.6–2,881.3 tok/s`** (**`+171%` vs 1,064**, **`+36.2%` vs 2,115**), `0-SSD PASS`.
+   - **32K Needle (`32,512` tok)**: **`2,672.3 tok/s`** prefill (**`+32.5%` vs 2,017.5**), **`90.17 tok/s`** post-32K decode (**`+5.0%` vs 85.89**), **Needle `3/3` PASS** (`AMBER-7419` / `Morimoto` / `418.75`), `0-SSD PASS`.
+6. **Tested & Rejected (Do Not Adopt Default-ON)**:
+   - `STRATA_MIX_SHORT_BATCH_PF=1` default ON: faster 29-tok TTFT (`566 → 211 ms`), but lowered JA MTP accept `30.1% → 24.5%` (`94.7 → 84.8 tok/s`). Kept opt-in/OFF.
+   - `STRATA_MIX_ROCBLAS_F32=1` (`hipblasGemmEx` `F16×F16→F32`): 16K prefill `2,881 → 1,304.7 tok/s` (`-54.7%`). Removed.
+   - `STRATA_MIX_STREAM32` (FP16 `x_rot` in LDS): overflowed because `fwht128` is unnormalized (`×128`). Reverted.
+   - `STRATA_MIX_LDSACC` (wave reduction + LDS RMW inside `blk_k` loop): `53.62 tok/s` (`-43%`) due to 16× more wave reductions + LDS RMW stalls. Reverted.
+   - `router_fused_bf16` in `mix_main.cpp`: `k_router_n` is atomic/sync-latency-bound rather than weight-BW-bound, and `fmaf` order perturbed Code top-8 tie-break (`158.9 → 154.7`). Kept `k_router_bf16_n` `uint4`-vectorized + dedup-plan-fused in `q4_router.cu` for future use, kept bit-exact `router_fused` in `mix_main.cpp`.
+   - **Desktop App Crash Investigation**: Checked `~/.local/share/strata/logs/desktop-crash-20261211-*.log` — **not a VRAM OOM** (inference engine stayed alive and fell back to browser mode; Tauri/WebKitGTK window child exited with code `1` under `XDG_SESSION_TYPE=wayland` + `GDK_BACKEND=x11` regardless of `WEBKIT_DISABLE_DMABUF_RENDERER=0/1`).

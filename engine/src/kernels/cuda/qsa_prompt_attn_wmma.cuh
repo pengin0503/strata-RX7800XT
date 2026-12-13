@@ -421,7 +421,7 @@ int hip_wmma_arch(int dev) {
 
 bool qsa_prefill_fuse_gfx11_on() {
     const char* e = std::getenv("STRATA_QSA_PREFILL_FUSE_GFX11");
-    return e != nullptr && e[0] == '1';
+    return !(e != nullptr && e[0] == '0');
 }
 
 // Phase B2 (opt-in STRATA_RDNA3_BF16_FA=1, default OFF): native RDNA3 BF16 Wave32 16x16x16 WMMA QSA Flash Attention.

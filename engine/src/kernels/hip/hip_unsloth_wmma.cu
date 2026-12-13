@@ -355,6 +355,7 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
     if (ldw <= 0) ldw = K;
     if (ldy <= 0) ldy = N;
     if (ldx < K || ldw < K || ldy < N || (ldx % 8) != 0 || (ldw % 8) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(X) & 15u) != 0u || (reinterpret_cast<uintptr_t>(W) & 15u) != 0u) return false;
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* Xe = reinterpret_cast<const ElemT*>(X);
@@ -464,8 +465,9 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 4) hip_wmma_q80_mmvq_kernel(
         const int wd_bits = __float_as_int(wd);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int src_lane = wmma_d_row(k, hi);
-            const float wdk = __int_as_float(__builtin_amdgcn_readlane(wd_bits, src_lane));
+            const int w0 = __builtin_amdgcn_readlane(wd_bits, wmma_d_row(k, 0));
+            const int w1 = __builtin_amdgcn_readlane(wd_bits, wmma_d_row(k, 1));
+            const float wdk = __int_as_float(hi ? w1 : w0);
             acc[k] = fmaf(wdk * xd, static_cast<float>(ci[k]), acc[k]);
         }
         if (blk + 1 < nb) hip_lds_barrier();
@@ -907,6 +909,7 @@ bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const 
     if (ldy <= 0) ldy = N;
     const int k_align = (ggml_type == 8 || ggml_type == 40) ? 64 : 256;
     if (ldx < K || ldy < N || (ldx % 8) != 0 || (K % k_align) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(X_f16) & 15u) != 0u) return false;
     const std::size_t rb = hip_quant_row_bytes(ggml_type, K);
     if (rb == 0u) return false;
 

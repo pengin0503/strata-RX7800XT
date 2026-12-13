@@ -7,23 +7,34 @@
 #pragma once
 
 #include <atomic>
+#include <type_traits>
 
 namespace strata::core {
 
 template <int N = 64>
 class PerDeviceFlag {
 public:
-    /// The answer for device `dev`: `probe(dev)` is called the first time (a few threads asking at once may all call it; the answer is the same), later calls
-    /// read the stored one.  A device ordinal outside 0..N-1 is not remembered: the probe runs every time.
+    /// The answer for device `dev`: supports both `probe(dev)` (per_device_flag API) and `probe()` (ink_caps API).
     template <class Probe>
     bool get(int dev, Probe&& probe) {
-        if (dev < 0 || dev >= N) return probe(dev);
-        signed char v = v_[dev].load(std::memory_order_relaxed);
-        if (v == 0) {
-            v = probe(dev) ? 2 : 1;
-            v_[dev].store(v, std::memory_order_relaxed);
+        if constexpr (std::is_invocable_v<Probe, int>) {
+            if (dev < 0 || dev >= N) return probe(dev);
+            signed char v = v_[dev].load(std::memory_order_relaxed);
+            if (v == 0) {
+                v = probe(dev) ? 2 : 1;
+                v_[dev].store(v, std::memory_order_relaxed);
+            }
+            return v == 2;
+        } else {
+            if (dev < 0) return false;
+            if (dev >= N) dev = N - 1;
+            signed char v = v_[dev].load(std::memory_order_relaxed);
+            if (v == 0) {
+                v = probe() ? 2 : 1;
+                v_[dev].store(v, std::memory_order_relaxed);
+            }
+            return v == 2;
         }
-        return v == 2;
     }
 
 private:

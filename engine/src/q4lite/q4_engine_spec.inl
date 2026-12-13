@@ -95,7 +95,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const MoeLayer& e = m_->layers[il].moe;
         L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
         // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
-        static const bool one_stream_env = std::getenv("STRATA_Q4_ONE_STREAM") != nullptr;
+        const char* one_stream_val = std::getenv("STRATA_Q4_ONE_STREAM");
+        const bool one_stream_env = one_stream_val != nullptr && one_stream_val[0] != '\0' && one_stream_val[0] != '0';
         const bool two = !opt.profile && I.s2 && !one_stream_env;
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
@@ -341,7 +342,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         // the sequence of segments is the same for every token: each begins where the previous eager point ended
         bool first = true;   // the first segment starts with the embedding
         // attention layers inside the graph (device-side position, constant-grid kernels) when the mixers support it: the only eager point left is the PLE gather
-        static const bool attn_eager_env = std::getenv("STRATA_Q4_ATTN_EAGER") != nullptr;
+        const char* attn_eager_val = std::getenv("STRATA_Q4_ATTN_EAGER");
+        const bool attn_eager_env = attn_eager_val != nullptr && attn_eager_val[0] != '\0' && attn_eager_val[0] != '0';
         const bool attn_in_graph = I.mix->decode_graph_ok() && !attn_eager_env;
         if (attn_in_graph && !I.mix->set_decode_pos(pos_, s, err)) return false;
         int il = 0;
@@ -575,6 +577,7 @@ bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample)
     I.win_req = true;
     I.win_sample = sample;
     const bool ok = forward(ids, N, N, nullptr, err, nullptr);
+    I.win_req = false;
     I.win_sample = false;
     I.win_n = ok ? N : 0;
     return ok;
@@ -682,7 +685,17 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     if (eager_verify_opt) { I.win_mode = true; g_win_gemv = true; }
     const bool fwd_ok = forward(ids, N, N, nullptr, err, argmax_out);
     if (eager_verify_opt) { I.win_mode = false; g_win_gemv = false; }
-    if (!fwd_ok) return false;
+    if (!fwd_ok) {
+        std::string rb_err;
+        (void) I.mix->rollback(I.spec_pos0, 0, rb_err);
+        I.ple_ctx[0] = I.ple_ctx_save[0];
+        I.ple_ctx[1] = I.ple_ctx_save[1];
+        if (hist_bytes) {
+            (void) cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s);
+        }
+        pos_ = I.spec_pos0;
+        return false;
+    }
     I.spec_open = true;
     return true;
 }
@@ -693,11 +706,11 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     const Q4Cfg& c = m_->cfg;
     if (!I.spec_open) { err = "spec_commit: no open window"; return false; }
     if (n_keep < 1 || n_keep > I.spec_n) { err = "spec_commit: n_keep out of range"; return false; }
-    I.spec_open = false;
     const bool eager_verify_opt = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
     const bool rb_ok = eager_verify_opt ? I.mix->rollback_async(I.spec_pos0, n_keep, I.s, err)
                                         : I.mix->rollback(I.spec_pos0, n_keep, err);
     if (!rb_ok) return false;
+    I.spec_open = false;
     if ((n_keep < I.spec_n || eager_verify_opt) && I.ple_hist) {
         // PLE: advance history by n_keep directly from pre-window snapshot (I.ple_snap -> I.ple_hist) on stream I.s.
         // Eliminates redundant D2D restore memcpy, discarded ple_conv_add compute into I.hn, and host pipeline stall.

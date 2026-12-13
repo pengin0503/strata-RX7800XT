@@ -135,6 +135,36 @@ def compute_ple_gib(spec: ModelSpec, ple_bits: float) -> float:
     return (spec.ple_params_b * 1e9 * (eff_bits / 8.0)) / (1024.0 ** 3)
 
 
+def _estimate_bpw(quant: str) -> float:
+    q = quant.strip().upper()
+    import re as _re
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*BPW", q)
+    if m:
+        return max(1.0, min(32.0, float(m.group(1))))
+    for token, bpw in (
+        ("BF16", 16.0), ("F16", 16.0), ("FP16", 16.0), ("FP8", 8.5),
+        ("Q8_0", 8.5), ("Q8_K", 8.5), ("Q6_K", 6.56),
+        ("Q5_K_M", 5.68), ("Q5_K_S", 5.54), ("Q5_K", 5.60), ("Q5_0", 5.50),
+        ("MXFP4", 4.25), ("Q4_K_M", 4.85), ("Q4_K_S", 4.58), ("Q4_K", 4.70), ("Q4_0", 4.50),
+        ("IQ4_NL", 4.50), ("IQ4_XS", 4.25),
+        ("Q3_K_L", 4.27), ("Q3_K_M", 3.91), ("Q3_K_S", 3.50), ("Q3_K", 3.80),
+        ("IQ3_M", 3.66), ("IQ3_S", 3.44), ("IQ3_XS", 3.30), ("IQ3_XXS", 3.06),
+        ("Q2_K", 3.00), ("IQ2_M", 2.70), ("IQ2_S", 2.50), ("IQ2_XS", 2.31), ("IQ2_XXS", 2.06),
+        ("TQ2_0", 2.06), ("TQ1_0", 1.69),
+    ):
+        if token in q:
+            return bpw
+    return 4.75
+
+
+def _resolve_weights_gib(spec: ModelSpec, quant: str) -> float:
+    if quant in spec.quant_weights_gib:
+        return spec.quant_weights_gib[quant]
+    ref_q, ref_gib = next(iter(spec.quant_weights_gib.items()))
+    ref_bpw = _estimate_bpw(ref_q)
+    return round(ref_gib * (_estimate_bpw(quant) / max(ref_bpw, 0.5)), 2)
+
+
 def plan_deployment(
     model_key: str,
     quant: str,
@@ -156,13 +186,13 @@ def plan_deployment(
         raise ValueError(f"secondary_gpu_vram_gib must be finite and >= 0, got {secondary_gpu_vram_gib!r}")
 
     spec = MODELS[model_key]
-    if quant not in spec.quant_weights_gib:
+    if not isinstance(quant, str) or not quant.strip():
         raise ValueError(f"Unknown quant '{quant}' for {model_key}. Available: {list(spec.quant_weights_gib)}")
 
     cap_gib = (vram_cap_mib / 1024.0) + float(secondary_gpu_vram_gib)
     partial_pin_gib = PARTIAL_PIN_CAP_GIB if (vram_cap_mib == SAFE_HIP_CAP_MIB and secondary_gpu_vram_gib == 0.0) else round(max(0.0, cap_gib - 1.08), 2)
 
-    weights_gib = spec.quant_weights_gib[quant]
+    weights_gib = _resolve_weights_gib(spec, quant)
     kv_gib = compute_kv_gib(spec, ctx_tokens, kv_fmt)
     eff_ple_bits = _sanitize_ple_bits(spec, ple_bits)
     ple_gib = compute_ple_gib(spec, eff_ple_bits)

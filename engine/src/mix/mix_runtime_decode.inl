@@ -241,6 +241,48 @@
         check_hip(hipGraphLaunch(exec, stream), tag);
     }
 
+    uint64_t universal_graph_topology_sig(int kv_fmt) const noexcept {
+        uint64_t h = 0x517cc1b727220a95ULL;
+        h = UniversalGraphBucketCache::hash_mix(h, universal_graph_buckets.generation);
+        const uint64_t flags =
+            (has_ple ? 1ULL : 0ULL) |
+            (use_fuse_dense_proj ? 2ULL : 0ULL) |
+            (use_micro_fuse ? 4ULL : 0ULL) |
+            (use_dedup_moe ? 8ULL : 0ULL) |
+            (has_layer_lora ? 16ULL : 0ULL) |
+            (l2pf_cfg.enabled() ? 32ULL : 0ULL);
+        h = UniversalGraphBucketCache::hash_mix(h, flags);
+        h = UniversalGraphBucketCache::hash_mix(h, static_cast<uint64_t>(lora_rank));
+        h = UniversalGraphBucketCache::hash_mix(h, static_cast<uint64_t>(kv_fmt));
+        return h;
+    }
+
+    void reset_universal_graph_buckets() {
+        universal_graph_buckets.invalidate(stream);
+    }
+
+    template <typename Fn>
+    void run_or_capture_bucketed_graph(uint8_t mode_tag, int batch_n, int kv_len,
+                                       bool& fallback_warmed, hipGraphExec_t& fallback_exec,
+                                       Fn&& body_fn, const char* tag) {
+        if (!UniversalGraphBucketCache::enabled()) {
+            run_or_capture_graph(fallback_warmed, fallback_exec, std::forward<Fn>(body_fn), tag);
+            return;
+        }
+        const int kv_fmt = strata::q4lite::attn_kv_format();
+        if (kv_fmt == strata::q4lite::kKvFp8) {
+            run_or_capture_graph(fallback_warmed, fallback_exec, std::forward<Fn>(body_fn), tag);
+            return;
+        }
+        UniversalGraphBucketKey key{};
+        key.mode_tag = mode_tag;
+        key.kv_format = static_cast<uint8_t>(kv_fmt & 0xFF);
+        key.batch_n = static_cast<uint16_t>(std::max(1, batch_n));
+        key.kv_bucket = UniversalGraphBucketCache::quantize_kv_bucket(kv_len, max_ctx);
+        key.topology_sig = universal_graph_topology_sig(kv_fmt);
+        universal_graph_buckets.run_or_capture(key, stream, std::forward<Fn>(body_fn), tag);
+    }
+
     // Wave 18/19 (Muse #8 SPEC_PROB): run 40-layer forward + lm_head for N window tokens and D2H copy logits.
     void verify_logits_step(const int32_t* win_ids, int N, float* h_logits_out) {
         if (!win_ids || !h_logits_out) return;
@@ -266,8 +308,9 @@
         }
         strata::q4lite::attn_win_set_pos(attn_shape, attn_win_dev, pos, N, stream);
         if (use_graph) {
-            run_or_capture_graph(verify_body_warmed[N], verify_body_graph_exec[N],
-                                 [&]() { enqueue_40l_verify_body(N); }, "vbgraph");
+            run_or_capture_bucketed_graph(/*mode_tag=*/2, N, pos + N,
+                                          verify_body_warmed[N], verify_body_graph_exec[N],
+                                          [&]() { enqueue_40l_verify_body(N); }, "vbgraph");
         } else {
             enqueue_40l_verify_body(N);
         }
@@ -286,8 +329,9 @@
         *h_keep_pinned = keep;
         check_hip(hipMemcpyAsync(d_keep, h_keep_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream), "commit keep H2D");
         if (use_graph) {
-            run_or_capture_graph(commit_warmed[N], commit_graph_exec[N],
-                                 [&]() { enqueue_40l_commit_only(N); }, "cgraph");
+            run_or_capture_bucketed_graph(/*mode_tag=*/3, N, pos + N,
+                                          commit_warmed[N], commit_graph_exec[N],
+                                          [&]() { enqueue_40l_commit_only(N); }, "cgraph");
         } else {
             enqueue_40l_commit_only(N);
         }
@@ -329,8 +373,9 @@
 
         strata::q4lite::attn_win_set_pos(attn_shape, attn_win_dev, pos, N, stream);
         if (use_graph) {
-            run_or_capture_graph(verify_warmed[N], verify_graph_exec[N],
-                                 [&]() { enqueue_40l_verify_commit(N); }, "vgraph");
+            run_or_capture_bucketed_graph(/*mode_tag=*/1, N, pos + N,
+                                          verify_warmed[N], verify_graph_exec[N],
+                                          [&]() { enqueue_40l_verify_commit(N); }, "vgraph");
         } else {
             enqueue_40l_verify_commit(N);
         }
@@ -553,8 +598,9 @@
 
     void launch_decode_graph_or_body() {
         strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
-        run_or_capture_graph(decode_warmed, decode_graph_exec,
-                             [&]() { enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true); }, "graph");
+        run_or_capture_bucketed_graph(/*mode_tag=*/0, /*batch_n=*/1, pos + 1,
+                                      decode_warmed, decode_graph_exec,
+                                      [&]() { enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true); }, "graph");
     }
 
     int step(int32_t token_id, bool want_next, bool debug = false) {
@@ -562,10 +608,14 @@
 
         // Wave 15a: For want_next==false (eager prefill), guard pinned H2D buffers with a
         // lightweight event instead of stalling the entire GPU stream on every token.
-        const bool eager_step_sync = (getenv_int("STRATA_MIX_EAGER_STEP_SYNC", 0) != 0);
-        if (!want_next && !eager_step_sync && ev_step_h2d) {
-            check_hip(hipEventRecord(ev_step_h2d, stream), "step record h2d");
-            step_h2d_inflight = true;
+        // Only query STRATA_MIX_EAGER_STEP_SYNC when !want_next to avoid per-decode-token getenv overhead.
+        bool eager_step_sync = false;
+        if (!want_next) {
+            eager_step_sync = (getenv_int("STRATA_MIX_EAGER_STEP_SYNC", 0) != 0);
+            if (!eager_step_sync && ev_step_h2d) {
+                check_hip(hipEventRecord(ev_step_h2d, stream), "step record h2d");
+                step_h2d_inflight = true;
+            }
         }
 
         // Fast HIP Graph decode path (opt-in --graph 1, want_next == true, !debug)

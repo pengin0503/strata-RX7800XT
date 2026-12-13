@@ -474,46 +474,56 @@ void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int
 }
 
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    switch (N) {
-        case 1: launch_f<1>(W, rows, K, x, out, out_stride, N, s); break;
-        case 2: launch_f<2>(W, rows, K, x, out, out_stride, N, s); break;
-        case 3: launch_f<3>(W, rows, K, x, out, out_stride, N, s); break;
-        case 4: launch_f<4>(W, rows, K, x, out, out_stride, N, s); break;
-        case 5: launch_f<5>(W, rows, K, x, out, out_stride, N, s); break;
-        case 6: launch_f<6>(W, rows, K, x, out, out_stride, N, s); break;
-        case 7: launch_f<7>(W, rows, K, x, out, out_stride, N, s); break;
-        case 8: launch_f<8>(W, rows, K, x, out, out_stride, N, s); break;
-        case 9: launch_f<9>(W, rows, K, x, out, out_stride, N, s); break;
-        case 10: launch_f<10>(W, rows, K, x, out, out_stride, N, s); break;
-        case 11: launch_f<11>(W, rows, K, x, out, out_stride, N, s); break;
-        case 12: launch_f<12>(W, rows, K, x, out, out_stride, N, s); break;
-        case 13: launch_f<13>(W, rows, K, x, out, out_stride, N, s); break;
-        case 14: launch_f<14>(W, rows, K, x, out, out_stride, N, s); break;
-        case 15: launch_f<15>(W, rows, K, x, out, out_stride, N, s); break;
-        case 16: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
-        default: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
+    if (N <= 0 || rows <= 0 || K <= 0 || !W || !x || !out) return;
+    for (int off = 0; off < N; off += 16) {
+        const int cur = (N - off < 16) ? (N - off) : 16;
+        const float* x_cur = x + static_cast<size_t>(off) * K;
+        float* out_cur = out + static_cast<size_t>(off) * out_stride;
+        switch (cur) {
+            case 1: launch_f<1>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 2: launch_f<2>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 3: launch_f<3>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 4: launch_f<4>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 5: launch_f<5>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 6: launch_f<6>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 7: launch_f<7>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 8: launch_f<8>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 9: launch_f<9>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 10: launch_f<10>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 11: launch_f<11>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 12: launch_f<12>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 13: launch_f<13>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 14: launch_f<14>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 15: launch_f<15>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            default: launch_f<16>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+        }
     }
 }
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    switch (N) {
-        case 1: launch<1>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 2: launch<2>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 3: launch<3>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 4: launch<4>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 5: launch<5>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 6: launch<6>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 7: launch<7>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 8: launch<8>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 9: launch<9>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 10: launch<10>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 11: launch<11>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 12: launch<12>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 13: launch<13>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 14: launch<14>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 15: launch<15>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 16: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        default: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
+    if (N <= 0 || rows <= 0 || K <= 0 || !q || !ep || !x || !out) return;
+    for (int off = 0; off < N; off += 16) {
+        const int cur = (N - off < 16) ? (N - off) : 16;
+        const float* x_cur = x + static_cast<size_t>(off) * K;
+        float* out_cur = out + static_cast<size_t>(off) * out_stride;
+        switch (cur) {
+            case 1: launch<1>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 2: launch<2>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 3: launch<3>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 4: launch<4>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 5: launch<5>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 6: launch<6>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 7: launch<7>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 8: launch<8>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 9: launch<9>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 10: launch<10>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 11: launch<11>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 12: launch<12>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 13: launch<13>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 14: launch<14>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 15: launch<15>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            default: launch<16>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+        }
     }
 }
 

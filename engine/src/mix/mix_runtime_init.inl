@@ -1,4 +1,203 @@
 // Extracted from mix_main.cpp (MixRuntime initialization & LoRA loaders).
+    // Quantization- & model-agnostic sequence-length bucketed HIP/CUDA graph cache
+    // (opt-in via dynamic STRATA_UNIVERSAL_GRAPH_BUCKETS=1, default OFF).
+    struct UniversalGraphBucketKey {
+        uint8_t mode_tag = 0;        // 0=decode, 1=verify_commit, 2=verify_body, 3=commit_only
+        uint8_t kv_format = 0;       // runtime KV format (fp16, int8, k8v4, q4; never fp8)
+        uint16_t batch_n = 1;        // active token batch/window size
+        uint32_t kv_bucket = 64;     // power-of-two / stepped KV-sequence-length bucket
+        uint64_t topology_sig = 0;   // model/quant/LoRA/fusion topology hash
+
+        bool operator==(const UniversalGraphBucketKey& rhs) const noexcept {
+            return mode_tag == rhs.mode_tag &&
+                   kv_format == rhs.kv_format &&
+                   batch_n == rhs.batch_n &&
+                   kv_bucket == rhs.kv_bucket &&
+                   topology_sig == rhs.topology_sig;
+        }
+    };
+
+    struct UniversalGraphBucketCache {
+        static constexpr size_t kDefaultMaxBuckets = 16;
+        static constexpr size_t kHardMaxBuckets = 64;
+
+        struct Entry {
+            UniversalGraphBucketKey key{};
+            bool warmed = false;
+            hipGraphExec_t exec = nullptr;
+            uint64_t last_used_tick = 0;
+            uint64_t replay_count = 0;
+        };
+
+        std::vector<Entry> entries;
+        uint64_t tick = 0;
+        uint64_t generation = 0;
+        uint64_t captures = 0;
+        uint64_t replays = 0;
+        uint64_t evictions = 0;
+
+        static bool env_truthy(const char* raw) noexcept {
+            if (!raw || raw[0] == '\0') return false;
+            if (raw[0] == '1' && raw[1] == '\0') return true;
+            char buf[8]{};
+            size_t n = 0;
+            for (const char* p = raw; *p != '\0' && n < 7; ++p) {
+                const unsigned char c = static_cast<unsigned char>(*p);
+                buf[n++] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+            }
+            buf[n] = '\0';
+            return std::strcmp(buf, "true") == 0 || std::strcmp(buf, "on") == 0 || std::strcmp(buf, "yes") == 0;
+        }
+
+        static bool env_zero_or_unset(const char* name) noexcept {
+            const char* raw = std::getenv(name);
+            if (!raw || raw[0] == '\0') return true;
+            if (raw[0] == '0' && raw[1] == '\0') return true;
+            char buf[8]{};
+            size_t n = 0;
+            for (const char* p = raw; *p != '\0' && n < 7; ++p) {
+                const unsigned char c = static_cast<unsigned char>(*p);
+                buf[n++] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+            }
+            buf[n] = '\0';
+            return std::strcmp(buf, "false") == 0 || std::strcmp(buf, "off") == 0 || std::strcmp(buf, "no") == 0;
+        }
+
+        static bool enabled() noexcept {
+            // Dynamic std::getenv evaluation (never static-const cached) + hard safety invariants.
+            if (!env_truthy(std::getenv("STRATA_UNIVERSAL_GRAPH_BUCKETS"))) return false;
+            if (!env_zero_or_unset("STRATA_HC_Q8")) return false;
+            if (!env_zero_or_unset("STRATA_KV_FP8")) return false;
+            return true;
+        }
+
+        static size_t max_buckets() noexcept {
+            const char* raw = std::getenv("STRATA_UNIVERSAL_GRAPH_MAX_BUCKETS");
+            if (!raw || raw[0] == '\0') return kDefaultMaxBuckets;
+            const int v = std::atoi(raw);
+            if (v <= 0) return kDefaultMaxBuckets;
+            return static_cast<size_t>(std::min<int>(v, static_cast<int>(kHardMaxBuckets)));
+        }
+
+        static uint32_t quantize_kv_bucket(int kv_len, int max_ctx_limit) noexcept {
+            static constexpr uint32_t kSteps[] = {
+                64u, 128u, 256u, 512u, 1024u, 2048u,
+                4096u, 8192u, 16384u, 32768u, 65536u, 131072u, 262144u
+            };
+            const uint32_t clamped = static_cast<uint32_t>(std::max(1, kv_len));
+            uint32_t chosen = 0u;
+            for (uint32_t s : kSteps) {
+                if (clamped <= s) {
+                    chosen = s;
+                    break;
+                }
+            }
+            if (chosen == 0u) {
+                chosen = ((clamped + 65535u) / 65536u) * 65536u;
+            }
+            if (max_ctx_limit > 0 && clamped <= static_cast<uint32_t>(max_ctx_limit)) {
+                chosen = std::min(chosen, static_cast<uint32_t>(max_ctx_limit));
+            }
+            return chosen;
+        }
+
+        static uint64_t hash_mix(uint64_t seed, uint64_t v) noexcept {
+            seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u);
+            return seed;
+        }
+
+        bool has_captured_graphs() const noexcept {
+            for (const auto& e : entries) {
+                if (e.exec != nullptr) return true;
+            }
+            return false;
+        }
+
+        void invalidate(hipStream_t st) {
+            if (entries.empty()) {
+                ++generation;
+                return;
+            }
+            if (st && has_captured_graphs()) {
+                (void)hipStreamSynchronize(st);
+            }
+            for (auto& e : entries) {
+                if (e.exec) {
+                    (void)hipGraphExecDestroy(e.exec);
+                    e.exec = nullptr;
+                }
+            }
+            entries.clear();
+            ++generation;
+        }
+
+        template <typename Fn>
+        void run_or_capture(const UniversalGraphBucketKey& key, hipStream_t st, Fn&& body_fn, const char* tag) {
+            for (auto& e : entries) {
+                if (e.key == key) {
+                    e.last_used_tick = ++tick;
+                    if (!e.warmed) {
+                        body_fn();
+                        e.warmed = true;
+                        return;
+                    }
+                    if (!e.exec) {
+                        check_hip(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal), tag);
+                        body_fn();
+                        hipGraph_t g = nullptr;
+                        check_hip(hipStreamEndCapture(st, &g), tag);
+                        check_hip(hipGraphInstantiate(&e.exec, g, nullptr, nullptr, 0), tag);
+                        (void)hipGraphDestroy(g);
+                        ++captures;
+                    }
+                    check_hip(hipGraphLaunch(e.exec, st), tag);
+                    ++e.replay_count;
+                    ++replays;
+                    return;
+                }
+            }
+            const size_t cap = max_buckets();
+            bool synced_for_evict = false;
+            while (entries.size() >= cap && !entries.empty()) {
+                size_t lru_idx = 0;
+                for (size_t i = 1; i < entries.size(); ++i) {
+                    if (entries[i].last_used_tick < entries[lru_idx].last_used_tick) {
+                        lru_idx = i;
+                    }
+                }
+                if (entries[lru_idx].exec) {
+                    if (st && !synced_for_evict) {
+                        (void)hipStreamSynchronize(st);
+                        synced_for_evict = true;
+                    }
+                    (void)hipGraphExecDestroy(entries[lru_idx].exec);
+                    entries[lru_idx].exec = nullptr;
+                }
+                entries[lru_idx] = entries.back();
+                entries.pop_back();
+                ++evictions;
+            }
+            Entry ne{};
+            ne.key = key;
+            ne.warmed = true;
+            ne.exec = nullptr;
+            ne.last_used_tick = ++tick;
+            entries.push_back(ne);
+            body_fn();
+        }
+
+        ~UniversalGraphBucketCache() {
+            for (auto& e : entries) {
+                if (e.exec) {
+                    (void)hipGraphExecDestroy(e.exec);
+                    e.exec = nullptr;
+                }
+            }
+            entries.clear();
+        }
+    };
+
+    UniversalGraphBucketCache universal_graph_buckets;
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib,
               bool enable_spec = false,
               const strata::kernels::PleIoOptions& ple_io = strata::kernels::PleIoOptions{}) {
@@ -305,6 +504,7 @@
         check_hip(hipHostMalloc(&h_ple_pinned, N * kPleDim * sizeof(float)), "h_ple_pinned");
         if (!h_argmax_pinned) check_hip(hipHostMalloc(&h_argmax_pinned, N * sizeof(int)), "h_argmax_pinned");
         check_hip(hipStreamSynchronize(stream), "init sync");
+        universal_graph_buckets.invalidate(stream);
 
         // Wave 18 (Muse #12 L2_PF): build per-layer dense-weight prefetch ranges if STRATA_MIX_L2_PF > 0.
         l2pf_cfg = strata::mix::MixL2PfConfig::from_env();
@@ -371,9 +571,62 @@
                 check_hip(hipMemcpyAsync(dst, v.data(), nb, hipMemcpyHostToDevice, stream), tag);
                 total_bytes += nb;
             };
-            if (g.lm_head.rank > 0 && !g.lm_head.a_f16.empty() && !g.lm_head.b_f16.empty()) {
-                upload_u16(g.lm_head.a_f16, d_lora_A, "gguf lm_head A");
-                upload_u16(g.lm_head.b_f16, d_lora_B, "gguf lm_head B");
+            auto validate_and_resolve_pair = [&](const strata::mix::GgufLoraPairHost& pair,
+                                                 int exp_k_in, int exp_n_out, int exp_n_exp,
+                                                 std::vector<uint16_t>& a_tmp, std::vector<uint16_t>& b_tmp,
+                                                 const std::vector<uint16_t>*& a_ptr_out,
+                                                 const std::vector<uint16_t>*& b_ptr_out,
+                                                 const char* label) -> bool {
+                a_ptr_out = nullptr;
+                b_ptr_out = nullptr;
+                if (!pair.valid()) return true;
+                if (pair.k_in != exp_k_in || pair.n_out != exp_n_out || pair.n_exp != exp_n_exp) {
+                    err = std::string("gguf lora shape mismatch for ") + label +
+                          ": expected (k_in=" + std::to_string(exp_k_in) +
+                          ", n_out=" + std::to_string(exp_n_out) +
+                          ", n_exp=" + std::to_string(exp_n_exp) + "), got (" +
+                          std::to_string(pair.k_in) + ", " + std::to_string(pair.n_out) +
+                          ", " + std::to_string(pair.n_exp) + ")";
+                    return false;
+                }
+                const size_t slices = static_cast<size_t>(exp_n_exp > 0 ? exp_n_exp : 1);
+                const size_t a_elems = slices * static_cast<size_t>(pair.rank) * static_cast<size_t>(pair.k_in);
+                const size_t b_elems = slices * static_cast<size_t>(pair.n_out) * static_cast<size_t>(pair.rank);
+                if (!pair.a_f16.empty() && !pair.b_f16.empty()) {
+                    if (pair.a_f16.size() != a_elems || pair.b_f16.size() != b_elems) {
+                        err = std::string("gguf lora FP16 tensor size mismatch for ") + label;
+                        return false;
+                    }
+                    a_ptr_out = &pair.a_f16;
+                    b_ptr_out = &pair.b_f16;
+                    return true;
+                }
+                if (pair.is_q8_0 && !pair.a_q8.empty() && !pair.b_q8.empty()) {
+                    if ((a_elems % 32u) != 0u || (b_elems % 32u) != 0u ||
+                        pair.a_q8.size() != (a_elems / 32u) * 34u ||
+                        pair.b_q8.size() != (b_elems / 32u) * 34u) {
+                        err = std::string("gguf lora Q8_0 tensor byte size mismatch for ") + label;
+                        return false;
+                    }
+                    strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(pair.a_q8, a_elems, a_tmp);
+                    strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(pair.b_q8, b_elems, b_tmp);
+                    a_ptr_out = &a_tmp;
+                    b_ptr_out = &b_tmp;
+                    return true;
+                }
+                err = std::string("gguf lora missing payload for ") + label;
+                return false;
+            };
+            std::vector<uint16_t> tmp_a, tmp_b;
+            const std::vector<uint16_t>* a_vec = nullptr;
+            const std::vector<uint16_t>* b_vec = nullptr;
+            if (!validate_and_resolve_pair(g.lm_head, kD, kV, 0, tmp_a, tmp_b, a_vec, b_vec, "lm_head")) {
+                free_lora_state();
+                return false;
+            }
+            if (a_vec != nullptr && b_vec != nullptr) {
+                upload_u16(*a_vec, d_lora_A, "gguf lm_head A");
+                upload_u16(*b_vec, d_lora_B, "gguf lm_head B");
                 const size_t z_bytes = static_cast<size_t>(kMaxN) * g.lm_head.rank * sizeof(float);
                 check_hip(hipMalloc(&d_lora_z, z_bytes), "gguf lm_head z");
                 total_bytes += z_bytes;
@@ -387,23 +640,35 @@
                 const auto& src = g.layers[il];
                 auto& dst = layer_loras[il];
                 bool any = false;
-                if (src.attn_out.rank > 0 && !src.attn_out.a_f16.empty() && !src.attn_out.b_f16.empty()) {
-                    upload_u16(src.attn_out.a_f16, dst.attn_A, "gguf attn A");
-                    upload_u16(src.attn_out.b_f16, dst.attn_B, "gguf attn B");
+                if (!validate_and_resolve_pair(src.attn_out, 4096, kD, 0, tmp_a, tmp_b, a_vec, b_vec, "attn_out")) {
+                    free_lora_state();
+                    return false;
+                }
+                if (a_vec != nullptr && b_vec != nullptr) {
+                    upload_u16(*a_vec, dst.attn_A, "gguf attn A");
+                    upload_u16(*b_vec, dst.attn_B, "gguf attn B");
                     dst.attn_r = src.attn_out.rank;
                     max_layer_rank = std::max(max_layer_rank, dst.attn_r);
                     any = true;
                 }
-                if (src.sh_down.rank > 0 && !src.sh_down.a_f16.empty() && !src.sh_down.b_f16.empty()) {
-                    upload_u16(src.sh_down.a_f16, dst.sh_A, "gguf sh A");
-                    upload_u16(src.sh_down.b_f16, dst.sh_B, "gguf sh B");
+                if (!validate_and_resolve_pair(src.sh_down, kIShared, kD, 0, tmp_a, tmp_b, a_vec, b_vec, "sh_down")) {
+                    free_lora_state();
+                    return false;
+                }
+                if (a_vec != nullptr && b_vec != nullptr) {
+                    upload_u16(*a_vec, dst.sh_A, "gguf sh A");
+                    upload_u16(*b_vec, dst.sh_B, "gguf sh B");
                     dst.sh_r = src.sh_down.rank;
                     max_layer_rank = std::max(max_layer_rank, dst.sh_r);
                     any = true;
                 }
-                if (src.moe_down.rank > 0 && !src.moe_down.a_f16.empty() && !src.moe_down.b_f16.empty()) {
-                    upload_u16(src.moe_down.a_f16, dst.moe_A, "gguf moe A");
-                    upload_u16(src.moe_down.b_f16, dst.moe_B, "gguf moe B");
+                if (!validate_and_resolve_pair(src.moe_down, kIMoe, kD, kNExp, tmp_a, tmp_b, a_vec, b_vec, "moe_down")) {
+                    free_lora_state();
+                    return false;
+                }
+                if (a_vec != nullptr && b_vec != nullptr) {
+                    upload_u16(*a_vec, dst.moe_A, "gguf moe A");
+                    upload_u16(*b_vec, dst.moe_B, "gguf moe B");
                     dst.moe_r = src.moe_down.rank;
                     max_layer_rank = std::max(max_layer_rank, dst.moe_r);
                     any = true;
@@ -419,6 +684,8 @@
                 has_layer_lora = true;
             }
             check_hip(hipStreamSynchronize(stream), "gguf lora h2d sync");
+            invalidate_graphs();
+            universal_graph_buckets.invalidate(stream);
             lora_mib = static_cast<double>(total_bytes) / 1048576.0;
             std::fprintf(stderr, "GGUF LORA LOADED: %s (layers=%d, lm_head_r=%d, %.2f MiB FP16 VRAM, scale=%.3f)\n",
                          lhl_path.c_str(), n_active_layers, lora_rank, lora_mib, user_scale);
@@ -459,6 +726,8 @@
         check_hip(hipMemcpyAsync(d_lora_A, a_ptr, a_bytes, hipMemcpyHostToDevice, stream), "lora A h2d");
         check_hip(hipMemcpyAsync(d_lora_B, b_ptr, b_bytes, hipMemcpyHostToDevice, stream), "lora B h2d");
         check_hip(hipStreamSynchronize(stream), "lora h2d sync");
+        invalidate_graphs();
+        universal_graph_buckets.invalidate(stream);
         lora_rank = static_cast<int>(lora.rank);
         lora_eff_scale = lora.effective_scale(user_scale);
         lora_mib = static_cast<double>(a_bytes + b_bytes + z_bytes) / 1048576.0;

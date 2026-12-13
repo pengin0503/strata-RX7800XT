@@ -23,11 +23,8 @@ inline bool wddm_anti_sawtooth_enabled(const char* env_override = nullptr) noexc
     if (env_override != nullptr) {
         return env_override[0] == '1' && env_override[1] == '\0';
     }
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_WDDM_ANTI_SAWTOOTH");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_WDDM_ANTI_SAWTOOTH");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 /// Single-margin reserve (MiB) for `--expert-cache auto` under STRATA_WDDM_ANTI_SAWTOOTH=1.

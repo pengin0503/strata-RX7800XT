@@ -37,6 +37,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from serve import lifeline
@@ -268,6 +269,10 @@ class StdioTransport:
             except McpError:
                 pass
             raise
+        except BaseException:
+            with self.lock:
+                self.pending.pop(rid, None)
+            raise
 
     def notify(self, method: str, params: dict | None = None):
         self._send({"jsonrpc": "2.0", "method": method, **({"params": params} if params is not None else {})})
@@ -323,8 +328,14 @@ class HttpTransport:
     carries it.  The session id the server hands out at `initialize` rides on every later request."""
     kind = "http"
 
+    MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
     def __init__(self, name: str, cfg: dict):
-        self.name, self.url = name, str(cfg["url"])
+        url = str(cfg["url"]).strip()
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise McpError(f"unsupported MCP HTTP URL scheme: {scheme!r}")
+        self.name, self.url = name, url
         self.headers = {str(k): str(v) for k, v in (cfg.get("headers") or {}).items()}
         self.session = None
         self.protocol = None                             # sent as MCP-Protocol-Version once negotiated
@@ -347,11 +358,21 @@ class HttpTransport:
             h["MCP-Protocol-Version"] = self.protocol
         return h
 
+    @staticmethod
+    def _http_opener():
+        class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+                if scheme not in ("http", "https"):
+                    raise urllib.error.URLError(f"blocked redirect to unsupported scheme: {scheme!r}")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return urllib.request.build_opener(_HttpOnlyRedirectHandler)
+
     def _post(self, msg: dict, rid, timeout: float, slot: _Slot | None):
         try:
             req = urllib.request.Request(self.url, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"),
                                          headers=self._headers(), method="POST")
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with self._http_opener().open(req, timeout=timeout) as r:
                 if r.headers.get("Mcp-Session-Id"):
                     self.session = r.headers["Mcp-Session-Id"]
                 if slot is None:                         # a notification: 202, nothing to read
@@ -360,7 +381,9 @@ class HttpTransport:
                 if "text/event-stream" in ctype:
                     found = self._from_events(r, rid)
                 else:
-                    body = r.read()
+                    body = r.read(self.MAX_RESPONSE_BYTES + 1)
+                    if len(body) > self.MAX_RESPONSE_BYTES:
+                        raise McpError("the server's response exceeded the size limit")
                     found = None
                     parsed = json.loads(body) if body.strip() else None
                     for m in parsed if isinstance(parsed, list) else [parsed]:
@@ -402,11 +425,15 @@ class HttpTransport:
             if slot is not None:
                 slot.done.set()
 
-    @staticmethod
-    def _from_events(r, rid):
+    @classmethod
+    def _from_events(cls, r, rid):
         """Read the event stream until the event that answers `rid` (it may carry notifications first)."""
         data = []
+        total_bytes = 0
         for raw in r:
+            total_bytes += len(raw)
+            if total_bytes > cls.MAX_RESPONSE_BYTES:
+                raise McpError("the server's event stream exceeded the size limit")
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line.startswith("data:"):
                 data.append(line[5:].lstrip(" "))
@@ -419,6 +446,14 @@ class HttpTransport:
                 for x in m if isinstance(m, list) else [m]:
                     if isinstance(x, dict) and x.get("id") == rid and "method" not in x:
                         return x
+        if data:
+            try:
+                m = json.loads("\n".join(data))
+            except ValueError:
+                m = None
+            for x in m if isinstance(m, list) else [m]:
+                if isinstance(x, dict) and x.get("id") == rid and "method" not in x:
+                    return x
         return None
 
     def request(self, method: str, params: dict, timeout: float, cancel=None):
@@ -453,7 +488,7 @@ class HttpTransport:
             return
         try:                                             # end the session on the server (it may not allow that)
             req = urllib.request.Request(self.url, headers=self._headers(), method="DELETE")
-            with urllib.request.urlopen(req, timeout=3):
+            with self._http_opener().open(req, timeout=3):
                 pass
         except urllib.error.HTTPError as e:
             try:

@@ -100,7 +100,7 @@ test("buildDesktopMixRuntimeConfig enforces Dual-OS separation, 0-SSD, and MTP r
   assert.equal(linuxChat.thinkBudget, 768);
   assert.equal(linuxChat.env.STRATA_THINK_DEFAULT_BUDGET, "768");
   assert.equal(linuxChat.env.STRATA_HIP_GRAPH, "1");
-  assert.equal(linuxChat.env.STRATA_MTP_REJECTION_SAMPLING, "1");
+  assert.equal(linuxChat.env.STRATA_SPEC_PROB, "1");
   assert.equal(linuxChat.env.STRATA_HC_Q8, "0");
   assert.equal(linuxChat.env.STRATA_KV_FP8, "0");
   assert.deepEqual(linuxChat.unsetEnv, ["STRATA_DRIVE_TEMP"]);

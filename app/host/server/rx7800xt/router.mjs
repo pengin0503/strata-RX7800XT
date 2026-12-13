@@ -44,9 +44,11 @@ import { validateRx7800xtEnv } from './env-fingerprint.mjs';
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost']);
 const DEFAULT_JPY_PER_KWH = 31;
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_TELEMETRY_SSE_CLIENTS = 16;
+let activeTelemetrySseClients = 0;
 
 function isLoopbackReq(req) {
-  const addr = req?.socket?.remoteAddress ?? req?.remoteAddress ?? '127.0.0.1';
+  const addr = req?.socket?.remoteAddress ?? req?.remoteAddress ?? '';
   return LOOPBACK_ADDRS.has(String(addr));
 }
 
@@ -512,9 +514,22 @@ export function createRx7800xtRouter({
           ? mod.normalizeTelemetrySnapshot({ ...sample, t_mem_c: tMemC, consecutiveAmberSessions: sample.consecutiveAmberSessions ?? 0 }, { source, sessionJpy: sample.session_jpy ?? sample.sessionJpy ?? 0 })
           : (() => { const maxCap = String(source).startsWith('linux-') ? 15872 : VRAM_CAP_MIB; return { source, tbp_watts: sample.tbp_watts ?? null, t_mem_c: tMemC, vram_global_used_mib: sample.vram_global_used_mib ?? null, dxgi_budget_mib: Math.max(0, Math.min(maxCap, parseOptionalNumber(sample.dxgi_budget_mib, maxCap))), ladder_state: tmemLadder?.level ?? 'UNKNOWN', session_jpy: sample.session_jpy ?? 0 }; })();
       };
+      if (activeTelemetrySseClients >= MAX_TELEMETRY_SSE_CLIENTS) {
+        early.cleanup();
+        return sendJson(res, 429, { error: 'too_many_sse_clients', max: MAX_TELEMETRY_SSE_CLIENTS });
+      }
       const stream = createSseStream(req, res);
       early.cleanup();
       if (stream.closed) return;
+      activeTelemetrySseClients += 1;
+      let sseReleased = false;
+      const releaseSseClient = () => {
+        if (sseReleased) return;
+        sseReleased = true;
+        activeTelemetrySseClients = Math.max(0, activeTelemetrySseClients - 1);
+      };
+      stream.signal.addEventListener('abort', releaseSseClient, { once: true });
+      res.once?.('close', releaseSseClient);
       if (url.searchParams.get('once') === '1') {
         try {
           const snap = await sampleTelemetry();
@@ -534,7 +549,7 @@ export function createRx7800xtRouter({
       }
       if (stream.closed || stream.signal.aborted) return;
 
-      const intervalMs = Math.max(50, Math.min(60_000, parseOptionalNumber(url.searchParams.get('intervalMs'), 1000)));
+      const intervalMs = Math.max(250, Math.min(60_000, parseOptionalNumber(url.searchParams.get('intervalMs'), 1000)));
       let inFlight = false;
       const timer = setInterval(async () => {
         if (stream.closed || stream.signal.aborted) { clearInterval(timer); return; }

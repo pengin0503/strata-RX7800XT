@@ -128,8 +128,14 @@ __device__ __forceinline__ void quant4(float4 x, uint32_t* q, float* d, bool fir
 }
 
 __device__ __forceinline__ int dot8i(uint2 w, uint2 a) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
+    defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__)
     return __builtin_amdgcn_sudot4(true, (int) w.y, true, (int) a.y,
                                    __builtin_amdgcn_sudot4(true, (int) w.x, true, (int) a.x, 0, false), false);
+#else
+    return STRATA_DP4A((int) w.y, (int) a.y, STRATA_DP4A((int) w.x, (int) a.x, 0));
+#endif
 }
 
 __device__ __forceinline__ float dot8(const uint4 w, const float4 x0, const float4 x1, float acc) {

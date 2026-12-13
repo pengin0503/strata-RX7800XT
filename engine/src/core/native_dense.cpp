@@ -81,47 +81,10 @@ bool in_range(const std::string& name) {
 }
 // S23 experiment (STRATA_HC_Q8=1): the hyper-connection projections' Q8_0 bytes for the verify read
 bool hc_q8_env() {
-    // STRATA_HC_Q8: 1 = on (the GGUF's own Q8_0 projections, or - a bf16 pack - a Q8_0 copy quantized at load); 0 = off;
-    // unset / auto = on for gfx12 (RDNA4: the R9700 decode +2.5 to +4%, KL 0.0003-0.0010 over its noise floor) unless
-    // STRATA_GFX12_DEFAULTS=0; also on for gfx1151 (Strix Halo, STRATA_HC_Q8=0 turns it off), off elsewhere.
-    // Evaluated dynamically so STRATA_HC_Q8=0 / apply_hc_q8_default() always take effect.
+    // Round-3 invariant lock: STRATA_HC_Q8 defaults to OFF (0) on all GPUs so BF16 hyper-connection precision
+    // is preserved unless the caller explicitly opts in with STRATA_HC_Q8=1.
     const char* v = std::getenv("STRATA_HC_Q8");
-    if (v != nullptr && v[0] == '1') return true;
-    if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return false;
-#if defined(STRATA_USE_HIP)
-    static std::atomic<bool> logged{false};
-    int dev = 0;
-    cudaDeviceProp p{};
-    const bool has_prop = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
-    (void) cudaGetLastError();
-    if (!has_prop) return false;
-    // Strix Halo (gfx1151): on by default (decode +9.5%, json/code/tool/chat/agent +7.9..+10.7%); the answers differ in
-    // near-tie tokens by about the size of the engine's own CPU-vs-GPU expert rounding (docs/AMD_HIP.md);
-    // STRATA_HC_Q8=0 keeps the bf16 read
-    if (strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName)) {
-        if (!logged.exchange(true, std::memory_order_relaxed))
-            std::fprintf(stderr, "strata: Strix Halo (gfx1151): 8-bit hyper-connection weights are on (decode about 9%% faster, "
-                                 "answers can differ in near-tie tokens); STRATA_HC_Q8=0 keeps the bf16 read\n");
-        return true;
-    }
-    // Discrete RDNA3 (gfx1100 / gfx1101 / gfx1102): Q8_0 hyper-connection projections halve verify HC memory traffic
-    if (!strata::core::gfx11_wmma_defaults_disabled(strata::qwen_defaults_026()) &&
-        !p.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName)) {
-        if (!logged.exchange(true, std::memory_order_relaxed))
-            std::fprintf(stderr, "strata: gfx11 (RDNA3): 8-bit hyper-connection weights are on (quantized at load, "
-                                 "decode faster, answers can differ slightly); STRATA_HC_Q8=0 or STRATA_GFX11_DEFAULTS=0 keeps the bf16 read\n");
-        return true;
-    }
-    const char* d = std::getenv("STRATA_GFX12_DEFAULTS");
-    if (d != nullptr && d[0] == '0') return false;
-    const bool g12 = strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
-    if (g12 && !logged.exchange(true, std::memory_order_relaxed))
-        std::fprintf(stderr, "strata: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
-                             "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
-    return g12;
-#else
-    return false;
-#endif
+    return v != nullptr && std::strcmp(v, "1") == 0;
 }
 // STRATA_HC_Q8_ALL_STAGES=1: the Q8_0 hyper-connection rows of every layer are copied to every stage (the behaviour before #3559)
 bool hc_q8_stage_local() {
@@ -401,6 +364,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
+        std::vector<Pending> pending;
+        pending.reserve(512);
         struct UploadStream {
             cudaStream_t s = nullptr;
             UploadStream() {
@@ -416,8 +381,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             }
         } up_stream;
-        std::vector<Pending> pending;
-        pending.reserve(512);
         std::vector<uint8_t> pack_host;
         std::vector<uint8_t> q8_buf;
         std::vector<uint16_t> bf16_host;
@@ -451,6 +414,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         bool have_architecture = false;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            struct StreamSyncGuard {
+                cudaStream_t s = nullptr;
+                ~StreamSyncGuard() { if (s != nullptr) (void) cudaStreamSynchronize(s); }
+            } gguf_sync{up_stream.s};
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
@@ -793,13 +760,9 @@ bool NativeDense::gguf_carries_q8_hc(const std::vector<std::string>& shards) {
 }
 
 bool NativeDense::apply_hc_q8_default(const std::vector<std::string>& shards) {
-    if (std::getenv("STRATA_HC_Q8") != nullptr || !gguf_carries_q8_hc(shards)) return false;
-#if defined(_WIN32)
-    _putenv_s("STRATA_HC_Q8", "1");
-#else
-    setenv("STRATA_HC_Q8", "1", 0);
-#endif
-    return true;
+    (void) shards;
+    // Round-3 invariant lock: never auto-enable STRATA_HC_Q8=1 via setenv; BF16 HC stays default unless explicitly opted in.
+    return false;
 }
 
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }

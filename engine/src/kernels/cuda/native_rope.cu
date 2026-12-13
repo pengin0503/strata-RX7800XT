@@ -51,6 +51,19 @@ __device__ __forceinline__ float warp_sum(float v) {
 #endif
 }
 
+__device__ __forceinline__ void rope_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 template <bool TAB>
 __device__ __forceinline__ void rope_cs(int pos, int pair, float theta_scale, float freq_scale,
                                         float corr_low, float corr_high, float ext_factor, float mscale,
@@ -85,8 +98,13 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     const std::size_t start = std::size_t(row) * std::size_t(width);
     if (pair >= n_rot / 2) {
         if (x != out) {
-            out[start + std::size_t(2 * pair)] = x[start + std::size_t(2 * pair)];
-            out[start + std::size_t(2 * pair + 1)] = x[start + std::size_t(2 * pair + 1)];
+            const std::size_t idx = start + std::size_t(2 * pair);
+            if (((reinterpret_cast<std::uintptr_t>(x + idx) | reinterpret_cast<std::uintptr_t>(out + idx)) & 7u) == 0u) {
+                *reinterpret_cast<float2*>(out + idx) = *reinterpret_cast<const float2*>(x + idx);
+            } else {
+                out[idx] = x[idx];
+                out[idx + 1] = x[idx + 1];
+            }
         }
         return;
     }
@@ -98,44 +116,42 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     out[start + p + half] = a * s + b * c;
 }
 
-template <bool TAB>
-STRATA_ROPE_LAUNCH_BOUNDS(256, 2)
+template <bool TAB, int BlockSize>
+STRATA_ROPE_LAUNCH_BOUNDS(BlockSize, BlockSize == 128 ? 4 : 2)
 __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __restrict__ gamma, float* out,
                                  int n_cols, int n_rot, float epsilon, float theta_scale,
                                  float freq_scale, float corr_low, float corr_high,
                                  float ext_factor, float mscale, const int* positions,
                                  const int32_t* mtab, RopeTab rt) {
+    static_assert(BlockSize == 128 || BlockSize == 256, "norm_rope_kernel supports head_dim 128 or 256");
+    constexpr int kWarps = BlockSize / 32;
     const int tid = threadIdx.x;
     const int64_t row = int64_t(blockIdx.x);
     const float* in_row = x + std::size_t(row) * std::size_t(in_stride);
     float* out_row = out + std::size_t(row) * std::size_t(n_cols);
-    float partial = 0.0f;
-    for (std::size_t col = std::size_t(tid); col < std::size_t(n_cols); col += 256) {
-        const float xv = in_row[col];
-        partial += xv * xv;
-    }
-    const int half_rot = n_rot / 2;
-    const float x_tid = tid < n_cols ? in_row[tid] : 0.0f;
-    const float x_hi = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
-    __shared__ float sums[32];
+    const int half_rot = n_rot >> 1;
+    const float x_tid = (tid < n_cols) ? in_row[tid] : 0.0f;
+    const float x_hi = (tid < half_rot) ? in_row[tid + half_rot] : 0.0f;
+    float partial = x_tid * x_tid;
+    __shared__ float sums[kWarps];
     static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes, "norm_rope_kernel LDS exceeds gfx1101 64 KB/CU");
     partial = warp_sum(partial);
     const int lane = tid & 31;
     if (lane == 0) sums[tid >> 5] = partial;
-    __syncthreads();
-    // Fixed-order 8-warp sum for deterministic HIP Wave32 / CUDA parity
+    rope_lds_barrier();
+    // Fixed-order warp sum for deterministic HIP Wave32 / CUDA parity (exact: zero-padded warps are +0.0f)
     float total = 0.0f;
 #pragma unroll
-    for (int w = 0; w < (256 / 32); ++w) total += sums[w];
+    for (int w = 0; w < kWarps; ++w) total += sums[w];
     partial = total;
     const float denom = (isfinite(partial) && partial >= 0.0f) ? (partial / n_cols + epsilon) : epsilon;
     const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
     if (tid >= n_rot && tid < n_cols) {
-        out_row[tid] = (scale * x_tid) * gamma[tid];
+        out_row[tid] = (scale * x_tid) * __ldg(gamma + tid);
     } else if (tid < half_rot) {
         const int pair = tid;
-        float a = (scale * x_tid) * gamma[pair];
-        float b = (scale * x_hi) * gamma[pair + half_rot];
+        float a = (scale * x_tid) * __ldg(gamma + pair);
+        float b = (scale * x_hi) * __ldg(gamma + pair + half_rot);
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
         asm volatile("mov.f32 %0, %1;" : "=f"(a) : "f"(a));
         asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
@@ -171,11 +187,8 @@ bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
            a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow;
 }
 bool rope_table_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_ROPE_TABLE");
-        return e != nullptr && e[0] == '1';
-    }();
-    return on;
+    const char* e = std::getenv("STRATA_ROPE_TABLE");
+    return e != nullptr && e[0] == '1';
 }
 struct RopeLaunchCtx { float theta_scale; RopeKernelArgs k; RopeTab rt; const int32_t* mtab; cudaStream_t st; };
 RopeLaunchCtx make_rope_ctx(const RopeScaling& scaling, int n_rot, void* stream) {
@@ -201,15 +214,13 @@ RopeTab rope_table_for(const RopeScaling& scaling) {
 void native_rope_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_rope_enabled() { return enabled.load(std::memory_order_relaxed); }
 bool native_norm_rope_usable(int head_dim, int n_rot) {
-    static const bool on = [] {
-        const char* off = std::getenv("STRATA_NO_NORM_ROPE");
-        if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
+    const char* off = std::getenv("STRATA_NO_NORM_ROPE");
+    if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
 #if defined(__HIPCC__)
-        return strata::core::resolve_fusion_flag("STRATA_NORM_ROPE", /*fallback_mega_fuse=*/true);
+    const bool on = strata::core::resolve_fusion_flag("STRATA_NORM_ROPE", /*fallback_mega_fuse=*/true);
 #else
-        return true;
+    const bool on = true;
 #endif
-    }();
     return on && (head_dim == 128 || head_dim == 256) && n_rot == 64;
 }
 
@@ -244,10 +255,31 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
         reinterpret_cast<std::uintptr_t>(out) % 4 || reinterpret_cast<std::uintptr_t>(positions) % 4)
         throw std::invalid_argument("native_qsa_rms_norm_rope: invalid arguments");
     const auto ctx = make_rope_ctx(scaling, n_rot, stream);
-    STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, norm_rope_kernel, unsigned(rows), 256, ctx.st,
-        x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
-        ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-        positions, ctx.mtab, ctx.rt);
+    if (head_dim == 128) {
+        if (ctx.rt.cos != nullptr) {
+            norm_rope_kernel<true, 128><<<unsigned(rows), 128, 0, ctx.st>>>(
+                x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
+                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+                positions, ctx.mtab, ctx.rt);
+        } else {
+            norm_rope_kernel<false, 128><<<unsigned(rows), 128, 0, ctx.st>>>(
+                x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
+                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+                positions, ctx.mtab, ctx.rt);
+        }
+    } else {
+        if (ctx.rt.cos != nullptr) {
+            norm_rope_kernel<true, 256><<<unsigned(rows), 256, 0, ctx.st>>>(
+                x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
+                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+                positions, ctx.mtab, ctx.rt);
+        } else {
+            norm_rope_kernel<false, 256><<<unsigned(rows), 256, 0, ctx.st>>>(
+                x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
+                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+                positions, ctx.mtab, ctx.rt);
+        }
+    }
     check_cuda_launch();
 }
 } // namespace strata::kernels

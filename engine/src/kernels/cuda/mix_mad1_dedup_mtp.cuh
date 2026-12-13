@@ -716,8 +716,10 @@ void mix_moe_combine_shared_hc_inject_batch_f32(
     int hc,
     int D,
     void* stream) {
+    if (T <= 0 || top_k <= 0 || D <= 0 || !d_h || !d_down_tmp || !d_top_weights || !d_shared || !d_sg || !d_raw) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int D4 = D >> 2;
+    if (D4 <= 0) return;
     const dim3 grid(static_cast<unsigned>((D4 + 255) / 256), static_cast<unsigned>(T));
     hipLaunchKernelGGL(
         mix_moe_combine_shared_hc_inject_batch_kernel,
@@ -870,6 +872,7 @@ void mix_quantize_i8_to_q4_f32(
     int N,
     int K,
     void* stream) {
+    if (N <= 0 || K <= 0 || !d_i8_codes || !d_i8_scale_bf16 || !d_q4_codes || !d_q4_scale_bf16) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N + 3) / 4));
     hipLaunchKernelGGL(
@@ -888,6 +891,7 @@ void mix_q4_bf16g_gemv_f32(
     int N,
     int K,
     void* stream) {
+    if (N <= 0 || K <= 0 || !d_q4_codes || !d_q4_scale_bf16 || !d_x || !d_y) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N + 3) / 4));
     hipLaunchKernelGGL(
@@ -929,6 +933,7 @@ void mix_gdn_gates_f32(
     int hv,
     int T,
     void* stream) {
+    if (T <= 0 || hv <= 0 || !d_a || !d_b || !d_dt_bias || !d_ssm_a || !d_gate || !d_beta) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int total = T * hv;
     hipLaunchKernelGGL(

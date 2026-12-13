@@ -5,6 +5,7 @@
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/gfx12_extra.hpp"
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include "strata/core/hipblaslt_algo_cache.hpp"
 #include "strata/core/sota_profile_presets.hpp"
 #include "strata/core/sota_runtime_orchestrator.hpp"
 #include "strata/core/sota_universal_profile_bridge.hpp"
@@ -674,6 +675,11 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     apply_sota_profile_defaults(set);
     apply_sota_universal_profile_defaults(set);
+    if (hipblaslt_algo_cache_enabled()) {
+        std::fprintf(stderr,
+                     "strata: hipBLASLt shape-keyed algo cache enabled (LRU cap=%zu, M-bucketed, quantization-agnostic)\n",
+                     hipblaslt_algo_cache_capacity());
+    }
 #endif
     return set;
 }

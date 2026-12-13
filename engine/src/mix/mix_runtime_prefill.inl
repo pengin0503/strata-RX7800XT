@@ -156,8 +156,14 @@
                 take(p_ple_gvn, C * kHD * sizeof(float));
             }
             if (has_layer_lora) {
-                take(p_lora_z, C * 512ULL * sizeof(float));
-                take(p_lora_z16, C * 512ULL * sizeof(uint16_t));
+                size_t pf_lora_cap = 512ULL;
+                for (const auto& ll : layer_loras) {
+                    pf_lora_cap = std::max<size_t>(pf_lora_cap, static_cast<size_t>(ll.attn_r));
+                    pf_lora_cap = std::max<size_t>(pf_lora_cap, static_cast<size_t>(ll.sh_r));
+                    pf_lora_cap = std::max<size_t>(pf_lora_cap, static_cast<size_t>(ll.moe_r));
+                }
+                take(p_lora_z, C * pf_lora_cap * sizeof(float));
+                take(p_lora_z16, C * pf_lora_cap * sizeof(uint16_t));
             }
             take(p_gdn_sc_buf, pf_gdn_sc_bytes);
             take(p_attn_sc_buf, pf_attn_sc_bytes);
@@ -319,13 +325,22 @@
         const int moe_tile = use_pf_wmma_v2 ? 64 : 32;
         std::string err;
 
+        const int32_t init_ple_ctx[2] = {ple_ctx[0], ple_ctx[1]};
         auto prep_chunk_host = [&](int c_off, int c_n, int buf_idx) {
             for (int i = 0; i < c_n; ++i) {
                 model.embed_row_f32(ids[c_off + i], h_emb_p[buf_idx] + static_cast<size_t>(i) * kD);
             }
             if (has_ple) {
                 std::string perr;
-                ple_hash.rows(ids + c_off, c_n, ple_ctx, h_ple_rows_buf[buf_idx].data());
+                int32_t chunk_ctx[2] = {init_ple_ctx[0], init_ple_ctx[1]};
+                if (c_off >= 2) {
+                    chunk_ctx[0] = ids[c_off - 2];
+                    chunk_ctx[1] = ids[c_off - 1];
+                } else if (c_off == 1) {
+                    chunk_ctx[0] = init_ple_ctx[1];
+                    chunk_ctx[1] = ids[0];
+                }
+                ple_hash.rows(ids + c_off, c_n, chunk_ctx, h_ple_rows_buf[buf_idx].data());
                 if (!ple_table->gather_batch(h_ple_rows_buf[buf_idx].data(), c_n, h_ple_p[buf_idx], perr)) {
                     std::fprintf(stderr, "ERROR: PLE prefill gather: %s\n", perr.c_str());
                     std::exit(1);
@@ -673,6 +688,15 @@
             if (use_pf_async_ple) cur_buf ^= 1;
         }
         if (prefetch_thr.joinable()) prefetch_thr.join();
+        if (has_ple && total_n > 0) {
+            if (total_n >= 2) {
+                ple_ctx[0] = ids[total_n - 2];
+                ple_ctx[1] = ids[total_n - 1];
+            } else {
+                ple_ctx[0] = init_ple_ctx[1];
+                ple_ctx[1] = ids[0];
+            }
+        }
         check_hip(hipStreamSynchronize(stream), "pf final sync");
 
         // Free temporary prefill workspace (1 hipHostFree + 1 hipFree)

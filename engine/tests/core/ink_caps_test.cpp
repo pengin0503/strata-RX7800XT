@@ -14,7 +14,7 @@ struct Cc { int major, minor; };
 
 // what ink_has_int8_tc / ink_has_wmma_f16 / sm120::available do for the card `cc`, with a counter of how often the card is asked
 struct Probe {
-    PerDeviceFlag int8, wmma, fp4;
+    PerDeviceFlag<> int8, wmma, fp4;
     int asked = 0;
     bool has_int8(int dev, Cc cc) { return int8.get(dev, [&] { ++asked; return ink_cap_int8_tc(cc.major); }); }
     bool has_wmma(int dev, Cc cc) { return wmma.get(dev, [&] { ++asked; return ink_cap_wmma_f16(cc.major); }); }

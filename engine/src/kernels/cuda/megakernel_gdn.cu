@@ -168,7 +168,9 @@ __device__ __forceinline__ void gemv_q80_body(const Q80Block* __restrict__ w, co
                 int sumi = 0;
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__))
                     sumi = __builtin_amdgcn_sudot4(true, wv.v[i], true, u[j][i], sumi, false);
 #else
                     sumi = STRATA_DP4A(wv.v[i], u[j][i], sumi);

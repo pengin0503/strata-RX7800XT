@@ -80,6 +80,7 @@ import { SYSTEM_PROMPT, createTurnSubsystem } from './index-turns.mjs';
 import { createCoreApiRoutes } from './index-routes-core.mjs';
 import { createWorkspaceApiRoutes } from './index-routes-workspace.mjs';
 import { createAgentAndOpenAiRoutes } from './index-routes-agent.mjs';
+import { createRx7800xtRouter } from './rx7800xt/router.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -600,7 +601,13 @@ const { handleAgentApi, openai } = createAgentAndOpenAiRoutes({
   savedChat, chatHelperRow, runTurn, clientName, trialByChat, stopTrial, state,
 });
 
+const handleRx7800xtApi = createRx7800xtRouter({ workspaceRoot: WORKSPACE });
+
 async function api(req, res, path, method, url) {
+  if (path === '/api/rx7800xt' || path.startsWith('/api/rx7800xt/')) {
+    await handleRx7800xtApi(req, res);
+    return undefined;
+  }
   if ((await handleCoreApi(req, res, path, method, url)) !== false) return undefined;
   if ((await handleWorkspaceApi(req, res, path, method, url)) !== false) return undefined;
   if ((await handleAgentApi(req, res, path, method, url)) !== false) return undefined;
@@ -796,7 +803,7 @@ async function api(req, res, path, method, url) {
         sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
         remoteModel: body.remoteModel ?? null,
         nativeModelId:body.nativeModelId,
-        images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>0?Math.min(body.thinkingBudget,262144):0,
+        images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>0?Math.min(body.thinkingBudget,262144):0,rx7800xtAutoTune:(body.rx7800xtAutoTune&&typeof body.rx7800xtAutoTune==='object'&&!Array.isArray(body.rx7800xtAutoTune))?body.rx7800xtAutoTune:null,
       });
     } finally {
       res.off('close', onPlainClose);

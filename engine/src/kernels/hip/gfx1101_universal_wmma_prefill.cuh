@@ -731,8 +731,13 @@ inline bool launch_universal_wmma_prefill(UniversalPrefillArgs a) {
     if (a.ldw <= 0) a.ldw = a.K;
     if (a.ldy <= 0) a.ldy = a.N;
     if (a.ldx < a.K || a.ldy < a.N || (a.ldx % 8) != 0) return false;
+    if ((reinterpret_cast<std::uintptr_t>(a.X) & 15u) != 0) return false;
     if ((a.w_format == WeightFormat::F16 || a.w_format == WeightFormat::BF16) &&
-        (a.ldw < a.K || (a.ldw % 8) != 0)) {
+        (a.ldw < a.K || (a.ldw % 8) != 0 || (reinterpret_cast<std::uintptr_t>(a.W) & 15u) != 0)) {
+        return false;
+    }
+    if (a.w_format == WeightFormat::GGUF_Q4_K &&
+        (reinterpret_cast<std::uintptr_t>(a.W) & 7u) != 0) {
         return false;
     }
 

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-STRATA_BIN="${STRATA_BIN:-${REPO_ROOT}/build-rocm102/bin/strata-cli}"
+STRATA_BIN="${STRATA_BIN:-${REPO_ROOT}/build-rocm102-gfx1101/strata}"
 XESTRATA_BIN="${XESTRATA_BIN:-$HOME/XeStrata/build/xestrata}"
 STRATA_MODEL="${STRATA_MODEL:-}"
 MIX_S_MODEL="${MIX_S_MODEL:-}"

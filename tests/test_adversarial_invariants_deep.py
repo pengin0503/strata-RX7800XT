@@ -142,7 +142,7 @@ class TestOptRocmReadOnlyInvariant(unittest.TestCase):
     def test_no_tool_modifies_opt_rocm(self) -> None:
         write_re = re.compile(
             r"(?:\b(?:rm|mv|cp|chmod|chown|tee|mkdir|ln|touch|install|sed\s+-i)\b[^\n]*/opt/rocm"
-            r"|(?:>|>>)\s*[^\n]*/opt/rocm)"
+            r"|(?:^|\s|[;&|])(?:>|>>)\s*[^\n]*/opt/rocm)"
         )
         violations: list[str] = []
         for path in _iter_top_level_tools():

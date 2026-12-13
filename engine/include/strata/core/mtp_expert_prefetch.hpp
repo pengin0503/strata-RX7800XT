@@ -281,9 +281,9 @@ struct MtpPrefetchSimResult {
 
 namespace detail {
 
-class SplitMix64 {
+class MtpPrefetchSplitMix64 {
 public:
-    explicit SplitMix64(std::uint64_t seed) noexcept : state_(seed) {}
+    explicit MtpPrefetchSplitMix64(std::uint64_t seed) noexcept : state_(seed) {}
 
     std::uint64_t next_u64() noexcept {
         std::uint64_t z = (state_ += 0x9e3779b97f4a7c15ULL);
@@ -336,7 +336,7 @@ inline MtpPrefetchSimResult simulate_mtp_prefetch_40l(
         for (int e = 0; e < n_hot_pool; ++e) governor.set_hot_resident(layer, e, true);
     }
 
-    detail::SplitMix64 rng(seed);
+    detail::MtpPrefetchSplitMix64 rng(seed);
     std::uint64_t sum_active = 0, sum_hot_hits = 0, sum_cold_total = 0;
     std::uint64_t sum_cutoff_cold = 0, sum_prefetch_hits = 0;
     std::uint64_t sum_prefetch_misses = 0, sum_prefetch_scheduled = 0;

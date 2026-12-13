@@ -683,12 +683,14 @@ build_launch_command() {
         read -r -a _cli_parts <<< "${STRATA_CLI_CMD}"
         LAUNCH_CMD=("${_cli_parts[@]}" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
       fi
-    elif [[ -x "${REPO_ROOT}/build/bin/strata-server" ]]; then
-      LAUNCH_CMD=("${REPO_ROOT}/build/bin/strata-server" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
-    elif [[ -x "${REPO_ROOT}/engine/build/bin/strata-server" ]]; then
-      LAUNCH_CMD=("${REPO_ROOT}/engine/build/bin/strata-server" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+    elif [[ -x "${REPO_ROOT}/build-rocm102-gfx1101/strata" ]]; then
+      LAUNCH_CMD=("${REPO_ROOT}/build-rocm102-gfx1101/strata" serve --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+    elif [[ -x "${REPO_ROOT}/build/bin/strata" ]]; then
+      LAUNCH_CMD=("${REPO_ROOT}/build/bin/strata" serve --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+    elif [[ -x "${REPO_ROOT}/engine/build/bin/strata" ]]; then
+      LAUNCH_CMD=("${REPO_ROOT}/engine/build/bin/strata" serve --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
     else
-      LAUNCH_CMD=("${REPO_ROOT}/build/bin/strata-server" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+      LAUNCH_CMD=("${REPO_ROOT}/build-rocm102-gfx1101/strata" serve --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
     fi
   fi
 }

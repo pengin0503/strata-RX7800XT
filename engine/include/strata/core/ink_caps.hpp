@@ -9,6 +9,8 @@
 // capability sets without a second card.
 #pragma once
 
+#include "strata/core/per_device_flag.hpp"
+
 namespace strata::core {
 
 constexpr int kInkCapDevices = 64;
@@ -16,23 +18,5 @@ constexpr int kInkCapDevices = 64;
 inline bool ink_cap_int8_tc(int major) { return major >= 8; }
 inline bool ink_cap_wmma_f16(int major) { return major == 7; }  // Volta sm_70 (V100) and Turing sm_75 (RTX 2080 Ti)
 inline bool ink_cap_sm120(int major, int minor) { return major == 12 && (minor == 0 || minor == 1); }
-
-// One cached boolean per device. get(dev, query) runs `query` once per device and keeps its answer; a negative device index (the
-// device could not be read) answers false and caches nothing.
-class PerDeviceFlag {
-public:
-    PerDeviceFlag() { for (int& c : v_) c = -1; }
-    template <class Query>
-    bool get(int dev, Query&& query) {
-        if (dev < 0) return false;
-        if (dev >= kInkCapDevices) dev = kInkCapDevices - 1;
-        if (v_[dev] >= 0) return v_[dev] != 0;
-        const bool r = query();
-        v_[dev] = r ? 1 : 0;
-        return r;
-    }
-private:
-    int v_[kInkCapDevices];
-};
 
 }  // namespace strata::core

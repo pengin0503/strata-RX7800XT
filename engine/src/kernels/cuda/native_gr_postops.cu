@@ -24,8 +24,10 @@
 
 #include "strata/kernels/native_gr_postops.hpp"
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -33,19 +35,48 @@
 namespace strata::kernels {
 namespace {
 constexpr int THREADS = 256;
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+inline bool universal_fused_act_enabled() {
+    const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+inline bool is_aligned_16_host(const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+template<bool FastAct>
+__device__ __forceinline__ float sigmoid_op(float x) {
+    if constexpr (FastAct) {
+        if (!isfinite(x)) return x > 0.0f ? 1.0f : 0.0f;
+        if (x >= 88.0f) return 1.0f;
+        if (x <= -88.0f) return 0.0f;
+        return __fdividef(1.0f, 1.0f + __expf(-x));
+    } else {
+        return 1.0f / (1.0f + expf(-x));
+    }
+}
+template<bool FastAct>
+__device__ __forceinline__ float silu_op(float x) {
+    if constexpr (FastAct) {
+        if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
+        if (x >= 88.0f) return x;
+        if (x <= -88.0f) return 0.0f;
+        return __fdividef(x, 1.0f + __expf(-x));
+    } else {
+        return x / (1.0f + expf(-x));
+    }
+}
 // ggml SCALE uses scale*x+bias, including its +0 bias. Retain this operation
 // explicitly so compile-time zero does not change signed-zero behavior.
 __device__ __forceinline__ float scale_zero_bias(float x, float scale) {
     return __fmaf_rn(scale, x, 0.0f);
 }
+template<bool FastAct>
 __global__ void __launch_bounds__(THREADS, 4) down_silu(float* lo, int count, float scale) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(count)) return;
     const float x = scale_zero_bias(lo[i], scale);
-    lo[i] = x / (1.0f + expf(-x));
+    lo[i] = silu_op<FastAct>(x);
 }
-template<bool Fused>
+template<bool Fused, bool FastAct>
 __global__ void __launch_bounds__(THREADS, 4) pre_gated(const float* __restrict__ xn, float* __restrict__ gate,
                           float* __restrict__ mixed, int n_embd, int hc, float scale) {
     const std::size_t d = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -57,7 +88,7 @@ __global__ void __launch_bounds__(THREADS, 4) pre_gated(const float* __restrict_
     float sum = 0.0f;
     for (int c = 0; c < hc; ++c) {
         const std::size_t i = std::size_t(c) * n_embd + d;
-        const float x = xn[i], w = sigmoid(gate[i]);
+        const float x = xn[i], w = sigmoid_op<FastAct>(gate[i]);
         const float product = __fmul_rn(x, w);
         gate[i] = product;
         if constexpr (Fused) sum = __fmaf_rn(x, w, sum);
@@ -66,6 +97,7 @@ __global__ void __launch_bounds__(THREADS, 4) pre_gated(const float* __restrict_
     if constexpr (Fused) mixed[d] = scale * sum;
     else mixed[d] = scale_zero_bias(sum, scale);
 }
+template<bool FastAct>
 __global__ void __launch_bounds__(THREADS, 4) post(const float* residual, const float* __restrict__ block_out,
                      const float* __restrict__ inject, float* output,
                      int n_embd, int hc, float scale) {
@@ -77,11 +109,12 @@ __global__ void __launch_bounds__(THREADS, 4) post(const float* residual, const 
     inject += t * std::size_t(hc);
     output += t * std::size_t(n_embd) * hc;
     const int c = int(i / n_embd), d = int(i % n_embd);
-    const float weight = scale_zero_bias(sigmoid(scale_zero_bias(inject[c], scale)), 2.0f);
+    const float weight = scale_zero_bias(sigmoid_op<FastAct>(scale_zero_bias(__ldg(inject + c), scale)), 2.0f);
     // Exact residual/output alias is supported; no other thread reads residual[i].
     output[i] = __fmaf_rn(block_out[d], weight, residual[i]);
 }
 // `post` for n tokens (blockIdx.y = token): the same expression per element
+template<bool FastAct>
 __global__ void __launch_bounds__(THREADS, 4) post_multi(const float* residual, const float* __restrict__ block_out,
                            const float* __restrict__ inject, float* output, int n_embd, int hc, float scale,
                            long long r_stride, long long b_stride, long long i_stride) {
@@ -90,16 +123,13 @@ __global__ void __launch_bounds__(THREADS, 4) post_multi(const float* residual, 
     const long long t = blockIdx.y;
     residual += t * r_stride; output += t * r_stride; block_out += t * b_stride; inject += t * i_stride;
     const int c = int(i / n_embd), d = int(i % n_embd);
-    const float weight = scale_zero_bias(sigmoid(scale_zero_bias(inject[c], scale)), 2.0f);
+    const float weight = scale_zero_bias(sigmoid_op<FastAct>(scale_zero_bias(__ldg(inject + c), scale)), 2.0f);
     // Exact residual/output alias is supported; no other thread reads residual[i].
     output[i] = __fmaf_rn(block_out[d], weight, residual[i]);
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
-inline bool is_aligned_16_host(const void* p) {
-    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
-}
-
+// Vectorized 128-bit float4 kernels enabled unconditionally on both HIP (gfx1101) and CUDA (sm_86).
+template<bool FastAct>
 __global__ void __launch_bounds__(THREADS, 4) down_silu_f4(float4* lo, int count4, float scale) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(count4)) return;
@@ -108,14 +138,14 @@ __global__ void __launch_bounds__(THREADS, 4) down_silu_f4(float4* lo, int count
     const float x1 = scale_zero_bias(v.y, scale);
     const float x2 = scale_zero_bias(v.z, scale);
     const float x3 = scale_zero_bias(v.w, scale);
-    v.x = x0 / (1.0f + expf(-x0));
-    v.y = x1 / (1.0f + expf(-x1));
-    v.z = x2 / (1.0f + expf(-x2));
-    v.w = x3 / (1.0f + expf(-x3));
+    v.x = silu_op<FastAct>(x0);
+    v.y = silu_op<FastAct>(x1);
+    v.z = silu_op<FastAct>(x2);
+    v.w = silu_op<FastAct>(x3);
     lo[i] = v;
 }
 
-template<bool Fused>
+template<bool Fused, bool FastAct>
 __global__ void __launch_bounds__(THREADS, 4) pre_gated_f4(const float4* __restrict__ xn, float4* __restrict__ gate,
                              float4* __restrict__ mixed, int n_embd4, int hc, float scale) {
     const std::size_t d = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -129,7 +159,8 @@ __global__ void __launch_bounds__(THREADS, 4) pre_gated_f4(const float4* __restr
         const std::size_t i = std::size_t(c) * n_embd4 + d;
         const float4 xv = xn[i];
         const float4 gv = gate[i];
-        const float w0 = sigmoid(gv.x), w1 = sigmoid(gv.y), w2 = sigmoid(gv.z), w3 = sigmoid(gv.w);
+        const float w0 = sigmoid_op<FastAct>(gv.x), w1 = sigmoid_op<FastAct>(gv.y);
+        const float w2 = sigmoid_op<FastAct>(gv.z), w3 = sigmoid_op<FastAct>(gv.w);
         const float p0 = __fmul_rn(xv.x, w0);
         const float p1 = __fmul_rn(xv.y, w1);
         const float p2 = __fmul_rn(xv.z, w2);
@@ -157,6 +188,7 @@ __global__ void __launch_bounds__(THREADS, 4) pre_gated_f4(const float4* __restr
 
 // Vectorized 128-bit float4 post/post_multi: loops over c in 0..hc-1 so block_out[d] is read once
 // and zero integer div/mod is executed per thread. Exact residual/output aliasing is preserved.
+template<bool FastAct>
 __global__ void __launch_bounds__(THREADS, 4) post_multi_f4(const float4* residual, const float4* __restrict__ block_out,
                               const float* __restrict__ inject, float4* output, int n_embd4, int hc, float scale,
                               long long r_stride4, long long b_stride4, long long i_stride) {
@@ -169,7 +201,7 @@ __global__ void __launch_bounds__(THREADS, 4) post_multi_f4(const float4* residu
     inject += t * i_stride;
     const float4 bv = block_out[d];
     for (int c = 0; c < hc; ++c) {
-        const float weight = scale_zero_bias(sigmoid(scale_zero_bias(inject[c], scale)), 2.0f);
+        const float weight = scale_zero_bias(sigmoid_op<FastAct>(scale_zero_bias(__ldg(inject + c), scale)), 2.0f);
         const std::size_t i = std::size_t(c) * n_embd4 + d;
         const float4 rv = residual[i];
         output[i] = make_float4(__fmaf_rn(bv.x, weight, rv.x),
@@ -178,7 +210,6 @@ __global__ void __launch_bounds__(THREADS, 4) post_multi_f4(const float4* residu
                                 __fmaf_rn(bv.w, weight, rv.w));
     }
 }
-#endif
 
 void check_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % alignof(float))
@@ -199,16 +230,21 @@ void check_launch() {
 void native_gr_down_silu(float* lo, int hc_lr, int hc, void* stream) {
     check_shape(hc_lr, hc);
     check_pointer(lo);
-#if defined(__HIP_PLATFORM_AMD__)
+    const bool fast_act = universal_fused_act_enabled();
+    auto st = static_cast<cudaStream_t>(stream);
     if ((hc_lr & 3) == 0 && is_aligned_16_host(lo)) {
         const int count4 = hc_lr >> 2;
-        down_silu_f4<<<blocks(count4), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<float4*>(lo), count4, 1.0f / float(hc));
+        if (fast_act)
+            down_silu_f4<true><<<blocks(count4), THREADS, 0, st>>>(reinterpret_cast<float4*>(lo), count4, 1.0f / float(hc));
+        else
+            down_silu_f4<false><<<blocks(count4), THREADS, 0, st>>>(reinterpret_cast<float4*>(lo), count4, 1.0f / float(hc));
         check_launch();
         return;
     }
-#endif
-    down_silu<<<blocks(hc_lr), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(lo, hc_lr, 1.0f / float(hc));
+    if (fast_act)
+        down_silu<true><<<blocks(hc_lr), THREADS, 0, st>>>(lo, hc_lr, 1.0f / float(hc));
+    else
+        down_silu<false><<<blocks(hc_lr), THREADS, 0, st>>>(lo, hc_lr, 1.0f / float(hc));
     check_launch();
 }
 void native_gr_pre_gated(const float* xn, float* gate, float* mixed,
@@ -221,27 +257,45 @@ void native_gr_pre_gated_multi(const float* xn, float* gate, float* mixed,
         throw std::invalid_argument("native GR postops require positive n_tok");
     check_shape(n_embd, hc);
     check_pointer(xn); check_pointer(gate); check_pointer(mixed);
-#if defined(__HIP_PLATFORM_AMD__)
+    const bool fast_act = universal_fused_act_enabled();
+    auto st = static_cast<cudaStream_t>(stream);
     if ((n_embd & 3) == 0 && is_aligned_16_host(xn) && is_aligned_16_host(gate) && is_aligned_16_host(mixed)) {
         const int n_embd4 = n_embd >> 2;
         const dim3 grid4{blocks(n_embd4), unsigned(n_tok), 1u};
-        if (fused_layer)
-            pre_gated_f4<true><<<grid4, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-                reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
-                reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
-        else
-            pre_gated_f4<false><<<grid4, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-                reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
-                reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
+        if (fused_layer) {
+            if (fast_act)
+                pre_gated_f4<true, true><<<grid4, THREADS, 0, st>>>(
+                    reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
+                    reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
+            else
+                pre_gated_f4<true, false><<<grid4, THREADS, 0, st>>>(
+                    reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
+                    reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
+        } else {
+            if (fast_act)
+                pre_gated_f4<false, true><<<grid4, THREADS, 0, st>>>(
+                    reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
+                    reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
+            else
+                pre_gated_f4<false, false><<<grid4, THREADS, 0, st>>>(
+                    reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
+                    reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
+        }
         check_launch();
         return;
     }
-#endif
     const dim3 grid{blocks(n_embd), unsigned(n_tok), 1u};
-    if (fused_layer)
-        pre_gated<true><<<grid, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
-    else
-        pre_gated<false><<<grid, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
+    if (fused_layer) {
+        if (fast_act)
+            pre_gated<true, true><<<grid, THREADS, 0, st>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
+        else
+            pre_gated<true, false><<<grid, THREADS, 0, st>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
+    } else {
+        if (fast_act)
+            pre_gated<false, true><<<grid, THREADS, 0, st>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
+        else
+            pre_gated<false, false><<<grid, THREADS, 0, st>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
+    }
     check_launch();
 }
 void native_gr_post(const float* residual, const float* block_out, const float* inject,
@@ -254,21 +308,29 @@ void native_gr_post_multi(const float* residual, const float* block_out, const f
         throw std::invalid_argument("native GR postops require positive n_tok");
     check_shape(n_embd, hc);
     check_pointer(residual); check_pointer(block_out); check_pointer(inject); check_pointer(output);
-#if defined(__HIP_PLATFORM_AMD__)
+    const bool fast_act = universal_fused_act_enabled();
+    auto st = static_cast<cudaStream_t>(stream);
     if ((n_embd & 3) == 0 && is_aligned_16_host(residual) && is_aligned_16_host(block_out) && is_aligned_16_host(output)) {
         const int n_embd4 = n_embd >> 2;
         const dim3 grid4{blocks(n_embd4), unsigned(n_tok), 1u};
-        post_multi_f4<<<grid4, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
-            inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
-            static_cast<long long>(n_embd4) * hc, static_cast<long long>(n_embd4), static_cast<long long>(hc));
+        if (fast_act)
+            post_multi_f4<true><<<grid4, THREADS, 0, st>>>(
+                reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
+                inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
+                static_cast<long long>(n_embd4) * hc, static_cast<long long>(n_embd4), static_cast<long long>(hc));
+        else
+            post_multi_f4<false><<<grid4, THREADS, 0, st>>>(
+                reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
+                inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
+                static_cast<long long>(n_embd4) * hc, static_cast<long long>(n_embd4), static_cast<long long>(hc));
         check_launch();
         return;
     }
-#endif
     const dim3 grid{blocks(std::size_t(n_embd) * hc), unsigned(n_tok), 1u};
-    post<<<grid, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-        residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc));
+    if (fast_act)
+        post<true><<<grid, THREADS, 0, st>>>(residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc));
+    else
+        post<false><<<grid, THREADS, 0, st>>>(residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc));
     check_launch();
 }
 void native_gr_post_multi(const float* residual, const float* block_out, const float* inject, float* output,
@@ -277,20 +339,30 @@ void native_gr_post_multi(const float* residual, const float* block_out, const f
     check_shape(n_embd, hc);
     check_pointer(residual); check_pointer(block_out); check_pointer(inject); check_pointer(output);
     if (n_tok < 1) return;
-#if defined(__HIP_PLATFORM_AMD__)
+    const bool fast_act = universal_fused_act_enabled();
+    auto st = static_cast<cudaStream_t>(stream);
     if ((n_embd & 3) == 0 && (r_stride & 3) == 0 && (b_stride & 3) == 0 &&
         is_aligned_16_host(residual) && is_aligned_16_host(block_out) && is_aligned_16_host(output)) {
         const int n_embd4 = n_embd >> 2;
-        post_multi_f4<<<dim3(blocks(n_embd4), unsigned(n_tok)), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
-            inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
-            r_stride >> 2, b_stride >> 2, i_stride);
+        if (fast_act)
+            post_multi_f4<true><<<dim3(blocks(n_embd4), unsigned(n_tok)), THREADS, 0, st>>>(
+                reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
+                inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
+                r_stride >> 2, b_stride >> 2, i_stride);
+        else
+            post_multi_f4<false><<<dim3(blocks(n_embd4), unsigned(n_tok)), THREADS, 0, st>>>(
+                reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
+                inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
+                r_stride >> 2, b_stride >> 2, i_stride);
         check_launch();
         return;
     }
-#endif
-    post_multi<<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(n_tok)), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-        residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc), r_stride, b_stride, i_stride);
+    if (fast_act)
+        post_multi<true><<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(n_tok)), THREADS, 0, st>>>(
+            residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc), r_stride, b_stride, i_stride);
+    else
+        post_multi<false><<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(n_tok)), THREADS, 0, st>>>(
+            residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc), r_stride, b_stride, i_stride);
     check_launch();
 }
 } // namespace strata::kernels

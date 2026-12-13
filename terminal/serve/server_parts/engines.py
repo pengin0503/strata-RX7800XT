@@ -1209,10 +1209,11 @@ class ByteTokenizer:
 
 
 def is_mix_serve_config(cfg: dict, exe: str | None = None) -> bool:
-    """Return True when the run config targets ``strata-mix`` (MIX1 v1 / qwen4exp_mix1)."""
+    """Return True when the run config targets ``strata-mix`` (any MIX1 v1 ``*_mix1`` arch or binary)."""
     if not isinstance(cfg, dict):
         return False
-    if cfg.get("arch") == "qwen4exp_mix1" or cfg.get("engine_kind") == "strata-mix":
+    arch = str(cfg.get("arch") or "").strip().lower()
+    if arch == "qwen4exp_mix1" or arch.endswith("_mix1") or cfg.get("engine_kind") == "strata-mix":
         return True
     candidate = str(exe or cfg.get("exe") or "")
     return os.path.basename(candidate).lower().startswith("strata-mix")
@@ -1224,11 +1225,13 @@ def prepare_mix_serve_launch(
     base_env: dict | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build sanitized ``strata-mix --serve`` args (without leading binary/--serve) and env."""
+    import math
     from serve import mix_serve_adapter
+    from serve.server_parts.engines_mix import apply_mix_track1_4_env, ensure_rocm_ld_library_path
 
     model_path = str(cfg.get("model") or cfg.get("mix_model") or "")
     ple_path = str(cfg.get("ple") or cfg.get("ple_path") or "")
-    n_ctx = int(cfg.get("n_ctx") or cfg.get("ctx") or 32768)
+    n_ctx = int(cfg.get("n_ctx") or cfg.get("ctx") or cfg.get("max_context") or 32768)
     kv_format = str(cfg.get("kv_format") or cfg.get("kv") or "auto")
     os_profile = str(
         cfg.get("os_profile")
@@ -1236,7 +1239,15 @@ def prepare_mix_serve_launch(
     )
     frspec_profile = str(cfg.get("frspec_profile") or "default")
     sampling = cfg.get("sampling") if isinstance(cfg.get("sampling"), dict) else {}
-    temperature = float(sampling.get("temperature", cfg.get("temperature", 0.6)))
+    raw_temp = sampling.get("temperature")
+    if raw_temp is None:
+        raw_temp = cfg.get("temperature")
+    try:
+        temperature = 0.6 if raw_temp is None else float(raw_temp)
+    except (TypeError, ValueError):
+        temperature = 0.6
+    if not math.isfinite(temperature) or temperature < 0.0:
+        temperature = 0.6
     requested_chunk = int(cfg.get("prefill_chunk") or 2048)
     use_hip_graph = bool(cfg.get("use_hip_graph", sys.platform != "win32"))
     raw_loras = cfg.get("loras")
@@ -1268,6 +1279,10 @@ def prepare_mix_serve_launch(
     env = dict(plan.env)
     for k in plan.unset_env:
         env.pop(k, None)
+    if isinstance(cfg.get("adaptive_spec_len"), bool):
+        env["STRATA_ADAPTIVE_SPEC_LEN"] = "1" if cfg["adaptive_spec_len"] else "0"
+    apply_mix_track1_4_env(cfg, env)
+    ensure_rocm_ld_library_path(env, exe=exe)
     _record_mix_launch_loras(args, build_mix_lora_metadata(plan.loras))
     return args, env
 
@@ -1659,14 +1674,15 @@ class MixServeLoraSession:
         ):
             out = []
             for idx, item in enumerate(loras):
-                out.append(
-                    {
-                        "index": idx,
-                        "path": str(item["path"]),
-                        "scale": float(item["scale"]),
-                        "estimated_vram_mib": float(item["estimated_vram_mib"]),
-                    }
-                )
+                entry = {
+                    "index": idx,
+                    "path": str(item["path"]),
+                    "scale": float(item["scale"]),
+                    "estimated_vram_mib": float(item["estimated_vram_mib"]),
+                }
+                if isinstance(item.get("role"), str) and item["role"].strip():
+                    entry["role"] = item["role"].strip().lower()
+                out.append(entry)
             return out
         return build_mix_lora_metadata(loras)
 
@@ -1713,7 +1729,7 @@ class MixServeLoraSession:
         try:
             stdin.write(cmd + "\n")
             stdin.flush()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise EngineDied(f"failed to send command to engine: {exc}") from exc
 
         if self.lines is not None:
@@ -1734,8 +1750,21 @@ class MixServeLoraSession:
         stdout = getattr(proc, "stdout", None)
         if stdout is None:
             raise EngineDied("the engine stdout is not available")
-        raw = stdout.readline()
-        if raw is None or raw == "":
+        if os.name != "nt":
+            try:
+                fd = stdout.fileno()
+            except (AttributeError, OSError, ValueError):
+                fd = None
+            if isinstance(fd, int) and fd >= 0:
+                import select
+                ready, _, _ = select.select([fd], [], [], max(0.1, float(timeout)))
+                if not ready:
+                    raise EngineDied(f"the engine did not answer command within {timeout:.1f}s")
+        try:
+            raw = stdout.readline()
+        except (OSError, ValueError) as exc:
+            raise EngineDied(f"failed to read response from engine: {exc}") from exc
+        if not raw:
             raise EngineDied("the engine ended")
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", "replace")
@@ -1843,7 +1872,7 @@ class MixServeLoraSession:
 
             for item in self._loras:
                 idx = int(item["index"])
-                role = _identify_lora_role(item["path"])
+                role = item.get("role") or _identify_lora_role(item["path"])
                 if role is not None and role in profile:
                     target_scale = float(profile[role])
                 else:

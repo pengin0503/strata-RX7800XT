@@ -76,7 +76,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pr19_w2_reader_ple_test.cpp" AND NOT TARG
   endif()
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pr19_w2_zen5_quant_test.cpp" AND TARGET strata_quant AND NOT TARGET pr19_w2_zen5_quant_test)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pr19_w2_zen5_quant_test.cpp" AND TARGET strata_quant AND STRATA_CPU_X86 AND NOT TARGET pr19_w2_zen5_quant_test)
   add_executable(pr19_w2_zen5_quant_test
     "${CMAKE_CURRENT_SOURCE_DIR}/pr19_w2_zen5_quant_test.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/kernels/cpu/tq_avx512.cpp"

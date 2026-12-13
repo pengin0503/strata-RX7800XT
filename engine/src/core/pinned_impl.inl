@@ -34,16 +34,13 @@ struct CachedEnvStr {
 }
 
 [[maybe_unused]] bool env_no_largepages() {
-    static const bool v = std::getenv("STRATA_NO_LARGEPAGES") != nullptr;
-    return v;
+    const char* e = std::getenv("STRATA_NO_LARGEPAGES");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
 }
 
 [[maybe_unused]] bool env_numa_arena() {
-    static const bool v = [] {
-        const char* e = std::getenv("STRATA_NUMA_ARENA");
-        return e != nullptr && e[0] == '1';
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_NUMA_ARENA");
+    return e != nullptr && e[0] == '1';
 }
 
 [[maybe_unused]] const char* env_no_arena_thp() {
@@ -52,8 +49,8 @@ struct CachedEnvStr {
 }
 
 [[maybe_unused]] bool env_arena_thp() {
-    static const bool v = std::getenv("STRATA_ARENA_THP") != nullptr;
-    return v;
+    const char* e = std::getenv("STRATA_ARENA_THP");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
 }
 
 [[maybe_unused]] const char* env_arena_pin_gib() {

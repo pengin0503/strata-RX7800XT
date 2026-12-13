@@ -9,7 +9,7 @@ EVALUATOR="${SCRIPT_DIR}/track1_ab_evaluator.py"
 
 DRY_RUN=0
 OUT_DIR=""
-STRATA_BIN="${STRATA_BIN:-strata-bench}"
+STRATA_BIN="${STRATA_BIN:-${REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}/build-rocm102-gfx1101/strata}"
 MODEL_PATH="${MODEL_PATH:-}"
 SDMA_VALUES="${SDMA_VALUES:-0 1}"
 GPU_POWER_PROFILE_PATH="${GPU_POWER_PROFILE_PATH:-/sys/class/drm/card1/device/pp_power_profile_mode}"
@@ -137,7 +137,7 @@ run_arm1_cumulative_kld() {
   env -u STRATA_DRIVE_TEMP \
     STRATA_HC_Q8=0 \
     STRATA_KV_FP8=0 \
-    STRATA_ATTN_RDNA3_DPP=1 \
+    STRATA_ATTN_RDNA3_DPP=0 \
     "${STRATA_BIN}" --mode kld-compare --ref "${OUT_DIR}/arm0_exact.raw.json" \
       --model "${MODEL_PATH}" --out "${OUT_DIR}/arm1_cum_kld.raw.json"
 }

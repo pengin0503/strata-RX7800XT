@@ -253,9 +253,8 @@ class TestW32WavefrontAndRooflineInvariants(unittest.TestCase):
         with self.assertRaises(ValueError):
             roofline.compute_vgpr_occupancy(300)
 
-    @unittest.expectedFailure
     def test_wmma_prefill_tiers_zero_flops_should_raise_value_error(self) -> None:
-        # BUG: flops_per_tok_gflops=0.0 raises ZeroDivisionError instead of ValueError.
+        # Fixed: flops_per_tok_gflops=0.0 now raises ValueError instead of ZeroDivisionError.
         with self.assertRaises(ValueError):
             roofline.model_wmma_prefill_tiers(flops_per_tok_gflops=0.0)
 

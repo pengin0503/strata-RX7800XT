@@ -278,9 +278,12 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
             err = "cannot upload logit_bias"; return false;
         }
         logit_bias_host_ = bias;
-        const cudaError_t ce = cs_ != nullptr
+        cudaError_t ce = cs_ != nullptr
             ? cudaMemcpyAsync(logit_bias_device_, logit_bias_host_.data(), bytes, cudaMemcpyHostToDevice, cs_)
             : cudaMemcpy(logit_bias_device_, logit_bias_host_.data(), bytes, cudaMemcpyHostToDevice);
+        if (ce == cudaSuccess && cs_ != nullptr) {
+            ce = cudaStreamSynchronize(cs_);
+        }
         if (ce != cudaSuccess) {
             logit_bias_host_.clear();
             err = "cannot upload logit_bias"; return false;

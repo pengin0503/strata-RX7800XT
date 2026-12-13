@@ -44,6 +44,7 @@
 #include "strata/kernels/qsa.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kv_mall_hint.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -192,26 +193,58 @@ __device__ __forceinline__ int warp_sum_i32(int v) {
 
 // ================= 1. kv_append =================
 
+template <bool VEC4>
 __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                  const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                                  int head_dim, int page_size, KvHostPools host) {
     const long long pos = (long long) __ldg(step + kStepPos);
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= kv_heads * head_dim) return;
-    const int h = i / head_dim, d = i - h * head_dim;
-    // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
-    // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident.
-    const long long page = (long long) table[pos / page_size];
-    if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
-    }
-    if (host.k_pool != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+    if (pos < 0) return;
+    const long long page = (long long) __ldg(table + (pos / page_size));
+    const long long pos_in_page = pos % page_size;
+    if constexpr (VEC4) {
+        const int per = head_dim >> 2;
+        const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 >= kv_heads * per) return;
+        const int h = i4 / per, q = i4 - h * per;
+        const float4 kf = __ldg(reinterpret_cast<const float4*>(kcur) + i4);
+        const float4 vf = __ldg(reinterpret_cast<const float4*>(vcur) + i4);
+        const uint2 kpack = make_uint2(
+            (uint32_t) f16_from_f32(kf.x) | ((uint32_t) f16_from_f32(kf.y) << 16),
+            (uint32_t) f16_from_f32(kf.z) | ((uint32_t) f16_from_f32(kf.w) << 16));
+        const uint2 vpack = make_uint2(
+            (uint32_t) f16_from_f32(vf.x) | ((uint32_t) f16_from_f32(vf.y) << 16),
+            (uint32_t) f16_from_f32(vf.z) | ((uint32_t) f16_from_f32(vf.w) << 16));
+        if (page >= 0) {
+            const long long row = (page * kv_heads + h) * page_size + pos_in_page;
+            const long long dst = row * per + q;
+            reinterpret_cast<uint2*>(k_pool)[dst] = kpack;
+            reinterpret_cast<uint2*>(v_pool)[dst] = vpack;
+        }
+        if (host.k_pool != nullptr) {
+            const long long row = ((pos / page_size) * kv_heads + h) * page_size + pos_in_page;
+            const long long dst = row * per + q;
+            reinterpret_cast<uint2*>(host.k_pool)[dst] = kpack;
+            reinterpret_cast<uint2*>(host.v_pool)[dst] = vpack;
+        }
+    } else {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= kv_heads * head_dim) return;
+        const int h = i / head_dim, d = i - h * head_dim;
+        // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
+        // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident.
+        const uint16_t kh = f16_from_f32(__ldg(kcur + i));
+        const uint16_t vh = f16_from_f32(__ldg(vcur + i));
+        if (page >= 0) {
+            const long long row = (page * kv_heads + h) * page_size + pos_in_page;
+            k_pool[row * head_dim + d] = kh;
+            v_pool[row * head_dim + d] = vh;
+        }
+        if (host.k_pool != nullptr) {
+            const long long row = ((pos / page_size) * kv_heads + h) * page_size + pos_in_page;
+            host.k_pool[row * head_dim + d] = kh;
+            host.v_pool[row * head_dim + d] = vh;
+        }
     }
 }
 
@@ -482,7 +515,7 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __re
 
 // ================= 5. kv_gather =================
 
-template <bool VEC4>
+template <bool VEC4, bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 4) kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                 const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
@@ -496,15 +529,25 @@ __global__ void __launch_bounds__(256, 4) kv_gather_kernel(const uint16_t* __res
     const int rem = (int) (i % (kv_heads * (long long) per));
     const int h = rem / per, q = rem - h * per;
     const int cell = __ldg(ids + id);
-    const long long page = (long long) __ldg(table + (cell / page_size));
-    const long long src = ((page * kv_heads + h) * page_size + (cell % page_size)) * (long long) per + q;
     const long long dst = (id * kv_heads + h) * (long long) per + q;
+    const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
+    if (cell < 0 || page < 0) {
+        if constexpr (VEC4) {
+            reinterpret_cast<uint4*>(k_scratch)[dst] = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(v_scratch)[dst] = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            reinterpret_cast<uint2*>(k_scratch)[dst] = make_uint2(0u, 0u);
+            reinterpret_cast<uint2*>(v_scratch)[dst] = make_uint2(0u, 0u);
+        }
+        return;
+    }
+    const long long src = ((page * kv_heads + h) * page_size + (cell % page_size)) * (long long) per + q;
     if constexpr (VEC4) {
-        reinterpret_cast<uint4*>(k_scratch)[dst] = __ldg(reinterpret_cast<const uint4*>(k_pool) + src);
-        reinterpret_cast<uint4*>(v_scratch)[dst] = __ldg(reinterpret_cast<const uint4*>(v_pool) + src);
+        reinterpret_cast<uint4*>(k_scratch)[dst] = kv_load_u4<NT_STREAM>(reinterpret_cast<const uint4*>(k_pool) + src);
+        reinterpret_cast<uint4*>(v_scratch)[dst] = kv_load_u4<NT_STREAM>(reinterpret_cast<const uint4*>(v_pool) + src);
     } else {
-        reinterpret_cast<uint2*>(k_scratch)[dst] = __ldg(reinterpret_cast<const uint2*>(k_pool) + src);
-        reinterpret_cast<uint2*>(v_scratch)[dst] = __ldg(reinterpret_cast<const uint2*>(v_pool) + src);
+        reinterpret_cast<uint2*>(k_scratch)[dst] = kv_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(k_pool) + src);
+        reinterpret_cast<uint2*>(v_scratch)[dst] = kv_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(v_pool) + src);
     }
 }
 
@@ -544,7 +587,7 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(const float* __rest
     // device, and this is also the only form a graph can replay: the launch is unconditional and the kernel
     // decides.  Below the selection bound the selection is the IDENTITY, so `n_ids` is never 0 there; it is
     // reachable only for a genuinely empty cache, and the reference returns zeros for that.
-    if (n_ids == 0) {
+    if (n_ids <= 0) {
         for (int i = d; i < head_dim; i += blockDim.x) attn[(size_t) h * head_dim + i] = 0.0f;
         return;
     }
@@ -553,12 +596,32 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(const float* __rest
     const int lane = d & 31, wid = d >> 5, nwarp = (int) ((blockDim.x + 31) >> 5);
 
     const float* qh = q + (size_t) h * head_dim;
-    const bool vec4_ok = ((reinterpret_cast<uintptr_t>(qh) & 15u) == 0u) &&
-                         ((reinterpret_cast<uintptr_t>(k_scratch) & 7u) == 0u);
+    const bool q16_ok = (reinterpret_cast<uintptr_t>(qh) & 15u) == 0u;
+    const bool vec8_ok = q16_ok && ((head_dim & 7) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(k_scratch) & 15u) == 0u);
+    const bool vec4_ok = q16_ok && ((reinterpret_cast<uintptr_t>(k_scratch) & 7u) == 0u);
+    float mx = -FLT_MAX;
     for (long long j = d; j < n_ids; j += blockDim.x) {
         const uint16_t* krow = k_scratch + (j * n_head_kv + kv) * head_dim;
         float acc = 0.0f;
-        if (vec4_ok) {
+        if (vec8_ok) {
+            const uint4* krow4 = reinterpret_cast<const uint4*>(krow);
+            const float4* q4 = reinterpret_cast<const float4*>(qh);
+            const int hd8 = head_dim >> 3;
+            for (int i = 0; i < hd8; ++i) {
+                const uint4 kv8 = __ldg(krow4 + i);
+                const float4 qv0 = __ldg(q4 + (i << 1));
+                const float4 qv1 = __ldg(q4 + (i << 1) + 1);
+                acc += h2f((uint16_t) (kv8.x & 0xFFFFu)) * qv0.x;
+                acc += h2f((uint16_t) (kv8.x >> 16)) * qv0.y;
+                acc += h2f((uint16_t) (kv8.y & 0xFFFFu)) * qv0.z;
+                acc += h2f((uint16_t) (kv8.y >> 16)) * qv0.w;
+                acc += h2f((uint16_t) (kv8.z & 0xFFFFu)) * qv1.x;
+                acc += h2f((uint16_t) (kv8.z >> 16)) * qv1.y;
+                acc += h2f((uint16_t) (kv8.w & 0xFFFFu)) * qv1.z;
+                acc += h2f((uint16_t) (kv8.w >> 16)) * qv1.w;
+            }
+        } else if (vec4_ok) {
             const uint2* krow2 = reinterpret_cast<const uint2*>(krow);
             const float4* q4 = reinterpret_cast<const float4*>(qh);
             const int hd4 = head_dim >> 2;
@@ -571,46 +634,68 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(const float* __rest
                 acc += h2f((uint16_t) (kv4.y >> 16)) * qv.w;
             }
         } else {
-            for (int i = 0; i < head_dim; ++i) acc += h2f(krow[i]) * qh[i];
+            for (int i = 0; i < head_dim; ++i) acc += h2f(__ldg(krow + i)) * __ldg(qh + i);
         }
-        w[j] = acc * scale;
+        const float sc = acc * scale;
+        w[j] = sc;
+        mx = fmaxf(mx, sc);
     }
-    STRATA_HIP_LDS_BARRIER();
 
-    float mx = -FLT_MAX;
-    for (long long j = d; j < n_ids; j += blockDim.x) mx = fmaxf(mx, w[j]);
     mx = warp_max(mx);
-    if (lane == 0) red[wid] = mx;
-    STRATA_HIP_LDS_BARRIER();
-    if (wid == 0) {
-        mx = (lane < nwarp) ? red[lane] : -FLT_MAX;
-        mx = warp_max(mx);
-        if (lane == 0) red[0] = mx;
+    if (nwarp > 1) {
+        if (lane == 0) red[wid] = mx;
+        STRATA_HIP_LDS_BARRIER();
+        if (wid == 0) {
+            mx = (lane < nwarp) ? red[lane] : -FLT_MAX;
+            mx = warp_max(mx);
+            if (lane == 0) red[0] = mx;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        mx = isfinite(red[0]) ? red[0] : 0.0f;
+        STRATA_HIP_LDS_BARRIER();
+    } else {
+        mx = isfinite(mx) ? mx : 0.0f;
     }
-    STRATA_HIP_LDS_BARRIER();
-    mx = red[0];
-    STRATA_HIP_LDS_BARRIER();
 
     float sum = 0.0f;
     for (long long j = d; j < n_ids; j += blockDim.x) {
-        const float e = expf(w[j] - mx);
+        const float e = isfinite(w[j]) ? expf(w[j] - mx) : 0.0f;
         w[j] = e;
         sum += e;
     }
     sum = warp_sum(sum);
-    if (lane == 0) red[wid] = sum;
-    STRATA_HIP_LDS_BARRIER();
-    if (wid == 0) {
-        sum = (lane < nwarp) ? red[lane] : 0.0f;
-        sum = warp_sum(sum);
-        if (lane == 0) red[0] = 1.0f / sum;
+    float inv;
+    if (nwarp > 1) {
+        if (lane == 0) red[wid] = sum;
+        STRATA_HIP_LDS_BARRIER();
+        if (wid == 0) {
+            sum = (lane < nwarp) ? red[lane] : 0.0f;
+            sum = warp_sum(sum);
+            if (lane == 0) red[0] = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        inv = red[0];
+    } else {
+        inv = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
+        STRATA_HIP_LDS_BARRIER();
     }
-    STRATA_HIP_LDS_BARRIER();
-    const float inv = red[0];
 
     float acc = 0.0f;
-    for (long long j = 0; j < n_ids; ++j)
-        acc += (w[j] * inv) * h2f(v_scratch[(j * n_head_kv + kv) * head_dim + d]);
+    const size_t v_stride = (size_t) n_head_kv * (size_t) head_dim;
+    const uint16_t* vbase = v_scratch + (size_t) kv * (size_t) head_dim + d;
+    long long j = 0;
+    for (; j + 4 <= n_ids; j += 4) {
+        const float v0 = h2f(__ldg(vbase + (size_t) (j + 0) * v_stride));
+        const float v1 = h2f(__ldg(vbase + (size_t) (j + 1) * v_stride));
+        const float v2 = h2f(__ldg(vbase + (size_t) (j + 2) * v_stride));
+        const float v3 = h2f(__ldg(vbase + (size_t) (j + 3) * v_stride));
+        acc += (w[j + 0] * inv) * v0;
+        acc += (w[j + 1] * inv) * v1;
+        acc += (w[j + 2] * inv) * v2;
+        acc += (w[j + 3] * inv) * v3;
+    }
+    for (; j < n_ids; ++j)
+        acc += (w[j] * inv) * h2f(__ldg(vbase + (size_t) j * v_stride));
     attn[(size_t) h * head_dim + d] = acc;
     if (weights != nullptr) {
         for (long long j = d; j < n_ids; j += blockDim.x) weights[(size_t) h * n_ids + j] = w[j] * inv;
@@ -624,9 +709,9 @@ __global__ void __launch_bounds__(256, 4) qsa_gate_apply_kernel(const float* __r
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= (long long) n_head * head_dim) return;
     const int h = (int) (i / head_dim), d = (int) (i % head_dim);
-    const double g = (double) q_full[((size_t) h * 2 * head_dim) + head_dim + d];   // the SECOND half
+    const double g = (double) __ldg(q_full + ((size_t) h * 2 * head_dim) + head_dim + d);   // the SECOND half
     const double sig = 1.0 / (1.0 + exp(-g));
-    out[i] = f16_from_f32((float) ((double) attn[i] * sig));
+    out[i] = f16_from_f32((float) ((double) __ldg(attn + i) * sig));
 }
 
 inline unsigned grid_for(long long n, int threads) {
@@ -715,10 +800,21 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     validate(s, "kv_append");
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - `kv_append` writes one cell.
-    const long long n = s.n_head_kv * s.head_dim;
-    kv_append_kernel<<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
-        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        host ? *host : KvHostPools{});
+    const KvHostPools hp = host ? *host : KvHostPools{};
+    const bool vec4 = (s.head_dim % 4 == 0) &&
+                      (((reinterpret_cast<uintptr_t>(kcur) | reinterpret_cast<uintptr_t>(vcur)) & 15u) == 0u) &&
+                      (((reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool)) & 7u) == 0u) &&
+                      (hp.k_pool == nullptr ||
+                       (((reinterpret_cast<uintptr_t>(hp.k_pool) | reinterpret_cast<uintptr_t>(hp.v_pool)) & 7u) == 0u));
+    if (vec4) {
+        const long long n4 = s.n_head_kv * (s.head_dim / 4);
+        kv_append_kernel<true><<<grid_for(n4, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp);
+    } else {
+        const long long n = s.n_head_kv * s.head_dim;
+        kv_append_kernel<false><<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp);
+    }
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
 }
@@ -767,16 +863,30 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
     const bool vec4 = (s.head_dim % 8 == 0) &&
                       (((reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool) |
                          reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
+    const uint64_t kv_bytes = estimate_kv_working_set_bytes(1, max_ids, s.n_head_kv, (uint64_t) s.head_dim * 4ULL);
+    const bool nt_stream = (select_kv_mall_policy(kv_bytes) == KvMallPolicy::ColdStreamNT);
     if (vec4) {
         const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
-        kv_gather_kernel<true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
-            k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-            k_scratch, v_scratch);
+        if (nt_stream) {
+            kv_gather_kernel<true, true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+                k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_scratch, v_scratch);
+        } else {
+            kv_gather_kernel<true, false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+                k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_scratch, v_scratch);
+        }
     } else {
         const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
-        kv_gather_kernel<false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
-            k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-            k_scratch, v_scratch);
+        if (nt_stream) {
+            kv_gather_kernel<false, true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+                k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_scratch, v_scratch);
+        } else {
+            kv_gather_kernel<false, false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+                k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_scratch, v_scratch);
+        }
     }
     check_launch("kv_gather");
     if (stream == nullptr) check_sync("kv_gather");
@@ -927,9 +1037,9 @@ __global__ void __launch_bounds__(256, 4) qsa_gate_apply_f32_kernel(const float*
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= (long long) n_head * head_dim) return;
     const int h = (int) (i / head_dim), d = (int) (i % head_dim);
-    const double g = (double) q_full[((size_t) h * 2 * head_dim) + head_dim + d];   // the SECOND half
+    const double g = (double) __ldg(q_full + ((size_t) h * 2 * head_dim) + head_dim + d);   // the SECOND half
     const double sig = 1.0 / (1.0 + exp(-g));
-    out[i] = (float) ((double) attn[i] * sig);
+    out[i] = (float) ((double) __ldg(attn + i) * sig);
 }
 
 void qsa_gate_apply_f32(const float* attn, const float* q_full, const QsaShapes& s, float* out, void* stream) {

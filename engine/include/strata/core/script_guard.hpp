@@ -398,7 +398,7 @@ enum class ScriptKind : uint8_t {
     Other,
 };
 
-inline ScriptKind classify_codepoint(uint32_t cp) {
+inline ScriptKind classify_script_codepoint(uint32_t cp) {
     if ((cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x0061 && cp <= 0x007A) ||
         (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) ||
         (cp >= 0x1E00 && cp <= 0x1EFF) ||
@@ -543,7 +543,7 @@ inline ScriptDriftResult detect_script_drift(const std::string& utf8, const Scri
     std::vector<uint32_t> allowed = cfg.allowed_codepoints;
     std::sort(allowed.begin(), allowed.end());
     for (uint32_t cp : cps) {
-        const ScriptKind kind = classify_codepoint(cp);
+        const ScriptKind kind = classify_script_codepoint(cp);
         if (is_script_allowed_for_lang(kind, cfg.target_lang, cfg.allow_latin)) continue;
         if (cfg.allow_context && std::binary_search(allowed.begin(), allowed.end(), cp)) continue;
         if (!res.drifted) {

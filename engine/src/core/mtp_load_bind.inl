@@ -299,6 +299,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             for (uint64_t off = 0; off < bytes;) {
                 const uint64_t n = std::min<uint64_t>(kSlotBytes, bytes - off);
                 if (busy[slot] && cudaEventSynchronize(stage.ev[slot]) != cudaSuccess) {
+                    (void) cudaStreamSynchronize(cs_);
                     (void) cudaGetLastError();
                     err = "mtp: experts.bin upload sync failed";
                     return false;
@@ -766,23 +767,47 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
         std::vector<uint8_t> raw;
         if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
-            n_dvocab_ = (int64_t) (raw.size() / 4);
+            const int64_t n_ids = (int64_t) (raw.size() / 4);
+            std::vector<int32_t> ids((size_t) n_ids);
+            std::memcpy(ids.data(), raw.data(), raw.size());
+            bool ids_valid = n_ids > 0 && n_ids <= n_vocab_;
+            for (int64_t i = 0; ids_valid && i < n_ids; ++i) {
+                if (ids[(size_t) i] < 0 || ids[(size_t) i] >= n_vocab_) ids_valid = false;
+            }
+            if (!ids_valid) {
+                err = "mtp: draft vocab contains out-of-range token IDs";
+                return false;
+            }
+            n_dvocab_ = n_ids;
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
             const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
-            if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
-                cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
+            if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dvocab_ = nullptr;
+                err = "mtp: the draft head does not fit";
+                draft_head_hint(n_dvocab_, row_bytes);
+                return false;
+            }
+            if (cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaFree(dvocab_);
+                dvocab_ = nullptr;
+                dhead_ = nullptr;
                 err = "mtp: the draft head does not fit";
                 draft_head_hint(n_dvocab_, row_bytes);
                 return false;
             }
             if (cudaMemcpyAsync(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
                 (void) cudaGetLastError();
+                (void) cudaFree(dhead_);
+                (void) cudaFree(dvocab_);
+                dhead_ = nullptr;
+                dvocab_ = nullptr;
                 err = "mtp: draft vocab upload failed";
                 return false;
             }
-            dvocab_host_.resize((size_t) n_dvocab_);
-            std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
+            dvocab_host_ = std::move(ids);
             const int head_dev = head->device();
             if (head_dev >= 0 && head_dev != device_) {
                 // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
@@ -812,7 +837,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     const OnDevice on_head(head_dev);
                     if (head_buf) cudaFree(head_buf);
                 }
-                if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
+                if (!ok_x) { (void) cudaStreamSynchronize(cs_); err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
             } else {
                 strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, cs_);
                 if (cudaStreamSynchronize(cs_) != cudaSuccess) {

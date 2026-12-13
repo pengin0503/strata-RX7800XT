@@ -299,7 +299,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
 // One batch row's draw inputs: 0 = the row keeps the window's argmax token (a plain greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`), -1 = error.
 // Row t of the last window feeds last_tokens_[t] into slot last_rows_[t]; the penalty-history row is the slot's reply tail plus its tokens in this window up to t
 // (slot_penalty_rows), staged on the device like a solo window's.
-int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows,
+int Verifier::slot_row_draw(int S, int t, int stride_hlen, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows,
                             std::string& err) {
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
     sp = slot_sp_[(size_t) last_rows_[t]];
@@ -320,25 +320,30 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
         err = "verify batch: invalid penalty-history size";
         return -1;
     }
-    const size_t need = (size_t) S * (size_t) hlen;
-    hrows.assign(need, -1);
+    const int row_stride = std::max(stride_hlen, hlen);
+    const size_t host_need = (size_t) S * (size_t) hlen;
+    const size_t dev_need = (size_t) S * (size_t) row_stride;
+    hrows.assign(host_need, -1);
     strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
     const OnDevice on_hist(device_);
-    if (slot_hist_cap_ < need || slot_hist_d_ == nullptr) {
-        if (slot_hist_d_ != nullptr) (void) cudaFree(slot_hist_d_);
+    if (slot_hist_cap_ < dev_need || slot_hist_d_ == nullptr) {
+        if (slot_hist_d_ != nullptr) {
+            if (cs_ != nullptr) (void) cudaStreamSynchronize(cs_);
+            (void) cudaFree(slot_hist_d_);
+        }
         slot_hist_d_ = nullptr;
         slot_hist_cap_ = 0;
-        if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) {
+        if (cudaMalloc((void**) &slot_hist_d_, dev_need * sizeof(int32_t)) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "verify batch: the penalty-history allocation failed";
             return -1;
         }
-        slot_hist_cap_ = need;
+        slot_hist_cap_ = dev_need;
     }
-    if (cudaMemcpyAsync(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t),
+    if (cudaMemcpyAsync(slot_hist_d_ + (size_t) t * (size_t) row_stride, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t),
                         cudaMemcpyHostToDevice, cs_) != cudaSuccess)
     { err = "verify batch: the penalty-history copy failed"; return -1; }
-    hist = slot_hist_d_ + (size_t) t * (size_t) hlen;
+    hist = slot_hist_d_ + (size_t) t * (size_t) row_stride;
     return 1;
 }
 
@@ -352,12 +357,42 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                        g_->n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
-    thread_local std::vector<int32_t> hrows;
+    constexpr int kSlotHistMax = 4096;
+    int max_hlen = 0;
+    for (int t = 0; t < S; ++t) {
+        const auto& sp0 = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen0 = sp0.penalty_last_n > 0 &&
+                          (sp0.penalty_repeat != 1.0f || sp0.penalty_freq != 0.0f || sp0.penalty_present != 0.0f);
+        if (pen0) {
+            const int hl = std::min(sp0.penalty_last_n, kSlotHistMax);
+            if (hl > max_hlen) max_hlen = hl;
+        }
+    }
+    if (S > 0 && max_hlen > 0 &&
+        (size_t) S <= (std::numeric_limits<size_t>::max)() / ((size_t) max_hlen * sizeof(int32_t))) {
+        const size_t max_need = (size_t) S * (size_t) max_hlen;
+        if (slot_hist_cap_ < max_need || slot_hist_d_ == nullptr) {
+            const OnDevice on_hist(device_);
+            if (slot_hist_d_ != nullptr) {
+                if (cs_ != nullptr) (void) cudaStreamSynchronize(cs_);
+                (void) cudaFree(slot_hist_d_);
+            }
+            slot_hist_d_ = nullptr;
+            slot_hist_cap_ = 0;
+            if (cudaMalloc((void**) &slot_hist_d_, max_need * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "verify batch: the penalty-history allocation failed";
+                return false;
+            }
+            slot_hist_cap_ = max_need;
+        }
+    }
+    std::vector<std::vector<int32_t>> row_hrows(S > 0 ? (size_t) S : 0);
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp;
         const int32_t* hist = nullptr;
         int hlen = 0;
-        const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
+        const int r = slot_row_draw(S, t, max_hlen, sp, hist, hlen, row_hrows[(size_t) t], err);
         if (r < 0) return false;
         if (r == 0 && !lora_applied) continue;
         ensure_full_logits(S, false);

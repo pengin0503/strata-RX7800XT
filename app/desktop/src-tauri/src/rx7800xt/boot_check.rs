@@ -204,12 +204,13 @@ where
 }
 
 fn check_rocm_ld_library_path(rocm_path: Option<String>, ld_library_path: Option<String>) -> BootCheckItem {
-    let root = rocm_path
+    let raw_root = rocm_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("/opt/rocm")
         .trim_end_matches('/');
+    let root = if raw_root.is_empty() { "/opt/rocm" } else { raw_root };
     let want_lib = format!("{root}/lib");
     let want_lib64 = format!("{root}/lib64");
     let has_rocm_lib = ld_library_path

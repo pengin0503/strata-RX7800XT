@@ -57,8 +57,27 @@ __device__ __forceinline__ float norm_warp_sum(float value) {
 #endif
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_GR_NORM_LAUNCH_BOUNDS(BS) __launch_bounds__((BS), (BS) <= 256 ? 4 : 1)
+#else
+#define STRATA_GR_NORM_LAUNCH_BOUNDS(BS) __launch_bounds__((BS))
+#endif
+
+__device__ __forceinline__ void norm_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 template<int BlockSize>
-__global__ void __launch_bounds__(BlockSize) weighted_rms_norm(const float* __restrict__ input,
+__global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const float* __restrict__ input,
                                    const float* __restrict__ gamma,
                                    float* __restrict__ output, int n_cols, float epsilon) {
     const int tid = threadIdx.x;
@@ -67,27 +86,50 @@ __global__ void __launch_bounds__(BlockSize) weighted_rms_norm(const float* __re
     input += row_offset;
     gamma += std::size_t(blockIdx.x) * n_cols;
     output += row_offset;
+    // Cache up to 4 elements/thread in registers (covers all n_cols <= 4096 with BlockSize=1024 and
+    // all n_cols < 1024 with BlockSize=256) to halve global reads of `input` while remaining bit-exact.
+    constexpr int kRegCap = 4;
+    float vals[kRegCap];
     float partial = 0.0f;
-    for (int col = tid; col < n_cols; col += BlockSize) {
-        const float value = input[col];
-        partial += value * value;
+    const bool cached = (n_cols <= BlockSize * kRegCap);
+    if (cached) {
+#pragma unroll
+        for (int r = 0; r < kRegCap; ++r) {
+            const int col = tid + r * BlockSize;
+            const float value = (col < n_cols) ? input[col] : 0.0f;
+            vals[r] = value;
+            partial += value * value;
+        }
+    } else {
+        for (int col = tid; col < n_cols; col += BlockSize) {
+            const float value = input[col];
+            partial += value * value;
+        }
     }
 
     // Pinned block_reduce<SUM,BlockSize>: every warp repeats the final XOR
     // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
     __shared__ float sums[32];
     partial = norm_warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = 0.0f;
-    if (lane < BlockSize / 32) partial = sums[lane];
+    const int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = partial;
+    norm_lds_barrier();
+    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
     partial = norm_warp_sum(partial);
 
     const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (int col = tid; col < n_cols; col += BlockSize) {
-        output[col] = scale * input[col] * gamma[col];
+    const float denom = mean + epsilon;
+    const float scale = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    if (cached) {
+#pragma unroll
+        for (int r = 0; r < kRegCap; ++r) {
+            const int col = tid + r * BlockSize;
+            if (col < n_cols) output[col] = scale * vals[r] * __ldg(gamma + col);
+        }
+    } else {
+        for (int col = tid; col < n_cols; col += BlockSize) {
+            output[col] = scale * input[col] * __ldg(gamma + col);
+        }
     }
 }
 

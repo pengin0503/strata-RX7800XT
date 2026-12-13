@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -334,6 +335,7 @@ private:
         std::unordered_map<std::string, float> alpha_overrides;
         uint64_t alignment = 32;
         uint64_t data_base = 0;
+        uint64_t file_size = 0;
         std::vector<TensorInfo> infos;
     };
 
@@ -472,8 +474,16 @@ private:
         auto read_u64 = [&]() -> uint64_t { uint64_t v = 0; f.read(reinterpret_cast<char*>(&v), 8); return v; };
         auto read_f32 = [&]() -> float    { float v = 0.f;  f.read(reinterpret_cast<char*>(&v), 4); return v; };
         auto read_f64 = [&]() -> double   { double v = 0.0; f.read(reinterpret_cast<char*>(&v), 8); return v; };
+        constexpr uint64_t kMaxStrBytes = 64ULL << 20;
+        constexpr uint64_t kMaxArrayElems = 64ULL << 20;
+        constexpr uint64_t kMaxKvCount = 1ULL << 20;
+        constexpr uint64_t kMaxTensorCount = 1ULL << 20;
         auto read_str = [&]() -> std::string {
             uint64_t n = read_u64();
+            if (!f.good() || n > kMaxStrBytes) {
+                f.setstate(std::ios::failbit);
+                return {};
+            }
             std::string s(static_cast<size_t>(n), '\0');
             if (n > 0) f.read(s.data(), static_cast<std::streamsize>(n));
             return s;
@@ -485,7 +495,13 @@ private:
             if (vt == 5) { val = static_cast<float>(read_i32()); return true; }
             return false;
         };
-        auto skip_val = [&](uint32_t t, auto& self) -> void {
+        constexpr int kMaxSkipDepth = 16;
+        auto skip_val = [&](uint32_t t, auto& self, int depth = 0) -> void {
+            if (!f.good()) return;
+            if (depth > kMaxSkipDepth) {
+                f.setstate(std::ios::failbit);
+                return;
+            }
             if (t == 0 || t == 1 || t == 7) f.seekg(1, std::ios::cur);
             else if (t == 2 || t == 3) f.seekg(2, std::ios::cur);
             else if (t == 4 || t == 5 || t == 6) f.seekg(4, std::ios::cur);
@@ -494,17 +510,27 @@ private:
             else if (t == 9) {
                 uint32_t et = read_u32();
                 uint64_t cnt = read_u64();
-                for (uint64_t i = 0; i < cnt; ++i) self(et, self);
+                if (!f.good() || cnt > kMaxArrayElems) {
+                    f.setstate(std::ios::failbit);
+                    return;
+                }
+                for (uint64_t i = 0; i < cnt && f.good(); ++i) self(et, self, depth + 1);
+            } else {
+                f.setstate(std::ios::failbit);
             }
         };
 
         char magic[4] = {};
         f.read(magic, 4);
-        if (std::memcmp(magic, "GGUF", 4) != 0) { err = "not a GGUF file: " + path; return false; }
+        if (!f.good() || std::memcmp(magic, "GGUF", 4) != 0) { err = "not a GGUF file: " + path; return false; }
         uint32_t ver = read_u32();
-        if (ver < 2 || ver > 3) { err = "unsupported GGUF version " + std::to_string(ver); return false; }
+        if (!f.good() || ver < 2 || ver > 3) { err = "unsupported GGUF version " + std::to_string(ver); return false; }
         uint64_t n_tensors = read_u64();
         uint64_t n_kv = read_u64();
+        if (!f.good() || n_tensors > kMaxTensorCount || n_kv > kMaxKvCount) {
+            err = "invalid GGUF header counts in " + path;
+            return false;
+        }
         hdr.alignment = 32;
         hdr.alpha_default = 0.0f;
         hdr.alpha_overrides.clear();
@@ -537,6 +563,10 @@ private:
             } else {
                 skip_val(vt, skip_val);
             }
+            if (!f.good()) {
+                err = "truncated or invalid GGUF metadata in " + path;
+                return false;
+            }
         }
         if (!std::isfinite(hdr.alpha_default)) {
             err = "non-finite adapter.lora.alpha in " + path;
@@ -548,6 +578,10 @@ private:
             auto& ti = hdr.infos[static_cast<size_t>(i)];
             ti.name = read_str();
             ti.ndim = read_u32();
+            if (!f.good() || ti.ndim > 16) {
+                err = "invalid GGUF tensor ndim in " + path;
+                return false;
+            }
             for (uint32_t d = 0; d < 4; ++d) ti.dims[d] = 1;
             for (uint32_t d = 0; d < ti.ndim; ++d) {
                 uint64_t dim = read_u64();
@@ -555,13 +589,38 @@ private:
             }
             ti.ttype = read_u32();
             ti.offset = read_u64();
+            if (!f.good()) {
+                err = "truncated GGUF tensor table in " + path;
+                return false;
+            }
         }
         if (!f.good()) {
             err = "truncated GGUF header in " + path;
             return false;
         }
-        uint64_t cur = static_cast<uint64_t>(f.tellg());
+        const std::streampos cur_pos = f.tellg();
+        if (cur_pos < 0) {
+            err = "cannot determine GGUF header end position in " + path;
+            return false;
+        }
+        const uint64_t cur = static_cast<uint64_t>(cur_pos);
+        f.seekg(0, std::ios::end);
+        const std::streampos end_pos = f.tellg();
+        if (end_pos < 0) {
+            err = "cannot determine GGUF file size in " + path;
+            return false;
+        }
+        hdr.file_size = static_cast<uint64_t>(end_pos);
+        f.seekg(cur_pos, std::ios::beg);
+        if (cur > std::numeric_limits<uint64_t>::max() - (hdr.alignment - 1)) {
+            err = "GGUF header alignment overflow in " + path;
+            return false;
+        }
         hdr.data_base = ((cur + hdr.alignment - 1) / hdr.alignment) * hdr.alignment;
+        if (hdr.data_base > hdr.file_size) {
+            err = "GGUF data base exceeds file size in " + path;
+            return false;
+        }
         return true;
     }
 
@@ -785,15 +844,56 @@ public:
         // Pending fused blk.L.attn_qkv_gate.weight pairs (split into gdn_qkv [0..8192) + gdn_z [8192..12288))
         std::unordered_map<int, GgufLoraPairHost> pending_qkv_gate;
 
+        auto checked_span = [&](const TensorInfo& ti, uint64_t byte_size, uint64_t& abs_off) -> bool {
+            if (ti.offset > hdr.file_size || hdr.data_base > hdr.file_size - ti.offset) {
+                err = "GGUF tensor offset out of bounds for " + ti.name;
+                return false;
+            }
+            abs_off = hdr.data_base + ti.offset;
+            if (byte_size > hdr.file_size - abs_off ||
+                byte_size > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
+                abs_off > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                err = "GGUF tensor span exceeds file size for " + ti.name;
+                return false;
+            }
+            return true;
+        };
+        auto checked_elems = [&](const TensorInfo& ti, uint64_t& elems) -> bool {
+            elems = 1;
+            if (ti.ndim == 0 || ti.ndim > 4) {
+                err = "invalid GGUF tensor ndim for " + ti.name;
+                return false;
+            }
+            for (uint32_t d = 0; d < ti.ndim; ++d) {
+                if (ti.dims[d] == 0) {
+                    err = "zero GGUF tensor dim for " + ti.name;
+                    return false;
+                }
+                if (elems > std::numeric_limits<uint64_t>::max() / ti.dims[d]) {
+                    err = "GGUF tensor element count overflow for " + ti.name;
+                    return false;
+                }
+                elems *= ti.dims[d];
+            }
+            return true;
+        };
+
         auto load_tensor_q8 = [&](const TensorInfo& ti, std::vector<uint8_t>& dst) -> bool {
-            uint64_t elems = 1;
-            for (uint32_t d = 0; d < ti.ndim && d < 4; ++d) elems *= ti.dims[d];
+            uint64_t elems = 0;
+            if (!checked_elems(ti, elems)) return false;
             if ((elems % 32ULL) != 0ULL) {
                 err = "Q8_0 tensor element count not divisible by 32 for " + ti.name;
                 return false;
             }
-            const uint64_t byte_size = (elems / 32ULL) * 34ULL;
-            f.seekg(static_cast<std::streamoff>(hdr.data_base + ti.offset), std::ios::beg);
+            const uint64_t blocks = elems / 32ULL;
+            if (blocks > std::numeric_limits<uint64_t>::max() / 34ULL) {
+                err = "Q8_0 tensor byte size overflow for " + ti.name;
+                return false;
+            }
+            const uint64_t byte_size = blocks * 34ULL;
+            uint64_t abs_off = 0;
+            if (!checked_span(ti, byte_size, abs_off)) return false;
+            f.seekg(static_cast<std::streamoff>(abs_off), std::ios::beg);
             dst.resize(static_cast<size_t>(byte_size));
             f.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(byte_size));
             if (!f.good()) { err = "truncated Q8_0 tensor " + ti.name; return false; }
@@ -801,45 +901,59 @@ public:
         };
 
         auto load_tensor_f16 = [&](const TensorInfo& ti, std::vector<uint16_t>& dst) -> bool {
-            uint64_t elems = 1;
-            for (uint32_t d = 0; d < ti.ndim && d < 4; ++d) elems *= ti.dims[d];
-            f.seekg(static_cast<std::streamoff>(hdr.data_base + ti.offset), std::ios::beg);
+            uint64_t elems = 0;
+            if (!checked_elems(ti, elems)) return false;
+            uint64_t byte_size = 0;
+            if (ti.ttype == 0) {
+                if (elems > std::numeric_limits<uint64_t>::max() / 4ULL) { err = "F32 tensor size overflow for " + ti.name; return false; }
+                byte_size = elems * 4ULL;
+            } else if (ti.ttype == 1 || ti.ttype == 30) {
+                if (elems > std::numeric_limits<uint64_t>::max() / 2ULL) { err = "F16/BF16 tensor size overflow for " + ti.name; return false; }
+                byte_size = elems * 2ULL;
+            } else if (ti.ttype == 8) {
+                if ((elems % 32ULL) != 0ULL) {
+                    err = "Q8_0 tensor element count not divisible by 32 for " + ti.name;
+                    return false;
+                }
+                const uint64_t blocks = elems / 32ULL;
+                if (blocks > std::numeric_limits<uint64_t>::max() / 34ULL) { err = "Q8_0 tensor size overflow for " + ti.name; return false; }
+                byte_size = blocks * 34ULL;
+            } else {
+                err = "unsupported GGUF LoRA tensor type " + std::to_string(ti.ttype) +
+                      " for " + ti.name + " (expected F32, F16, BF16, or Q8_0)";
+                return false;
+            }
+            uint64_t abs_off = 0;
+            if (!checked_span(ti, byte_size, abs_off)) return false;
+            f.seekg(static_cast<std::streamoff>(abs_off), std::ios::beg);
             dst.resize(static_cast<size_t>(elems));
             if (ti.ttype == 0) {  // F32 -> F16
                 tmp_f32.resize(static_cast<size_t>(elems));
-                f.read(reinterpret_cast<char*>(tmp_f32.data()), static_cast<std::streamsize>(elems * 4));
+                f.read(reinterpret_cast<char*>(tmp_f32.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated F32 tensor " + ti.name; return false; }
                 for (size_t j = 0; j < tmp_f32.size(); ++j) {
                     dst[j] = strata::kernels::lm_head_lora::f16_bits_from_f32(tmp_f32[j]);
                 }
                 return true;
             } else if (ti.ttype == 1) {  // F16
-                f.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(elems * 2));
+                f.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated F16 tensor " + ti.name; return false; }
                 return true;
             } else if (ti.ttype == 8) {  // Q8_0 -> F16 (block size 32: uint16_t d_f16 + int8_t qs[32], 34 bytes/block)
-                if ((elems % 32ULL) != 0ULL) {
-                    err = "Q8_0 tensor element count not divisible by 32 for " + ti.name;
-                    return false;
-                }
-                const uint64_t byte_size = (elems / 32ULL) * 34ULL;
                 tmp_q8.resize(static_cast<size_t>(byte_size));
                 f.read(reinterpret_cast<char*>(tmp_q8.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated Q8_0 tensor " + ti.name; return false; }
                 GgufLoraPairHost::dequant_q8_0_to_f16(tmp_q8, static_cast<size_t>(elems), dst);
                 return true;
-            } else if (ti.ttype == 30) {  // BF16 -> F16
+            } else {  // BF16 -> F16 (ttype == 30)
                 tmp_bf16.resize(static_cast<size_t>(elems));
-                f.read(reinterpret_cast<char*>(tmp_bf16.data()), static_cast<std::streamsize>(elems * 2));
+                f.read(reinterpret_cast<char*>(tmp_bf16.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated BF16 tensor " + ti.name; return false; }
                 for (size_t j = 0; j < tmp_bf16.size(); ++j) {
                     dst[j] = f16_bits_from_bf16_bits(tmp_bf16[j]);
                 }
                 return true;
             }
-            err = "unsupported GGUF LoRA tensor type " + std::to_string(ti.ttype) +
-                  " for " + ti.name + " (expected F32, F16, BF16, or Q8_0)";
-            return false;
         };
 
         for (const auto& ti : hdr.infos) {

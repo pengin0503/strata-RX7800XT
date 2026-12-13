@@ -39,15 +39,31 @@ using SmemW = SmemWT<16>;
 
 // WGP-safe LDS-only barrier for gfx1101 / ROCm 10.2: prevents clang from dropping lgkmcnt(0) before s_barrier
 // in WGP mode while keeping in-flight global memory loads (vmcnt) active.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#define STRATA_PA_RDNA3_DEVICE 1
+#else
+#define STRATA_PA_RDNA3_DEVICE 0
+#endif
+
 __device__ __forceinline__ void hip_lds_barrier() {
+#if STRATA_PA_RDNA3_DEVICE
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 __device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {
+#if STRATA_PA_RDNA3_DEVICE
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a; (void) b;
+    return c;
+#endif
 }
 
 __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, exact: |code| <= 128
@@ -58,7 +74,12 @@ __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, ex
 }
 
 __device__ __forceinline__ wf8 wmma_bf16(wb8 a, wb8 b, wf8 c) {
+#if STRATA_PA_RDNA3_DEVICE
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#else
+    (void) a; (void) b;
+    return c;
+#endif
 }
 
 __device__ __forceinline__ short f32_to_bf16_s(float f) {
@@ -377,14 +398,17 @@ int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 a
 }
 std::atomic<bool> g_wmma_failed{false};
 
-// RX 7800 XT (gfx1101) exclusive: always class 1 (gfx11 Wave32 WMMA).
+// Check runtime device architecture starts with "gfx11" before enabling RDNA3 Wave32 WMMA.
 int hip_wmma_arch(int dev) {
     if (dev < 0 || dev >= 64) return 3;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return 3;
+    if (std::strncmp(prop.gcnArchName, "gfx11", 5) != 0) return 3;
     static std::atomic<bool> told{false};
     const int mode = hip_wmma_mode_env();
     if (mode >= 1 && !told.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "strata: STRATA_HIP_WMMA: the prompt attention on matrix cores %s (gfx1101)\n",
-                     mode == 2 ? "chosen per call" : "on");
+        std::fprintf(stderr, "strata: STRATA_HIP_WMMA: the prompt attention on matrix cores %s (%s)\n",
+                     mode == 2 ? "chosen per call" : "on", prop.gcnArchName);
     }
     return 1;
 }

@@ -364,6 +364,10 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn(const float* q, const floa
     extern __shared__ float sc[];
     __shared__ float sh[2 * kWarps];
     const int h = blockIdx.x, kvh = h / (H / HKV);
+    if (n_pos <= 0) {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t) h * D + i] = 0.f;
+        return;
+    }
     const float* qh = q + (size_t) h * D;
     float mx = -INFINITY;
     for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
@@ -375,16 +379,18 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn(const float* q, const floa
         mx = fmaxf(mx, val);
     }
     mx = block_max(mx, sh);
+    if (!isfinite(mx)) mx = 0.f;
     float sum = 0.f;
     for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
-        sc[p] = expf(sc[p] - mx);
+        sc[p] = isfinite(sc[p]) ? expf(sc[p] - mx) : 0.f;
         sum += sc[p];
     }
     sum = block_sum(sum, sh + kWarps);
+    const float inv_sum = (sum > 0.f && isfinite(sum)) ? (1.f / sum) : 0.f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float acc = 0.f;
         for (int p = 0; p < n_pos; ++p) acc += sc[p] * vc[((size_t) kvh * ctx + p) * D + i];
-        out[(size_t) h * D + i] = acc / sum * sigm(gate[(size_t) h * D + i]);
+        out[(size_t) h * D + i] = acc * inv_sum * sigm(gate[(size_t) h * D + i]);
     }
 }
 

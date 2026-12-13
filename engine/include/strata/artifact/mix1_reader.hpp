@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -99,10 +100,13 @@ struct Mix1Entry {
     std::vector<Mix1PlaneSpan> planes;
 
     int64_t rows() const {
-        if (rank == 0) return 0;
+        if (rank == 0 || rank > kMix1MaxRank) return 0;
         if (rank == 1) return 1;
         int64_t r = 1;
-        for (uint32_t i = 0; i + 1 < rank; ++i) r *= shape[i];
+        for (uint32_t i = 0; i + 1 < rank; ++i) {
+            if (shape[i] <= 0 || r > (std::numeric_limits<int64_t>::max)() / shape[i]) return 0;
+            r *= shape[i];
+        }
         return r;
     }
     int64_t cols() const { return rank > 0 ? shape[rank - 1] : 0; }
@@ -346,6 +350,9 @@ private:
             }
             for (uint32_t d = 0; d < kMix1MaxRank; ++d) {
                 e.shape[d] = read_at<int64_t>(b + 32 + (uint64_t)d * 8);
+                if (d < e.rank && e.shape[d] <= 0) {
+                    throw std::runtime_error("Mix1Reader: non-positive shape dim for " + e.name);
+                }
             }
             e.layer = read_at<int32_t>(b + 80);
             e.expert = read_at<int32_t>(b + 84);
@@ -354,6 +361,9 @@ private:
             const uint64_t pfirst = read_at<uint64_t>(b + 96);
             e.offset = read_at<uint64_t>(b + 104);
             e.nbytes = read_at<uint64_t>(b + 112);
+            if (e.offset > size_ || e.nbytes > size_ - e.offset) {
+                throw std::runtime_error("Mix1Reader: tensor byte span out of file range for " + e.name);
+            }
             if (pfirst > pl_cnt || n_pl > pl_cnt - pfirst) {
                 throw std::runtime_error("Mix1Reader: plane span out of range for " + e.name);
             }

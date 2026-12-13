@@ -17,8 +17,14 @@ namespace strata::core {
 
 inline constexpr const char* kEnvRdna3MallPin = "STRATA_RDNA3_MALL_PIN";
 
+#ifndef STRATA_CORE_KMIB_DEFINED
+#define STRATA_CORE_KMIB_DEFINED
 inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+#endif
+#ifndef STRATA_CORE_KRX7800XT_MALL_TOTAL_BYTES_DEFINED
+#define STRATA_CORE_KRX7800XT_MALL_TOTAL_BYTES_DEFINED
 inline constexpr uint64_t kRx7800XtMallTotalBytes = kRdna3MallBytes;
+#endif
 inline constexpr uint64_t kRx7800XtDefaultMallPinBudgetBytes = 48ULL * kMiB;
 inline constexpr uint64_t kRx7800XtSafeHipVramCapMiB = static_cast<uint64_t>(opt::kRx7800XtSafeHipCapMiB);
 inline constexpr double kRx7800XtGddr6BandwidthGBs = 624.0;

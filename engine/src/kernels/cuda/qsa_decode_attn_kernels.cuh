@@ -119,21 +119,21 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 }
 
 // One V element of pool row `row`, dimension `d` (the value loop's own thread index), per KV format.
-template <int KV_MODE>
+template <int KV_MODE, bool NT_KV = false>
 __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, int d) {
     if constexpr (KV_MODE == 0) {
-        return __half2float(__ushort_as_half(p.v_pool[row * HD + d]));
+        return __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_pool + row * HD + d)));
     } else if constexpr (KV_MODE == 1) {
-        const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
-        return (float) p.v_q[row * HD + d] * sc;
+        const float sc = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_scale + row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP)));
+        return (float) kv_load_i8<NT_KV>(p.v_q + row * HD + d) * sc;
     } else if constexpr (KV_MODE == 4) {   // K8+TQ4(V): 4-bit Gaussian Lloyd-Max V unpacked via v_perm_b32
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
         const int rem = d % QK4_0;
         const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + row * bytes_per_head) + b;
-        const float dd = __half2float(__ushort_as_half(blk->d)) * (1.0f / octave_gfx1101::kLutOne);
+        const float dd = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(&blk->d))) * (1.0f / octave_gfx1101::kLutOne);
         const int j = rem < 16 ? rem : (rem - 16);
-        const uint8_t byte = blk->qs[j];
+        const uint8_t byte = kv_load_u8<NT_KV>(blk->qs + j);
         const uint32_t code = (rem < 16) ? (byte & 0x0Fu) : (byte >> 4);
         const int8_t q = static_cast<int8_t>(octave_gfx1101::unpack_lut4_4x(code) & 0xFFu);
         return (float) q * dd;
@@ -142,15 +142,16 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
         const int b = d / QK4_0;
         const int rem = d % QK4_0;
         const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + row * bytes_per_head) + b;
-        const float dd = __half2float(__ushort_as_half(blk->d));
+        const float dd = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(&blk->d)));
         const int j = rem < 16 ? rem : (rem - 16);
-        const uint8_t byte = blk->qs[j];
+        const uint8_t byte = kv_load_u8<NT_KV>(blk->qs + j);
         const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
         return (float) nibble * dd;
     }
 }
 
 // 4-cell batched TQ4 V unpack via a single unpack_lut4_4x (2 v_perm_b32 on RDNA3), bit-identical to 4x load_v1<4>.
+template <bool NT_KV = false>
 __device__ __forceinline__ void load_v4_tq4(const QsaAttnPools& p, long long r0, long long r1, long long r2,
                                             long long r3, int d, float& v0, float& v1, float& v2, float& v3) {
     constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
@@ -162,14 +163,18 @@ __device__ __forceinline__ void load_v4_tq4(const QsaAttnPools& p, long long r0,
     const block_q4_0* b1 = reinterpret_cast<const block_q4_0*>(p.v_q4 + r1 * bytes_per_head) + b;
     const block_q4_0* b2 = reinterpret_cast<const block_q4_0*>(p.v_q4 + r2 * bytes_per_head) + b;
     const block_q4_0* b3 = reinterpret_cast<const block_q4_0*>(p.v_q4 + r3 * bytes_per_head) + b;
-    const float d0 = __half2float(__ushort_as_half(b0->d)) * kInvLutOne;
-    const float d1 = __half2float(__ushort_as_half(b1->d)) * kInvLutOne;
-    const float d2 = __half2float(__ushort_as_half(b2->d)) * kInvLutOne;
-    const float d3 = __half2float(__ushort_as_half(b3->d)) * kInvLutOne;
-    const uint32_t c0 = (rem < 16) ? (b0->qs[j] & 0x0Fu) : (b0->qs[j] >> 4);
-    const uint32_t c1 = (rem < 16) ? (b1->qs[j] & 0x0Fu) : (b1->qs[j] >> 4);
-    const uint32_t c2 = (rem < 16) ? (b2->qs[j] & 0x0Fu) : (b2->qs[j] >> 4);
-    const uint32_t c3 = (rem < 16) ? (b3->qs[j] & 0x0Fu) : (b3->qs[j] >> 4);
+    const float d0 = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(&b0->d))) * kInvLutOne;
+    const float d1 = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(&b1->d))) * kInvLutOne;
+    const float d2 = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(&b2->d))) * kInvLutOne;
+    const float d3 = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(&b3->d))) * kInvLutOne;
+    const uint8_t q0 = kv_load_u8<NT_KV>(b0->qs + j);
+    const uint8_t q1 = kv_load_u8<NT_KV>(b1->qs + j);
+    const uint8_t q2 = kv_load_u8<NT_KV>(b2->qs + j);
+    const uint8_t q3 = kv_load_u8<NT_KV>(b3->qs + j);
+    const uint32_t c0 = (rem < 16) ? (q0 & 0x0Fu) : (q0 >> 4);
+    const uint32_t c1 = (rem < 16) ? (q1 & 0x0Fu) : (q1 >> 4);
+    const uint32_t c2 = (rem < 16) ? (q2 & 0x0Fu) : (q2 >> 4);
+    const uint32_t c3 = (rem < 16) ? (q3 & 0x0Fu) : (q3 >> 4);
     const uint32_t packed = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
     const uint32_t vals = octave_gfx1101::unpack_lut4_4x(packed);
     v0 = (float) static_cast<int8_t>(vals & 0xFFu) * d0;
@@ -180,9 +185,10 @@ __device__ __forceinline__ void load_v4_tq4(const QsaAttnPools& p, long long r0,
 
 // 8 consecutive values of one cell's key or value row for KV head `kvh`, dimensions [d0, d0+8).
 // Per-format bodies; `load8` below is the KV_MODE dispatcher. value=false is the K side, true the V side.
+template <bool NT_KV = false>
 __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const uint16_t* base = (value ? p.v_pool : p.k_pool) + row * HD + d0;
-    const uint4 raw = *reinterpret_cast<const uint4*>(base);
+    const uint4 raw = kv_load_u4<NT_KV>(reinterpret_cast<const uint4*>(base));
     const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -191,48 +197,65 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
         out[2 * j + 1] = f.y;
     }
 }
+template <bool NT_KV = false>
 __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const int8_t* codes = (value ? p.v_q : p.k_q) + row * HD + d0;
-    const uint16_t sbits = (value ? p.v_scale : p.k_scale)[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
+    const uint16_t sbits = kv_load_u16<NT_KV>((value ? p.v_scale : p.k_scale) + row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP);
     const float sc = __half2float(__ushort_as_half(sbits));
-    const uint2 raw = *reinterpret_cast<const uint2*>(codes);
+    const uint2 raw = kv_load_u2<NT_KV>(reinterpret_cast<const uint2*>(codes));
     const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
 }
+template <bool NT_KV = false>
 __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
     const int b = d0 / QK4_0;
     const int rem = d0 % QK4_0;
     const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((value ? p.v_q4 : p.k_q4) + row * bytes_per_head) + b;
-    const float d = __half2float(__ushort_as_half(blk->d));
+    const float d = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(&blk->d)));
     const int j = (rem == 0 || rem == 16) ? 0 : 8;
-    const uint8_t* bytes = blk->qs + j;
+    // block_q4_0 is 18 bytes (2-byte aligned); 4 x uint16_t loads halve memory ops safely.
+    const uint16_t* pairs = reinterpret_cast<const uint16_t*>(blk->qs + j);
+    uint16_t w[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = kv_load_u16<NT_KV>(pairs + k);
     if (rem < 16) {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] & 0x0F) - 8) * d;
+        for (int k = 0; k < 4; ++k) {
+            out[2 * k + 0] = (float) ((int) (w[k] & 0x0Fu) - 8) * d;
+            out[2 * k + 1] = (float) ((int) ((w[k] >> 8) & 0x0Fu) - 8) * d;
+        }
     } else {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
+        for (int k = 0; k < 4; ++k) {
+            out[2 * k + 0] = (float) ((int) ((w[k] >> 4) & 0x0Fu) - 8) * d;
+            out[2 * k + 1] = (float) ((int) ((w[k] >> 12) & 0x0Fu) - 8) * d;
+        }
     }
 }
+template <bool NT_KV = false>
 __device__ __forceinline__ void load8_tq4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
     const int b = d0 / QK4_0;
     const int rem = d0 % QK4_0;
     const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((value ? p.v_q4 : p.k_q4) + row * bytes_per_head) + b;
-    const float d = __half2float(__ushort_as_half(blk->d)) * (1.0f / octave_gfx1101::kLutOne);
+    const float d = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(&blk->d))) * (1.0f / octave_gfx1101::kLutOne);
     const int j = (rem == 0 || rem == 16) ? 0 : 8;
-    const uint8_t* bytes = blk->qs + j;
+    const uint16_t* pairs = reinterpret_cast<const uint16_t*>(blk->qs + j);
+    const uint16_t w0 = kv_load_u16<NT_KV>(pairs + 0);
+    const uint16_t w1 = kv_load_u16<NT_KV>(pairs + 1);
+    const uint16_t w2 = kv_load_u16<NT_KV>(pairs + 2);
+    const uint16_t w3 = kv_load_u16<NT_KV>(pairs + 3);
     const int shift = (rem < 16) ? 0 : 4;
-    const uint32_t p0 = ((uint32_t) ((bytes[0] >> shift) & 0x0Fu))
-                      | ((uint32_t) ((bytes[1] >> shift) & 0x0Fu) << 8)
-                      | ((uint32_t) ((bytes[2] >> shift) & 0x0Fu) << 16)
-                      | ((uint32_t) ((bytes[3] >> shift) & 0x0Fu) << 24);
-    const uint32_t p1 = ((uint32_t) ((bytes[4] >> shift) & 0x0Fu))
-                      | ((uint32_t) ((bytes[5] >> shift) & 0x0Fu) << 8)
-                      | ((uint32_t) ((bytes[6] >> shift) & 0x0Fu) << 16)
-                      | ((uint32_t) ((bytes[7] >> shift) & 0x0Fu) << 24);
+    const uint32_t p0 = ((uint32_t) (((w0 & 0xFFu) >> shift) & 0x0Fu))
+                      | ((uint32_t) (((w0 >> (8 + shift)) & 0x0Fu)) << 8)
+                      | ((uint32_t) (((w1 & 0xFFu) >> shift) & 0x0Fu) << 16)
+                      | ((uint32_t) (((w1 >> (8 + shift)) & 0x0Fu)) << 24);
+    const uint32_t p1 = ((uint32_t) (((w2 & 0xFFu) >> shift) & 0x0Fu))
+                      | ((uint32_t) (((w2 >> (8 + shift)) & 0x0Fu)) << 8)
+                      | ((uint32_t) (((w3 & 0xFFu) >> shift) & 0x0Fu) << 16)
+                      | ((uint32_t) (((w3 >> (8 + shift)) & 0x0Fu)) << 24);
     const uint32_t u0 = octave_gfx1101::unpack_lut4_4x(p0);
     const uint32_t u1 = octave_gfx1101::unpack_lut4_4x(p1);
 #pragma unroll
@@ -240,20 +263,20 @@ __device__ __forceinline__ void load8_tq4(const QsaAttnPools& p, bool value, lon
 #pragma unroll
     for (int k = 0; k < 4; ++k) out[k + 4] = (float) static_cast<int8_t>((u1 >> (8 * k)) & 0xFFu) * d;
 }
-template <int KV_MODE>
+template <int KV_MODE, bool NT_KV = false>
 __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
-    if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
+    if constexpr (KV_MODE == 0) load8_f16<NT_KV>(p, value, row, d0, out);
+    else if constexpr (KV_MODE == 1) load8_q8<NT_KV>(p, value, row, d0, out);
     else if constexpr (KV_MODE == 3) {
         // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
-        if (value) load8_q4(p, value, row, d0, out);
-        else load8_q8(p, value, row, d0, out);
+        if (value) load8_q4<NT_KV>(p, value, row, d0, out);
+        else load8_q8<NT_KV>(p, value, row, d0, out);
     } else if constexpr (KV_MODE == 4) {
         // hybrid K8+TQ4(V): K unrotated INT8, V rotated 4-bit Gaussian Lloyd-Max unpacked via v_perm_b32
-        if (value) load8_tq4(p, value, row, d0, out);
-        else load8_q8(p, value, row, d0, out);
-    } else load8_q4(p, value, row, d0, out);
+        if (value) load8_tq4<NT_KV>(p, value, row, d0, out);
+        else load8_q8<NT_KV>(p, value, row, d0, out);
+    } else load8_q4<NT_KV>(p, value, row, d0, out);
 }
 
 // One cell's G probabilities (G/4 broadcast float4 loads) into the G accumulators: every accumulator takes one fmaf,
@@ -300,7 +323,7 @@ template <int GG> __device__ __forceinline__ void fold_cell_v3(float (&acc)[GG],
 // The chunk kernel's body; `p` is the query's KV pools (the call's one set, or blockIdx.z's slot's set).
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
-template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool PERMLANE = false>
+template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool PERMLANE = false, bool NT_KV = false>
 __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                                                 int n_kv_heads, int page_size, float scale,
@@ -339,17 +362,29 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #else
     constexpr bool kSqSwizzle = QUERY_SWIZZLE;
 #endif
-    for (int i = t; i < G * HD; i += THREADS) {
-        const int d = i % HD;
-        const int sd = kSqSwizzle ? (d ^ ((d >> 3) & 4)) : d;
-        sq[i / HD][sd] = q[(size_t) (kvh * G) * HD + i];
+    const float* q_kvh = q + (size_t) (kvh * G) * HD;
+    if ((reinterpret_cast<uintptr_t>(q_kvh) & 15u) == 0u) {
+        const float4* q4 = reinterpret_cast<const float4*>(q_kvh);
+        constexpr int kHd4 = HD / 4;
+        for (int i4 = t; i4 < G * kHd4; i4 += THREADS) {
+            const int h = i4 / kHd4;
+            const int d = (i4 - h * kHd4) * 4;
+            const int sd = kSqSwizzle ? (d ^ ((d >> 3) & 4)) : d;
+            *reinterpret_cast<float4*>(&sq[h][sd]) = __ldg(q4 + i4);
+        }
+    } else {
+        for (int i = t; i < G * HD; i += THREADS) {
+            const int d = i % HD;
+            const int sd = kSqSwizzle ? (d ^ ((d >> 3) & 4)) : d;
+            sq[i / HD][sd] = __ldg(q_kvh + i);
+        }
     }
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
-            const int cell = ids[c0 + t];
+            const int cell = __ldg(ids + c0 + t);
             if (cell >= 0) {
-                const long long page = (long long) p.page_table[cell / page_size];
+                const long long page = (long long) __ldg(p.page_table + (cell / page_size));
                 // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
                 // (score -FLT_MAX, weight 0) instead of being read from before the pool.
                 if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
@@ -373,7 +408,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
                 float k8[8];
-                load8<KV_MODE>(p, false, srow[c], l * 8, k8);
+                load8<KV_MODE, NT_KV>(p, false, srow[c], l * 8, k8);
 #pragma unroll
                 for (int j = 0; j < HPT; ++j) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8]);
@@ -401,7 +436,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         }
         if constexpr (REDUCE12) {
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8<KV_MODE, NT_KV>(p, false, srow[c], lane * 8, k8);
         float part[16];
 #pragma unroll
         for (int h = 0; h < G; ++h) {
@@ -419,7 +454,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         if ((lane & 1) == 0 && head < G) sp[head][c] = score * scale;
         } else {
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8<KV_MODE, NT_KV>(p, false, srow[c], lane * 8, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const int qflip = kSqSwizzle ? (lane & 4) : 0;
@@ -434,24 +469,45 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     }
     STRATA_HIP_LDS_BARRIER();
     // per-head chunk max and exp-sum: warp w handles heads w and w+8.
+    const bool valid_a = (lane < n_here && srow[lane] >= 0);
+    const bool valid_b = (lane + 32 < n_here && srow[lane + 32] >= 0);
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
         const float m = warp_max_pl<PERMLANE>(fmaxf(a, b));
-        const float ea = (lane < n_here && srow[lane] >= 0) ? safe_expf_fast(a - m) : 0.0f;
-        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? safe_expf_fast(b - m) : 0.0f;
+        const float ea = valid_a ? safe_expf_fast(a - m) : 0.0f;
+        const float eb = valid_b ? safe_expf_fast(b - m) : 0.0f;
         sp[h][lane] = ea;
         sp[h][lane + 32] = eb;
         const float l = warp_sum_pl<PERMLANE>(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[slot * G + h] = isfinite(l) ? l : 0.0f; }
     }
     STRATA_HIP_LDS_BARRIER();
-    // values: thread t owns dimension t for all 12 heads.
+    // values: thread t owns dimension t for all G heads (4-cell batched V loads, bit-exact ascending fold).
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
-    for (int c = 0; c < n_here; ++c) {
+    int c = 0;
+    for (; c + 4 <= n_here; c += 4) {
+        const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+        if ((r0 | r1 | r2 | r3) < 0) break;
+        float v0, v1, v2, v3;
+        if constexpr (KV_MODE == 4) {
+            load_v4_tq4<NT_KV>(p, r0, r1, r2, r3, t, v0, v1, v2, v3);
+        } else {
+            v0 = load_v1<KV_MODE, NT_KV>(p, r0, t); v1 = load_v1<KV_MODE, NT_KV>(p, r1, t);
+            v2 = load_v1<KV_MODE, NT_KV>(p, r2, t); v3 = load_v1<KV_MODE, NT_KV>(p, r3, t);
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            acc[h] = fmaf(sp[h][c + 0], v0, acc[h]);
+            acc[h] = fmaf(sp[h][c + 1], v1, acc[h]);
+            acc[h] = fmaf(sp[h][c + 2], v2, acc[h]);
+            acc[h] = fmaf(sp[h][c + 3], v3, acc[h]);
+        }
+    }
+    for (; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
-        const float v = load_v1<KV_MODE>(p, srow[c], t);
+        const float v = load_v1<KV_MODE, NT_KV>(p, srow[c], t);
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
     }
@@ -459,16 +515,16 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool PERMLANE = false>
+template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool PERMLANE = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, PERMLANE>(q, p, ids, step, n_kv_heads, page_size,
-                                                                           scale, part_acc, part_m, part_l, n_chunks,
-                                                                           cap, scratch_stride);
+    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, PERMLANE, NT_KV>(q, p, ids, step, n_kv_heads, page_size,
+                                                                                  scale, part_acc, part_m, part_l, n_chunks,
+                                                                                  cap, scratch_stride);
 }
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
@@ -626,7 +682,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_q8_v3_kerne
 #define STRATA_ATTN_PRE75_BUILT 1
 #endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool NT_KV = false>
 __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ step, int n_kv_heads,
@@ -661,16 +717,27 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         return;
     }
     // RDNA3 Wave32: bijective float4-half XOR eliminates 2-way ds_read_b128 LDS bank conflicts on sq[h][lane*8].
-    for (int i = t; i < G * HD; i += THREADS) {
-        const int d = i % HD;
-        sq[i / HD][d ^ ((d >> 3) & 4)] = q[(size_t) (kvh * G) * HD + i];
+    const float* q_kvh = q + (size_t) (kvh * G) * HD;
+    if ((reinterpret_cast<uintptr_t>(q_kvh) & 15u) == 0u) {
+        const float4* q4 = reinterpret_cast<const float4*>(q_kvh);
+        constexpr int kHd4 = HD / 4;
+        for (int i4 = t; i4 < G * kHd4; i4 += THREADS) {
+            const int h = i4 / kHd4;
+            const int d = (i4 - h * kHd4) * 4;
+            *reinterpret_cast<float4*>(&sq[h][d ^ ((d >> 3) & 4)]) = __ldg(q4 + i4);
+        }
+    } else {
+        for (int i = t; i < G * HD; i += THREADS) {
+            const int d = i % HD;
+            sq[i / HD][d ^ ((d >> 3) & 4)] = __ldg(q_kvh + i);
+        }
     }
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
-            const int cell = ids[c0 + t];
+            const int cell = __ldg(ids + c0 + t);
             if (cell >= 0) {
-                const long long page = (long long) p.page_table[cell / page_size];
+                const long long page = (long long) __ldg(p.page_table + (cell / page_size));
                 // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
                 // (score -FLT_MAX, weight 0) instead of being read from before the pool.
                 if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
@@ -696,7 +763,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         if (all_ok) {
             float kk[NC][8];
 #pragma unroll
-            for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
+            for (int j = 0; j < NC; ++j) load8<KV_MODE, NT_KV>(p, false, srow[cc[j]], lane * 8, kk[j]);
             float pp[NC][16];
             const int qflip = lane & 4;
 #pragma unroll
@@ -723,7 +790,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                     continue;
                 }
                 float k8[8];
-                load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+                load8<KV_MODE, NT_KV>(p, false, srow[c], lane * 8, k8);
                 float part[16];
                 const int qflip = lane & 4;
 #pragma unroll
@@ -742,11 +809,13 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     }
     STRATA_HIP_LDS_BARRIER();
     // per-head chunk max and exp-sum: warp w handles heads w and w+8.
+    const bool valid_a = (lane < n_here && srow[lane] >= 0);
+    const bool valid_b = (lane + 32 < n_here && srow[lane + 32] >= 0);
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
         const float m = warp_max_x<DPP_>(fmaxf(a, b));
-        const float ea = (lane < n_here && srow[lane] >= 0) ? safe_expf_fast(a - m) : 0.0f;
-        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? safe_expf_fast(b - m) : 0.0f;
+        const float ea = valid_a ? safe_expf_fast(a - m) : 0.0f;
+        const float eb = valid_b ? safe_expf_fast(b - m) : 0.0f;
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
         const float l = warp_sum_x<DPP_>(ea + eb);
@@ -770,10 +839,10 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         if ((r0 | r1 | r2 | r3) < 0) break;
         float v0, v1, v2, v3;
         if constexpr (KV_MODE == 4) {
-            load_v4_tq4(p, r0, r1, r2, r3, t, v0, v1, v2, v3);
+            load_v4_tq4<NT_KV>(p, r0, r1, r2, r3, t, v0, v1, v2, v3);
         } else {
-            v0 = load_v1<KV_MODE>(p, r0, t); v1 = load_v1<KV_MODE>(p, r1, t);
-            v2 = load_v1<KV_MODE>(p, r2, t); v3 = load_v1<KV_MODE>(p, r3, t);
+            v0 = load_v1<KV_MODE, NT_KV>(p, r0, t); v1 = load_v1<KV_MODE, NT_KV>(p, r1, t);
+            v2 = load_v1<KV_MODE, NT_KV>(p, r2, t); v3 = load_v1<KV_MODE, NT_KV>(p, r3, t);
         }
         fold(c, v0);
         fold(c + 1, v1);
@@ -782,13 +851,13 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     }
     for (; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
-        fold(c, load_v1<KV_MODE>(p, srow[c], t));
+        fold(c, load_v1<KV_MODE, NT_KV>(p, srow[c], t));
     }
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
@@ -797,8 +866,8 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel_pre7
                                                                    float* __restrict__ part_m,
                                                                    float* __restrict__ part_l, int n_chunks,
                                                                    int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
-                                              n_chunks, cap, scratch_stride);
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                                     n_chunks, cap, scratch_stride);
 }
 
 // Multi-slot batched form of attn_chunk_kernel_pre75: query blockIdx.z attends over ps.p[blockIdx.z]

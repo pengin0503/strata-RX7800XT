@@ -53,4 +53,4 @@ Never merge or cross-apply numeric caps between OSes. See `.agents/rules/dual-os
 
 - **Rules**: `.agents/rules/dual-os-invariants.md` (`always_on`), `.agents/rules/gfx1101-kernels.md` (`glob: engine/**`)
 - **Skills (15)**: `/session-resume`, `/linux-igpu-headless`, `/linux-day1-pipeline`, `/linux-build`, `/linux-bench`, `/linux-profile`, `/linux-bottleneck-hunt`, `/linux-power-cost`, `/linux-longctx`, `/zero-config-autotune`, `/dead-end-audit`, `/log-result`, `/win11-build`, `/win11-bench`, `/rx7800xt-real-hw-autofix`
-- **Helper inventory**: See the existing skills and `docs/NEXT_ACTION.md` for commands; use `tools/` scripts rather than duplicating workflows.
+- **Helpers**: See skills and `docs/NEXT_ACTION.md`.

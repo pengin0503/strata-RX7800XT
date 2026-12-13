@@ -18911,11 +18911,10 @@ int main(int argc, char** argv) {
             bool from_live = false;
             if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
-                for (const ConvCheckpoint& c : checks)
-                    if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
-                        resume = (int64_t) c.ids.size();
-                        from_live = false;
-                    }
+                if (const auto* c = strata::core::conversation_checkpoint_above(checks, ids, req_imgs, resume)) {
+                    resume = (int64_t) c->ids.size();
+                    from_live = false;
+                }
             }
             // STRATA_SLOT_CKPT_MOVE: a turn checkpoint a batch admission moved into its slot is still one of the main
             // session's while the main session holds its tokens (the cells below it are the ones it was taken over):
@@ -18962,12 +18961,12 @@ int main(int argc, char** argv) {
                         slot_tokens = (int64_t) sl.ids.size();
                         slot_ck = nullptr;
                     }
-                    for (const ConvCheckpoint& c : sl.checks)
-                        if ((int64_t) c.ids.size() > std::max(resume, slot_tokens) && starts_with(c.ids, c.imgs)) {
-                            slot_source = b;
-                            slot_tokens = (int64_t) c.ids.size();
-                            slot_ck = &c;
-                        }
+                    if (const auto* c = strata::core::conversation_checkpoint_above(
+                            sl.checks, ids, req_imgs, std::max(resume, slot_tokens))) {
+                        slot_source = b;
+                        slot_tokens = (int64_t) c->ids.size();
+                        slot_ck = c;
+                    }
                 }
             // #2228: a checkpoint or the live state whose TOKENS this prompt starts with, deeper than what is reused, but
             // whose pictures differ (a picture is its grid and the hash of its embeddings: an image encoded again with
@@ -19003,7 +19002,9 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            // All consumers below prefer a live/slot tie, including slot_read
+            // (rd_from is the winning slot_tokens or the lent resume length).
+            const auto parked = conversations.best(ids, req_imgs, want_cvec, std::max(resume, slot_tokens));
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
             // that slot - its new tokens as rows of the slot's own windows in the pipelined groups, all kept - instead

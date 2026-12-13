@@ -8,8 +8,8 @@
 
 - Maximize local LLM inference performance on the owner's specific PC, primarily Ubuntu 24.04 LTS and gfx1101. Portability and general-user features are not goals.
 - Optimize prefill, decode, latency, sustained throughput, memory capacity and efficiency while preserving correctness, quality and stability. Use CPU, GPU, RAM, VRAM and deliberate SSD placement as a coordinated system.
-- Large architectural experiments are permitted within protected-path and quality constraints. Measure against reproducible baselines; record failed experiments and avoid repeating confirmed dead ends without new evidence.
-- Work autonomously within scope: profile, implement, build, measure, analyze and iterate without routine confirmation. Escalate destructive, irreversible or scope-changing decisions.
+- Actively pursue architectural breakthroughs, including breaking changes, full rewrites, kernel fusion, execution scheduling, model formats, quantization, and CPU/GPU/memory repartitioning. No engine source path is protected from optimization. Inkling development is frozen and low priority, not prohibited; change it only when justified by shared infrastructure or measurable benefit. Preserve reproducible baselines and rollback via Git; revisit failed approaches when assumptions or implementations materially change.
+- Work autonomously within scope: profile, implement, build, measure, analyze and iterate without routine confirmation. Reversible breaking code changes within the optimization mission need no approval. Escalate irreversible data loss, hardware safety risks or changes outside the mission.
 - Minimize owner management burden. Keep current priorities in NEXT_ACTION and measured evidence in the ledger; keep this guide focused on durable policy. Reuse and consolidate tooling rather than expanding it without demonstrated benefit.
 - These rules apply to all agents, not only Antigravity. Slash commands are optional conveniences; underlying scripts are the portable interface.
 - Windows is a historical comparison/fallback environment, not a coequal optimization target.
@@ -25,8 +25,8 @@
 1. Run `python3 tools/agy_context_pack.py --compact` (`/session-resume`).
 2. Read `docs/NEXT_ACTION.md` and `docs/RX7800XT_MEASURED_LEDGER.md`.
 3. Run `bash tools/ROCM-ENV-DOCTOR-LINUX.sh`, `bash tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, and `bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh`.
-4. Hunt bottlenecks via `tools/agy_bottleneck_hunter.py` (`/linux-bottleneck-hunt`) and screen ideas via `tools/agy_dead_end_checker.py` — **never retry confirmed dead ends**.
-5. Run Priority 1→5 via `tools/agy_priority_pipeline_runner.py` (`/linux-day1-pipeline`), validate KLD/Needle/zero unintended SSD spill with `tools/agy_kld_regression_guard.py`, and log via `tools/agy_session_logger.py`.
+4. Hunt bottlenecks via `tools/agy_bottleneck_hunter.py` (`/linux-bottleneck-hunt`) and screen ideas via `tools/agy_dead_end_checker.py` — avoid identical retries; reassess when conditions change.
+5. Select experiments from current profiling evidence; the priority pipeline is optional, not mandatory. validate KLD/Needle/zero unintended SSD spill with `tools/agy_kld_regression_guard.py`, and log via `tools/agy_session_logger.py`.
 
 ## Dual-OS Operating Summary (Strictly Separated)
 
@@ -43,9 +43,9 @@ Never merge or cross-apply numeric caps between OSes. See `.agents/rules/dual-os
 ## Shared Hard Invariants
 
 - **Zero unintended SSD spill**: Keep OS swap and unintended memory-pressure spill at `0 B`; keep `STRATA_DRIVE_TEMP` UNSET for the existing spill mechanism. Explicit PLE placement across RAM and SSD is permitted to free RAM. Treat intentional placement separately from spill in measurements; benchmark capacity, latency, throughput and quality before adoption. Do not weaken existing spill or quality gates.
-- **Precision Locks**: `STRATA_HC_Q8=0` and `STRATA_KV_FP8=0`.
-- **Gated Optimizations**: Default **OFF** until proven faster on `gfx1101` and passing KLD (`<= 0.006`) + Needle `3/3`.
-- **Protected Paths**: Leave `engine/src/split/` and `engine/src/inkling2/` untouched. Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.
+- **Precision baselines**: `STRATA_HC_Q8=0` and `STRATA_KV_FP8=0` are reference settings, not experimental restrictions.
+- **Adoption gates**: Experimental branches may enable or replace implementations directly. Adopt only after reproducible target-hardware gains, KLD (`<= 0.006`), Needle `3/3`, stability and no unintended spill. Remove superseded implementations when validated; retain Git rollback.
+- **Protected evidence**: Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.
 
 ## Rules, Skills (14) & Helper Tools
 

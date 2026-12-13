@@ -1,0 +1,374 @@
+{
+  "oracleChecks": 96,
+  "example": {
+    "initial": 15,
+    "singles": [
+      17,
+      15,
+      17,
+      15
+    ],
+    "pair": 12,
+    "promote": 8,
+    "hitCounter": {
+      "hit2": 11,
+      "hit1": 10
+    }
+  },
+  "results": {
+    "stable": {
+      "off": 779,
+      "static": {
+        "all": 960,
+        "migration": 0,
+        "moves": 0,
+        "hits": 128,
+        "need": 256,
+        "p95": 15
+      },
+      "frequency": {
+        "all": 779,
+        "migration": 8,
+        "moves": 2,
+        "hits": 128,
+        "need": 256,
+        "p95": 12
+      },
+      "frequencyCost": {
+        "all": 779,
+        "migration": 8,
+        "moves": 2,
+        "hits": 128,
+        "need": 256,
+        "p95": 12
+      },
+      "single": {
+        "all": 960,
+        "migration": 0,
+        "moves": 0,
+        "hits": 128,
+        "need": 256,
+        "p95": 15
+      },
+      "nominal": {
+        "all": 779,
+        "migration": 8,
+        "moves": 2,
+        "hits": 128,
+        "need": 256,
+        "p95": 12
+      },
+      "robust": {
+        "all": 960,
+        "migration": 0,
+        "moves": 0,
+        "hits": 128,
+        "need": 256,
+        "p95": 15
+      },
+      "guarded": {
+        "all": 785,
+        "migration": 8,
+        "moves": 2,
+        "hits": 128,
+        "need": 256,
+        "p95": 12
+      }
+    },
+    "phases": {
+      "off": 991,
+      "static": {
+        "all": 1320,
+        "migration": 0,
+        "moves": 0,
+        "hits": 120,
+        "need": 288,
+        "p95": 28
+      },
+      "frequency": {
+        "all": 1049,
+        "migration": 20,
+        "moves": 6,
+        "hits": 136,
+        "need": 288,
+        "p95": 28
+      },
+      "frequencyCost": {
+        "all": 1049,
+        "migration": 20,
+        "moves": 6,
+        "hits": 136,
+        "need": 288,
+        "p95": 28
+      },
+      "single": {
+        "all": 1080,
+        "migration": 2,
+        "moves": 1,
+        "hits": 142,
+        "need": 288,
+        "p95": 17
+      },
+      "nominal": {
+        "all": 1059,
+        "migration": 18,
+        "moves": 5,
+        "hits": 138,
+        "need": 288,
+        "p95": 28
+      },
+      "robust": {
+        "all": 1091,
+        "migration": 2,
+        "moves": 1,
+        "hits": 141,
+        "need": 288,
+        "p95": 17
+      },
+      "guarded": {
+        "all": 1092,
+        "migration": 18,
+        "moves": 5,
+        "hits": 135,
+        "need": 288,
+        "p95": 28
+      }
+    },
+    "rapid": {
+      "off": 1116,
+      "static": {
+        "all": 1116,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 288,
+        "p95": 16
+      },
+      "frequency": {
+        "all": 1173,
+        "migration": 10,
+        "moves": 3,
+        "hits": 143,
+        "need": 288,
+        "p95": 17
+      },
+      "frequencyCost": {
+        "all": 1173,
+        "migration": 10,
+        "moves": 3,
+        "hits": 143,
+        "need": 288,
+        "p95": 17
+      },
+      "single": {
+        "all": 1116,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 288,
+        "p95": 16
+      },
+      "nominal": {
+        "all": 1173,
+        "migration": 10,
+        "moves": 3,
+        "hits": 143,
+        "need": 288,
+        "p95": 17
+      },
+      "robust": {
+        "all": 1116,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 288,
+        "p95": 16
+      },
+      "guarded": {
+        "all": 1116,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 288,
+        "p95": 16
+      }
+    },
+    "jitter": {
+      "off": 2065,
+      "static": {
+        "all": 2437,
+        "migration": 0,
+        "moves": 0,
+        "hits": 136,
+        "need": 378,
+        "p95": 56
+      },
+      "frequency": {
+        "all": 2721,
+        "migration": 166,
+        "moves": 43,
+        "hits": 123,
+        "need": 378,
+        "p95": 60
+      },
+      "frequencyCost": {
+        "all": 2620,
+        "migration": 78,
+        "moves": 31,
+        "hits": 125,
+        "need": 378,
+        "p95": 56
+      },
+      "single": {
+        "all": 2657,
+        "migration": 130,
+        "moves": 35,
+        "hits": 127,
+        "need": 378,
+        "p95": 62
+      },
+      "nominal": {
+        "all": 2673,
+        "migration": 130,
+        "moves": 35,
+        "hits": 127,
+        "need": 378,
+        "p95": 62
+      },
+      "robust": {
+        "all": 2499,
+        "migration": 32,
+        "moves": 12,
+        "hits": 127,
+        "need": 378,
+        "p95": 62
+      },
+      "guarded": {
+        "all": 2437,
+        "migration": 0,
+        "moves": 0,
+        "hits": 136,
+        "need": 378,
+        "p95": 56
+      }
+    },
+    "pinnedOnly": {
+      "off": 1872,
+      "static": {
+        "all": 1872,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 360,
+        "p95": 32
+      },
+      "frequency": {
+        "all": 1884,
+        "migration": 4,
+        "moves": 2,
+        "hits": 142,
+        "need": 360,
+        "p95": 32
+      },
+      "frequencyCost": {
+        "all": 1884,
+        "migration": 4,
+        "moves": 2,
+        "hits": 142,
+        "need": 360,
+        "p95": 32
+      },
+      "single": {
+        "all": 1872,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 360,
+        "p95": 32
+      },
+      "nominal": {
+        "all": 1872,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 360,
+        "p95": 32
+      },
+      "robust": {
+        "all": 1872,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 360,
+        "p95": 32
+      },
+      "guarded": {
+        "all": 1872,
+        "migration": 0,
+        "moves": 0,
+        "hits": 144,
+        "need": 360,
+        "p95": 32
+      }
+    },
+    "gpuPressure": {
+      "off": 2054,
+      "static": {
+        "all": 2304,
+        "migration": 0,
+        "moves": 0,
+        "hits": 128,
+        "need": 320,
+        "p95": 36
+      },
+      "frequency": {
+        "all": 2304,
+        "migration": 0,
+        "moves": 0,
+        "hits": 128,
+        "need": 320,
+        "p95": 36
+      },
+      "frequencyCost": {
+        "all": 2304,
+        "migration": 0,
+        "moves": 0,
+        "hits": 128,
+        "need": 320,
+        "p95": 36
+      },
+      "single": {
+        "all": 2058,
+        "migration": 6,
+        "moves": 1,
+        "hits": 128,
+        "need": 320,
+        "p95": 32
+      },
+      "nominal": {
+        "all": 2058,
+        "migration": 6,
+        "moves": 1,
+        "hits": 128,
+        "need": 320,
+        "p95": 32
+      },
+      "robust": {
+        "all": 2304,
+        "migration": 0,
+        "moves": 0,
+        "hits": 128,
+        "need": 320,
+        "p95": 36
+      },
+      "guarded": {
+        "all": 2066,
+        "migration": 6,
+        "moves": 1,
+        "hits": 128,
+        "need": 320,
+        "p95": 32
+      }
+    }
+  }
+}

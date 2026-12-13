@@ -3665,6 +3665,19 @@ int main(int argc, char** argv) {
         }
         }
     }
+    // Resolve policy before the serve path can fingerprint, adopt, clean
+    // or create any cache folders. Explicit PLE placement and SAVE are separate.
+    if (strata::program::conv_cache::spill_forbidden(std::getenv("STRATA_ZERO_SSD_PASS"),
+                                                   std::getenv("STRATA_ALLOW_SSD_KV_SPILL"))) {
+        if (o.conversation_spill_mib > 0) {
+            std::fprintf(stderr, "--conversation-spill-mib conflicts with STRATA_ZERO_SSD_PASS or "
+                                 "STRATA_ALLOW_SSD_KV_SPILL=0; set it to 0 or omit it\n");
+            return 2;
+        }
+        if (o.conversation_spill_mib != 0 && o.serve)
+            std::fprintf(stderr, "strata serve: conversation cache: SSD tier disabled by no-spill policy\n");
+        o.conversation_spill_mib = 0;
+    }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
         // STRATA_RESIDENT_HEADROOM_GIB is set (that value wins).

@@ -148,6 +148,11 @@ class TestOptRocmReadOnlyInvariant(unittest.TestCase):
         for path in _iter_top_level_tools():
             txt = path.read_text(encoding="utf-8", errors="replace")
             for ln, line in enumerate(txt.splitlines(), 1):
+                # Ignore only the known non-executable documentation forms.
+                if re.match(r'^\s*--rocm-path\s+<dir>\s+ROCm 10\.2 root \(default:', line):
+                    continue
+                if re.match(r'^\s*"""Resolve active ROCm installation root \(\$ROCM_PATH -> /opt/rocm', line) and line.strip().endswith('"""'):
+                    continue
                 if write_re.search(line):
                     violations.append(f"{path.relative_to(REPO_ROOT)}:{ln}: {line.strip()}")
         self.assertEqual(violations, [], f"/opt/rocm write violations: {violations}")

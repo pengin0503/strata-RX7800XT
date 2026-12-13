@@ -5,7 +5,7 @@ description: Record every measured Strata RX 7800 XT benchmark win, neutral resu
 
 # Log Measured Result (Dual-OS: Ubuntu 24.04.5 LTS + Windows 11)
 
-Use this skill immediately after any benchmark, KLD gate check, or optimization experiment on `pengin0503/Strata` so zero-history `agy` sessions never lose verified data or conflate OS profiles.
+Use this skill immediately after any benchmark, KLD gate check, or optimization experiment on `pengin0503/strata-RX7800XT` so zero-history `agy` sessions never lose verified data or conflate OS profiles.
 
 ## Strict OS-Tagging Rule
 
@@ -50,7 +50,7 @@ Fix any failures before committing. Do not commit on a red quick-CI run.
 ### 5. Commit and Push (Dual-OS)
 Check the active branch first (`git branch --show-current`):
 - **Primary optimization branch**: `rx7800xt-opt`
-- **Active stacked PR #24**: `docs/reorganize-rx7800xt-blueprint`
+- **Active experiment**: current task branch
 
 Commit only the intended ledger, handoff, and code files with an OS-tagged summary message, then push using the OS-appropriate command:
 
@@ -69,4 +69,4 @@ Do not mark the task done until all 5 checks pass:
 - [ ] `docs/NEXT_ACTION.md` updated with next step
 - [ ] `python3 tools/agy_context_pack.py --write-handoff` executed cleanly
 - [ ] `python3 tools/ci_hardware_free_all.py --quick` passed (exit 0)
-- [ ] Committed and pushed to the intended branch (`rx7800xt-opt` or stacked PR #24 `docs/reorganize-rx7800xt-blueprint`)
+- [ ] Committed and pushed to the intended branch (`rx7800xt-opt` or current task branch)

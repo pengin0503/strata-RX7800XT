@@ -268,6 +268,15 @@ option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
 # native-experts section far below, so a first configure registered four tests fewer than the second)
 option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
+option(STRATA_GFX1101_NIBBLE_MIRROR "Experimental, checked Swift gate/up mirror for one layer (STRATA_HIP_NIBBLE_LAYER)" OFF)
+if(STRATA_GFX1101_NIBBLE_MIRROR)
+  if(NOT STRATA_ENABLE_HIP OR NOT STRATA_NATIVE_EXPERTS OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1101"
+     OR NOT STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY_FILE)
+    message(FATAL_ERROR "STRATA_GFX1101_NIBBLE_MIRROR requires native HIP gfx1101 and STRATA_GEOMETRY=q4_lite")
+  endif()
+  add_compile_definitions(STRATA_HIP_NIBBLE_MIRROR=1)
+endif()
+option(STRATA_GFX1101_NIBBLE_PARITY "Build the standalone RX 7800 XT expert-slot parity probe (not engine support)" OFF)
 # Own-stack phase 2: the CPU expert pool's dot products, activation quantizers and the --mtp-q4 requantizer come from the Strata quant layer
 # (src/quant, no ggml-cpu in the pool) instead of ggml-cpu's type traits.  OFF keeps the ggml path, selectable for two releases.  Default ON on x86 (AVX /
 # AVX2 tiers) and on arm64 (the NEON tier: bit-exact against ggml-cpu's NEON dots, tests/quant/run_oracle.sh and pool_rows_bench on the Spark and the Mac,
@@ -884,16 +893,34 @@ if(STRATA_NATIVE_EXPERTS)
     target_include_directories(native_expert_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
     endif()
-    if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60 AND TARGET ggml-base)
+    if(STRATA_GFX1101_NIBBLE_MIRROR AND STRATA_BUILD_TESTS)
+      add_executable(swift_nibble_mirror_test tests/core/swift_nibble_mirror_test.cpp)
+      target_include_directories(swift_nibble_mirror_test PRIVATE include)
+      add_test(NAME swift_nibble_mirror_test COMMAND swift_nibble_mirror_test)
+    endif()
+    if(STRATA_ENABLE_HIP AND STRATA_GFX1101_NIBBLE_PARITY)
+      if(NOT TARGET ggml-base OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1101")
+        message(FATAL_ERROR "STRATA_GFX1101_NIBBLE_PARITY requires STRATA_BUILD_TESTS=ON and CMAKE_HIP_ARCHITECTURES=gfx1101")
+      endif()
+      # Build an isolated copy, not a definition on strata_kernels: the real
+      # HIP engine still refuses converted slots on a partially resident pack.
+      add_executable(iq_nibble_parity src/kernels/iq_nibble_parity.cpp src/kernels/cuda/iq_kernels.cu
+                     src/kernels/hip/hip_unsloth_wmma.cu src/kernels/hip/hip_unsloth_dp4a.cu)
+      target_compile_definitions(iq_nibble_parity PRIVATE STRATA_HIP_NIBBLE_PARITY=1)
+      target_include_directories(iq_nibble_parity PRIVATE ${_strata_gpu_include_directories} third_party/ggml)
+      target_link_libraries(iq_nibble_parity PRIVATE strata_kernels_cpu strata_artifact ggml-base ${_strata_gpu_runtime_target})
+    elseif(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60 AND TARGET ggml-base)
       # STRATA_EXPERT_NIBBLE (include/strata/core/expert_nibble.hpp): the 4-bit gate/up expert slots against the
       # production kernels and the GGUF blobs, bit for bit, on a real model's layers (needs a GP100); --header: the
       # contract's host half, no GPU
       add_executable(iq_nibble_parity src/kernels/iq_nibble_parity.cpp)
       target_include_directories(iq_nibble_parity PRIVATE ${_strata_gpu_include_directories})
       target_link_libraries(iq_nibble_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact ggml-base ${_strata_gpu_runtime_target})
+    endif()
+    if(TARGET iq_nibble_parity)
       if(STRATA_BUILD_TESTS)
         add_test(NAME iq_nibble_parity_header COMMAND iq_nibble_parity --header)
-        # the synthetic experts of every gate/up x down format pair, no model (skips with 77 on a card that is not a GP100)
+        # the synthetic experts of every gate/up x down format pair, no model (skips with 77 on an unsupported card)
         add_test(NAME iq_nibble_parity_synthetic COMMAND iq_nibble_parity --synthetic-only)
         set_tests_properties(iq_nibble_parity_synthetic PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
       endif()

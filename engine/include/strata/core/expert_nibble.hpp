@@ -30,11 +30,24 @@
 #include <string>
 #include <vector>
 
-#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+// Private to the gfx1101 parity executable. The shipping HIP engine cannot
+// safely use a mixed resident/streaming cache of these converted slots.
+#if defined(STRATA_HIP_NIBBLE_PARITY) && defined(STRATA_USE_HIP)
+#define STRATA_EXPERT_NIBBLE_BUILT 1
+#elif defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
     !defined(STRATA_GPU_METAL)
 #define STRATA_EXPERT_NIBBLE_BUILT 1
 #else
 #define STRATA_EXPERT_NIBBLE_BUILT 0
+#endif
+
+// Building the mirror kernels does not enable the legacy slot replacement.
+// Only IQ kernel translation units use this gate. The production cache and
+// prefill keep STRATA_EXPERT_NIBBLE_BUILT=0 on HIP.
+#if STRATA_EXPERT_NIBBLE_BUILT || defined(STRATA_HIP_NIBBLE_MIRROR)
+#define STRATA_NIBBLE_KERNELS_BUILT 1
+#else
+#define STRATA_NIBBLE_KERNELS_BUILT 0
 #endif
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -59,8 +72,13 @@ namespace strata::core::nibble {
 // One item = 32 weights of a row, one 16-byte code (four 32-bit words, see `encode_item`).  Only the expert shape
 // n_embd 2560, n_ff 640 is converted: every other layer keeps its GGUF blob and its kernels.
 
+#if defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR)
+inline constexpr int64_t kNEmbd = 2048;    // q4_lite: the parity target only
+inline constexpr int64_t kNFf = 512;
+#else
 inline constexpr int64_t kNEmbd = 2560;                 ///< the gate/up rows' width (the activation)
 inline constexpr int64_t kNFf = 640;                    ///< gate rows = up rows = n_ff
+#endif
 inline constexpr int64_t kRows = 2 * kNFf;              ///< 1280: gate, then up
 inline constexpr int64_t kItems = kNEmbd / 32;          ///< 80 items of 32 weights per row
 inline constexpr int64_t kSuper = kNEmbd / 256;         ///< 10 superblocks (one fp16 d each) per row
@@ -74,7 +92,11 @@ inline constexpr uint64_t kGuBytes = kDOff + (uint64_t) kRows * kSuper * 2;     
 inline constexpr uint64_t kDownOff = kGuBytes;                                          ///< the down rows
 inline constexpr uint64_t kSlotAlign = 256;                                             ///< every slot's size
 
+#if defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR)
+static_assert(kGuBytes == 1130496 && kItems == 64, "q4_lite 64-item S skeleton");
+#else
 static_assert(kGuBytes == 1766400, "the slot layout above");
+#endif
 static_assert(kGuBytes % kSlotAlign == 0, "the down part starts 256-aligned");
 static_assert(kScOff % 16 == 0 && kDOff % 16 == 0, "each region starts 16-aligned");
 
@@ -91,6 +113,19 @@ STRATA_NIB_HD constexpr uint64_t slot_bytes_for(uint64_t down_bytes) {
     return (kGuBytes + down_bytes + kSlotAlign - 1) / kSlotAlign * kSlotAlign;
 }
 
+#if defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR)
+// The HIP transcode and the host parity sweep use the same integer helpers.
+// Convert four packed nibble selectors to byte controls for v_perm_b32.
+STRATA_NIB_HD constexpr uint32_t perm_control(uint32_t sel) {
+    return (sel & 7u) | (((sel >> 4) & 7u) << 8) | (((sel >> 8) & 7u) << 16) | (((sel >> 12) & 7u) << 24);
+}
+STRATA_NIB_HD constexpr uint32_t sign_mask(uint32_t w) {
+    const uint32_t t = ((w >> 3) & 0x00000001u) | ((w << 1) & 0x00000100u) |
+                       ((w << 5) & 0x00010000u) | ((w << 9) & 0x01000000u);
+    return (t << 8) - t;
+}
+#endif
+
 // ------------------------------------------------------------------------------------------------ the formats
 
 inline constexpr int kIQ3_XXS = 18;
@@ -101,7 +136,7 @@ inline constexpr int kIQ2_S = 22;
 STRATA_NIB_HD constexpr bool fmt_built(int gu_type) { return gu_type == kIQ2_S || gu_type == kIQ3_XXS || gu_type == kIQ3_S; }
 /// The GGUF gate/up row bytes of `gu_type` at kNEmbd (a converted layer's raw blob must agree; 0 = not a format here).
 STRATA_NIB_HD constexpr uint64_t raw_gu_row(int gu_type) {
-    return gu_type == kIQ2_S ? 820 : gu_type == kIQ3_XXS ? 980 : gu_type == kIQ3_S ? 1100 : 0;
+    return kSuper * (gu_type == kIQ2_S ? 82 : gu_type == kIQ3_XXS ? 98 : gu_type == kIQ3_S ? 110 : 0);
 }
 inline const char* fmt_name(int gu_type) {
     switch (gu_type) {

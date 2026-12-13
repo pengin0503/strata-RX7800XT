@@ -20,6 +20,9 @@
 #include "strata/kernels/alesha_v3_kernels.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+#include "strata/core/swift_nibble_mirror.hpp"
+#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/core/remote_expert_opt.hpp"

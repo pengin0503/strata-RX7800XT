@@ -54,6 +54,12 @@ struct NativeExpertLayout {
     bool gu_nib = false;                // STRATA_EXPERT_NIBBLE: gate/up as 4-bit codes (strata/core/expert_nibble.hpp's
                                         // slot); set only by native_expert_layout_nib
     const float* d_signs = nullptr;
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+    // Optional gate/up mirror ONLY. Group pointers and all down offsets stay raw.
+    const uint8_t* gu_mirror = nullptr;
+    const int32_t* gu_ids = nullptr;
+    const int32_t* gu_dst = nullptr;
+#endif
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// STRATA_EXPERT_NIBBLE: a converted VRAM slot - gate/up as 4-bit codes, scales and d (expert_nibble.hpp's layout:

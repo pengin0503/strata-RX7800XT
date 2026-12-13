@@ -16,9 +16,9 @@ namespace {
 //      words staged as 16-byte rows and ds as a float, the production chain written out on the registers (IQ3_S:
 //      sumi = 2 dot(u, x) - 15 sum(x) with sum(x) from the staged words: the same int32)
 // Then the load-time transcoder, the GGUF rebuild (the start-up check and the prompt path's gather) and the slot hash.
-// Built only with STRATA_EXPERT_NIBBLE_BUILT (a CUDA build with STRATA_EXPERIMENTAL_SM60); elsewhere a gu_nib layout
+// Built only with STRATA_NIBBLE_KERNELS_BUILT (a CUDA build with STRATA_EXPERIMENTAL_SM60); elsewhere a gu_nib layout
 // stops in native_expert_grouped, and the switch is refused at start.
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
 namespace nibk = strata::core::nibble;
 
 // WGP-safe LDS-only barrier for gfx1101 (lgkmcnt(0) + s_barrier).
@@ -44,25 +44,12 @@ __device__ __forceinline__ void nib_sync_lds() {
 // Native RDNA3 byte-permute (v_perm_b32) on HIP, CUDA PTX prmt.b32 on NVIDIA.
 __device__ __forceinline__ uint32_t nib_prmt(uint32_t a, uint32_t b, uint32_t sel) {
 #if defined(__HIP_PLATFORM_AMD__)
-    const uint32_t p = (sel & 0x7u)
-                     | (((sel >> 4) & 0x7u) << 8)
-                     | (((sel >> 8) & 0x7u) << 16)
-                     | (((sel >> 12) & 0x7u) << 24);
-    return __builtin_amdgcn_perm(b, a, p);
+    return __builtin_amdgcn_perm(b, a, nibk::perm_control(sel));
 #else
     uint32_t r;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));   // the sign-replicate modes too
     return r;
 #endif
-}
-
-// Bit-exact RDNA3 SWAR sign-mask unpacker for IQ3_XXS (replaces CUDA PTX prmt sign-replicate 0xD9C8/0xFBEA).
-__device__ __forceinline__ uint32_t nib_iq3xxs_sign_mask(uint32_t half_w) {
-    const uint32_t t = ((half_w >> 3) & 0x00000001u)
-                     | ((half_w << 1) & 0x00000100u)
-                     | ((half_w << 5) & 0x00010000u)
-                     | ((half_w << 9) & 0x01000000u);
-    return (t << 8) - t;
 }
 
 // One item's code -> the production W (what Split<TG>::load gives for the same GGUF item, byte for byte).
@@ -94,7 +81,7 @@ template<> struct NibLoad<18> {   // IQ3_XXS: magnitude PRMT into {4..62}, sign-
         for (int m = 0; m < 4; ++m) {
 #if defined(__HIP_PLATFORM_AMD__)
             const uint32_t w = qw[m], ms = w & 0x77777777u;
-            const uint32_t m0 = nib_iq3xxs_sign_mask(w), m1 = nib_iq3xxs_sign_mask(w >> 16);
+            const uint32_t m0 = nibk::sign_mask(w), m1 = nibk::sign_mask(w >> 16);
 #else
             const uint32_t w = qw[m], ms = w & 0x77777777u, a = w << 4;
             const uint32_t m0 = nib_prmt(a, w, 0xD9C8u), m1 = nib_prmt(a, w, 0xFBEAu);
@@ -136,7 +123,7 @@ __device__ __forceinline__ void nib_row_dot_s(const uint4* __restrict__ crow, co
 #pragma unroll
     for (int c = 0; c < NC; ++c) { s[c] = 0.0f; xb[c] = x + off[c] + kb * 8; }
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < (nibk::kItems + 31) / 32; ++i) {
         const typename Q::W w = Q::load(crow[t + 32 * i], srow[t + 32 * i], drow[kb + 4 * i]);
 #pragma unroll
         for (int c = 0; c < NC; ++c) s[c] += Split<TG>::apply(w, xb[c] + 32 * i, iqs);
@@ -167,17 +154,20 @@ __device__ __forceinline__ void nib_pass_s(block_q8_1* s_x, const uint4* crow, c
 #pragma unroll
     for (int c = 0; c < GRP_NC; ++c) tok[c] = ent_tok[e + min(c, n - 1)];
     nib_sync_lds();
+    constexpr int blocks = (int) nibk::kItems;
+    constexpr int words = blocks * (int) sizeof(block_q8_1) / 4;
+    constexpr int vectors = words / 4;
+    static_assert(words % 4 == 0, "whole int4 per activation");
     if (((uintptr_t) xq & 15u) == 0u) {
-        // 80 blocks x 36 B = 2880 B = 180 x int4 per entry (128-bit vectorized staging on gfx1101)
         int4* s_x4 = reinterpret_cast<int4*>(s_x);
-        for (int i = threadIdx.x; i < n * 180; i += 256) {
-            const int c = i / 180, rem = i % 180;
-            s_x4[c * 180 + rem] = reinterpret_cast<const int4*>(xq + (size_t) tok[c] * 80)[rem];
+        for (int i = threadIdx.x; i < n * vectors; i += 256) {
+            const int c = i / vectors, rem = i % vectors;
+            s_x4[i] = reinterpret_cast<const int4*>(xq + (size_t) tok[c] * blocks)[rem];
         }
     } else {
-        for (int i = threadIdx.x; i < n * 80 * 9; i += 256) {   // 80 blocks x 36 B an entry, as 9 words a block
-            const int c = i / 720, rem = i % 720;
-            ((int*) s_x)[c * 720 + rem] = ((const int*) (xq + (size_t) tok[c] * 80))[rem];
+        for (int i = threadIdx.x; i < n * words; i += 256) {
+            const int c = i / words, rem = i % words;
+            ((int*) s_x)[i] = ((const int*) (xq + (size_t) tok[c] * blocks))[rem];
         }
     }
     nib_sync_lds();
@@ -186,15 +176,15 @@ __device__ __forceinline__ void nib_pass_s(block_q8_1* s_x, const uint4* crow, c
         nib_row_dot_s<TG, 1>(crow, srow, drow, s_x, o, t, s);
         if (t == 0) dst[(size_t) e * nibk::kNFf + r] = s[0];
     } else if (n == 2) {
-        const int o[2] = { 0, 80 }; float s[2];
+        const int o[2] = { 0, blocks }; float s[2];
         nib_row_dot_s<TG, 2>(crow, srow, drow, s_x, o, t, s);
         if (t < 2) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
     } else if (n == 3) {
-        const int o[3] = { 0, 80, 160 }; float s[3];
+        const int o[3] = { 0, blocks, 2 * blocks }; float s[3];
         nib_row_dot_s<TG, 3>(crow, srow, drow, s_x, o, t, s);
         if (t < 3) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
     } else {
-        const int o[4] = { 0, 80, 160, 240 }; float s[4];
+        const int o[4] = { 0, blocks, 2 * blocks, 3 * blocks }; float s[4];
         nib_row_dot_s<TG, 4>(crow, srow, drow, s_x, o, t, s);
         if (t < 4) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
     }
@@ -327,7 +317,7 @@ __device__ __forceinline__ void nib_group_p(NibXQ* s_x, float* s_d, int* s_xs, c
 
 // SKEL kSkelS or kSkelP for every group.  grid (80, gy): 2 x 640 rows = 80 x 16, so every thread has a row and
 // reaches every barrier.
-constexpr int kNibSWords = GRP_NC * 80 * (int) (sizeof(block_q8_1) / 4);   // S: the blocks
+constexpr int kNibSWords = GRP_NC * (int) nibk::kItems * (int) (sizeof(block_q8_1) / 4);   // S: the blocks
 constexpr int kNibXqWords = GRP_NC * 80 * (int) (sizeof(NibXQ) / 4);         // P: the qs rows, then ds, then sum(x)
 template<int TG, int SKEL>
 inline constexpr int kNibSmemWords = SKEL == nibk::kSkelS ? kNibSWords : kNibXqWords + GRP_NC * 80 + (TG == 21 ? GRP_NC * 80 : 0);
@@ -337,7 +327,11 @@ __global__ void STRATA_NIB_LB(256, 2) nib_gu_kernel(const unsigned long long* __
                                                      const int32_t* __restrict__ n_groups,
                                                      const int32_t* __restrict__ ent_tok,
                                                      const block_q8_1* __restrict__ xq, float* __restrict__ gate,
-                                                     float* __restrict__ up) {
+                                                     float* __restrict__ up
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+                                                     , const uint8_t* mirror, const int32_t* ids, const int32_t* dst_index
+#endif
+                                                     ) {
     const int ng = *n_groups;
     if (blockIdx.y >= (unsigned) ng) return;
     STRATA_SHARED_ALIGN16_U32(s_buf, kNibSmemWords<TG, SKEL>);
@@ -348,6 +342,14 @@ __global__ void STRATA_NIB_LB(256, 2) nib_gu_kernel(const unsigned long long* __
     float* dst = is_up ? up : gate;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* slot = (const uint8_t*) grp_ptr[g];
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+        if (mirror != nullptr) {
+            if (grp_start[g] == grp_start[g + 1]) continue;
+            const int expert = strata::core::swift_nibble::expert(ids, dst_index, grp_start[g]);
+            if (expert < 0) __builtin_trap();   // corrupted routing plan: never read past the mirror
+            slot = mirror + (size_t) expert * nibk::kGuBytes;
+        }
+#endif
         const uint4* crow = (const uint4*) (slot + nibk::kCodesOff) + (size_t) row * nibk::kItems;
         const uint8_t* srow = slot + nibk::kScOff + (size_t) row * nibk::kItems;
         const __half* drow = (const __half*) (slot + nibk::kDOff) + (size_t) row * nibk::kSuper;
@@ -362,9 +364,10 @@ __global__ void STRATA_NIB_LB(256, 2) nib_gu_kernel(const unsigned long long* __
     }
 }
 
-#include "nib_gu_proto.cuh"   // STRATA_NIB_GU_PROTO: the staged-once 4-bit gate/up kernel (id 31)
+int g_nib_variant = -1;   // native_expert_nib_set_variant (the bench / parity); -1 = the compiled default
 
-int g_nib_variant = -1;   // native_expert_nib_set_variant (the bench / parity); -1 = expert_nibble.hpp's gu_skeleton
+#if !(defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR))
+#include "nib_gu_proto.cuh"   // STRATA_NIB_GU_PROTO: the staged-once 4-bit gate/up kernel (id 31)
 
 // STRATA_NIB_GU_PROTO: unset / 0 = off (the S / P skeleton per format); 1 (or 31) = gu-proto 31 (the activations staged
 // once per two row blocks with 16-byte loads, the production row dot).  Read once.
@@ -380,10 +383,21 @@ int nib_gu_proto_env() {
     return v;
 }
 
+#endif
+
 // The gate/up of a converted layer's VRAM groups: native_gu_multi_kernel's grid and outputs.
 void launch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr,
                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
                    float* gate, float* up) {
+#if (defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR))
+    // The GP100 P and prototype paths hard-code 80 Q8 blocks and cannot
+    // read a 64-block q4_lite row. Never instantiate either on gfx1101.
+    if (g_nib_variant > 0 || L.n_embd != nibk::kNEmbd || L.n_ff != nibk::kNFf) {
+        std::fprintf(stderr, "iq_nibble_parity: expected q4_lite S skeleton\n");
+        std::exit(2);
+    }
+    constexpr int skel = nibk::kSkelS;
+#else
     if (g_nib_variant >= 10) {   // gu-proto (nib_gu_proto.cuh), forced by the bench / parity
         if (((uintptr_t) X & 15) != 0 ||
             !nibx_launch(L.gu_type, g_nib_variant, grid, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up)) {
@@ -403,17 +417,28 @@ void launch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s, const
             return;
     }
     const int skel = g_nib_variant >= 0 ? (g_nib_variant == 1 ? nibk::kSkelP : nibk::kSkelS) : nibk::gu_skeleton(L.gu_type);
+#endif
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+#define STRATA_NIB_EXTRA , L.gu_mirror, L.gu_ids, L.gu_dst
+#else
+#define STRATA_NIB_EXTRA
+#endif
 #define STRATA_NIB_GU(TG, S) \
-    case TG * 2 + S: nib_gu_kernel<TG, S><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, gate, up); break;
+    case TG * 2 + S: nib_gu_kernel<TG, S><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, gate, up STRATA_NIB_EXTRA); break;
     switch (L.gu_type * 2 + skel) {
+#if (defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR))
+        STRATA_NIB_GU(22, 0) STRATA_NIB_GU(18, 0) STRATA_NIB_GU(21, 0)
+#else
         STRATA_NIB_GU(22, 0) STRATA_NIB_GU(22, 1)
         STRATA_NIB_GU(18, 0) STRATA_NIB_GU(18, 1)
         STRATA_NIB_GU(21, 0) STRATA_NIB_GU(21, 1)
+#endif
         default:
             std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up type %d at %lld x %lld is not built\n", L.gu_type,
                          (long long) L.n_embd, (long long) L.n_ff);
             std::exit(1);
     }
+#undef STRATA_NIB_EXTRA
 #undef STRATA_NIB_GU
 }
 
@@ -494,7 +519,14 @@ __global__ void STRATA_NIB_LB(256, 4) nib_transcode_kernel(const uint8_t* __rest
         ok = ok && __half_as_ushort(dread) == __half_as_ushort(dsrc);
     }
     // the code and the scale read back from memory and decoded as the kernels do
+#if (defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR))
+    // HIP has no __ldcv. Force a read of each word just written, not a
+    // register forwarding of the encoder result into the round-trip check.
+    const volatile uint32_t* readback = reinterpret_cast<const volatile uint32_t*>(cp);
+    const uint4 qb = make_uint4(readback[0], readback[1], readback[2], readback[3]);
+#else
     const uint4 qb = __ldcv(cp);
+#endif
     const uint32_t sb = *(volatile const uint8_t*) sp;
     const typename NibLoad<TG>::W v = NibLoad<TG>::load(qb, sb, dread);
 #pragma unroll
@@ -507,8 +539,15 @@ __global__ void STRATA_NIB_LB(256, 4) nib_transcode_kernel(const uint8_t* __rest
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
             const uint32_t u0 = qw[m] & 0x0F0F0F0Fu, u1 = (qw[m] >> 4) & 0x0F0F0F0Fu;
+#if (defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR))
+            // Each lane contains an unsigned nibble. Doubling cannot carry
+            // into its neighbour; subtraction still needs a per-byte borrow.
+            ok = ok && (uint32_t) __vsub4(u0 + u0, 0x0F0F0F0Fu) == (uint32_t) w.g[2 * m] &&
+                 (uint32_t) __vsub4(u1 + u1, 0x0F0F0F0Fu) == (uint32_t) w.g[2 * m + 1];
+#else
             ok = ok && __vsub4(__vadd4(u0, u0), 0x0F0F0F0Fu) == (uint32_t) w.g[2 * m] &&
                  __vsub4(__vadd4(u1, u1), 0x0F0F0F0Fu) == (uint32_t) w.g[2 * m + 1];
+#endif
         }
     }
     if (!ok) atomicAdd(bad, 1ull);
@@ -735,12 +774,12 @@ __global__ void STRATA_NIB_LB(256, 4) nib_hash_kernel(const unsigned long long* 
         if (threadIdx.x == 0) atomicAdd(out + blockIdx.y, (unsigned long long) t);
     }
 }
-#endif  // STRATA_EXPERT_NIBBLE_BUILT
+#endif  // STRATA_NIBBLE_KERNELS_BUILT
 
 // STRATA_EXPERT_NIBBLE: whether a layout's gate/up is a converted slot's 4-bit codes (constant false in a build
 // without the kernels, so its dispatch below is today's code)
 constexpr bool nib_layout(const NativeExpertLayout& L) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     return L.gu_nib;
 #else
     static_cast<void>(L);

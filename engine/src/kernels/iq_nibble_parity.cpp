@@ -2,9 +2,14 @@
 // slots against the production kernels and the GGUF blobs, bit for bit.
 //
 //     build/iq_nibble_parity --header                    the host half of expert_nibble.hpp (no GPU)
-//     build/iq_nibble_parity <shard.gguf> [<shard.gguf> ...] [--layers-per-fmt 2] [--layers 1,17] [--ne 512]
+//     build/iq_nibble_parity <shard.gguf> [<shard.gguf> ...] [--layers-per-fmt 2] [--layers 1,17] [--ne N]
 //                            [--plans 8] [--synthetic 64] [--no-ggml] [--negative]
 //     build/iq_nibble_parity --synthetic-only [--synthetic 64] [--plans 8] [--no-ggml]      no model, no shard
+//
+// gfx1101: -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_TESTS=ON -DSTRATA_GFX1101_NIBBLE_PARITY=ON
+// builds this diagnostic alone with Swift's 2048 x 512 shape, 256 experts and the 64-item S path.
+// This does NOT enable --resident-experts with converted slots. The original production path
+// requires all experts in VRAM and prompt MMQ rebuild; neither may be assumed for the HIP engine.
 //
 // Each model (any shard of it; its other shards are opened beside it) gives `--layers-per-fmt` layers of each
 // converted format (IQ2_S, IQ3_XXS, IQ3_S; or `--layers`), `--ne` experts each, read from the GGUF tensors into the
@@ -86,7 +91,32 @@ void round_trip(int fmt, const std::vector<int8_t>& set, int8_t outside) {
 }
 
 int header_check() {
+#if defined(STRATA_HIP_NIBBLE_PARITY)
+    unsigned bad = 0;
+    for (uint32_t w = 0; w < 65536u; ++w) {
+        uint32_t signs = 0, selectors = 0;
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            const unsigned code = (w >> (lane * 4)) & 15u;
+            signs |= ((code & 8u) ? 255u : 0u) << (lane * 8);
+            selectors |= (code & 7u) << (lane * 8);
+        }
+        bad += signs != nib::sign_mask(w) || selectors != nib::perm_control(w);
+    }
+    expect(!bad, "gfx1101 IQ3_XXS 65536 packed signs and selectors");
+    expect(nib::kGuBytes == 1130496 && nib::kScOff == 1048576 && nib::kDOff == 1114112, "q4_lite layout sizes");
+    expect(nib::raw_gu_row(nib::kIQ3_XXS) == 784, "q4_lite IQ3_XXS GGUF row");
+    for (int dt : {20, 42}) {
+        const auto raw = K::native_expert_layout(nib::kIQ3_XXS, dt, nib::kNEmbd, nib::kNFf);
+        const auto cvt = K::native_expert_layout_nib(nib::kIQ3_XXS, dt, nib::kNEmbd, nib::kNFf);
+        const size_t down = dt == 20 ? 589824 : 294912;
+        expect(raw.bytes == 802816 + down && cvt.bytes == nib::slot_bytes_for(down), "q4_lite mixed slot sizes");
+        expect(cvt.down_off == nib::kGuBytes && cvt.up_off == nib::kUpCodesOff, "q4_lite slot offsets");
+        std::printf("q4_lite IQ3_XXS / down %d: raw %zu, converted %zu B; +%.1f MiB/layer of 256 experts\n",
+                    dt, (size_t) raw.bytes, (size_t) cvt.bytes, (cvt.bytes - raw.bytes) / 4096.0);
+    }
+#else
     expect(nib::kGuBytes == 1766400 && nib::kScOff == 1638400 && nib::kDOff == 1740800, "layout sizes");
+#endif
     expect(nib::code_off(nib::kNFf, 0) == nib::kUpCodesOff, "up rows' codes");
     expect(nib::slot_bytes_for(921600) % nib::kSlotAlign == 0, "slot alignment");
     round_trip(nib::kIQ2_S, { 8, 25, 43, -8, -25, -43 }, 9);
@@ -167,6 +197,15 @@ bool read_layer(const strata::GgufModel& m, int l, int ne, Layer& Y) {
     size_t sh[3] = {};
     for (int r = 0; r < 3; ++r) t[r] = m.find("blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight", &sh[r]);
     if (!t[0] || !t[1] || !t[2]) return false;
+#if defined(STRATA_HIP_NIBBLE_PARITY)
+    // Never read the old 512-expert Flash-Next extent from a Swift shard.
+    if (t[0]->type != t[1]->type) return false;
+    for (int r = 0; r < 3; ++r) {
+        const auto& shape = t[r]->shape;
+        if (shape.size() != 3 || shape[0] != (uint64_t) (r == 2 ? kFf : kEmbd) ||
+            shape[1] != (uint64_t) (r == 2 ? kEmbd : kFf) || shape[2] < (uint64_t) ne) return false;
+    }
+#endif
     std::string err;
     if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, kEmbd, kFf, Y.f, err)) {
         std::printf("layer %d: %s\n", l, err.c_str());
@@ -658,12 +697,17 @@ long long grouped_parity(const Layer& Y, std::mt19937& rng, int plans, const voi
     };
     // mode -1: the card's default layout (a GP100: mode 8 - its reference gate/up kernel writes hq, not gate / up);
     // mode 0: the CUDA layout
+#if defined(STRATA_HIP_NIBBLE_PARITY)
+    const Var vars[] = { { 0, -1, false, "q4_lite S, card" }, { 0, -1, true, "q4_lite S, card, V1" },
+                         { 0, 0, false, "q4_lite S, mode 0" }, { 0, 0, true, "q4_lite S, mode 0, V1" } };
+#else
     const Var vars[] = { { -1, -1, false, "default, card" }, { 0, -1, false, "S, card" }, { 1, -1, false, "P, card" },
                          { -1, -1, true, "default, card, V1" }, { -1, 0, false, "default, mode 0" },
                          { 0, 0, false, "S, mode 0" }, { 1, 0, false, "P, mode 0" }, { -1, 0, true, "default, mode 0, V1" },
                          // STRATA_NIB_GU_PROTO (nib_gu_proto.cuh): the staged-once kernel, id 31
                          { 31, -1, false, "gu-proto 31, card" }, { 31, 0, false, "gu-proto 31, mode 0" },
                          { 31, 0, true, "gu-proto 31, mode 0, V1" } };
+#endif
     constexpr int NV = (int) (sizeof vars / sizeof vars[0]);
     long long rows[NV] = {}, bad[NV][5] = {}, total = 0;
     for (const Case& cs : cases)
@@ -783,7 +827,12 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--header") == 0) return header_check();
     std::vector<std::string> shards;
-    int per_fmt = 2, NE = 512, plans = 8, syn = 64;
+#if defined(STRATA_HIP_NIBBLE_PARITY)
+    constexpr int max_experts = 256;
+#else
+    constexpr int max_experts = 512;
+#endif
+    int per_fmt = 2, NE = max_experts, plans = 8, syn = 64;
     bool ggml_check = true, negative = false, syn_only = false;
     std::vector<int> only;
     for (int i = 1; i < argc; ++i) {
@@ -807,20 +856,38 @@ int main(int argc, char** argv) {
         else {
             std::fprintf(stderr,
                          "usage: iq_nibble_parity --header\n"
-                         "       iq_nibble_parity <shard.gguf> [<shard.gguf> ...] [--layers-per-fmt 2] [--layers 1,17] [--ne 512]\n"
+                         "       iq_nibble_parity <shard.gguf> [<shard.gguf> ...] [--layers-per-fmt 2] [--layers 1,17] [--ne N]\n"
                          "                        [--plans 8] [--synthetic 64] [--no-ggml] [--negative]\n"
                          "       iq_nibble_parity --synthetic-only [--synthetic 64] [--plans 8] [--no-ggml]\n");
             return 2;
         }
     }
-    if ((shards.empty() && !syn_only) || NE < 16 || NE > 512 || per_fmt < 1 || plans < 1 || syn < 0) {
-        std::fprintf(stderr, "iq_nibble_parity: give at least one model shard (.gguf); --ne 16..512, --layers-per-fmt >= 1, --plans >= 1, --synthetic >= 0\n");
+    if ((shards.empty() && !syn_only) || NE < 16 || NE > max_experts || per_fmt < 1 || plans < 1 || syn < 0) {
+        std::fprintf(stderr, "iq_nibble_parity: give at least one model shard (.gguf); --ne 16..%d, --layers-per-fmt >= 1, --plans >= 1, --synthetic >= 0\n", max_experts);
         return 2;
     }
+#if defined(STRATA_HIP_NIBBLE_PARITY)
+    int count = 0;
+    const auto status = hipGetDeviceCount(&count);
+    if (status == hipErrorNoDevice || (status == hipSuccess && count == 0)) {
+        std::fprintf(stderr, "iq_nibble_parity: no HIP device (skipped)\n");
+        return 77;
+    }
+    CK(status);
+#endif
     CK(cudaSetDevice(0));
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     char bus[64] = {};
+#if defined(STRATA_HIP_NIBBLE_PARITY)
+    CK(hipDeviceGetPCIBusId(bus, sizeof bus, 0));
+    std::printf("device 0: %s, bus %s, %s, wave %d\n", prop.name, bus, prop.gcnArchName, prop.warpSize);
+    if (std::strncmp(prop.gcnArchName, "gfx1101", 7) != 0 ||
+        (prop.gcnArchName[7] != '\0' && prop.gcnArchName[7] != ':') || prop.warpSize != 32) {
+        std::fprintf(stderr, "iq_nibble_parity: requires gfx1101 wave32 (skipped)\n");
+        return 77;
+    }
+#else
     CK(cudaDeviceGetPCIBusId(bus, sizeof bus, 0));
     std::printf("device 0: %s, bus %s, cc %d.%d, %d SMs\n", prop.name, bus, prop.major, prop.minor, prop.multiProcessorCount);
     if (prop.major != 6 || prop.minor != 0) {
@@ -828,6 +895,7 @@ int main(int argc, char** argv) {
                      prop.major, prop.minor);
         return 77;
     }
+#endif
     if (!STRATA_EXPERT_NIBBLE_BUILT || nib::prepare(nullptr) != 0) {
         std::fprintf(stderr, "iq_nibble_parity: no 4-bit kernels in this build, or the GGUF codebooks are not unique\n");
         return 2;

@@ -38,6 +38,16 @@
                 (void) vram;
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+                // A mirror is not an ExpertCache layout. No CPU, PCIe or
+                // prompt path reads it; raw down data stays at L.down_off.
+                if (strata::core::swift_nibble::selected(l, vram)) {
+                    L.gu_nib = true;
+                    L.gu_mirror = strata::core::swift_nibble::active.codes;
+                    L.gu_ids = ids_ + tb * K;
+                    L.gu_dst = p_dst;
+                }
+#endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);

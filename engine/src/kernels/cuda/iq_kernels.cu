@@ -10,6 +10,9 @@
 #endif
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+#include "strata/core/swift_nibble_mirror.hpp"
+#endif
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -295,7 +298,7 @@ NativeExpertLayout native_expert_layout_nib(int gu_type, int d_type, int64_t n_e
 }
 
 bool native_expert_nib_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     namespace nb = strata::core::nibble;
     return nb::fmt_built(gu_type) && n_embd == nb::kNEmbd && n_ff == nb::kNFf && d_type != 40 &&
            native_expert_supported(gu_type, d_type, n_embd, n_ff);
@@ -306,7 +309,7 @@ bool native_expert_nib_supported(int gu_type, int d_type, int64_t n_embd, int64_
 }
 
 void native_expert_nib_set_variant(int v) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     g_nib_variant = v;
 #else
     (void) v;
@@ -314,7 +317,7 @@ void native_expert_nib_set_variant(int v) {
 }
 
 bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_bytes, int* blocks_per_sm) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT && !(defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR))
     cudaFuncAttributes a{};
     if (!nibx_launch(gu_type, v, dim3(80, 1), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &a)) return false;
     *regs = a.numRegs;
@@ -396,7 +399,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
-#if !STRATA_EXPERT_NIBBLE_BUILT
+#if !STRATA_NIBBLE_KERNELS_BUILT
     if (L.gu_nib) {   // STRATA_EXPERT_NIBBLE's slots: the switch is refused at start in a build without the kernels
         std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up slots are not built into this engine\n");
         std::exit(1);
@@ -568,7 +571,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     } else
 #undef STRATA_GU_AMD
 #endif
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     if (nib_layout(L))   // STRATA_EXPERT_NIBBLE: a converted layer's VRAM slots, native_gu_multi_kernel's grid and bits
         launch_gu_nib(L, dim3((unsigned) (strata::core::nibble::kRows / 16), (unsigned) gy), s, grp_ptr, grp_start,
                       n_groups, ent_tok, X, gate, up);

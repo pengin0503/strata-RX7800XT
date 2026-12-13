@@ -2,7 +2,7 @@
 // ---------------------------------------------------------------- STRATA_EXPERT_NIBBLE: expert_nibble.hpp's functions
 namespace strata::core::nibble {
 
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
 namespace {
 int g_rev_ready[64];   // per device: 0 not built, 1 built, 2 a grid entry not unique (refused)
 
@@ -14,9 +14,13 @@ bool rev_ready() {
 #endif
 
 int prepare(void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     int dev = 0;
+#if (defined(STRATA_HIP_NIBBLE_PARITY) || defined(STRATA_HIP_NIBBLE_MIRROR))
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return (int) hipErrorInvalidDevice;
+#else
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return (int) cudaErrorInvalidDevice;
+#endif
     if (g_rev_ready[dev] == 1) return 0;
     if (g_rev_ready[dev] == 2) return (int) cudaErrorInvalidValue;
     cudaStream_t s = (cudaStream_t) stream;
@@ -37,7 +41,7 @@ int prepare(void* stream) {
 
 int transcode(const LayerVram& L, const void* staging, int64_t n, const unsigned long long* slot_ptrs,
               unsigned long long* bad, void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     if (n <= 0) return 0;
     if (!L.on || !fmt_built(L.gu_type) || L.raw_gu_row != raw_gu_row(L.gu_type) ||
         L.raw_up_off != (uint64_t) kNFf * L.raw_gu_row || L.raw_bytes < 2 * L.raw_up_off)
@@ -62,7 +66,7 @@ int transcode(const LayerVram& L, const void* staging, int64_t n, const unsigned
 #endif
 }
 
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
 namespace {
 int launch_gguf(const LayerVram& L, strata::kernels::NibGgufArgs& a, bool check, cudaStream_t s) {
     namespace K = strata::kernels;
@@ -92,7 +96,7 @@ int launch_gguf(const LayerVram& L, strata::kernels::NibGgufArgs& a, bool check,
 
 int check_gguf(const LayerVram& L, const void* staging, int64_t n, const unsigned long long* slot_ptrs,
                unsigned long long* bad, void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     if (n <= 0) return 0;
     if (n > 65535) return (int) cudaErrorInvalidValue;
     strata::kernels::NibGgufArgs a{};
@@ -115,7 +119,7 @@ int check_gguf(const LayerVram& L, const void* staging, int64_t n, const unsigne
 
 int gather_gguf(const LayerVram& L, const uint8_t* const* slots, int first, int n, void* gu_dst, uint64_t gu_stride,
                 void* d_dst, uint64_t d_stride, uint64_t zero_bytes, void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     if (first < 0 || n <= first || n > 16) return (int) cudaErrorInvalidValue;
     uintptr_t al = (uintptr_t) gu_dst | (uintptr_t) d_dst | gu_stride | d_stride | zero_bytes;
     for (int q = first; q < n; ++q) al |= (uintptr_t) slots[q];
@@ -140,7 +144,7 @@ int gather_gguf(const LayerVram& L, const uint8_t* const* slots, int first, int 
 }
 
 int hash_slots(const LayerVram& L, const unsigned long long* slot_ptrs, int64_t n, unsigned long long* out, void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if STRATA_NIBBLE_KERNELS_BUILT
     if (n <= 0) return 0;
     if (L.hashed == 0) return (int) cudaErrorInvalidValue;
     cudaStream_t s = (cudaStream_t) stream;

@@ -50,6 +50,9 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+#include "strata/core/swift_nibble_mirror.hpp"
+#endif
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
@@ -319,6 +322,9 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
 
 namespace {
 namespace nib = strata::core::nibble;
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+#include "swift_nibble_mirror.inl"
+#endif
 namespace env_cfg = strata::program::env_cfg;
 using strata::program::Options;
 using strata::program::load_script_ban_file;
@@ -8480,6 +8486,24 @@ int main(int argc, char** argv) {
         srcp = &arena_src;
     }
     }   // the arena / file pass loop (#4846)
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+    // Charge the mirror before measuring the free bytes for automatic slot
+    // sizing. Do not lower the user's reserve or borrow from the raw cache.
+    SwiftNibbleMirror swift_mirror;
+    const int swift_layer = strata::core::swift_nibble::parse_layer(std::getenv("STRATA_HIP_NIBBLE_LAYER"));
+    if (swift_layer != -1) {
+        if (swift_layer < 0 || multi_gpu || !stages.empty() || !srcp || nib_asked || !native_pack ||
+            o.expert_cache == 0 || o.peer_device >= 1) {
+            std::fprintf(stderr, "strata: STRATA_HIP_NIBBLE_LAYER needs one 0..39 layer, native single GPU with expert cache, no legacy nibble mode\n");
+            return 1;
+        }
+        if (!swift_mirror.init(swift_layer, *srcp, o.vram_reserve_mib, err)) {
+            std::fprintf(stderr, "strata: Swift mirror layer %d refused: %s\n", swift_layer, err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata: Swift mirror layer %d: 276 MiB, 256 GGUF round trips and paired hq/output checks passed; raw slots preserved\n", swift_layer);
+    }
+#endif
     // The picture reader's room in the resident RAM mode (strata/core/reader_room.hpp): there the cache refuses the server's VRAM
     // command, so an on-demand reader keeps its room in the reserve, as before the reader went on demand.  Decided here, once, before
     // the cache is sized; the mode is not entered later.

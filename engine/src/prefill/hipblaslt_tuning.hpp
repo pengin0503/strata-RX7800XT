@@ -28,6 +28,20 @@ inline constexpr int kGfx1101Rocm102MinVersion = 100500;
 
 enum class InputType : uint8_t { f16, bf16 };
 
+// One record per cached call key (including beta and stride). The diagnostic
+// shape omits those two fields, so distinct keys still share the summary set.
+struct FallbackRecord {
+    bool recorded = false;
+
+    template <class Shapes>
+    void note(uint64_t& count, Shapes& shapes, InputType type, int t, int n, int k, int ldy) {
+        ++count;
+        if (recorded) return;
+        shapes.emplace(type, t, n, k, ldy);
+        recorded = true;
+    }
+};
+
 struct TuningRow {
     InputType type = InputType::bf16;
     int n = 0;

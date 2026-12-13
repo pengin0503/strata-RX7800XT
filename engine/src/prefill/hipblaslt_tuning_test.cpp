@@ -47,6 +47,22 @@ int main() {
     CHECK(!hipblaslt_prelaunch_error(5));  // EXECUTION_FAILED (may have written Y)
     CHECK(!hipblaslt_prelaunch_error(6));  // INTERNAL_ERROR (may have written Y)
 
+    // Every call counts, but each cached key touches the diagnostic set only once.
+    {
+        struct Shapes {
+            int attempts = 0;
+            void emplace(InputType, int, int, int, int) { ++attempts; }
+        } shapes;
+        uint64_t count = 0;
+        FallbackRecord contiguous, padded;
+        for (int i = 0; i < 10000; ++i)
+            contiguous.note(count, shapes, InputType::f16, 512, 3072, 3072, 3072);
+        CHECK(count == 10000 && shapes.attempts == 1);
+        padded.note(count, shapes, InputType::f16, 512, 3072, 3072, 3072);
+        contiguous.note(count, shapes, InputType::f16, 512, 3072, 3072, 3072);
+        CHECK(count == 10002 && shapes.attempts == 2);
+    }
+
     // TuningTable load & closest lookup
     {
         const auto tmp = std::filesystem::temp_directory_path() / "strata_hipblaslt_tuning_test.txt";

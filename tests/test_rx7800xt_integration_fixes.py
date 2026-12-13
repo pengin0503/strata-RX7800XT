@@ -67,9 +67,9 @@ class TestIntegrationFixes(unittest.TestCase):
 
         # Verify health_tray.rs uses the exact same canonical thresholds
         rs = (STAGE_ROOT / "app/desktop/src-tauri/src/rx7800xt/health_tray.rs").read_text(encoding="utf-8")
-        self.assertIn("if t_mem >= 94.0", rs)
-        self.assertIn("if t_mem >= 90.0", rs)
-        self.assertIn("if t_mem >= 86.0", rs)
+        self.assertIn("if temp >= 94.0", rs)
+        self.assertIn("if temp >= 90.0", rs)
+        self.assertIn("if temp >= 86.0", rs)
 
     def test_sync_upstream_ps1_guards_audit_spills_stdin(self) -> None:
         ps1 = (STAGE_ROOT / "tools/SYNC-UPSTREAM-RX7800XT.ps1").read_text(encoding="utf-8")

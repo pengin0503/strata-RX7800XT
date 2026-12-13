@@ -791,14 +791,21 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // Freeze the policy before any graph is captured. No per-step environment lookups;
     // device_hits_active() additionally enforces the single-GPU, zero-PCIe execution path.
     swift_topk_ = {};
+    swift_resident_margin_ = 0.f;
     const auto requested = SwiftMidTopK::from_env();
-    if (requested.enabled() && device_hits_ && lb_ == 0 && le_ == g.n_layers &&
+    const float margin = SwiftResident::parse(std::getenv("STRATA_SWIFT_RESIDENT_MARGIN"));
+    const bool conflict = requested.enabled() && margin > 0.f;
+    if (conflict)
+        std::fprintf(stderr, "strata verify: conflicting Swift top-k and resident switches; both disabled\n");
+    if (!conflict && (requested.enabled() || margin > 0.f) && device_hits_ && lb_ == 0 && le_ == g.n_layers &&
         SwiftMidTopK::geometry(g.n_layers, g.n_expert, ss.k, g.n_embd, g.n_ff) &&
         !ColdDynamicTopKConfig::from_env().enabled && tail_skip_rank() == 0 &&
         !std::getenv("STRATA_MOE_DECOUPLED_K1") && !std::getenv("STRATA_MOE_DECOUPLED_K2")) {
         cudaDeviceProp props{};
-        if (cudaGetDeviceProperties(&props, device_) == cudaSuccess && strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101"))
+        if (cudaGetDeviceProperties(&props, device_) == cudaSuccess && strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) {
             swift_topk_ = requested;
+            if (!std::getenv("STRATA_REMOE_TRUSTKL_ROUTER")) swift_resident_margin_ = margin;
+        }
     }
 #endif
     sink_.staging = (unsigned long long) staging_;

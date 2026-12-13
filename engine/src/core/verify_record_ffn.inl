@@ -75,6 +75,20 @@
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
+#if defined(STRATA_USE_HIP)
+        // All three projection paths above publish logits. Resolve the swaps
+        // before either the GPU hit plan or the CPU doorbell sees a row.
+        if (dev_hits && swift_resident_margin_ > 0.f) {
+            if (l == 0 && grp == 0)
+                std::fprintf(stderr, "strata verify: experimental Swift resident routing ranks 7..8, margin=%g T=%d, changes output\n",
+                             (double) swift_resident_margin_, T);
+            try {
+                native_swift_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
+                                            hits_.d_res + l * NE, n, swift_resident_margin_,
+                                            rr_stats_ ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
+            } catch (const std::exception& e) { err = "verify Swift resident: " + std::string(e.what()); return false; }
+        }
+#endif
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
         const int tail_rank = tail_renorm_env ? strata::core::tail_skip_rank() : 0;

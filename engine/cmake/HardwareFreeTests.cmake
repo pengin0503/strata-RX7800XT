@@ -29,6 +29,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     kv_hot_window_test
     expert_activation_test
     swift_mid_topk_test
+    swift_resident_test
     layer_lookup_test
     fused_gr_device_test
     mix_prefill_workspace_test

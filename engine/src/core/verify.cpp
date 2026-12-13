@@ -8,6 +8,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/cold_dynamic_topk.hpp"
+#include "strata/core/swift_resident.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/zero_copy_moe_mailbox.hpp"
 #include "strata/kernels/gfx_arch.hpp"

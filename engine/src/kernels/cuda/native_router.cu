@@ -25,6 +25,9 @@
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
 #include <cuda_runtime.h>
+#if defined(STRATA_USE_HIP)
+#include "strata/core/swift_resident.hpp"
+#endif
 #include <atomic>
 #include <cfloat>
 #include <cmath>
@@ -278,6 +281,41 @@ void launch_route_multi(const float* logits, int32_t* ids, float* weights, int n
     check_cuda_launch();
 }
 
+#if defined(STRATA_USE_HIP)
+struct SwiftWarpMax {
+    __host__ __device__ void operator()(float& best, int& id) const {
+#if defined(__HIP_DEVICE_COMPILE__)
+        warp_argmax_xor(best, id);  // equal logits choose the lowest expert ID on every lane
+#else
+        (void) best; (void) id;
+#endif
+    }
+};
+
+STRATA_ROUTER_LAUNCH_BOUNDS(32, 8)
+__global__ void swift_route_resident_k(const float* logits, int32_t* ids, float* weights, const int32_t* res,
+                                       float margin, unsigned long long* stats) {
+    const auto t = std::size_t(blockIdx.x);
+    const int lane = int(threadIdx.x);
+    int32_t* id = ids + t * 8;
+    int before = 0, tail = 0;
+    if (stats && lane == 0) {
+        for (int r = 0; r < 8; ++r) {
+            const int e = id[r];
+            if (e >= 0 && e < 256 && res[e] < 0) { ++before; tail += r >= 6; }
+        }
+    }
+    const int changed = strata::core::SwiftResident::route<32>(
+        logits + t * 256, id, weights + t * 8, res, margin, lane, SwiftWarpMax{});
+    if (stats && lane == 0) {
+        if (tail) atomicAdd(stats, (unsigned long long) tail);
+        if (changed) atomicAdd(stats + 1, (unsigned long long) changed);
+        if (before) atomicAdd(stats + 2, (unsigned long long) before);
+        if (before > changed) atomicAdd(stats + 3, (unsigned long long) (before - changed));
+    }
+}
+#endif
+
 // STRATA_ROUTE_RESIDENT (EXPERIMENTAL, opt-in, changes the output): residency-biased routing for 512 x 10.
 // After the top-10: for the ranks lo..hi a non-resident expert is replaced by the best resident expert not already
 // picked when its logit is within `margin` of the replaced one; the weights are then the softmax of the selected
@@ -387,6 +425,19 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
     launch_route_multi<256, 8>(logits, ids, weights, n_tok, stream);
 }
+
+#if defined(STRATA_USE_HIP)
+void native_swift_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer,
+                                 int n_tok, float margin, unsigned long long* stats, void* stream) {
+    if (!stream || n_tok < 1 || !std::isfinite(margin) || margin <= 0.f ||
+        !valid(logits, std::size_t(n_tok) * 256 * 4) || !valid(ids, std::size_t(n_tok) * 8 * 4) ||
+        !valid(weights, std::size_t(n_tok) * 8 * 4) || !valid(res_layer, 256 * 4))
+        throw std::invalid_argument("native_swift_route_resident: invalid inputs");
+    swift_route_resident_k<<<unsigned(n_tok), 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, ids, weights, res_layer, margin, stats);
+    check_cuda_launch();
+}
+#endif
 
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream) {

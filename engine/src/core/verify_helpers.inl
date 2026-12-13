@@ -15,6 +15,14 @@ struct RouteResidentCfg {
     RouteResidentCfg() {
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT")) margin = (float) std::atof(v);
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
+#if defined(STRATA_USE_HIP)
+        // Share the existing per-device telemetry storage only, not the
+        // Flash-Next policy. The Swift rank labels are one-based.
+        if (kCompiledGeometry.n_expert == 256 && kCompiledGeometry.n_expert_used == 8) {
+            const float swift = SwiftResident::parse(std::getenv("STRATA_SWIFT_RESIDENT_MARGIN"));
+            if (swift > 0.f) { margin = swift; lo = 7; hi = 8; }
+        }
+#endif
     }
     // #1578: one counter block per GPU.  A layer split inits a verifier per stage; a block allocated on whichever device
     // was current at the first init is unreachable from the other stage's kernels without P2P (illegal memory access).

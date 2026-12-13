@@ -4,6 +4,7 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/gdn_rolling_layout.hpp"
+#include "strata/kernels/gdn_conv_fusion.hpp"
 #include "strata/kernels/guarded_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/bw_dense_defaults.hpp"

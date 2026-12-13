@@ -2,6 +2,8 @@
 // state kernel changed, then vary the kept prefix *without* recapturing.
 #include "strata/kernels/verify_kernels.hpp"
 #include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,11 +35,11 @@ struct Capture {
     hipGraph_t graph{};
     hipGraphExec_t exec{};
     void *step = nullptr, *conv = nullptr;
-    void finish(hipStream_t stream, int layers, int hv) {
+    void finish(hipStream_t stream, int layers, int hv, bool fused) {
         HIP_OK(hipStreamEndCapture(stream, &graph));
         size_t count = 0;
         HIP_OK(hipGraphGetNodes(graph, nullptr, &count));
-        CHECK(count == (layers > 1 ? 2u : 1u));
+        CHECK(count == (layers > 1 && !fused ? 2u : 1u));
         hipGraphNode_t nodes[2];
         HIP_OK(hipGraphGetNodes(graph, nodes, &count));
         for (size_t i = 0; i < count; ++i) {
@@ -52,7 +54,7 @@ struct Capture {
                 conv = p.func;
             }
         }
-        CHECK(step && (layers == 1 || conv));
+        CHECK(step && ((conv != nullptr) == (layers > 1 && !fused)));
         HIP_OK(hipGraphInstantiateWithFlags(&exec, graph, 0));
     }
     ~Capture() {
@@ -61,9 +63,12 @@ struct Capture {
     }
 };
 
-void run(int hk, int hv, int layers, int t, hipStream_t stream) {
-    std::printf("hk=%d hv=%d layers=%d T=%d\n", hk, hv, layers, t);
-    const int c = 128 * (2 * hk + hv);
+void run(int hk, int hv, int layers, int t, hipStream_t stream, bool fuse, bool oversized = false) {
+    std::printf("hk=%d hv=%d layers=%d T=%d fuse=%d fallback=%d\n", hk, hv, layers, t, fuse, oversized);
+    const int c = oversized ? 512 * hv + 1 : 128 * (2 * hk + hv);
+    const bool fused = fuse && !oversized;
+    // History fusion must be inert without rolling replay, even if requested.
+    CHECK(setenv("STRATA_GDN_FUSE_HISTORY", fuse ? "1" : "0", 1) == 0);
     // Deliberately different padding between layers, including after conv.
     const int state = 128 * hv * 128, conv = state + 13, stride = conv + 3 * c + 29;
     const int hs = t * c + 31, qs = t * c + 53, gb = t * hv + 17;
@@ -85,10 +90,11 @@ void run(int hk, int hv, int layers, int t, hipStream_t stream) {
         } else {
             k::gdn_step_norm_multi(out, h.p, c, gate.p, beta.p, z.p, gamma.p, 1e-6f, y.p, hk, hv, t, keep, stream, t);
         }
-        (enabled ? rolling : legacy).finish(stream, layers, hv);
+        (enabled ? rolling : legacy).finish(stream, layers, hv, enabled && fused);
     }
-    CHECK(legacy.step != rolling.step && legacy.conv == rolling.conv);
-    std::vector<float> orig(count), left(count), right(count);
+    CHECK(legacy.step != rolling.step && (fused || legacy.conv == rolling.conv));
+    std::vector<float> orig(count), left(count), right(count), source(qs * layers);
+    HIP_OK(hipMemcpy(source.data(), qkv.p, source.size() * sizeof(float), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(orig.data(), initial.p, bytes, hipMemcpyDeviceToHost));
     // Replay with dirty counters from the previous length, including a
     // final zero-row no-op after a full window.
@@ -112,18 +118,95 @@ void run(int hk, int hv, int layers, int t, hipStream_t stream) {
         for (int layer = 0; layer < layers; ++layer) {
             const int base = layer * stride;
             CHECK((std::memcmp(&orig[base], &right[base], state * sizeof(float)) != 0) == (take > 0));
-            for (int j = state; j < stride; ++j)
-                if (!take || layers == 1 || j < conv || j >= conv + 3 * c)
-                    CHECK(orig[base + j] == right[base + j]);
+            for (int j = state; j < stride; ++j) {
+                float expected = orig[base + j];
+                if (layers > 1 && j >= conv && j < conv + 3 * c) {
+                    const int ch = (j - conv) / 3, src = take + (j - conv) % 3;
+                    expected = src < 3 ? orig[base + conv + ch * 3 + src]
+                                       : source[layer * qs + (src - 3) * c + ch];
+                }
+                CHECK(expected == right[base + j]);
+            }
         }
     }
     HIP_OK(hipFree(keep));
 }
+
+// Optional synthetic all-layer graph latency. All three graphs use the
+// same allocations and initial state. Time only the launch train, not the
+// state reset, validation copies or the CPU prefix upload.
+void benchmark(hipStream_t stream) {
+    constexpr int hk = 16, hv = 48, layers = 16, t = 16;
+    constexpr int c = 128 * (2 * hk + hv), conv = 128 * hv * 128, stride = conv + 3 * c;
+    constexpr int hs = t * c, gb = t * hv;
+    constexpr size_t words = stride * layers, bytes = words * sizeof(float);
+    Buffer h(hs * layers, 1), qkv(hs * layers, 11), gate(gb * layers, 12), beta(gb * layers, 3);
+    Buffer initial(words, 19), state(words, 41);
+    int32_t* keep;
+    HIP_OK(hipMalloc((void**) &keep, sizeof(int32_t)));
+    Capture graphs[3];
+    for (int mode = 0; mode < 3; ++mode) {
+        CHECK(setenv("STRATA_GDN_ROLLING_COMMIT", mode == 0 ? "0" : "1", 1) == 0);
+        CHECK(setenv("STRATA_GDN_FUSE_HISTORY", mode == 2 ? "1" : "0", 1) == 0);
+        HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        CHECK(k::gdn_commit_layers(state.p, stride, conv, qkv.p, hs, h.p, hs, gate.p, beta.p, gb,
+                                   c, hk, hv, t, layers, keep, stream));
+        graphs[mode].finish(stream, layers, hv, mode == 2);
+    }
+    CHECK(graphs[0].conv == graphs[1].conv && graphs[0].step != graphs[1].step);
+    CHECK(graphs[2].step != graphs[0].step && graphs[2].step != graphs[1].step);
+    hipEvent_t start, stop;
+    HIP_OK(hipEventCreate(&start));
+    HIP_OK(hipEventCreate(&stop));
+    constexpr int prefixes[] = {1, 2, 4, 8, 16};
+    constexpr int trains = 9, launches = 16;
+    float us[5][3][trains]{};
+    std::vector<float> reference(words), result(words);
+    for (int i = 0; i < 5; ++i) {
+        HIP_OK(hipMemcpy(keep, &prefixes[i], sizeof(int32_t), hipMemcpyHostToDevice));
+        // Warm up each graph once, then rotate ABC / BCA / CAB.
+        for (int round = -1; round < trains; ++round) for (int slot = 0; slot < 3; ++slot) {
+            const int mode = round < 0 ? slot : (round + slot) % 3;
+            HIP_OK(hipMemcpyAsync(state.p, initial.p, bytes, hipMemcpyDeviceToDevice, stream));
+            HIP_OK(hipEventRecord(start, stream));
+            for (int j = 0; j < launches; ++j) HIP_OK(hipGraphLaunch(graphs[mode].exec, stream));
+            HIP_OK(hipEventRecord(stop, stream));
+            HIP_OK(hipEventSynchronize(stop));
+            float elapsed = 0;
+            HIP_OK(hipEventElapsedTime(&elapsed, start, stop));
+            CHECK(std::isfinite(elapsed) && elapsed > 0);
+            if (round >= 0) us[i][mode][round] = elapsed * 1000.f / launches;
+            HIP_OK(hipMemcpy(result.data(), state.p, bytes, hipMemcpyDeviceToHost));
+            if (round < 0 && mode == 0) {
+                for (float x : result) CHECK(std::isfinite(x));
+                reference = result;
+            } else {
+                CHECK(std::memcmp(result.data(), reference.data(), bytes) == 0);
+            }
+        }
+    }
+    HIP_OK(hipEventDestroy(start));
+    HIP_OK(hipEventDestroy(stop));
+    HIP_OK(hipFree(keep));
+    // No partial result when any shape fails parity.
+    std::puts("synthetic gfx1101 GDN graph us/replay, hk=16 hv=48 layers=16 T=16; 9 trains x 16 launches");
+    const char* names[] = {"legacy", "rolling", "fused"};
+    for (int i = 0; i < 5; ++i) for (int mode = 0; mode < 3; ++mode) {
+        auto& samples = us[i][mode];
+        std::printf("keep=%d mode=%s samples_us=", prefixes[i], names[mode]);
+        for (int j = 0; j < trains; ++j) std::printf("%s%.3f", j ? "," : "", samples[j]);
+        std::sort(samples, samples + trains);
+        std::printf(" median_us=%.3f\n", samples[trains / 2]);
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-    CHECK(argc == 2);
-    const bool layers = std::strcmp(argv[1], "layers") == 0;
+    CHECK(argc == 2 || argc == 3);
+    const bool fuse = std::strcmp(argv[1], "fused") == 0;
+    const bool bench = argc == 3;
+    CHECK(!bench || (fuse && std::strcmp(argv[2], "--bench") == 0));
+    const bool layers = fuse || std::strcmp(argv[1], "layers") == 0;
     const bool split = std::strcmp(argv[1], "split") == 0;
     CHECK(layers || split || std::strcmp(argv[1], "step") == 0);
     CHECK(setenv("STRATA_GDN_SPLIT", split ? "1" : "0", 1) == 0);
@@ -141,10 +224,12 @@ int main(int argc, char** argv) {
     CHECK(std::strncmp(props.gcnArchName, "gfx1101", 7) == 0 && props.warpSize == 32);
     hipStream_t stream;
     HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-    run(1, 1, layers ? 3 : 1, 1, stream);
-    run(2, 6, layers ? 3 : 1, 8, stream);
-    run(16, 32, layers ? 2 : 1, 9, stream);
-    run(16, 48, layers ? 2 : 1, 16, stream);
+    run(1, 1, layers ? 3 : 1, 1, stream, fuse);
+    run(2, 6, layers ? 3 : 1, 8, stream, fuse);
+    run(16, 32, layers ? 2 : 1, 9, stream, fuse);
+    run(16, 48, layers ? 2 : 1, 16, stream, fuse);
+    if (fuse) run(2, 6, 3, 8, stream, true, true);  // one channel beyond available threads
+    if (bench) benchmark(stream);
     HIP_OK(hipStreamDestroy(stream));
     std::puts("rolling GDN commit: all kept prefixes bitwise equal");
 }

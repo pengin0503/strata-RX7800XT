@@ -21,11 +21,12 @@ KERNELS = {
 
 
 GDN_BASES = {
+    "gdn_fused_commit_kernel": ("gdn_step_commit_layers_kernel",),
     "gdn_rolling_commit_kernel<true>": ("gdn_step_commit_layers_kernel",),
     "gdn_rolling_commit_kernel<false>": ("gdn_step_commit_kernel<false>",
                                         "gdn_state_replay_kernel<8>", "gdn_state_replay_kernel<16>"),
 }
-GDN_KERNELS = {"verify_kernels": tuple(GDN_BASES) + tuple(n for v in GDN_BASES.values() for n in v)}
+GDN_KERNELS = {"verify_kernels": tuple(GDN_BASES) + tuple(dict.fromkeys(n for v in GDN_BASES.values() for n in v))}
 
 
 def signature(name):

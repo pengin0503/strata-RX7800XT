@@ -286,22 +286,10 @@ __device__ __forceinline__ float gdn_key_lane(float key, int r) {
 #endif
 }
 
-template<bool Layers>
-__global__ void __launch_bounds__(32 * RG, 2)
-gdn_rolling_commit_kernel(float* __restrict__ state, long long state_stride,
-                          const float* __restrict__ hbuf, long long h_stride, int C,
-                          const float* __restrict__ gate, const float* __restrict__ beta,
-                          long long gb_stride, int h_k, int h_v, const int32_t* __restrict__ n_keep, int n_max) {
+__device__ __forceinline__ void gdn_rolling_state(float* __restrict__ state, const float* __restrict__ hbuf, int C,
+                                                   const float* __restrict__ gate, const float* __restrict__ beta,
+                                                   int h_k, int h_v, int n) {
     static_assert(RG == 4 && RPG == 32);
-    const int n = *n_keep;
-    if (n <= 0 || n > n_max) return;
-    if constexpr (Layers) {
-        const long long z = blockIdx.z;
-        state += z * state_stride;
-        hbuf += z * h_stride;
-        gate += z * gb_stride;
-        beta += z * gb_stride;
-    }
     __shared__ float red[RG][32];
     const int head = blockIdx.x, lane = threadIdx.x, rg = threadIdx.y;
     const auto layout = gdn_rolling::locate(head, blockIdx.y, rg, lane, h_k, h_v);
@@ -347,13 +335,51 @@ gdn_rolling_commit_kernel(float* __restrict__ state, long long state_stride,
     for (int r = 0; r < RPG; ++r) base[r * stride + write_col] = s[r];
 }
 
+template<bool Layers>
+__global__ void __launch_bounds__(32 * RG, 2)
+gdn_rolling_commit_kernel(float* __restrict__ state, long long state_stride,
+                          const float* __restrict__ hbuf, long long h_stride, int C,
+                          const float* __restrict__ gate, const float* __restrict__ beta,
+                          long long gb_stride, int h_k, int h_v, const int32_t* __restrict__ n_keep, int n_max) {
+    const int n = *n_keep;
+    if (n <= 0 || n > n_max) return;
+    if constexpr (Layers) {
+        const long long z = blockIdx.z;
+        state += z * state_stride;
+        hbuf += z * h_stride;
+        gate += z * gb_stride;
+        beta += z * gb_stride;
+    }
+    gdn_rolling_state(state, hbuf, C, gate, beta, h_k, h_v, n);
+}
+
+// Same all-layer grid as rolling commit. The history is independent of
+// every state row and input (verified before capture); one thread owns
+// all three words of one channel. No early exit for excess threads: all
+// four waves must participate in the state-reduction barriers below.
+__global__ void __launch_bounds__(32 * RG, 2)
+gdn_fused_commit_kernel(float* __restrict__ state, long long state_stride, long long conv_off,
+                        const float* __restrict__ qkv, long long qkv_stride,
+                        const float* __restrict__ hbuf, long long h_stride, int C,
+                        const float* __restrict__ gate, const float* __restrict__ beta,
+                        long long gb_stride, int h_k, int h_v, const int32_t* __restrict__ n_keep, int n_max) {
+    const int n = *n_keep;
+    if (n <= 0 || n > n_max) return;
+    const long long z = blockIdx.z;
+    float* layer = state + z * state_stride;
+    const auto ch = gdn_rolling::channel(blockIdx.x, blockIdx.y, threadIdx.y, threadIdx.x);
+    gdn_rolling::append_history(layer + conv_off, qkv + z * qkv_stride, C, ch, n);
+    gdn_rolling_state(layer, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k, h_v, n);
+}
+
+template<bool Fuse = false>
 inline bool gdn_rolling_env() {
     // Device parity captures both graph variants in one process.
 #if !defined(STRATA_HEAD_CHECKS)
     static
 #endif
     const bool on = [] {
-        const char* e = std::getenv("STRATA_GDN_ROLLING_COMMIT");
+        const char* e = std::getenv(Fuse ? "STRATA_GDN_FUSE_HISTORY" : "STRATA_GDN_ROLLING_COMMIT");
         return e && e[0] == '1' && !e[1];
     }();
     return on;
@@ -804,6 +830,17 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (gdn_rolling_env() && gdn_rolling_env<true>() &&
+        gdn_rolling::can_fuse(state, state_stride, conv_off, qkv, qkv_stride, h, h_stride, gate, beta, gb_stride,
+                              conv_channels, h_k, h_v, n_max, n_layers, n_keep)) {
+        gdn_fused_commit_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+            state, state_stride, conv_off, qkv, qkv_stride, h, h_stride, conv_channels, gate, beta, gb_stride,
+            h_k, h_v, n_keep, n_max);
+        check("gdn_fused_commit");
+        return true;
+    }
+#endif
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)

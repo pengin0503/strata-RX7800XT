@@ -1,6 +1,7 @@
 // Hardware-free indexing/recurrence oracle. This does not validate a
 // device compiler's exp approximation, shuffle or barrier implementation.
 #include "strata/kernels/gdn_rolling_layout.hpp"
+#include "strata/kernels/gdn_conv_fusion.hpp"
 
 #include <array>
 #include <cmath>
@@ -13,6 +14,63 @@ namespace {
 using strata::kernels::gdn_rolling::locate;
 using Column = std::array<float, 128>;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
+
+void check_guard() {
+    using namespace strata::kernels::gdn_rolling;
+    constexpr int hv = 2, c = 512, rows = 4, layers = 3;
+    constexpr int state = hv * 128 * 128, stride = state + 3 * c;
+    constexpr int hs = rows * c, gb = rows * hv;
+    std::vector<float> out(stride * layers), qkv(hs * layers), h(hs * layers), gate(gb * layers), beta(gb * layers);
+    int32_t keep = 0;
+    auto ok = [&](int64_t ss, int64_t conv, int64_t qs, const float* q, const float* input, const float* g,
+                  const float* b, const int32_t* count) {
+        return can_fuse(out.data(), ss, conv, q, qs, input, hs, g, b, gb, c, 1, hv, rows, layers, count);
+    };
+    CHECK(ok(stride, state, hs, qkv.data(), h.data(), gate.data(), beta.data(), &keep));
+    CHECK(!ok(stride - 1, state, hs, qkv.data(), h.data(), gate.data(), beta.data(), &keep));
+    CHECK(!ok(stride, state - 1, hs, qkv.data(), h.data(), gate.data(), beta.data(), &keep));
+    CHECK(!ok(stride, state, hs - 1, qkv.data(), h.data(), gate.data(), beta.data(), &keep));
+    CHECK(!ok(stride, state, INT64_MAX, qkv.data(), h.data(), gate.data(), beta.data(), &keep));
+    CHECK(!ok(INT64_MAX, INT64_MAX - 1, hs, qkv.data(), h.data(), gate.data(), beta.data(), &keep));
+    CHECK(!ok(stride, state, hs, nullptr, h.data(), gate.data(), beta.data(), &keep));
+    // A one-word overlap with the very last layer still forbids fusion.
+    const float* tail = &out.back();
+    CHECK(!ok(stride, state, hs, tail, h.data(), gate.data(), beta.data(), &keep));
+    CHECK(!ok(stride, state, hs, qkv.data(), tail, gate.data(), beta.data(), &keep));
+    CHECK(!ok(stride, state, hs, qkv.data(), h.data(), tail, beta.data(), &keep));
+    CHECK(!ok(stride, state, hs, qkv.data(), h.data(), gate.data(), tail, &keep));
+    CHECK(!ok(stride, state, hs, qkv.data(), h.data(), gate.data(), beta.data(), reinterpret_cast<const int32_t*>(tail)));
+    for (int width : {c - 1, c, 512 * hv, 512 * hv + 1}) {
+        constexpr int max_c = 512 * hv + 1;
+        std::vector<float> padded(state + 3 * max_c), a(rows * max_c), b(rows * max_c);
+        CHECK(can_fuse(padded.data(), padded.size(), state, a.data(), a.size(), b.data(), b.size(),
+                       gate.data(), beta.data(), gb, width, 1, hv, rows, 1, &keep) == (width >= c && width <= 512 * hv));
+    }
+}
+
+void check_history(int hv, int c) {
+    using namespace strata::kernels::gdn_rolling;
+    std::vector<float> qkv(16 * c), initial(3 * c + 11);
+    for (int i = 0; i < 16 * c; ++i) qkv[i] = float(i + 1);
+    for (size_t i = 0; i < initial.size(); ++i) initial[i] = -float(i + 1);
+    for (int n = 0; n <= 16; ++n) {
+        auto hist = initial;
+        std::vector<int> writes(c);
+        for (int head = 0; head < hv; ++head) for (int block = 0; block < 4; ++block)
+            for (int rg = 0; rg < 4; ++rg) for (int lane = 0; lane < 32; ++lane) {
+                const auto ch = channel(head, block, rg, lane);
+                if (ch < size_t(c)) ++writes[ch];
+                append_history(hist.data(), qkv.data(), c, ch, n);
+            }
+        for (int i = 0; i < c; ++i) {
+            CHECK(writes[i] == 1);
+            float a = initial[3 * i], b = initial[3 * i + 1], d = initial[3 * i + 2];
+            for (int t = 0; t < n; ++t) { a = b; b = d; d = qkv[t * c + i]; }
+            CHECK(hist[3 * i] == a && hist[3 * i + 1] == b && hist[3 * i + 2] == d);
+        }
+        for (size_t j = 3 * c; j < hist.size(); ++j) CHECK(hist[j] == initial[j]);
+    }
+}
 
 void reference(Column& s, const float* k, float v, float g, float beta) {
     float sum[4]{};
@@ -74,6 +132,11 @@ int check(int hk, int hv) {
 }  // namespace
 
 int main() {
+    check_guard();
+    check_history(1, 384);
+    check_history(6, 1281);
+    check_history(32, 16384);
+    check_history(48, 10240);
     const int columns = check(1, 1) + check(2, 6) + check(16, 32) + check(16, 48);
     std::printf("%d bitwise host column-prefix comparisons OK\n", columns);
 }

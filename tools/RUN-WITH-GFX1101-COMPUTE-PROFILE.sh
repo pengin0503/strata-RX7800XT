@@ -14,6 +14,9 @@ unset STRATA_DRIVE_TEMP || true
 
 DRY_RUN=0
 CARD="card1"
+CARD_EXPLICIT=0
+GPU_PROFILE_ONLY=0
+SYSFS_FIXTURE=""
 CORES="0-7"
 NICE_VAL="-10"
 CMD=()
@@ -31,6 +34,9 @@ Usage: RUN-WITH-GFX1101-COMPUTE-PROFILE.sh [OPTIONS] [--] <command> [args...]
 Options:
   --dry-run            Print planned sysfs transitions, pinning command, and restore actions without modifying system state.
   --card <cardN>       DRM card name under /sys/class/drm/ (default: card1).
+  --gpu-profile-only   Require an explicit card and change only its GPU profile for the command.
+                       For Swift A/B: no CPU EPP, affinity, or niceness change; restore the actual original profile.
+  --sysfs-fixture DIR  Read mock sysfs from DIR for --gpu-profile-only --dry-run only.
   --cores <list>       CPU core list for taskset -c (default: 0-7, single Zen 5 CCD).
   --nice <int>         Priority increment for nice -n (default: -10).
   -h, --help           Show this help message.
@@ -50,6 +56,16 @@ while [[ $# -gt 0 ]]; do
     --card)
       [[ $# -ge 2 ]] || { echo "ERROR: --card requires a value" >&2; exit 2; }
       CARD="$2"
+      CARD_EXPLICIT=1
+      shift 2
+      ;;
+    --gpu-profile-only)
+      GPU_PROFILE_ONLY=1
+      shift
+      ;;
+    --sysfs-fixture)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --sysfs-fixture requires a path" >&2; exit 2; }
+      SYSFS_FIXTURE="$2"
       shift 2
       ;;
     --cores)
@@ -91,8 +107,13 @@ if [[ ! "$NICE_VAL" =~ ^-?[0-9]+$ ]]; then
   exit 2
 fi
 
-DPM_LEVEL_PATH="/sys/class/drm/${CARD}/device/power_dpm_force_performance_level"
-PROFILE_MODE_PATH="/sys/class/drm/${CARD}/device/pp_power_profile_mode"
+if [[ -n "$SYSFS_FIXTURE" && ( "$DRY_RUN" -ne 1 || "$GPU_PROFILE_ONLY" -ne 1 ) ]]; then
+  echo "ERROR: --sysfs-fixture is for --gpu-profile-only --dry-run only" >&2
+  exit 2
+fi
+SYSFS_ROOT="${SYSFS_FIXTURE:-/sys}"
+DPM_LEVEL_PATH="${SYSFS_ROOT}/class/drm/${CARD}/device/power_dpm_force_performance_level"
+PROFILE_MODE_PATH="${SYSFS_ROOT}/class/drm/${CARD}/device/pp_power_profile_mode"
 
 write_sysfs() {
   local path="$1"
@@ -116,6 +137,63 @@ write_sysfs() {
     return 1
   fi
 }
+
+if [[ "$GPU_PROFILE_ONLY" -eq 1 ]]; then
+  if [[ "$CARD_EXPLICIT" -ne 1 || ! -r "$DPM_LEVEL_PATH" || ! -r "$PROFILE_MODE_PATH" ]]; then
+    echo "ERROR: choose one explicit DRM card with readable AMD profile controls" >&2
+    exit 2
+  fi
+  dev_dir="${DPM_LEVEL_PATH%/*}"
+  if [[ ! -r "$dev_dir/vendor" || ! -r "$dev_dir/device" ||
+        "$(<"$dev_dir/vendor")" != 0x1002 || "$(<"$dev_dir/device")" != 0x747e ]]; then
+    echo "ERROR: $CARD is not the AMD Navi32 device selected for this Swift experiment" >&2
+    exit 2
+  fi
+  table="$(<"$PROFILE_MODE_PATH")"
+  orig_dpm="$(<"$DPM_LEVEL_PATH")"
+  mapfile -t originals < <(awk '/\*/ && $1 ~ /^[0-9]+$/ {print $1}' <<< "$table")
+  mapfile -t computes < <(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^COMPUTE([:*])?$/ {print $1}' <<< "$table")
+  if [[ ${#originals[@]} -ne 1 || ${#computes[@]} -ne 1 || ! "$orig_dpm" =~ ^[a-z_]+$ ]]; then
+    echo "ERROR: cannot identify a single active and COMPUTE mode and restorable DPM mode" >&2
+    exit 2
+  fi
+  echo "GPU profile ${originals[0]} -> ${computes[0]} -> ${originals[0]} ($CARD)"
+  echo "DPM $orig_dpm -> manual -> $orig_dpm"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    if [[ ${#CMD[@]} -gt 0 ]]; then printf 'Command:'; printf ' %q' "${CMD[@]}"; printf '\n'; fi
+    exit 0
+  fi
+  if [[ ${#CMD[@]} -eq 0 ]]; then
+    echo "ERROR: pass a Swift command after --" >&2
+    exit 2
+  fi
+  restore_gpu_profile_only() {
+    local rc=$? restored=0
+    trap - EXIT INT TERM
+    if ! write_sysfs "$PROFILE_MODE_PATH" "${originals[0]}"; then
+      echo "ERROR: failed to restore original GPU power profile" >&2
+      restored=1
+    fi
+    if ! write_sysfs "$DPM_LEVEL_PATH" "$orig_dpm"; then
+      echo "ERROR: failed to restore original GPU DPM setting" >&2
+      restored=1
+    fi
+    if [[ "$rc" -eq 0 ]]; then rc="$restored"; fi
+    exit "$rc"
+  }
+  trap restore_gpu_profile_only EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  write_sysfs "$DPM_LEVEL_PATH" "manual"
+  write_sysfs "$PROFILE_MODE_PATH" "${computes[0]}"
+  after="$(<"$PROFILE_MODE_PATH")"
+  if ! awk -v id="${computes[0]}" '$1 == id && /\*/ {ok=1} END {exit !ok}' <<< "$after"; then
+    echo "ERROR: COMPUTE profile did not become active" >&2
+    exit 1
+  fi
+  "${CMD[@]}"
+  exit $?
+fi
 
 restore_state() {
   local exit_code=$?

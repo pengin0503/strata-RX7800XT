@@ -74,6 +74,14 @@ greedy token sequence, and is only a conservative short screen, not a corpus gat
 
 ## Evidence and limits
 
+For T3-2 power-profile comparisons, keep stock clocks and use
+`tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh --gpu-profile-only --card cardN -- <command>`
+only for the COMPUTE treatment. Confirm the RX 7800 XT card number first. The wrapper
+requires readable Navi32 profile controls, resolves the driver-advertised COMPUTE ID,
+and restores the actual starting GPU/DPM settings. It does not change CPU EPP,
+affinity, niceness or clocks; the control arm runs the same command without it.
+Check the plan first with `--dry-run`. It does not permanently apply a power policy.
+
 * First an untimed quality pair writes `STRATA_LOGITS_DUMP` for up to 8 generated tokens.
   The verifier's LOGS window positions exclude rejected draft rows. Each committed
   position must have finite logits and KL(A || B) ≤ 0.006, with identical greedy IDs.

@@ -16,6 +16,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/kernels/kv_cold_store.cuh"
 
 #include <algorithm>
 #include <atomic>

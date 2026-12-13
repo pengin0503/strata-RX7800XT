@@ -1,7 +1,9 @@
 // include/strata/kernels/kv_stream.hpp - KV streaming for the QSA layers (docs/kv-streaming-design.md).
 //
 // A streamed QSA layer keeps its AUTHORITATIVE K/V in pinned, device-mapped host memory, laid out exactly as a
-// fully resident pool with the identity page table would be. VRAM holds a pool of `n_slots` pages (one page =
+// fully resident pool with the identity page table would be, except for the optional one-shot Q4_64
+// interval (kv_cold_q4.hpp): only K/V codes are packed, with scales and page IDs unchanged.
+// VRAM holds a pool of `n_slots` pages (one page =
 // `page_size` = 4 cells = one indexer block, all KV heads, K and V: 4,224 B in int8), and the page table becomes a
 // RESIDENCY MAP: `page_table[block]` is the slot holding that block, or -1.
 //
@@ -20,7 +22,7 @@
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
 #pragma once
 
-#include "strata/kernels/kv_hot_window.hpp"
+#include "strata/kernels/kv_cold_q4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
@@ -39,6 +41,7 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+    KvColdSpan cold{};            ///< optional packed interval in each INT8 code pool (scales remain dense)
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 

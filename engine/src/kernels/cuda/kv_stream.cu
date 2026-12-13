@@ -88,6 +88,7 @@ struct Runs {
     uint8_t* dst[4];
     int len[4];
     int n;
+    KvColdSpan cold;
 };
 
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
@@ -106,6 +107,7 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
         r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
         r.n = 2;
     } else if (fmt == kKvInt8) {
+        r.cold = host.cold;
         const int codes = rows * (int) s.head_dim, scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
         r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
         r.src[1] = (const uint8_t*) host.v_q;     r.dst[1] = (uint8_t*) slots.v_q;     r.len[1] = codes;
@@ -283,6 +285,44 @@ __global__ void STRATA_KVS_LB(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg
     resolve_body<Hot>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
+// All runs remain aligned at page boundaries. A packed K or V page reads half the original
+// bytes; expand directly to the INT8 reader layout. Scale runs have no packing or displacement.
+__device__ __forceinline__ void copy_page(const Runs& r, long long b, long long sl) {
+    for (int a = 0; a < r.n; ++a) {
+        if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
+        const uint64_t len = r.len[a];
+        uint64_t offset = b * len;
+        uint8_t* out = r.dst[a] + sl * len;
+        if (a < 2 && r.cold.active()) {
+            const bool packed = r.cold.contains(offset);
+            offset = r.cold.offset(offset);
+            if (packed) {
+                const auto* src = reinterpret_cast<const uint32_t*>(r.src[a] + offset);
+                auto* dst = reinterpret_cast<uint64_t*>(out);
+                for (unsigned i = threadIdx.x; i < len / 8; i += blockDim.x) {
+                    const uint32_t word = src[i];
+                    uint64_t values = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        values |= uint64_t(uint8_t(kv_q4_expand((word >> (4 * j)) & 15))) << (8 * j);
+                    dst[i] = values;
+                }
+                continue;
+            }
+        }
+        const auto* src = reinterpret_cast<const uint4*>(r.src[a] + offset);
+        auto* dst = reinterpret_cast<uint4*>(out);
+#pragma unroll 4
+        for (unsigned i = threadIdx.x; i < len / 16; i += blockDim.x) dst[i] = src[i];
+    }
+}
+
+// Prompt chunks use an identity-layout INT8 staging pool. Read the same canonical values
+// as the selected-page resolver, including the first, partially written page after a chunk.
+__global__ void STRATA_KVS_LB(128, 4) stage_cold_kernel(Runs r, int64_t n_blocks) {
+    for (int64_t b = blockIdx.x; b < n_blocks; b += gridDim.x) copy_page(r, b, b);
+}
+
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
 __global__ void STRATA_KVS_LB(128, 4) copy_groups_kernel(KvCopyGroups cg) {
     const unsigned g = blockIdx.y;
@@ -295,15 +335,7 @@ __global__ void STRATA_KVS_LB(128, 4) copy_groups_kernel(KvCopyGroups cg) {
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = miss_block[k], sl = miss_slot[k];
         if (b < 0 || sl < 0) continue;
-        for (int a = 0; a < r.n; ++a) {
-            if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
-            const long long len64 = (long long) r.len[a];
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * len64);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * len64);
-            const int n_vec = r.len[a] >> 4;
-#pragma unroll 4
-            for (int i = threadIdx.x; i < n_vec; i += blockDim.x) dst[i] = src[i];
-        }
+        copy_page(r, b, sl);
     }
 }
 
@@ -313,15 +345,7 @@ __global__ void STRATA_KVS_LB(128, 4) copy_kernel(KvStreamMap m, Runs r) {
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
         if (b < 0 || sl < 0) continue;
-        for (int a = 0; a < r.n; ++a) {
-            if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
-            const long long len64 = (long long) r.len[a];
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * len64);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * len64);
-            const int n_vec = r.len[a] >> 4;
-#pragma unroll 4
-            for (int i = threadIdx.x; i < n_vec; i += blockDim.x) dst[i] = src[i];
-        }
+        copy_page(r, b, sl);
     }
 }
 
@@ -514,6 +538,11 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     const cudaStream_t cs = (cudaStream_t) stream;
     guard_not_capturing(cs, "kv_stage_from_host");
     const Runs r = runs_of(stage, host, fmt, s);
+    if (r.cold.active()) {
+        stage_cold_kernel<<<(unsigned) std::min<int64_t>(n_blocks, 1024), 128, 0, cs>>>(r, n_blocks);
+        check("stage cold");
+        return;
+    }
     for (int a = 0; a < r.n; ++a) {
         if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
         const size_t bytes = (size_t) n_blocks * (size_t) r.len[a];
@@ -532,6 +561,10 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     guard_not_capturing(cs, "kv_unstage_to_host");
+    if (host.cold.active()) {
+        std::fprintf(stderr, "kv_stream: packed host pools must be written by append, not a dense DMA\n");
+        std::exit(1);
+    }
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
     for (int a = 0; a < r.n; ++a) {
         if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;

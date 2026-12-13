@@ -346,12 +346,14 @@ __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restric
     const float sf = __half2float(__ushort_as_half(sb));
     int q = 0;
     if (sf > 0.0f) { q = __float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
+    if (host.cold.active())
+        q = strata::kernels::kv_cold_store(is_v ? host.v_q : host.k_q, host.cold, row_id * 256 + d, int8_t(q));
     if (page >= 0) {
         (is_v ? v_q : k_q)[row * 256 + d] = (int8_t) q;
         if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = sb;
     }
     if (host.k_q != nullptr) {
-        (is_v ? host.v_q : host.k_q)[row_id * 256 + d] = (int8_t) q;
+        if (!host.cold.active()) (is_v ? host.v_q : host.k_q)[row_id * 256 + d] = (int8_t) q;
         if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[row_id * 4 + g] = sb;
     }
     if (stage.k_q != nullptr) {

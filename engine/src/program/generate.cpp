@@ -5582,6 +5582,26 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // The frozen prompt range is local to this one-shot invocation. Never reinterpret a session
+    // file, a second request, a split stage, or an FP8 stream as an INT8/Q4_64 image.
+    strata::core::qsa_set_kv_cold_prompt(0);
+    const char* cold_q4_env = std::getenv("STRATA_KV_COLD_Q4");
+    const bool cold_q4 = cold_q4_env && std::strcmp(cold_q4_env, "1") == 0;
+    if (cold_q4) {
+        const auto hot = strata::kernels::kv_hot_config(std::getenv("STRATA_KV_HOT_RECENT"),
+                                                       std::getenv("STRATA_KV_HOT_SINK"));
+        const int64_t prompt = (int64_t) o.tokens.size() - 1;
+        const auto span = strata::kernels::kv_cold_span(prompt, hot);
+        if (o.serve || !split_devs.empty() || o.peer_device >= 0 || o.native_preset.empty() || o.kv != "int8" ||
+            o.kv_resident <= 0 || o.kv_resident >= o.max_context || std::getenv("STRATA_KV_MAIN_OFF") ||
+            strata::kernels::kv_fp8_enabled() || g.n_head_kv != 2 || g.head_dim != 256 || !span.active()) {
+            std::fprintf(stderr, "strata: STRATA_KV_COLD_Q4=1 needs single-device native generate, streamed INT8 KV "
+                                 "and STRATA_KV_HOT_RECENT with at least one complete cold prompt page\n");
+            return 2;
+        }
+        strata::core::qsa_set_kv_cold_prompt(prompt);
+    }
+
     strata::core::SessionState ss;
     void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
     // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
@@ -7204,6 +7224,10 @@ int main(int argc, char** argv) {
         if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
+        }
+        if (cold_q4 && (g.n_qsa_layers() == 0 || !ss.qsa_states[ss.qsa_primary()].host.cold.active())) {
+            std::fprintf(stderr, "strata: requested cold Q4_64 did not activate; check context and residency limits\n");
+            return 2;
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "

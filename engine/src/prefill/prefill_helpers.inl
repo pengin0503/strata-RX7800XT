@@ -338,7 +338,9 @@ template <typename ImplT>
 void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s, int64_t T, int64_t p0,
                        bool staged, cudaStream_t cs) {
     const bool kv_host_dma = env_cfg::kv_host_dma();
-    const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+    // A dense staging image cannot be sent by D2H memcpy to a packed pool. Mirror each cell
+    // via the append kernel instead; this also preserves adjacent cells on partial-page writes.
+    const bool host_by_dma = !st.host.cold.active() && core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
     if (st.kv_hybrid) {
         if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, cs);

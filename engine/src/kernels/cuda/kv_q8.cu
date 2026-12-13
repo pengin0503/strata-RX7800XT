@@ -7,6 +7,7 @@
 #include "strata/kernels/kv_mall_hint.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/kernels/kv_cold_store.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -139,7 +140,12 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
         }
         code = (int8_t) q;
     }
-    // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
+    // A cold write rounds once for BOTH the host and live slot. No change on cache eviction.
+    if (host.cold.active()) {
+        const uint64_t row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        code = kv_cold_store(is_v ? host.v_q : host.k_q, host.cold, row * head_dim + g * KV_Q8_GROUP + t, code);
+    }
+    // KV streaming: mirror to the VRAM page only if the block is resident
     const long long page = (long long) __ldg(table + (pos / page_size));
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
@@ -150,7 +156,7 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     uint16_t* hs = is_v ? host.v_scale : host.k_scale;
     if (hq != nullptr && hs != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        hq[row * head_dim + g * KV_Q8_GROUP + t] = code;
+        if (!host.cold.active()) hq[row * head_dim + g * KV_Q8_GROUP + t] = code;
         if (t == 0) hs[row * groups + g] = sbits;
     }
 }

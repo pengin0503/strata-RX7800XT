@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -168,6 +169,82 @@ bool hot_eviction(k::KvStreamMap m, const Pools& slots, const Pools& host, const
     return taken.size() == n;
 }
 
+// One hot sink page, two cold pages, the recent tail and a generated page. Compare the actual
+// compressed append, identity restage and cold/hot miss path against independently stored INT8.
+bool cold_roundtrip(k::KvStreamMap m, const Pools& ref, const Pools& slots, k::KvHostPools hp,
+                    const int32_t* identity, const k::QsaShapes& s) {
+    constexpr int cells = 20, step = k::kStepCount, stride = 512, pages = cells / 4;
+    hp.cold = k::kv_cold_span(16, {4, 4});
+    std::vector<int32_t> hst(cells * step);
+    std::vector<float> a(cells * stride), b(a.size());
+    for (int p = 0; p < cells; ++p) {
+        hst[p * step + k::kStepPos] = p;
+        hst[p * step + k::kStepNKv] = p + 1;
+    }
+    for (int i = 0; i < cells * stride; ++i) {
+        a[i] = float(i % 251 - 125) / 49;
+        b[i] = float(i % 193 - 96) / 11;
+    }
+    auto* steps = dalloc<int32_t>(hst.size());
+    auto* kcur = dalloc<float>(a.size());
+    auto* vcur = dalloc<float>(b.size());
+    ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "cold steps");
+    ck(cudaMemcpy(kcur, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "cold k");
+    ck(cudaMemcpy(vcur, b.data(), b.size() * 4, cudaMemcpyHostToDevice), "cold v");
+    auto write = [&](const k::KvHostPools& dst, const k::KvHostPools* host) {
+        k::kv_append_q8_steps(dst.k_q, dst.v_q, dst.k_scale, dst.v_scale, identity, steps, step, kcur,
+                              vcur, stride, cells, s, nullptr, host);
+        // Overwrite one cold cell through the single-token path; its neighbours must be preserved.
+        k::kv_append_q8_step(dst.k_q, dst.v_q, dst.k_scale, dst.v_scale, identity, steps + step * 7,
+                             vcur, kcur, s, nullptr, host);
+    };
+    write(ref.p, nullptr);
+    write(slots.p, &hp);
+    const auto planes = [](const k::KvHostPools& p) {
+        return std::array<void*, 4>{p.k_q, p.v_q, p.k_scale, p.v_scale};
+    };
+    std::vector<int8_t> expected[4];
+    for (int j = 0; j < 4; ++j) {
+        auto& e = expected[j];
+        e.resize(cells * (j < 2 ? stride : 16));
+        ck(cudaMemcpy(e.data(), planes(ref.p)[j], e.size(), cudaMemcpyDeviceToHost), "cold dense");
+        if (j < 2)
+            for (size_t i = hp.cold.begin; i < hp.cold.end; ++i)
+                e[i] = k::kv_q4_expand(k::kv_q4_nibble(e[i]));
+    }
+    auto compare = [&](const int32_t* table) {
+        for (int j = 0; j < 4; ++j) {
+            const auto bytes = expected[j].size() / pages;
+            std::vector<int8_t> data(bytes);
+            for (int p = 0; p < pages; ++p) {
+                const int sl = table ? table[p] : p;
+                if (sl < 0 || sl >= m.n_slots) return false;
+                ck(cudaMemcpy(data.data(), (int8_t*) planes(slots.p)[j] + bytes * sl, bytes,
+                              cudaMemcpyDeviceToHost), "cold slot");
+                if (std::memcmp(data.data(), expected[j].data() + bytes * p, bytes)) return false;
+            }
+        }
+        return true;
+    };
+    if (!compare(nullptr)) return false;
+    for (int j = 0; j < 4; ++j) ck(cudaMemset(planes(slots.p)[j], 0, expected[j].size()), "cold clear");
+    k::kv_stage_from_host(slots.attn(identity), hp, k::kKvInt8, pages, s, nullptr);
+    if (!compare(nullptr)) return false;
+    k::kv_stream_reset(m, nullptr);
+    const int32_t request[] = {cells - 1, cells, pages, pages, 0, 4, 8, 12, 16};
+    ck(cudaMemcpy(steps, request, sizeof(request), cudaMemcpyHostToDevice), "cold request");
+    k::KvResolveGroups g{};
+    g.ng = 1; g.ntok[0] = 1; g.map[0] = m; g.slots[0] = slots.attn(m.page_table);
+    g.fmt[0] = k::kKvInt8; g.host[0] = hp;
+    k::kv_stream_resolve_groups(g, steps + step, steps, pages, s, nullptr);
+    int32_t table[pages];
+    ck(cudaMemcpy(table, m.page_table, sizeof(table), cudaMemcpyDeviceToHost), "cold table");
+    ck(cudaFree(steps), "free cold steps");
+    ck(cudaFree(kcur), "free cold k");
+    ck(cudaFree(vcur), "free cold v");
+    return compare(table) && !k::kv_stream_counters(m).overflow;
+}
+
 bool run(int fmt) {
     const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
@@ -292,6 +369,10 @@ bool run(int fmt) {
     }
     if (fmt == k::kKvInt8 && !hot_eviction(m, slots, host, s)) {
         std::fprintf(stderr, "  INT8 hot CLOCK failed a residency, rollback or pressure probe\n");
+        ++bad;
+    }
+    if (fmt == k::kKvInt8 && !cold_roundtrip(m, ref, slots, host.p, ident, s)) {
+        std::fprintf(stderr, "  INT8/Q4_64 append, restage or refetch mismatch\n");
         ++bad;
     }
     return bad == 0;

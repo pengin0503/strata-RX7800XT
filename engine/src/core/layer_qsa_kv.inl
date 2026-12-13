@@ -45,6 +45,7 @@ struct KvInitStream {
 
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
+int64_t g_kv_cold_prompt = 0;
 uint64_t g_kv_host_bytes = 0;
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, with mmap + cudaHostRegister
@@ -274,6 +275,7 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
+void qsa_set_kv_cold_prompt(int64_t cells) { g_kv_cold_prompt = cells; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 // The least KV window a streamed session keeps in VRAM (cells): 4096. STRATA_KV_RESIDENT_MIN=N overrides.
 int64_t qsa_kv_resident_min() {
@@ -449,7 +451,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_allocation_bytes = 0;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        // Allocate the final packed image directly; host aliases embedded in graphs never move.
+        if (p.mode == 1 && st.kv_int8 && g_kv_cold_prompt > 0 && g_kv_cold_prompt <= max_cells &&
+            s.n_head_kv == 2 && s.head_dim == 256 && s.page_size == 4 && !strata::kernels::kv_fp8_enabled())
+            st.host.cold = strata::kernels::kv_cold_span(g_kv_cold_prompt, st.map.hot);
+        const uint64_t saved = st.host.cold.saved_per_pool();
+        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256 - 2 * saved;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         if ((h = kv_host_alloc(bytes, &host_via_register)) == nullptr ||
@@ -463,6 +470,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             rollback_init();
             return 0;
         }
+        if (saved) std::fprintf(stderr, "strata: KV cold Q4_64: %llu bytes saved in this host layer, %llu bytes pinned\n",
+                                (unsigned long long) (2 * saved), (unsigned long long) bytes);
         g_kv_host_bytes += bytes;
         host_bytes_added = bytes;
         st.host_cpu_base = h;
@@ -477,8 +486,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
         } else if (st.kv_int8) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
+            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim - saved);
+            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim - saved);
             st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
             st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
         } else {

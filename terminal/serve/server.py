@@ -1916,7 +1916,10 @@ class StrataEngine:
 
         def wait():
             end = time.monotonic() + self.QUARANTINE_S      # no-progress limit: every line of the slot starts it again
-            tail = list(stream or [])
+            # Callers transfer a private list. Keep the initial validity separate:
+            # BT frames received during a drain cannot make a missing prompt valid.
+            have_prompt = bool(stream)
+            tail = stream if have_prompt else []
             confirmed = False
             while time.monotonic() < end:
                 try:
@@ -1944,7 +1947,9 @@ class StrataEngine:
                 # #4451: no BDONE in the quarantine from an engine that still runs: the slot is NOT handed on with its
                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
-            held[slot] = tail[:-1] if stream and tail else []
+            if have_prompt and tail:
+                tail.pop()   # the last prediction has not been fed to the slot
+            held[slot] = tail if have_prompt else []
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
@@ -2268,7 +2273,10 @@ class StrataEngine:
             if first_at is None:
                 first_at = time.time()
             pending.append(t)
-        prompt, left = list(ids), int(max_new)
+        # Take one owned snapshot. All legs and checkpoint records below
+        # treat it as immutable: promotion/re-entry rebinds, never extends.
+        original = list(ids)
+        prompt, left = original, int(max_new)
 
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
@@ -2322,9 +2330,9 @@ class StrataEngine:
                                   "--parallel 2 keeps it", flush=True)
                         self.slot_held[0] = []              # the solo path is slot 0 of this engine: the read overwrites what it held
                         self.slot_used[0] = time.time()     # (#7226: the solo path used slot 0 now: the least-recently-used choice and the keep window read it)
-                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
-                            self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
-                        solo_leg = (list(prompt), len(out), self.gen)
+                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and self._retains_checkpoint(0, prompt)):
+                            self.slot_prompt[0] = prompt   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
+                        solo_leg = (prompt, len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2389,7 +2397,7 @@ class StrataEngine:
                             reused0 = (self.last or {}).get("reused")
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
-                        prompt = list(ids) + out            # promoted: it continues in a batch slot from here
+                        prompt = original + out            # promoted: it continues in a batch slot from here
                 while True:
                     if slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
@@ -2445,7 +2453,7 @@ class StrataEngine:
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
                     if self._yielded is not None:           # it gave way: the others waiting then go first
-                        self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        self.slot_held[slot] = prompt[:self._yielded[1]]
                         self._yielded = None
                         yields += 1
                         self.ctl.release()
@@ -2482,8 +2490,9 @@ class StrataEngine:
                     if started is not None:
                         started()
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
-                    if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
-                        self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
+                    if getattr(self, "inkling_engine", False) and not (
+                            " ckpt=0" in keys0 and self.inkling_keep_chats() and self._retains_checkpoint(slot, prompt)):
+                        self.slot_prompt[slot] = prompt   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
                     adm_from = len(out)                     # (the admission's own token comes after these)
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
@@ -2594,10 +2603,10 @@ class StrataEngine:
                         self._apply_bdone(f)
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        self.slot_held[slot] = prompt + out[gen0:-1] if len(out) > gen0 else []
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
@@ -2613,7 +2622,7 @@ class StrataEngine:
                             slot, gen0 = None, None
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
-                            prompt, left = list(ids) + out, int(max_new) - len(out)
+                            prompt, left = original + out, int(max_new) - len(out)
                             solo_again += 1
                             btrace("back to the solo path")
                             break
@@ -2694,15 +2703,14 @@ class StrataEngine:
                 live_slots[slot] = None
                 used[slot] = time.time()
                 if phase == "slot" and bdone_in:
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                    held[slot] = prompt + out[gen0:-1] if gen0 is not None and len(out) > gen0 else []
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
                         self.slot_cv.notify_all()
                 elif phase == "slot":
                     held[slot] = []
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    stream = prompt + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     self._release_slot_when_done(slot, stream, born)    # freed at its BDONE
                 else:
                     with self.slot_cv:
@@ -2718,6 +2726,10 @@ class StrataEngine:
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
     _SLOT_BLOCK = 4096   # bound temporary slices while slot_cv is held
+
+    def _retains_checkpoint(self, slot: int, prompt: list[int]) -> bool:
+        ck = self.slot_prompt[slot]
+        return len(ck) <= len(prompt) and self._matching_tokens(ck, prompt, len(ck)) == len(ck)
 
     def _matching_tokens(self, a: list[int], b: list[int], limit: int) -> int:
         """Exact prefix, no hashes. Scan equal blocks in C; inspect only the first unequal block."""
@@ -6521,7 +6533,10 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
-        raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        # A plain request, including stop-only loop detection, does not need
+        # a second, request-long copy of the generated token IDs.
+        recovery_ids = self.reasoning_loop_recovery and self.reasoning_loop_recovery != "stop"
+        raw_ids = [] if os.environ.get("STRATA_DEBUG") or recovery_ids else None
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -6701,9 +6716,11 @@ class Service:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
-                                    raw_ids.append(t)
+                                    if raw_ids is not None:
+                                        raw_ids.append(t)
                                     break
-                                raw_ids.append(t)
+                                if raw_ids is not None:
+                                    raw_ids.append(t)
                                 seg.append(t)
                                 thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                                 run_len = run_len + 1 if t == run_tok else 1
@@ -6742,7 +6759,7 @@ class Service:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
-                                        if not emb:              # "recover": not for a request with pictures
+                                        if not emb and raw_ids is not None:   # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
@@ -6844,13 +6861,15 @@ class Service:
                                       + ": opening the answer and continuing once", flush=True)
                                 for t in extra:
                                     n += 1
-                                    raw_ids.append(t)
+                                    if raw_ids is not None:
+                                        raw_ids.append(t)
                                     thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
-                                prompt = prompt + seg + extra
+                                seg.extend(extra)
+                                prompt = prompt + seg
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -6866,13 +6885,15 @@ class Service:
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 for t in extra:
                                     n += 1
-                                    raw_ids.append(t)
+                                    if raw_ids is not None:
+                                        raw_ids.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
-                                prompt = prompt + seg + extra
+                                seg.extend(extra)
+                                prompt = prompt + seg
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -6926,7 +6947,8 @@ class Service:
                                           "the reply's end again once (STRATA_TOOL_MARKUP_RETRY=0 turns this off)",
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
-                                    prompt = prompt + seg + extra
+                                    seg.extend(extra)
+                                    prompt = prompt + seg
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -6974,7 +6996,8 @@ class Service:
                                   flush=True)
                         for t in extra:
                             n += 1
-                            raw_ids.append(t)
+                            if raw_ids is not None:
+                                raw_ids.append(t)
                             thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                             evs = cut(parser.feed(detok.push(t)))
                             self._note(n, evs, st, rate)
@@ -6983,7 +7006,8 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        prompt = prompt + seg + extra
+                        seg.extend(extra)
+                        prompt = prompt + seg
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:

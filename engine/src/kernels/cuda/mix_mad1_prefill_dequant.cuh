@@ -489,7 +489,9 @@ static bool try_hipblaslt_f16_gemm_to_f32(
                 CachedPlan::destroy_layouts();
             }
         };
-        strata::core::HipblasLtAlgoCache<LruPlan> lru_cache;
+        // Only updated under st_mu. Avoid a second LRU lock on unchanged capacity.
+        size_t applied_capacity = strata::core::kHipblasLtAlgoCacheDefaultCap;
+        strata::core::HipblasLtAlgoCache<LruPlan> lru_cache{applied_capacity};
         LtState() {
             if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) {
                 handle = nullptr;
@@ -648,14 +650,21 @@ static bool try_hipblaslt_f16_gemm_to_f32(
     // Quantization-agnostic & model-agnostic bounded LRU shape-keyed cache
     // (M_bucket, N, K, dtype, transA, transB), guarded by dynamic STRATA_HIPBLASLT_ALGO_CACHE (default OFF).
     if (strata::core::hipblaslt_algo_cache_enabled()) {
+        // All victims share the same last-use event until this call records
+        // the next one under st_mu. Only coalesce successful waits.
+        bool last_event_synced = false;
         auto evict_plan = [&](const strata::core::HipblasLtShapeKey&, LtState::LruPlan& p) {
-            if (!capturing && st.has_last_evt && st.last_evt) {
-                (void)hipEventSynchronize(st.last_evt);
+            if (!capturing && st.has_last_evt && st.last_evt && !last_event_synced) {
+                last_event_synced = hipEventSynchronize(st.last_evt) == hipSuccess;
             }
             p.destroy_layouts();
         };
         if (!capturing) {
-            st.lru_cache.set_capacity(strata::core::hipblaslt_algo_cache_capacity(), evict_plan);
+            const size_t capacity = strata::core::hipblaslt_algo_cache_capacity();
+            if (capacity != st.applied_capacity) {
+                st.lru_cache.set_capacity(capacity, evict_plan);
+                st.applied_capacity = capacity;
+            }
         }
         const strata::core::HipblasLtShapeKey lru_key = strata::core::make_hipblaslt_shape_key(
             M, N, K,

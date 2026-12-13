@@ -14,7 +14,7 @@ int main() {
     using namespace strata::core;
     using Pair = HipblasLtSecondaryLayouts<int*>;
     HipblasLtAlgoCache<Pair> cache;
-    const auto key = make_hipblaslt_shape_key(64, 128, 256);
+    auto key = make_hipblaslt_shape_key(64, 128, 256);
     CHECK(key == make_hipblaslt_shape_key(63, 128, 256));
     cache.put(key, {});
     int created = 0, destroyed = 0, calls = 0;
@@ -59,6 +59,21 @@ int main() {
     CHECK(cache.stats().evictions == 1 && destroyed == created);
     cache.put(key, {}, evict);
     CHECK(run(63));
+    cache.clear(evict);
+    CHECK(created == destroyed);
+    // Dynamic shrink: each evicted plan releases just its own secondary pair.
+    const int before = destroyed;
+    cache.set_capacity(32, evict);
+    for (int n = 1; n <= 32; ++n) {
+        key = make_hipblaslt_shape_key(64, n, 256);
+        cache.put(key, {}, evict);
+        CHECK(run(63));
+    }
+    cache.set_capacity(16, evict);
+    CHECK(cache.size() == 16 && destroyed == before + 32);
+    cache.set_capacity(16, evict);
+    CHECK(run(63)); // the MRU pair survives, with no new allocations
+    CHECK(created == before + 64 && destroyed == before + 32);
     cache.clear(evict);
     CHECK(created == destroyed);
     std::puts("PASS: 1000 repeated secondary M calls, 2 layout creates, 0 hot-path destroys; all handles released");

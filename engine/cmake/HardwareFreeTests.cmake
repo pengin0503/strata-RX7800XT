@@ -22,10 +22,15 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     test_mix_track1_4_runtime_facade
     test_adversarial_cpp_edge_cases
     test_adversarial_mix_numerical_safety
+    hipblaslt_algo_cache_test
+    hipblaslt_secondary_layout_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
     set(_strata_hf_src "${_strata_hf_tests_dir}/${_strata_hf_test}.cpp")
+    if(NOT EXISTS "${_strata_hf_src}")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/${_strata_hf_test}.cpp")
+    endif()
     if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
       add_executable(${_strata_hf_test} "${_strata_hf_src}")
       target_include_directories(${_strata_hf_test} PRIVATE

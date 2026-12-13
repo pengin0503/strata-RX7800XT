@@ -349,6 +349,36 @@ class PickSlot(unittest.TestCase):
         e.slot_group = [0] * n
         return e
 
+    def test_long_agreement_is_exact_bounded_and_reused(self):
+        class Bounded(list):
+            def __getitem__(self, i):
+                if isinstance(i, slice) and len(range(*i.indices(len(self)))) > 4096:
+                    raise AssertionError("slot choice copied an unbounded slice")
+                return super().__getitem__(i)
+
+        e = self.engine(2)
+        held = Bounded(range(20000))
+        e.slot_held = [held, [51]]
+        for n in (0, 1, 4095, 4096, 4097, 8192, 16385, len(held)):
+            prompt = Bounded(range(n))
+            prompt.extend([-7, 8])
+            agreed = {}
+            self.assertEqual(e._slot_agree(0, prompt, agreed), n)
+            self.assertEqual(e._slot_agree(0, [], agreed), n)   # cached for this decision
+            self.assertEqual(e._slot_agree(0, Bounded(range(n)), {}), n)
+        self.assertEqual(e.pick_slot(Bounded(range(20001))), 0)
+        held[e.BRANCH_BOUNDARY_MIN] = held[16384] = e.TURN_ID
+        prompt = Bounded(held)
+        prompt[12000] = -1
+        self.assertEqual(e._slot_prefix(0, prompt, {}), e.BRANCH_BOUNDARY_MIN)
+        with mock.patch.object(e, "_slot_prefix", wraps=e._slot_prefix) as prefix:
+            self.assertEqual(e.pick_slot(prompt), 0)
+            self.assertEqual(prefix.call_count, 2)   # once per free slot, not a second scan for the winner
+        e.inkling_engine = True
+        e.slot_busy[0] = True
+        e.slot_prompt[0] = held
+        self.assertIsNone(e.pick_slot(Bounded(held + [7]), float("inf")))
+
     def test_the_slot_that_holds_the_conversation(self):
         e = self.engine(3)
         e.slot_held = [[1, 2, 3], [], [1, 2, 3, 4, 5]]

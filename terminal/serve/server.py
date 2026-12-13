@@ -2717,19 +2717,31 @@ class StrataEngine:
     BRANCH_BOUNDARY_MIN = 8192   # the engine's message-boundary checkpoint (STRATA_CACHE_MESSAGE_BOUNDARY) starts at this many tokens
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
+    _SLOT_BLOCK = 4096   # bound temporary slices while slot_cv is held
+
+    def _matching_tokens(self, a: list[int], b: list[int], limit: int) -> int:
+        """Exact prefix, no hashes. Scan equal blocks in C; inspect only the first unequal block."""
+        n = min(limit, len(a), len(b))
+        for start in range(0, n, self._SLOT_BLOCK):
+            end = min(start + self._SLOT_BLOCK, n)
+            if a[start:end] != b[start:end]:
+                for i in range(start, end):
+                    if a[i] != b[i]:
+                        return i
+        return n
+
+    def _last_turn(self, held: list[int], start: int, stop: int) -> int:
+        """Last turn marker in [start, stop), without reversing the entire stream."""
+        for end in range(stop, start, -self._SLOT_BLOCK):
+            block = held[max(start, end - self._SLOT_BLOCK):end]
+            if self.TURN_ID in block:
+                return end - 1 - block[::-1].index(self.TURN_ID)
+        return -1
+
     def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
-        """How many leading tokens slot b's held stream and the prompt share (slice compares: streams reach 100k
-        tokens); `agreed` keeps the answers of one decision."""
+        """How many leading tokens slot b shares with the prompt, cached for one decision."""
         if b not in agreed:
-            h = self.slot_held[b]
-            lo, hi = 0, min(len(h), len(prompt))
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if h[:mid] == prompt[:mid]:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            agreed[b] = lo
+            agreed[b] = self._matching_tokens(self.slot_held[b], prompt, len(prompt))
         return agreed[b]
 
     def _slot_prefix(self, b: int, prompt: list[int], agreed: dict) -> int:
@@ -2742,7 +2754,7 @@ class StrataEngine:
         h = self.slot_held[b]
         if not h:
             return 0
-        if len(h) < len(prompt) and prompt[:len(h)] == h:
+        if len(h) < len(prompt) and self._slot_agree(b, prompt, agreed) == len(h):
             return len(h)
         if getattr(self, "inkling_engine", False):
             # the engine's prompt-end checkpoint (ink_serve.h prompt_ckpt_prefix): the previous prompt but its last token, or, with
@@ -2750,13 +2762,13 @@ class StrataEngine:
             # token in front of that turn (#7241): the next request keeps the history, not the old level turn
             ck = self.slot_prompt[b]
             n = inkling_dialect.ckpt_position(ck, getattr(self, "tail_role_token", -1))
-            if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
+            if n >= 1 and len(prompt) > n and self._matching_tokens(ck, prompt, n) == n:
                 return n
             return 0
-        if self.TURN_ID not in h:
+        last = self._last_turn(h, 0, len(h))
+        if last < 0:
             return 0
         lo = self._slot_agree(b, prompt, agreed)
-        last = len(h) - 1 - h[::-1].index(self.TURN_ID)
         if 0 < last < len(prompt) and last <= lo:
             return last
         # a branch: the same history with the last question replaced agrees with the held stream only up to an
@@ -2766,10 +2778,9 @@ class StrataEngine:
         i = min(lo, len(prompt) - 1, last - 1)
         if i < self.BRANCH_BOUNDARY_MIN:
             return 0
-        window = h[self.BRANCH_BOUNDARY_MIN:i + 1]
-        if self.TURN_ID not in window:
+        i = self._last_turn(h, self.BRANCH_BOUNDARY_MIN, i + 1)
+        if i < 0:
             return 0
-        i -= window[::-1].index(self.TURN_ID)
         # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
         # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
         if not any(self._slot_agree(c, prompt, agreed) < i for c in range(self.batch) if c != b and self.slot_held[c]):
@@ -2793,7 +2804,7 @@ class StrataEngine:
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
             for b in range(self.batch):
                 sp = self.slot_prompt[b]
-                if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
+                if self.slot_busy[b] and sp and len(prompt) > len(sp) and self._matching_tokens(sp, prompt, len(sp)) == len(sp):
                     return None
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
@@ -2810,17 +2821,21 @@ class StrataEngine:
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
             return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
         agreed = {}
-        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
-        best = max(free, key=held_prefix)
+        # Preserve the first free slot on ties and reuse its exact result below.
+        best, best_prefix = free[0], -1
+        for b in free:
+            prefix = self._slot_prefix(b, prompt, agreed)
+            if prefix > best_prefix:
+                best, best_prefix = b, prefix
         # #7226: slot 0 holds a long chat and another slot is free: the drafter's preference gives way (the chat keeps its slot; the request takes an empty or the
         # least recently used slot below).  STRATA_INKLING_KEEP_CHATS=0 brings back the 0.2.22 rule.
         keep0 = getattr(self, "inkling_engine", False) and self._keeps_slot0_chat() and any(b != 0 for b in free)
-        if self.drafter_in_slot_zero() and 0 in free and not keep0 and (best == 0 or held_prefix(best) < self.SLOT0_PREFIX_MAX):
+        if self.drafter_in_slot_zero() and 0 in free and not keep0 and (best == 0 or best_prefix < self.SLOT0_PREFIX_MAX):
             # the DSpark drafter exists only for slot 0 (the engine's spec step and tap ingest are slot 0 only), so a lone request drafts only there. Nothing
             # worth keeping (a held start of fewer than SLOT0_PREFIX_MAX tokens re-prefills in well under a second) beats slot 0; a real conversation keeps its slot
             return 0
         # without --batch-groups a held prefix of any length is taken, as before
-        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
+        if best_prefix >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
         # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
         # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent

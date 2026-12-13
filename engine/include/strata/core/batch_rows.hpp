@@ -6,9 +6,42 @@
 // stage sees the same layout).  The rows travel between the stages of a layer split in hand-off buffers of
 // `handoff_rows` rows, the window's group starting at row `hbase`.
 
+#include <algorithm>
 #include <cstdint>
 
 namespace strata::core {
+
+// Exact membership for the common low IDs. High IDs need only compare
+// against previous rows, never allocate a bitset sized to all loaded slots.
+inline bool batch_slot_seen(const int* rows, int t, uint64_t& seen) {
+    const unsigned slot = static_cast<unsigned>(rows[t]);
+    if (slot < 64) {
+        const uint64_t bit = uint64_t{1} << slot;
+        if (seen & bit) return true;
+        seen |= bit;
+        return false;
+    }
+    for (int i = 0; i < t; ++i) if (rows[i] == rows[t]) return true;
+    return false;
+}
+
+inline bool one_row_per_slot(const int* rows, int S) {
+    uint64_t seen = 0;
+    for (int t = 0; t < S; ++t) if (batch_slot_seen(rows, t, seen)) return false;
+    return S >= 1;
+}
+
+// Borrowed only by a synchronous run_slot_rows call. A prompt not yet
+// at the reply boundary has an empty tail, as does an unpenalised slot.
+struct SlotPenaltyTail {
+    const int32_t* data = nullptr;
+    int64_t count = 0;
+};
+inline SlotPenaltyTail slot_penalty_tail(const int32_t* ids, int64_t n, int64_t reply, int limit) {
+    if (!ids || n <= 0 || limit <= 0 || reply >= n) return {};
+    const int64_t from = std::max<int64_t>({0, reply, n - limit});
+    return {ids + from, n - from};
+}
 
 /// nullptr when the layout is valid, else why not.  `rows[t]` is row t's slot, `pos[t]` its position.  `n_slots`: the
 /// slots the verifier holds; `max_t`: its window capacity; `via_handoff`: the stage hands its rows on or takes them from
@@ -17,10 +50,11 @@ inline const char* batch_rows_error(const int* rows, int S, const int64_t* pos, 
                                     bool via_handoff, int handoff_rows) {
     if (S < 1 || S > max_t || hbase < 0 || (via_handoff && hbase + S > handoff_rows))
         return "verify: batch rows out of range (init_slots)";
+    uint64_t seen = 0;
     for (int t = 0; t < S; ++t) {
         if (rows[t] < 0 || rows[t] >= n_slots) return "verify: a batch row's slot is out of range";
-        for (int u = 0; u < t - 1; ++u)
-            if (rows[u] == rows[t] && rows[t - 1] != rows[t]) return "verify: a slot's proposed rows must be contiguous";
+        if ((t == 0 || rows[t - 1] != rows[t]) && batch_slot_seen(rows, t, seen))
+            return "verify: a slot's proposed rows must be contiguous";
         if (t > 0 && rows[t] == rows[t - 1] && pos[t] != pos[t - 1] + 1)
             return "verify: proposed rows must have consecutive positions";
     }

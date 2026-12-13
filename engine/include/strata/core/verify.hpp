@@ -24,6 +24,7 @@
 #include <cstdio>
 
 #include "strata/core/batch_graph_key.hpp"
+#include "strata/core/batch_rows.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/session.hpp"
@@ -253,8 +254,10 @@ public:
                    std::string& err);
     /// The same over the S slots `rows` (row t is slot rows[t], any distinct slots in any order): the slots not
     /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
+    /// Optional tails has S row-indexed views, borrowed through this synchronous call
+    /// only; each is packed into verifier-owned staging before any device copy.
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
-                       int32_t* out, std::string& err);
+                       int32_t* out, std::string& err, const SlotPenaltyTail* tails = nullptr);
     /// Keep every row of the last batch window.
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
@@ -501,7 +504,7 @@ private:
     std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
     size_t slot_hist_cap_ = 0;
-    bool sample_rows(int S, std::string& err);
+    bool sample_rows(int S, std::string& err, const SlotPenaltyTail* tails = nullptr);
     std::vector<int32_t> slot_hist_h_;                  ///< packed rows retained until sample_rows synchronizes
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;

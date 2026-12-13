@@ -16807,14 +16807,16 @@ int main(int argc, char** argv) {
                 if (pc.on()) pc.begin(pc_ex(), (int) g.n_layers);
                 bt_a_rounds0 = a_rounds; bt_a_swapped0 = a_swapped;
             }
-            for (int t = 0; t < S; ++t) {   // each penalised slot's reply tail for its penalty window (the verifier builds the rows from it and this window's tokens)
+            // Only this thread owns these slots. No BSlot.ids is mutated
+            // until run_slot_rows has packed the histories and returned. The
+            // pipelined path below continues to copy via set_slot_history.
+            strata::core::SlotPenaltyTail tails[strata::kernels::kVerifyMaxT];
+            for (int t = 0; t < S; ++t) {
                 const BSlot& ps = bs[(size_t) rows[t]];
-                if (ps.pen_n <= 0 || (t > 0 && rows[t - 1] == rows[t])) continue;
-                const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
-                ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
+                tails[t] = strata::core::slot_penalty_tail(ps.ids.data(), (int64_t) ps.ids.size(), ps.reply0, ps.pen_n);
             }
             const Clock::time_point w0 = Clock::now();
-            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err, tails) || drive.d.failed) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }

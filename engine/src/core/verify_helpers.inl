@@ -419,12 +419,6 @@ bool batch_gdn_groups_on() { static const bool v = env_nonzero("STRATA_BATCH_GDN
 #define g_batch_gdn_groups (batch_gdn_groups_on())
 
 // every row of a batch window is another slot's (no slot has proposal rows)
-bool one_row_per_slot(const int* rows, int S) {
-    for (int i = 0; i < S; ++i)
-        for (int j = i + 1; j < S; ++j)
-            if (rows[i] == rows[j]) return false;
-    return S >= 1;
-}
 bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && one_row_per_slot(rows, S); }
 
 // The shared expert runs on its own stream, forked off and joined back per layer (`sh_fork` in record_window).  The

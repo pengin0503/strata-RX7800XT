@@ -98,7 +98,7 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 }
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
-                             void* user, int32_t* out, std::string& err) {
+                             void* user, int32_t* out, std::string& err, const SlotPenaltyTail* tails) {
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
@@ -137,8 +137,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         cudaStreamSynchronize(copy_);
         if (prof_on_) collect_profile();
         ++windows;
-        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-        if (!sample_rows(S, err)) return false;
+        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err, tails);
+        if (!sample_rows(S, err, tails)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
         progress_at("decode");
@@ -208,8 +208,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     cudaStreamSynchronize(copy_);
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-    if (!sample_rows(S, err)) return false;
+    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err, tails);
+    if (!sample_rows(S, err, tails)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
     progress_at("decode");
@@ -302,7 +302,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     return true;
 }
 
-bool Verifier::sample_rows(int S, std::string& err) {
+bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails) {
     const VerifyRange sample_range("strata.batch.sample");
     if (S < 0 || S > strata::kernels::kWindowMaxT) {
         err = "verify batch: invalid sample window size";
@@ -328,8 +328,9 @@ bool Verifier::sample_rows(int S, std::string& err) {
         for (int t = 0; t < S; ++t) {
             const int hlen = (int) (offsets[t + 1] - offsets[t]);
             if (!hlen) continue;
-            const auto& tail = slot_tail_[(size_t) last_rows_[t]];
-            strata::kernels::slot_penalty_row(last_rows_, last_tokens_, t, tail.data(), (int64_t) tail.size(),
+            const auto& owned = slot_tail_[(size_t) last_rows_[t]];
+            const auto tail = tails ? tails[t] : SlotPenaltyTail{owned.data(), (int64_t) owned.size()};
+            strata::kernels::slot_penalty_row(last_rows_, last_tokens_, t, tail.data, tail.count,
                                                hlen, slot_hist_h_.data() + offsets[t]);
         }
         const OnDevice on_hist(device_);

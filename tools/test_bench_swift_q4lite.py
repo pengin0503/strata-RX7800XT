@@ -177,7 +177,8 @@ class SwiftBench(SwiftFiles):
         a, b = (report["commands"][side] for side in "AB")
         self.assertTrue(b[1].endswith("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"))
         self.assertEqual(b[2:6], ["--gpu-profile-only", "--card", "card2", "--"])
-        self.assertEqual(b[6:], a)
+        self.assertEqual(b[6:10], ["timeout", "--signal=TERM", "--kill-after=10s", "1800s"])
+        self.assertEqual(b[10:], a)
 
     def test_deny_mix_s_and_stale_pack(self):
         for field, name in (("binary", "strata-mix"), ("native", "Swift-mix-s.gguf"), ("ple", "PLE-Q5_1.gguf"),

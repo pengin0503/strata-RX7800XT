@@ -235,7 +235,10 @@ def command(a, side):
         extra += ["--pcie-frac", 0]
     cmd = engine_command(a, profile, extra) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
     if a.arm == "compute-profile" and side == "B":
-        return ["bash", str(COMPUTE_WRAPPER), "--gpu-profile-only", "--card", a.compute_card, "--", *cmd]
+        # Time-limit the engine inside the wrapper, not the wrapper itself.
+        # subprocess.run(timeout=...) would SIGKILL the restoration trap.
+        return ["bash", str(COMPUTE_WRAPPER), "--gpu-profile-only", "--card", a.compute_card, "--",
+                "timeout", "--signal=TERM", "--kill-after=10s", "1800s", *cmd]
     return cmd
 
 
@@ -341,7 +344,8 @@ def run(a):
         with log.open("w") as stdout, err.open("w") as stderr:
             started = time.perf_counter()
             proc = subprocess.run(report["commands"][side][:-1] + [str(count)],
-                                  stdout=stdout, stderr=stderr, env=env, timeout=1800)
+                                  stdout=stdout, stderr=stderr, env=env,
+                                  timeout=None if power and side == "B" else 1800)
         elapsed = time.perf_counter() - started
         after = swap()
         require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")

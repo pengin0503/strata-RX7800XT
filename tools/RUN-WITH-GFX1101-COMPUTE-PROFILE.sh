@@ -131,7 +131,11 @@ write_sysfs() {
   if [[ -w "$path" ]]; then
     printf '%s\n' "$value" > "$path"
   elif command -v sudo >/dev/null 2>&1; then
-    printf '%s\n' "$value" | sudo tee "$path" >/dev/null
+    if [[ "$GPU_PROFILE_ONLY" -eq 1 ]]; then
+      printf '%s\n' "$value" | sudo -n tee "$path" >/dev/null
+    else
+      printf '%s\n' "$value" | sudo tee "$path" >/dev/null
+    fi
   else
     echo "ERROR: Cannot write to ${path} (insufficient permissions and sudo unavailable)" >&2
     return 1

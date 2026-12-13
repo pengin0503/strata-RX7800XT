@@ -26,6 +26,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     hipblaslt_secondary_layout_test
     kv_mall_dispatch_test
     expert_activation_test
+    layer_lookup_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
@@ -35,6 +36,9 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     endif()
     if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
       add_executable(${_strata_hf_test} "${_strata_hf_src}")
+      if(_strata_hf_test STREQUAL "layer_lookup_test")
+        target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
+      endif()
       target_include_directories(${_strata_hf_test} PRIVATE
         "${_strata_hf_repo_root}"
         "${_strata_hf_repo_root}/engine/include"

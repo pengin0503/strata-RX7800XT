@@ -2,6 +2,7 @@
 #include "strata/core/layout.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 
 namespace strata::core {
@@ -174,6 +175,28 @@ std::string LayerView::name(const char* suffix) const {
     const int n = std::snprintf(buf, sizeof buf, "blk.%lld.%s", (long long) layer_, sfx);
     if (n > 0 && (size_t) n < sizeof buf) return std::string(buf, (size_t) n);
     return "blk." + std::to_string(layer_) + "." + sfx;
+}
+
+const WeightRef* LayerView::get(const char* suffix) const {
+    // Eager verify and prefill look up many tensors per layer. Reuse only the
+    // name buffer, never a table or weight pointer (packs can be reloaded).
+    struct Lookup {
+        std::string key;
+        int64_t layer = 0;
+        size_t prefix = 0;
+    };
+    static thread_local Lookup lookup;
+    const size_t len = suffix ? std::strlen(suffix) : 0;
+    // Bound retained storage for arbitrary caller-provided names.
+    if (len > 96) return table_->find(name(suffix));
+    if (lookup.prefix == 0 || lookup.layer != layer_) {
+        lookup.key.assign(name(nullptr));
+        lookup.prefix = lookup.key.size();
+        lookup.layer = layer_;
+    }
+    lookup.key.resize(lookup.prefix);
+    if (len) lookup.key.append(suffix, len);
+    return table_->find(lookup.key);
 }
 
 bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err) {

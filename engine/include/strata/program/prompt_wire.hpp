@@ -22,13 +22,11 @@ inline bool read_prompt_key(char*& p, std::string& tok, size_t& eq) {
     return true;
 }
 
-inline bool parse_i64_range(const char* s, size_t slen, std::vector<int64_t>& out, std::string& err,
-                            size_t limit = SIZE_MAX) {
-    out.clear();
-    if (s == nullptr) { err = "token list was empty"; return false; }
-    // Scan in place with identical comma/whitespace delimiters and [0, INT32_MAX] validation
-    // as istringstream, without duplicating a multi-megabyte prompt line on the heap.
-    if (slen >= 64) out.reserve(std::min(slen / 5, limit));
+// The caller owns allocation and clears the output if this append fails.
+inline bool append_i64_range(const char* s, size_t slen, std::vector<int64_t>& out, std::string& err,
+                             size_t limit = SIZE_MAX) {
+    const size_t start = out.size();
+    // Scan in place without duplicating a multi-MiB CSV on the heap.
     const char* p = s;
     const char* const end = s + slen;
     auto is_delim = [](unsigned char c) {
@@ -39,20 +37,26 @@ inline bool parse_i64_range(const char* s, size_t slen, std::vector<int64_t>& ou
         if (p >= end) break;
         int32_t id = 0;
         const auto parsed = std::from_chars(p, end, id);
-        if (out.size() >= limit || parsed.ec != std::errc{} || id < 0 || (parsed.ptr != end && !is_delim((unsigned char) *parsed.ptr))) {
+        if (out.size() - start >= limit || parsed.ec != std::errc{} || id < 0 ||
+            (parsed.ptr != end && !is_delim((unsigned char) *parsed.ptr))) {
             err = "invalid token id: expected an integer in [0, 2147483647]";
-            out.clear();
             return false;
         }
         out.push_back(id);
         p = parsed.ptr;
     }
-    if (out.empty()) { err = "token list was empty"; return false; }
+    if (out.size() == start) { err = "token list was empty"; return false; }
     return true;
 }
 
 inline bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
-    return parse_i64_range(s, s ? std::strlen(s) : 0, out, err);
+    out.clear();
+    if (!s) { err = "token list was empty"; return false; }
+    const size_t bytes = std::strlen(s);
+    if (bytes >= 64) out.reserve(bytes / 5);
+    if (append_i64_range(s, bytes, out, err)) return true;
+    out.clear();
+    return false;
 }
 
 // After validation the verifier callbacks and the request can share one
@@ -113,10 +117,15 @@ public:
         // Canonical v2 CSV has 1..10 digits per ID and one comma per gap.
         // Reject impossible sizes before parsing/allocating a large suffix.
         if (branch && (count ? bytes < 2 * count - 1 || bytes > 11 * count - 1 : bytes != 0)) return bad();
-        if (*p && !parse_i64_range(p, bytes, ids, err, count)) return bad();
-        if (ids.size() != count) return bad();
+        if (count > bytes) return bad();
+        // The frame already gives the exact output size. Copy the retained
+        // prefix once and parse directly after it; inserting it in front of
+        // a parsed suffix would move the suffix and could grow geometrically.
+        ids.reserve(static_cast<size_t>(total));
+        if (base) ids.insert(ids.end(), previous_.begin(), previous_.begin() + keep);
+        if (*p && !append_i64_range(p, bytes, ids, err, count)) return bad();
+        if (ids.size() != total) return bad();
         if (base) {
-            ids.insert(ids.begin(), previous_.begin(), previous_.begin() + keep);
             previous_.resize(keep);
             // The validated prefix is already in previous_. Only narrow
             // the new IDs; cap geometric vector growth at the protocol limit.

@@ -1616,10 +1616,20 @@ struct MixRuntime {
             const auto& L = model.layers()[il];
 
             if (L.ple.present && has_ple) {
-                strata::kernels::mix_bf16_gemv_batch_f32(L.ple.key.d_w, d_ple_emb, d_ple_key, N, L.ple.key.N, L.ple.key.K, stream);
+                // Overlap norm_query(d_h) on stream2 with key+value GEMV + norm_key on stream.
+                (void)hipEventRecord(ev_fork, stream);
+                (void)hipStreamWaitEvent(stream2, ev_fork, 0);
+                strata::q4lite::gpu::hc_norm(d_h, L.ple.norm_query, N, kHc, kD, kEps, d_ple_qn, stream2);
+                (void)hipEventRecord(ev_join, stream2);
+
+                strata::kernels::mix_bf16_gemv_quad_batch_f32(
+                    L.ple.key.d_w, L.ple.key.N, d_ple_key,
+                    L.ple.value.d_w, L.ple.value.N, d_ple_val,
+                    nullptr, 0, nullptr,
+                    nullptr, 0, nullptr,
+                    d_ple_emb, N, L.ple.key.K, stream);
                 strata::q4lite::gpu::hc_norm(d_ple_key, L.ple.norm_key, N, kHc, kD, kEps, d_ple_kn, stream);
-                strata::kernels::mix_bf16_gemv_batch_f32(L.ple.value.d_w, d_ple_emb, d_ple_val, N, L.ple.value.N, L.ple.value.K, stream);
-                strata::q4lite::gpu::hc_norm(d_h, L.ple.norm_query, N, kHc, kD, kEps, d_ple_qn, stream);
+                (void)hipStreamWaitEvent(stream, ev_join, 0);
                 strata::q4lite::gpu::ple_gate(d_ple_kn, d_ple_qn, d_ple_val, N, kHc, kD, d_ple_gv, stream);
                 strata::q4lite::gpu::hc_norm(d_ple_gv, L.ple.norm_conv, N, kHc, kD, kEps, d_ple_gvn, stream);
                 strata::q4lite::gpu::ple_conv_only(d_h, d_ple_gv, d_ple_gvn, L.ple.conv, d_ple_hist,
@@ -1627,9 +1637,23 @@ struct MixRuntime {
             }
 
             hc_read_batch(L.hc_attn, N);
-            strata::kernels::mix_fwht128_batch_f32(d_x, d_xr, N, kD, stream);
+            (void)hipEventRecord(ev_fork, stream);
+            (void)hipStreamWaitEvent(stream2, ev_fork, 0);
 
             if (!L.is_qsa) {
+                // Overlap GDN a/b gate projections on stream2 with fwht128 + qkv/z + conv on stream (100% disjoint buffers, HIP-Graph safe).
+                if (use_micro_fuse) {
+                    strata::kernels::mix_gdn_ab_gates_batch_f32(
+                        L.gdn.a, L.gdn.b, d_x, L.gdn.dt_bias, L.gdn.ssm_a,
+                        gdn_vb[il].gate, gdn_vb[il].beta, N, gdn_shape.hv, kD, stream2);
+                } else {
+                    strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, d_x, N, d_a, d_b, stream2);
+                    strata::kernels::mix_gdn_gates_f32(d_a, d_b, L.gdn.dt_bias, L.gdn.ssm_a,
+                                                       gdn_vb[il].gate, gdn_vb[il].beta, gdn_shape.hv, N, stream2);
+                }
+                (void)hipEventRecord(ev_join, stream2);
+
+                strata::kernels::mix_fwht128_batch_f32(d_x, d_xr, N, kD, stream);
                 // Zero-copy GDN verify: write QKV and Z directly into gdn_vb[il], eliminating 60 D2D memcpys/round.
                 if (use_fuse_dense_proj) {
                     strata::kernels::mix_mad1_gemv_pair_batch_f32(
@@ -1648,17 +1672,9 @@ struct MixRuntime {
                     apply_gdn_qkv_z_lora(layer_loras[il], d_x, d_layer_lora_z,
                                          gdn_vb[il].qkv, gdn_vb[il].z, N, L.gdn.qkv.N, L.gdn.z.N, kD, stream);
                 }
-                if (use_micro_fuse) {
-                    strata::kernels::mix_gdn_ab_gates_batch_f32(
-                        L.gdn.a, L.gdn.b, d_x, L.gdn.dt_bias, L.gdn.ssm_a,
-                        gdn_vb[il].gate, gdn_vb[il].beta, N, gdn_shape.hv, kD, stream);
-                } else {
-                    strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, d_x, N, d_a, d_b, stream);
-                    strata::kernels::mix_gdn_gates_f32(d_a, d_b, L.gdn.dt_bias, L.gdn.ssm_a,
-                                                       gdn_vb[il].gate, gdn_vb[il].beta, gdn_shape.hv, N, stream);
-                }
                 strata::kernels::gdn_conv_l2_multi(gdn_states[il].hist, gdn_vb[il].qkv, L.gdn.conv, gdn_vb[il].h,
                                                    gdn_shape.conv_dim(), 2 * gdn_shape.hk, kEps, N, stream);
+                (void)hipStreamWaitEvent(stream, ev_join, 0);
                 strata::kernels::gdn_step_norm_multi(gdn_states[il].S, gdn_vb[il].h, gdn_shape.conv_dim(),
                                                      gdn_vb[il].gate, gdn_vb[il].beta, gdn_vb[il].z, L.gdn.norm,
                                                      kEps, d_mix_out, gdn_shape.hk, gdn_shape.hv, N, nullptr, stream);
@@ -1671,6 +1687,11 @@ struct MixRuntime {
                     apply_dense_lora_list(layer_loras[il].attn_out, d_mix_out, d_layer_lora_z, d_y, N, kD, 4096, stream);
                 }
             } else {
+                // Overlap QSA ix_qk projection on stream2 with fwht128 + q/k/v projections on stream.
+                strata::kernels::mix_bf16_gemv_batch_f32(L.attn.ix_qk.d_w, d_x, d_ixqk, N, L.attn.ix_qk.N, L.attn.ix_qk.K, stream2);
+                (void)hipEventRecord(ev_join, stream2);
+
+                strata::kernels::mix_fwht128_batch_f32(d_x, d_xr, N, kD, stream);
                 if (use_fuse_dense_proj) {
                     strata::kernels::mix_mad1_gemv_triple_batch_f32(
                         L.attn.q.d_codes, L.attn.q.d_scale, d_qkv, L.attn.q.N,
@@ -1693,7 +1714,7 @@ struct MixRuntime {
                     apply_dense_lora_list(layer_loras[il].attn_k, d_x, d_layer_lora_z, d_k, N, L.attn.k.N, kD, stream);
                     apply_dense_lora_list(layer_loras[il].attn_v, d_x, d_layer_lora_z, d_v, N, L.attn.v.N, kD, stream);
                 }
-                strata::kernels::mix_bf16_gemv_batch_f32(L.attn.ix_qk.d_w, d_x, d_ixqk, N, L.attn.ix_qk.N, L.attn.ix_qk.K, stream);
+                (void)hipStreamWaitEvent(stream, ev_join, 0);
 
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
                 if (!strata::q4lite::attn_window_dev(attn_shape, aw, attn_states[il], attn_scratch, attn_win_dev, attn_vb[il],
@@ -1750,21 +1771,27 @@ struct MixRuntime {
             (void)hipEventRecord(ev_join, stream2);
 
             const int eff_top_k = step_env.top_k_for_layer(il);
-            strata::q4lite::gpu::router_fused(L.moe.gate, d_x, L.moe.sh_gate_w,
-                                              kNExp, kD, eff_top_k, /*norm_topk=*/true, N,
-                                              d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream);
-            if (step_env.mass_th > 0.0f && il >= 6 && il <= 35) {
-                strata::kernels::mix_router_prune_mass_f32(d_ridx, d_rw, N, eff_top_k, step_env.mass_min_k, step_env.mass_th, stream);
-            }
-
+            const bool need_mass_prune = (step_env.mass_th > 0.0f && il >= 6 && il <= 35);
             const bool vc_has_moe_lora = has_layer_lora &&
                 (has_active_lora(layer_loras[il].moe_gate) ||
                  has_active_lora(layer_loras[il].moe_up) ||
                  has_active_lora(layer_loras[il].moe_down));
-            if ((use_dedup_moe && N >= 2 && N <= 4) || (vc_has_moe_lora && N >= 1 && N <= kMaxN)) {
+            const bool use_dedup_here = (use_dedup_moe && N >= 2 && N <= 4) || (vc_has_moe_lora && N >= 1 && N <= kMaxN);
+            const bool fuse_dedup_in_router = use_dedup_here && !need_mass_prune &&
+                strata::q4lite::gpu::router_fused_builds_dedup_plan(N, eff_top_k);
+            strata::q4lite::gpu::router_fused(L.moe.gate, d_x, L.moe.sh_gate_w,
+                                              kNExp, kD, eff_top_k, /*norm_topk=*/true, N,
+                                              d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream,
+                                              fuse_dedup_in_router ? static_cast<void*>(d_dedup_plan) : nullptr);
+            if (need_mass_prune) {
+                strata::kernels::mix_router_prune_mass_f32(d_ridx, d_rw, N, eff_top_k, step_env.mass_min_k, step_env.mass_th, stream);
+            }
+
+            if (use_dedup_here) {
+                const int32_t* plan_top_ids = fuse_dedup_in_router ? nullptr : d_ridx;
                 if (vc_has_moe_lora) {
                     strata::kernels::mix_mad1_moe_topk_dedup_gate_up_batch_f32(
-                        L.d_gate_up_table, d_ridx, /*d_x=*/nullptr, d_xr,
+                        L.d_gate_up_table, plan_top_ids, /*d_x=*/nullptr, d_xr,
                         d_gu, d_dedup_plan, N, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
                     apply_moe_gate_up_lora(layer_loras[il], d_x, d_ridx, d_gu, N, eff_top_k, stream);
                     strata::kernels::mix_mad1_moe_topk_dedup_down_batch_f32(
@@ -1773,7 +1800,7 @@ struct MixRuntime {
                     apply_moe_down_lora(layer_loras[il], d_gu, d_ridx, d_down_tmp, N, eff_top_k, stream);
                 } else {
                     strata::kernels::mix_mad1_moe_topk_dedup_batch_f32(
-                        L.d_gate_up_table, L.d_down_table, d_ridx, /*d_x=*/nullptr, d_xr,
+                        L.d_gate_up_table, L.d_down_table, plan_top_ids, /*d_x=*/nullptr, d_xr,
                         d_gu, d_hrot, d_down_tmp, d_dedup_plan, N, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
                 }
 
@@ -1804,26 +1831,39 @@ struct MixRuntime {
         strata::q4lite::gpu::argmax_rows_q4(d_logits, N, kV, d_argmax, 0, stream);
         strata::q4lite::gpu::spec_accept(d_argmax, d_win_ids, N, d_keep, stream);
 
-        // Commit accepted prefix (1..N) across PLE + 30 GDN + 10 QSA layers inside the same graph
+        // Commit accepted prefix (1..N) across PLE + 30 GDN + 10 QSA layers in parallel on stream + stream2 inside the same graph.
+        // When STRATA_Q4_GDN_COMMIT_STATE_ONLY != 0 (default 1), gdn_commit_dev only touches per-layer state (zero shared scratch),
+        // so we can balance GDN commits across both streams alongside QSA + PLE commits.
+        static const bool gdn_commit_state_only = []() {
+            const char* v = std::getenv("STRATA_Q4_GDN_COMMIT_STATE_ONLY");
+            return !(v && std::atoi(v) == 0);
+        }();
+        (void)hipEventRecord(ev_fork, stream);
+        (void)hipStreamWaitEvent(stream2, ev_fork, 0);
         if (has_ple) {
-            strata::q4lite::gpu::ple_hist_commit(d_ple_gvn, d_ple_hist, d_ple_tmp, d_keep, kHD, kPleConvK, kNgram, stream);
+            strata::q4lite::gpu::ple_hist_commit(d_ple_gvn, d_ple_hist, d_ple_tmp, d_keep, kHD, kPleConvK, kNgram, stream2);
         }
+        int gdn_seen = 0;
         for (int il = 0; il < kLayers; ++il) {
             const auto& L = model.layers()[il];
             if (!L.is_qsa) {
+                const bool use_s2 = gdn_commit_state_only && ((gdn_seen & 1) == 1) && (gdn_seen < 24);
+                ++gdn_seen;
                 strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
-                if (!strata::q4lite::gdn_commit_dev(gdn_shape, gw, gdn_states[il], gdn_scratch, gdn_vb[il], N, d_keep, stream, err)) {
+                if (!strata::q4lite::gdn_commit_dev(gdn_shape, gw, gdn_states[il], gdn_scratch, gdn_vb[il], N, d_keep, use_s2 ? stream2 : stream, err)) {
                     std::fprintf(stderr, "ERROR: gdn_commit_dev L%d: %s\n", il, err.c_str());
                     std::exit(1);
                 }
             } else {
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
-                if (!strata::q4lite::attn_window_commit_dev(attn_shape, aw, attn_states[il], attn_win_dev, attn_vb[il], N, d_keep, stream, err)) {
+                if (!strata::q4lite::attn_window_commit_dev(attn_shape, aw, attn_states[il], attn_win_dev, attn_vb[il], N, d_keep, stream2, err)) {
                     std::fprintf(stderr, "ERROR: attn_window_commit_dev L%d: %s\n", il, err.c_str());
                     std::exit(1);
                 }
             }
         }
+        (void)hipEventRecord(ev_join, stream2);
+        (void)hipStreamWaitEvent(stream, ev_join, 0);
     }
 
     void verify_step(const int32_t* win_ids, int N, int32_t* out_am, int& out_keep) {
@@ -2864,7 +2904,7 @@ int main(int argc, char** argv) {
     std::string ids_file;
     int max_tokens = 64;
     int max_ctx = 4096;
-    int prefill_chunk = 128;
+    int prefill_chunk = -1;
     bool prefill_chunk_explicit = false;
     int prefill_repeat = 0;
     int spec_k = 0;

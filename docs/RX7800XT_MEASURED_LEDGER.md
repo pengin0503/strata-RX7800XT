@@ -432,3 +432,29 @@ NEEDLE uses the Japanese fixture from tools/BENCH-LONGCTX-RX7800XT-LINUX.sh line
    - **`STRATA_MIX_SHORT_BATCH_PF=1` (opt-in, preserves 100% MTP KV history via `on_chunk_h` callback)**: 29-tok prompt prefill **`51.0 → 138.0–185.0 tok/s` (`2.7×–3.6×` faster TTFT)**, `JA KLD = 0.000072` (Gold), `Code KLD = 0.000260` (Gold), `top1` exact.
    - **`STRATA_MIX_PF_FP32_ROUTER=1` (opt-in)**: FP32 `hipblasSgemm` prefill router (`2,056 → 2,140 tok/s` at 32K, `+4.1%`, `16K = 2,209 tok/s`, `self_exact = True`).
    - **`STRATA_QSA_PREFILL_FUSE_GFX11=1` (opt-in)**: RDNA 3 WMMA QSA prompt attention (`16K = 2,854.9 tok/s`, `32K = 2,587.7–2,823.9 tok/s`, `+26%–37%`, `self_exact = True`).
+
+## 2026-12-13 [Linux-ROCm10.2-display] Model/Quant-Agnostic Router+Dedup Fusion, Dual-Stream HIP-Graph Overlap & Auto Prefill Ubatch
+
+**PASS / ADOPTED (on `rx7800xt-opt`)**. Stock RX 7800 XT (`auto` power profile, `linux-display`, `15360 MiB` cap), `Qwen4-35B-A3B-mix-s.mix` + `PLE-Q8_0` + `MTP-ptq-e45bb9529f2e`, `--spec 3 --kv int8 --graph 1`, no LoRA, `0-SSD PASS` (`pswpin_delta=0, pswpout_delta=0`), `q4_router_wave_test` PASS, `ci_hardware_free_all.py --quick` 8/8 PASS.
+
+1. **Fused `k_router_n<NT>` + `Mix1DedupPlan` (`engine/src/q4lite/q4_router.cu`, `q4_router.hpp`, `mix_mad1_dedup_mtp.cuh`, `mix_main.cpp`)**:
+   - Built `Mix1DedupPlan` in-place inside `k_router_n`'s `is_last` block directly from register-held `wave_topk` winners via LDS, eliminating 5,360 launches of `moe_dedup_plan_kernel` (`-40.31 ms` in `rocprofv3`) with zero change to FMA order (`KLD = 0.000000`).
+2. **Fused PLE `key + value` Projection (`engine/src/mix/mix_main.cpp`)**:
+   - Merged `L.ple.key` and `L.ple.value` into a single `mix_bf16_gemv_quad_batch_f32` call reading `d_ple_emb` once (`-15` launches/verify round, `KLD = 0.000000`).
+3. **Dual-Stream HIP-Graph Overlap (`engine/src/mix/mix_main.cpp`)**:
+   - Overlapped independent projections & commits on `stream2` inside the captured HIP Graph (`ev_fork`/`ev_join`, 100% disjoint buffers, `KLD = 0.000000`):
+     - PLE `hc_norm(d_h, norm_query)` on `stream2` || `ple key+val` + `norm_key` on `stream`.
+     - GDN `mix_gdn_ab_gates_batch_f32` on `stream2` || `fwht128` + `qkv+z` + `gdn_conv_l2_multi` on `stream` (30 layers).
+     - QSA `ix_qk` on `stream2` || `fwht128` + `q+k+v` on `stream` (10 layers).
+     - Balanced 2-stream commit: `ple_hist_commit` + 10 QSA commits + 12 GDN commits on `stream2` || 18 GDN commits on `stream` (when `STRATA_Q4_GDN_COMMIT_STATE_ONLY != 0`).
+4. **Default Dynamic Safe-Cap Prefill Ubatch (`engine/src/mix/mix_main.cpp`)**:
+   - Changed default `prefill_chunk` from `128` (`1,064.0 tok/s` at 16K) to `-1` (dynamic ubatch clamped to `STRATA_HIP_SAFE_CAP_MIB - 512 MiB` headroom): **out-of-the-box 16K prefill `1,064.0 → 2,105.0–2,118.7 tok/s` (`+97.8%–99.1%`)**, **32K Needle `2,017.5 tok/s` (`85.89 tok/s` post-32K decode, `self-exact KLD = 0.000000`, Needle `3/3` PASS: `AMBER-7419` / `Morimoto` / `418.75`, `0-SSD PASS`)**.
+5. **Real-HW 3-Run Median Decode Results (stock `auto`, exact output parity `KLD = 0.000000`)**:
+   - **JA Decode (`29+256`)**: `91.09` (base) / `92.73` (prior sprint) → **`94.69 tok/s`** (`94.81 / 94.69 / 94.62`, **`+3.95%` vs base**, **`+2.11%` vs prior sprint**).
+   - **Code Decode (`29+256`)**: `149.66` (base) / `152.08` (prior sprint) → **`155.15 tok/s`** (`155.40 / 155.15 / 155.01`, **`+3.67%` vs base**, **`+2.02%` vs prior sprint**).
+6. **Tested & Rejected (Do Not Adopt Default-ON)**:
+   - `STRATA_MIX_MOE_DEDUP_VGPR128=1`: JA `93.06 → 78.96 tok/s` (`-15.2%`), Code `152.37 → 132.17 tok/s` (`-13.3%`). Keep opt-in/OFF.
+   - `hipBLASLt` direct `HIP_R_32F` output: 16K prefill `2,126 → 1,123 tok/s` (`-47%`, no fast Tensile HSS heuristic on ROCm 10.2). Reverted.
+   - `k_router_n` 64-thread (`129` blocks): `+48.58 ms` (`4×` atomic contention + 2-pass serial `wave_topk`). Kept `256`-thread (`33` blocks) + fused `dedup_plan`.
+   - `mix_hc_up_mix` 1-col/block (`2048` blocks) & `mix_hc_down_inject` 2-wave (`64` threads): `+9.05 ms` / `+10.02 ms` regression. Reverted.
+   - `STRATA_GDN_ROLLING_COMMIT=1` & `STRATA_GDN_FUSE_HISTORY=1`: neutral (`92.95–93.00` JA / `152.33–152.92` Code). Kept opt-in.

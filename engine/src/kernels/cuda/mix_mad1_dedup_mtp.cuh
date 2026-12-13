@@ -546,7 +546,7 @@ void mix_mad1_moe_topk_dedup_gate_up_batch_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (!d_gate_up_table || !d_top_ids || !d_x_rot || !d_gu || !d_plan ||
+    if (!d_gate_up_table || !d_x_rot || !d_gu || !d_plan ||
         T <= 0 || T > 5 || top_k <= 0 || T * top_k > 40 || n_embd <= 0 || n_ff <= 0 ||
         (n_embd % kBlockK) != 0 || (n_ff % kBlockK) != 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
@@ -562,12 +562,14 @@ void mix_mad1_moe_topk_dedup_gate_up_batch_f32(
             d_x, d_x_rot, n_embd);
     }
 
-    hipLaunchKernelGGL(
-        moe_dedup_plan_kernel,
-        dim3(1),
-        dim3(64),
-        0, s,
-        d_top_ids, d_plan, T, top_k);
+    if (d_top_ids != nullptr) {
+        hipLaunchKernelGGL(
+            moe_dedup_plan_kernel,
+            dim3(1),
+            dim3(64),
+            0, s,
+            d_top_ids, d_plan, T, top_k);
+    }
 
     const bool use_dpp = env_mix_dpp_reduce();
     auto launch_gu = [&](auto max_c_tag) {
@@ -695,7 +697,7 @@ void mix_mad1_moe_topk_dedup_batch_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (!d_gate_up_table || !d_down_table || !d_top_ids || !d_x_rot || !d_gu || !d_h_rot || !d_down_tmp || !d_plan ||
+    if (!d_gate_up_table || !d_down_table || !d_x_rot || !d_gu || !d_h_rot || !d_down_tmp || !d_plan ||
         T <= 0 || T > 5 || top_k <= 0 || T * top_k > 40 || n_embd <= 0 || n_ff <= 0 ||
         (n_embd % kBlockK) != 0 || (n_ff % kBlockK) != 0) return;
     mix_mad1_moe_topk_dedup_gate_up_batch_f32(

@@ -97,7 +97,7 @@ __device__ __forceinline__ void warp_argmax(float& mv, int& mi) {
 // One Wave32 owns one token. Keep the existing strided softmax reduction order.
 // Each rank stays in its destination lane until the final coalesced stores.
 __device__ __forceinline__ void wave_topk(float (&p)[8], int E, int top_k, int norm_topk,
-                                          int lane, int* idx, float* weights) {
+                                          int lane, int* idx, float* weights, int32_t* s_idx_out = nullptr) {
 #pragma unroll
     for (int i = 0; i < 8; ++i)
         if (32 * i + lane >= E) p[i] = -1.0f;
@@ -129,6 +129,7 @@ __device__ __forceinline__ void wave_topk(float (&p)[8], int E, int top_k, int n
     }
     if (lane < top_k) {
         idx[lane] = id;
+        if (s_idx_out != nullptr) s_idx_out[lane] = id;
         weights[lane] = norm_topk && sum > 0.0f && isfinite(sum) ? weight / sum : weight;
     }
 }
@@ -484,13 +485,26 @@ __global__ void __launch_bounds__(128, 4) k_gemv_bf16_rows(const uint16_t* __res
 
 bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
 
+struct alignas(16) RouterDedupGroup {
+    int32_t eid;
+    uint8_t count;
+    uint8_t pad;
+    uint8_t slots[5];
+    uint8_t toks[5];
+};
+static_assert(sizeof(RouterDedupGroup) == 16, "RouterDedupGroup must match Mix1DedupGroup");
+
 template <int NT>
 __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
-                                                     float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
+                                                     float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr,
+                                                     void* __restrict__ dedup_plan) {
     __shared__ int is_last;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (blockIdx.x < E / 8) {
-        const int row = blockIdx.x * 8 + warp;
+    __shared__ int32_t s_ids[64];
+    __shared__ uint8_t s_rep[64];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    if (blockIdx.x < static_cast<unsigned>(E / 8)) {
+        const int row = static_cast<int>(blockIdx.x) * 8 + warp;
         const float4* wp = reinterpret_cast<const float4*>(gate + static_cast<size_t>(row) * D);
         float acc[NT];
 #pragma unroll
@@ -528,64 +542,120 @@ __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ g
         }
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
         __threadfence();
         is_last = (atomicAdd(ctr, 1u) == gridDim.x - 1) ? 1 : 0;
     }
     router_lds_barrier();
     if (!is_last) return;
     __threadfence();
-    if (warp >= NT) return;
-    const int tok = warp;
-    const float* ltok = logits + static_cast<size_t>(tok) * E;
-    int* oidx = out_idx + tok * top_k;
-    float* ow = out_w + tok * top_k;
-    float p[8];
-    float m = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        p[i] = (i * 32 + lane < E) ? q4_router_ldcg(ltok + i * 32 + lane) : -INFINITY;
-        m = fmaxf(m, p[i]);
-    }
-    m = warp_max(m);
-    float ssum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { const float lv = p[i]; p[i] = (i * 32 + lane < E && isfinite(lv) && isfinite(m)) ? expf(lv - m) : 0.0f; ssum += p[i]; }
-    ssum = warp_sum(ssum);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
-#if defined(__HIP_DEVICE_COMPILE__)
-    wave_topk(p, E, top_k, norm_topk, lane, oidx, ow);
-    if (tok == 0 && lane == 0) *ctr = 0;
-#else
-    float chosen[16];
-    int cidx[16];
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
+    if (warp < NT) {
+        const int tok = warp;
+        const float* ltok = logits + static_cast<size_t>(tok) * E;
+        int* oidx = out_idx + tok * top_k;
+        float* ow = out_w + tok * top_k;
+        float p[8];
+        float m = -INFINITY;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
+            p[i] = (i * 32 + lane < E) ? q4_router_ldcg(ltok + i * 32 + lane) : -INFINITY;
+            m = fmaxf(m, p[i]);
         }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
-        chosen[k] = mv;
-        cidx[k] = mi;
-        csum += mv;
-        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
-    }
-    if (lane == 0) {
+        m = warp_max(m);
+        float ssum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const float lv = p[i]; p[i] = (i * 32 + lane < E && isfinite(lv) && isfinite(m)) ? expf(lv - m) : 0.0f; ssum += p[i]; }
+        ssum = warp_sum(ssum);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
+#if defined(__HIP_DEVICE_COMPILE__)
+        int32_t* s_dst = (dedup_plan != nullptr && tok * top_k + top_k <= 40) ? (s_ids + tok * top_k) : nullptr;
+        wave_topk(p, E, top_k, norm_topk, lane, oidx, ow, s_dst);
+        if (tok == 0 && lane == 0) *ctr = 0;
+#else
+        float chosen[16];
+        int cidx[16];
+        float csum = 0.0f;
         for (int k = 0; k < top_k; ++k) {
-            oidx[k] = cidx[k];
-            ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (chosen[k] / csum) : chosen[k];
+            float bv = -1.0f;
+            int bi = 0x7fffffff;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int e = i * 32 + lane;
+                if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
+            }
+            float mv = bv;
+            int mi = bi;
+            warp_argmax(mv, mi);
+            if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
+            chosen[k] = mv;
+            cidx[k] = mi;
+            csum += mv;
+            if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
         }
-        if (tok == 0) *ctr = 0;
-    }
+        if (lane == 0) {
+            for (int k = 0; k < top_k; ++k) {
+                oidx[k] = cidx[k];
+                ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (chosen[k] / csum) : chosen[k];
+                if (dedup_plan != nullptr && tok * top_k + k < 40) {
+                    s_ids[tok * top_k + k] = cidx[k];
+                }
+            }
+            if (tok == 0) *ctr = 0;
+        }
 #endif
+    }
+    if (dedup_plan != nullptr) {
+        const int M = min(NT * top_k, 40);
+        if (tid < 64 && tid >= M) s_ids[tid] = -1;
+        router_lds_barrier();
+        if (tid < 64) {
+            const int32_t my_eid = (tid < M) ? s_ids[tid] : -1;
+            bool is_rep = (tid < M && my_eid >= 0);
+            if (is_rep) {
+                for (int j = 0; j < tid; ++j) {
+                    if (s_ids[j] == my_eid) {
+                        is_rep = false;
+                        break;
+                    }
+                }
+            }
+            s_rep[tid] = is_rep ? 1 : 0;
+            // All 64 threads participate before reading s_rep; rest of block waits at barrier below.
+        }
+        router_lds_barrier();
+        if (tid < M) {
+            const int32_t my_eid = s_ids[tid];
+            const bool is_rep = (s_rep[tid] != 0);
+            int n_uniq = 0;
+            int g = 0;
+            for (int j = 0; j < M; ++j) {
+                if (j < tid) g += s_rep[j];
+                n_uniq += s_rep[j];
+            }
+            RouterDedupGroup* groups = reinterpret_cast<RouterDedupGroup*>(dedup_plan);
+            if (is_rep) {
+                RouterDedupGroup grp{};
+                grp.eid = my_eid;
+                uint8_t cnt = 0;
+                for (int j = tid; j < M; ++j) {
+                    if (s_ids[j] == my_eid && cnt < 5) {
+                        grp.slots[cnt] = static_cast<uint8_t>(j);
+                        grp.toks[cnt] = static_cast<uint8_t>(j / top_k);
+                        ++cnt;
+                    }
+                }
+                grp.count = cnt;
+                groups[g] = grp;
+            }
+            if (tid >= n_uniq) {
+                RouterDedupGroup empty{};
+                empty.eid = -1;
+                empty.count = 0;
+                groups[tid] = empty;
+            }
+        }
+    }
 }
 
 template <int NT>
@@ -758,19 +828,26 @@ __global__ void __launch_bounds__(256, 2) k_gemv_pair_bf16_n(const uint16_t* __r
     }
 }
 
-void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
+bool router_fused_builds_dedup_plan(int N, int top_k) {
+    static const bool fast = env_default_on("STRATA_Q4_D_ROUTER");
+    const bool router_n_opt_in = env_default_on("STRATA_Q4_ROUTER_N");
+    return fast && router_n_opt_in && N >= 2 && N <= 8 && top_k > 0 && N * top_k <= 40;
+}
+
+void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s, void* dedup_plan) {
     static const bool fast = env_default_on("STRATA_Q4_D_ROUTER");
     const bool router_n_opt_in = env_default_on("STRATA_Q4_ROUTER_N");
     const int ntk = norm_topk ? 1 : 0;
     if (fast && router_n_opt_in) {
+        const int gx = E / 8 + 1;
         switch (N) {
-        case 2: k_router_n<2><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-        case 3: k_router_n<3><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-        case 4: k_router_n<4><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-        case 5: k_router_n<5><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-        case 6: k_router_n<6><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-        case 7: k_router_n<7><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-        case 8: k_router_n<8><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
+        case 2: k_router_n<2><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dedup_plan); return;
+        case 3: k_router_n<3><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dedup_plan); return;
+        case 4: k_router_n<4><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dedup_plan); return;
+        case 5: k_router_n<5><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dedup_plan); return;
+        case 6: k_router_n<6><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dedup_plan); return;
+        case 7: k_router_n<7><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dedup_plan); return;
+        case 8: k_router_n<8><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dedup_plan); return;
         default: break;
         }
     }

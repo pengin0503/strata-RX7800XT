@@ -111,32 +111,39 @@ Check the plan first with `--dry-run`. It does not permanently apply a power pol
   A completed report is **not** a pass for adoption; check long-context behavior,
   corpus KLD, correctness, variance and actual dispatch before changing any defaults.
 
-## Optional T4-7: collect a Swift candidate before measuring
+## T4-7: collect a Swift candidate before measuring
 
-This is a separate training session, not an option to the A/B script. Use the same
-validated Swift assets and a fresh private directory. Keep the original profile as
-input; never point the save option at an existing profile. From a clean shell:
+Use the validated Bash `common` array above. Provide at least one Japanese and one
+code training prompt plus separate held-out cases. All three input flags are repeatable.
+The output directory must be new. Example:
 
 ```bash
-capture=$(mktemp -d) || exit 1
-unset GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION STRATA_DRIVE_TEMP
-STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_NATIVE_ROUTER_256=1 \
-  "$PWD/build-swift-gfx1101/strata" --serve --pack "$swift/pack-trunk40" --native "$swift/trunk40.gguf" \
-  --ple-gguf /data/Qwen4-35B-A3B-PLE-Q8_0.gguf --ple-io direct --kv int8 \
-  --mtp "$swift/mtp-rt-q4" --mtp-draft-vocab "$swift/draft_vocab_ja_code_95k.bin" \
-  --spec 3 --prefill 16384 --max-context 32768 --resident-experts \
-  --expert-profile "$swift/expert-profile.bin" --expert-cache auto --expert-cache-per-layer \
-  --adapt-every 16 --adapt-swaps 32 --expert-profile-save "$capture/swift.bin" \
-  2>"$capture/serve.log"
+capture=(--train-ja "$swift/train-ja.ids" --train-code "$swift/train-code.ids"
+         --holdout "$swift/test-ja.ids" --holdout "$swift/test-code.ids"
+         --out results/swift-profile-01)
+python3 tools/capture_swift_profile.py "${common[@]}" "${capture[@]}" --dry-run
+python3 tools/capture_swift_profile.py "${common[@]}" "${capture[@]}"
 ```
 
-Wait for READY. Submit `GEN 256 <comma-separated Swift token IDs>` on stdin for each
-representative JA and Code training prompt, waiting for DONE each time. Use held-out
-prompts for the actual comparison. Send `QUIT` after the last DONE. The server only
-saves when the adaptive tier collected usable heat with evictable experts. Check
-`expert profile saved to` in the log and verify the new file exists, is nonempty and
-differs from the original. Otherwise there is **no candidate**. When available use
-`--arm profile --candidate-profile "$capture/swift.bin"` with the common arguments.
+Only the training inputs go to the serving engine. The tool compares hashes of
+normalized ID sequences to reject duplicate prompts, including copies with different
+separators. Choose genuinely independent material; this does not detect paraphrases
+or overlapping excerpts. Choose continuations long enough to exercise the adaptive
+tier: the collector requests 256 tokens and rejects fewer than 80.
 
-CPU-only tests: `python3 -m unittest tools.test_bench_swift_q4lite`. They exercise a
-synthetic child process and binary records, never the real GPU or model.
+The collector starts a private `--serve` session with the baseline as input, requires
+partial residency, waits for READY, then waits for DONE after each GEN before sending
+the next. Only this session uses `--expert-profile-save`, with periodic saves disabled
+and a temporary destination. QUIT triggers the engine's exit save. Missing exit
+confirmation, failed requests, expert file reads, system swap changes, a malformed
+40×256 STRP ranking/inverse table or unchanged ranks prevent publication. Inspect
+`serve.log` if the adaptive tier did not collect usable data. The whole protocol has
+a 30-minute timeout. No existing directory or baseline profile is overwritten.
+
+On success `swift.bin` is **a candidate only**. `capture.json` records input hashes,
+request counters and commands for separate held-out `--arm profile` comparisons. Run
+the printed commands from the same working directory with the same assets. They
+do not enable learning. A changed ranking is not evidence of improved performance.
+
+CPU-only tests: `python3 -m unittest tools.test_bench_swift_q4lite tools.test_capture_swift_profile`.
+They exercise synthetic child processes and binary records, not a GPU or real model.

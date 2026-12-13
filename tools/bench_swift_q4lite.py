@@ -92,17 +92,15 @@ def sha(path):
     return digest.hexdigest()
 
 
-def validate(a):
+def validate_assets(a, prompts, arm=None, candidate=None):
     pack, mtp = a.pack, a.mtp
-    files = [a.binary, a.native, a.ple, a.profile, a.tokens, a.vocab,
+    files = [a.binary, a.native, a.ple, a.profile, *prompts, a.vocab,
              *(pack / f for f in ("index.txt", "dense.bin", "native_experts.txt",
                                    "experts.bin", "experts.bin.src.json", "conversions.json")),
              *(mtp / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
-    require((a.arm == "profile") == bool(a.candidate_profile),
-            "--candidate-profile is required only for --arm profile")
-    if a.candidate_profile:
-        files.append(a.candidate_profile)
-        require(sha(a.profile) != sha(a.candidate_profile), "identical expert profiles")
+    if candidate:
+        files.append(candidate)
+        require(sha(a.profile) != sha(candidate), "identical expert profiles")
     for f in files:
         require(f.is_file() and f.stat().st_size, f"missing or empty: {f}")
         require(all(not re.search(r"mix[-_. ]?s\b|mix[-_. ]?s_", str(p), re.I) for p in (f, f.resolve())),
@@ -122,8 +120,8 @@ def validate(a):
     require(not re.search(r"mix[-_. ]?s\b", str(target.metadata.get("general.name", "")), re.I),
             "unexpected mix-s metadata")
     target_types = {t.name: t.type_id for t in target.tensors}
-    if a.arm in ("q6k", "q6k-v2", "kquant-all"):
-        kinds = (12, 13) if a.arm == "kquant-all" else (14,)
+    if arm in ("q6k", "q6k-v2", "kquant-all"):
+        kinds = (12, 13) if arm == "kquant-all" else (14,)
         require(any(t.type_id in kinds and "_exps." not in t.name for t in target.tensors),
                 "target has no matching dense K-quant tensor")
 
@@ -153,12 +151,33 @@ def validate(a):
     vocab = dims[0]
     ids = array.array("i", a.vocab.read_bytes())
     require(len(set(ids)) == len(ids) and min(ids) >= 0 and max(ids) < vocab, "invalid draft vocab")
-    prompt = [int(s) for s in re.split(r"[\s,]+", a.tokens.read_text().strip()) if s]
+    return files, vocab, len(ids)
+
+
+def read_prompt(path, vocab, max_new):
+    prompt = [int(s) for s in re.split(r"[\s,]+", path.read_text().strip()) if s]
     require(len(prompt) >= 2 and min(prompt) >= 0 and max(prompt) < vocab, "bad prompt IDs")
-    require(a.max_new >= 2 and len(prompt) + a.max_new <= 32768, "invalid generation/context length")
+    require(max_new >= 2 and len(prompt) + max_new <= 32768, "invalid generation/context length")
+    return prompt
+
+
+def validate(a):
+    require((a.arm == "profile") == bool(a.candidate_profile),
+            "--candidate-profile is required only for --arm profile")
+    files, vocab, draft = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
+    prompt = read_prompt(a.tokens, vocab, a.max_new)
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
     require(a.repeats >= 3, "at least three timed pairs required")
-    return files, prompt, vocab, len(ids)
+    return files, prompt, vocab, draft
+
+
+def engine_command(a, profile, extra):
+    return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
+                          "--ple-gguf", a.ple, "--ple-io", "direct",
+                          "--expert-profile", profile, "--expert-cache", "auto",
+                          "--expert-cache-per-layer", "--resident-experts", "--kv", "int8",
+                          "--mtp", a.mtp, "--mtp-draft-vocab", a.vocab, "--spec", 3, *extra,
+                          "--prefill", 16384, "--max-context", 32768, "--greedy")))
 
 
 def command(a, side):
@@ -168,13 +187,7 @@ def command(a, side):
         extra += ["--mtp-q4", "head"]
     if a.arm in PARTIAL_DEVICE_HITS_ARMS:
         extra += ["--pcie-frac", 0]
-    return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
-                          "--ple-gguf", a.ple, "--ple-io", "direct",
-                          "--expert-profile", profile, "--expert-cache", "auto",
-                          "--expert-cache-per-layer", "--resident-experts", "--kv", "int8",
-                          "--mtp", a.mtp, "--mtp-draft-vocab", a.vocab, "--spec", 3, *extra,
-                          "--prefill", 16384, "--max-context", 32768, "--greedy",
-                          "--tokens-file", a.tokens, "--max-new", a.max_new)))
+    return engine_command(a, profile, extra) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
 
 
 def swap():

@@ -22,7 +22,7 @@ def gguf(tensors):
     return data
 
 
-class SwiftBench(unittest.TestCase):
+class SwiftFiles(unittest.TestCase):
     def setUp(self):
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
         capture = contextlib.ExitStack()
@@ -84,6 +84,8 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
         self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
         self.args.extend(["--arm", "commit-split", "--max-new", "2"])
 
+
+class SwiftBench(SwiftFiles):
     def run_bench(self, *args):
         with patch.object(bench, "swap", return_value=(0, 0)):
             return bench.main(self.args + list(args))

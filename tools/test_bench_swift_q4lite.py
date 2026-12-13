@@ -180,6 +180,18 @@ class SwiftBench(SwiftFiles):
         self.assertEqual(b[6:10], ["timeout", "--signal=TERM", "--kill-after=10s", "1800s"])
         self.assertEqual(b[10:], a)
 
+    def test_specialized_layer_and_changed_mall_are_explicit(self):
+        self.assertNotEqual(self.run_bench("--dry-run", "--arm", "nibble-layer"), 0)
+        self.assertNotEqual(self.run_bench("--dry-run", "--arm", "nibble-layer", "--nibble-layer", "40"), 0)
+        self.assertEqual(self.run_bench("--dry-run", "--arm", "nibble-layer", "--nibble-layer", "0"), 0)
+        report = json.loads(self.stdout.getvalue())
+        self.assertNotIn("STRATA_HIP_NIBBLE_LAYER", report["env"]["A"])
+        self.assertEqual(report["env"]["B"]["STRATA_HIP_NIBBLE_LAYER"], "0")
+        a, b = bench.arm_env("mall-cold")
+        self.assertEqual(a["STRATA_L2_PF"], "0")
+        self.assertEqual(b["STRATA_L2_PF"], "2")
+        self.assertEqual(b["STRATA_SWIFT_MALL_COLD"], "1")
+
     def test_deny_mix_s_and_stale_pack(self):
         for field, name in (("binary", "strata-mix"), ("native", "Swift-mix-s.gguf"), ("ple", "PLE-Q5_1.gguf"),
                             ("mtp", "mix_s"), ("pack", "MIX-S-pack")):
@@ -259,6 +271,8 @@ class SwiftBench(SwiftFiles):
                 opts.extend(["--lt-tuning", str(table)])
             if arm == "compute-profile":
                 opts.extend(["--compute-card", "card2"])
+            if arm == "nibble-layer":
+                opts.extend(["--nibble-layer", "4"])
             if arm == "ple-copy":
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:

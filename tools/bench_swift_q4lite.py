@@ -61,14 +61,16 @@ ARMS = {
     "topk-mid": ("SWIFT_TOPK_MID", None, "6", {"VERIFY_DEVICE_HITS": "1"}),
     "topk-mass": ("SWIFT_TOPK_MASS", None, "0.92", {"VERIFY_DEVICE_HITS": "1"}),
     "resident-router": ("SWIFT_RESIDENT_MARGIN", None, "0.125", {"VERIFY_DEVICE_HITS": "1"}),
+    "nibble-layer": ("HIP_NIBBLE_LAYER", None, "0", {}),
     "kv-hot": ("KV_HOT_RECENT", None, "8192", {"KV_HOT_SINK": "16"}),
     "kv-cold-q4": ("KV_COLD_Q4", None, "1", {"KV_HOT_RECENT": "8192", "KV_HOT_SINK": "16"}),
     "compute-profile": (None, None, None, {}),
+    "mall-cold": ("L2_PF", "0", "2", {"SWIFT_MALL_COLD": "1", "SWIFT_MALL_TRACE": "1", "VERIFY_DEVICE_HITS": "1"}),
     "q4-head": (None, None, None, {"MTP_Q4_PACKED": "0"}),
     "q4-packed": ("MTP_Q4_PACKED", "0", "1", {}),
     "profile": (None, None, None, {}),
 }
-PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router"}
+PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"}
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
@@ -202,6 +204,9 @@ def validate(a):
     require((a.arm == "compute-profile") == bool(a.compute_card),
             "--compute-card is required only for --arm compute-profile")
     require(not a.compute_card or re.fullmatch(r"card\d+", a.compute_card), "--compute-card must name a DRM card")
+    require((a.arm == "nibble-layer") == (a.nibble_layer is not None),
+            "--nibble-layer is required only for --arm nibble-layer")
+    require(a.nibble_layer is None or 0 <= a.nibble_layer < 40, "--nibble-layer must be 0..39")
     require((a.arm == "profile") == bool(a.candidate_profile),
             "--candidate-profile is required only for --arm profile")
     files, vocab, draft = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
@@ -315,6 +320,8 @@ def run(a):
     if a.lt_tuning:
         for env in report["env"].values():
             env["STRATA_HIPBLASLT_TUNING"] = str(a.lt_tuning.resolve())
+    if a.nibble_layer is not None:
+        report["env"]["B"]["STRATA_HIP_NIBBLE_LAYER"] = str(a.nibble_layer)
     if a.dry_run:
         print(json.dumps(report, indent=2))
         return
@@ -365,6 +372,14 @@ def run(a):
         if side == "B" and a.arm == "resident-router":
             require("experimental Swift resident routing ranks 7..8" in diagnostic,
                     "Swift resident routing not active (requires partial residency and device-hit plan)")
+        if side == "B" and a.arm == "nibble-layer":
+            require(f"Swift mirror layer {a.nibble_layer}: 276 MiB, 256 GGUF round trips" in diagnostic,
+                    "Swift one-layer nibble mirror not initialized (requires the optional HIP build)")
+        if side == "B" and a.arm == "mall-cold":
+            counters = re.findall(r"Swift MALL 128B CTAs: touched=(\d+) all_hits=(\d+) ready=(\d+) invalid=(\d+)", diagnostic)
+            require(counters and any(int(t) > 0 for t, _, _, _ in counters)
+                    and all(int(i) == 0 for _, _, _, i in counters),
+                    "no successful cold-wait MALL prefetch evidence")
         if a.arm in STREAMED_KV_ARMS:
             require(re.search(r"KV streaming: [\d]+ of [\d]+ cells per QSA layer in VRAM", diagnostic),
                     "not a streamed Swift KV run")
@@ -428,6 +443,7 @@ def main(argv=None):
     parser.add_argument("--kv-resident", type=int, default=0, help="explicit K/V streaming window, in cells")
     parser.add_argument("--lt-tuning", type=Path, help="gfx1101 calibration shared by both lt-warm runs")
     parser.add_argument("--compute-card", help="explicit cardN for the compute-profile arm only (may require privileges)")
+    parser.add_argument("--nibble-layer", type=int, help="explicit 0..39 for the optional Swift HIP nibble build")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--arm", choices=ARMS, required=True)
     parser.add_argument("--vram-profile", choices=("display", "auto"), default="display",

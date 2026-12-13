@@ -22,6 +22,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include "strata/core/on_device.hpp"
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -723,173 +725,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
 
 namespace {
 
-// Lane 5: Quantization-agnostic & model-agnostic Zen 5 64-byte aligned double-buffered
-// async H2D copy-stream staging with event handoff. Guarded by dynamic
-// STRATA_UNIVERSAL_ASYNC_PREFETCH (default OFF; zero static const env caching).
-// Enforces 0-SSD PASS (RAM/VRAM only), <= 52 MiB MALL cap, and CUDA sm_86 / HIP gfx1101 parity.
-constexpr size_t kZen5CacheLineBytes = 64;
-constexpr size_t kMallCapTotalStagingBytes = 52ULL * 1024ULL * 1024ULL;
-constexpr size_t kMallCapHalfBufferBytes = kMallCapTotalStagingBytes / 2ULL;  // 26 MiB per ring buffer
-
-inline bool universal_async_prefetch_enabled() {
-    const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
-    if (!v || !*v) return false;
-    return (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-            std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
-            std::strcmp(v, "ON") == 0);
-}
-
-inline size_t align_up_zen5_cl(size_t bytes) {
-    if (bytes == 0) return kZen5CacheLineBytes;
-    const size_t rem = bytes % kZen5CacheLineBytes;
-    if (rem == 0) return bytes;
-    if (bytes > (std::numeric_limits<size_t>::max)() - (kZen5CacheLineBytes - rem)) {
-        return bytes;
-    }
-    return bytes + (kZen5CacheLineBytes - rem);
-}
-
-struct UniversalDoubleBufH2D {
-    cudaStream_t copy_stream = nullptr;
-    cudaEvent_t buf_ready[2] = {nullptr, nullptr};
-    cudaEvent_t handoff_ev = nullptr;
-    uint8_t* pinned_raw[2] = {nullptr, nullptr};
-    uint8_t* pinned_aligned[2] = {nullptr, nullptr};
-    size_t buf_cap = 0;
-    int next_buf = 0;
-    bool initialized = false;
-    bool active_work = false;
-
-    void reset() {
-        if (copy_stream) {
-            cudaStreamSynchronize(copy_stream);
-            cudaStreamDestroy(copy_stream);
-            copy_stream = nullptr;
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (buf_ready[i]) {
-                cudaEventDestroy(buf_ready[i]);
-                buf_ready[i] = nullptr;
-            }
-            if (pinned_raw[i]) {
-                cudaFreeHost(pinned_raw[i]);
-                pinned_raw[i] = nullptr;
-                pinned_aligned[i] = nullptr;
-            }
-        }
-        if (handoff_ev) {
-            cudaEventDestroy(handoff_ev);
-            handoff_ev = nullptr;
-        }
-        buf_cap = 0;
-        next_buf = 0;
-        initialized = false;
-        active_work = false;
-    }
-
-    ~UniversalDoubleBufH2D() { reset(); }
-
-    bool ensure_capacity(size_t want_bytes, std::string& err) {
-        // Quantization-agnostic byte sizing: align to Zen 5 64-byte cache line and cap at 26 MiB per buffer
-        // so double-buffered staging strictly respects <= 52 MiB MALL cap.
-        const size_t target = std::min<size_t>(align_up_zen5_cl(want_bytes), kMallCapHalfBufferBytes);
-        if (initialized && buf_cap >= target) return true;
-        if (!initialized) {
-            cudaError_t e = cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
-            if (e != cudaSuccess) {
-                err = std::string("UniversalDoubleBufH2D: stream create failed: ") + cudaGetErrorString(e);
-                return false;
-            }
-            for (int i = 0; i < 2; ++i) {
-                e = cudaEventCreateWithFlags(&buf_ready[i], cudaEventDisableTiming);
-                if (e != cudaSuccess) {
-                    reset();
-                    err = std::string("UniversalDoubleBufH2D: event create failed: ") + cudaGetErrorString(e);
-                    return false;
-                }
-            }
-            e = cudaEventCreateWithFlags(&handoff_ev, cudaEventDisableTiming);
-            if (e != cudaSuccess) {
-                reset();
-                err = std::string("UniversalDoubleBufH2D: handoff event failed: ") + cudaGetErrorString(e);
-                return false;
-            }
-            initialized = true;
-        }
-        if (buf_cap < target) {
-            cudaStreamSynchronize(copy_stream);
-            const size_t alloc_bytes = target + kZen5CacheLineBytes;
-            for (int i = 0; i < 2; ++i) {
-                if (pinned_raw[i]) {
-                    cudaFreeHost(pinned_raw[i]);
-                    pinned_raw[i] = nullptr;
-                    pinned_aligned[i] = nullptr;
-                }
-                const cudaError_t e = cudaHostAlloc((void**) &pinned_raw[i], alloc_bytes, cudaHostAllocDefault);
-                if (e != cudaSuccess) {
-                    reset();
-                    err = std::string("UniversalDoubleBufH2D: pinned alloc failed: ") + cudaGetErrorString(e);
-                    return false;
-                }
-                const uintptr_t addr = reinterpret_cast<uintptr_t>(pinned_raw[i]);
-                const uintptr_t aligned = (addr + (kZen5CacheLineBytes - 1)) & ~(uintptr_t)(kZen5CacheLineBytes - 1);
-                pinned_aligned[i] = reinterpret_cast<uint8_t*>(aligned);
-            }
-            buf_cap = target;
-        }
-        return true;
-    }
-
-    bool enqueue_h2d(uint8_t* dst, const uint8_t* host_src, size_t n, std::string& err) {
-        if (n == 0) return true;
-        const size_t chunk_cap = std::min<size_t>(n, kMallCapHalfBufferBytes);
-        if (!ensure_capacity(chunk_cap, err)) return false;
-        size_t off = 0;
-        while (off < n) {
-            const size_t step = std::min<size_t>(n - off, buf_cap);
-            const int b = next_buf;
-            next_buf ^= 1;
-            // Wait only for this staging slot's prior DMA to finish before overwriting host staging buffer
-            cudaError_t e = cudaEventSynchronize(buf_ready[b]);
-            if (e != cudaSuccess) {
-                err = std::string("UniversalDoubleBufH2D: event sync failed: ") + cudaGetErrorString(e);
-                return false;
-            }
-            std::memcpy(pinned_aligned[b], host_src + off, step);
-            e = cudaMemcpyAsync(dst + off, pinned_aligned[b], step, cudaMemcpyHostToDevice, copy_stream);
-            if (e != cudaSuccess) {
-                err = std::string("UniversalDoubleBufH2D: H2D async failed: ") + cudaGetErrorString(e);
-                return false;
-            }
-            e = cudaEventRecord(buf_ready[b], copy_stream);
-            if (e != cudaSuccess) {
-                err = std::string("UniversalDoubleBufH2D: event record failed: ") + cudaGetErrorString(e);
-                return false;
-            }
-            active_work = true;
-            off += step;
-        }
-        return true;
-    }
-
-    bool sync_and_handoff(std::string& err) {
-        if (!initialized || !active_work) return true;
-        cudaError_t e = cudaEventRecord(handoff_ev, copy_stream);
-        if (e == cudaSuccess) e = cudaStreamWaitEvent((cudaStream_t) 0, handoff_ev, 0);
-        if (e == cudaSuccess) e = cudaStreamSynchronize(copy_stream);
-        active_work = false;
-        if (e != cudaSuccess) {
-            err = std::string("UniversalDoubleBufH2D: sync/handoff failed: ") + cudaGetErrorString(e);
-            return false;
-        }
-        return true;
-    }
-};
-
-UniversalDoubleBufH2D& universal_h2d_pool() {
-    static UniversalDoubleBufH2D pool;
-    return pool;
-}
+#include "universal_h2d.inl"
 
 }  // namespace
 
@@ -907,16 +743,10 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
-    if (universal_async_prefetch_enabled()) {
-        auto& pool = universal_h2d_pool();
-        if (!pool.enqueue_h2d(dst, host_blob, n, err)) return false;
-        if (n < cap) {
-            const cudaError_t e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), pool.copy_stream);
-            if (e != cudaSuccess) {
-                err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
-                return false;
-            }
-        }
+    const BlobPart part{host_blob, n, 0};
+    bool staged = false;
+    if (!universal_h2d_pool().try_submit(dst, &part, 1, n, cap, staged, err)) return false;
+    if (staged) {
         ++fills_;
         return true;
     }
@@ -958,21 +788,9 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
     }
-    if (universal_async_prefetch_enabled()) {
-        auto& pool = universal_h2d_pool();
-        for (int i = 0; i < n; ++i) {
-            if (parts[i].n == 0) continue;
-            if (!pool.enqueue_h2d(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, err)) return false;
-        }
-        if (max_end < (uint64_t) cap) {
-            const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end),
-                                                  pool.copy_stream);
-            if (e != cudaSuccess) {
-                err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
-                return false;
-            }
-        }
-    } else {
+    bool staged = false;
+    if (!universal_h2d_pool().try_submit(dst, parts, n, (size_t) max_end, cap, staged, err)) return false;
+    if (!staged) {
         for (int i = 0; i < n; ++i) {
             if (parts[i].n == 0) continue;
             const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice,
@@ -996,9 +814,10 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
 }
 
 bool ExpertCache::sync_queued(std::string& err) {
-    if (universal_async_prefetch_enabled()) {
-        if (!universal_h2d_pool().sync_and_handoff(err)) return false;
-    }
+    // The opt-in is read dynamically. Never strand earlier work if it changed before this fence.
+    bool fenced = false;
+    if (!universal_h2d_pool().sync_and_handoff(err, &fenced)) return false;
+    if (fenced) return true;
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);

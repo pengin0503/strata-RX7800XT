@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 
@@ -121,8 +122,9 @@ inline int64_t low_vram_pin_slots(int64_t resident_slots, int64_t total_experts,
     if (resident_slots <= 0 || total_experts <= 0) return 0;
     double frac = 0.0;
     if (pin_env != nullptr && pin_env[0] != '\0') {
-        frac = std::max(0.0, std::min(0.75, std::atof(pin_env)));
-    } else if (resident_slots * 4 < total_experts) {
+        const double parsed = std::atof(pin_env);
+        frac = std::isfinite(parsed) ? std::max(0.0, std::min(0.75, parsed)) : 0.0;
+    } else if (resident_slots <= (total_experts - 1) / 4) {
         frac = 0.25;
     }
     if (!(frac > 0.0)) return 0;

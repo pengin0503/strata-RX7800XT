@@ -18,7 +18,24 @@ namespace avx2 {
 
 // ---- Bit-exact optimized AVX2 cold-expert dots (0 EVEX/ZMM instructions, 0 ULP diff vs x86_dots.inc) ----
 
+static inline __m128i load_q8k_bsums_pair_avx2(const int16_t* bsums) {
+    // Eliminates microcoded vphaddw: each bsums[k] is in [-2048, +2032], so pairwise sums are in [-4096, +4064] (exact in int16_t).
+    const __m256i p32 = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) bsums), _mm256_set1_epi16(1));
+    return _mm_packs_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
+}
+
+static inline long long load_sign64_q2xs(uint32_t idx) {
+    long long v = 0;
+    std::memcpy(&v, keven_signs_q2xs + 8 * (size_t) idx, sizeof(v));
+    return v;
+}
+
 void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK8_0 == 0);
     const int nb = n / QK8_0;
     const block_q8_0* STRATA_RESTRICT x = (const block_q8_0*) vx;
@@ -60,6 +77,11 @@ void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_q4_K* STRATA_RESTRICT x = (const block_q4_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -93,8 +115,7 @@ void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         const int8_t*  STRATA_RESTRICT q8 = y[i].qs;
 
         const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
-        const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
-        const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
+        const __m128i q8s = load_q8k_bsums_pair_avx2(y[i].bsums);
         const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
         acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
 
@@ -132,6 +153,11 @@ void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_q5_K* STRATA_RESTRICT x = (const block_q5_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -144,7 +170,6 @@ void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i m16 = _mm256_set1_epi8(16);
-    const __m128i mzero = _mm_setzero_si128();
     __m256 acc = _mm256_setzero_ps();
     float summs = 0.f;
 
@@ -167,11 +192,9 @@ void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         utmp[0] &= kmask1;
 
         const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
-        const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
-        const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
+        const __m128i q8s = load_q8k_bsums_pair_avx2(y[i].bsums);
         const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
-        const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
-        summs += dmin * _mm_extract_epi32(hsum, 0);
+        summs += dmin * hsum_i32_4(prod);
 
         const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);
         const __m256i scales = MM256_SET_M128I(sc128, sc128);
@@ -205,6 +228,11 @@ void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_q6_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_q6_K* STRATA_RESTRICT x = (const block_q6_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -284,14 +312,19 @@ void dot_q6_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_iq4_xs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_iq4_xs* STRATA_RESTRICT x = (const block_iq4_xs*) vx;
     const block_q8_K*   STRATA_RESTRICT y = (const block_q8_K*) vy;
     const int nb = n / QK_K;
 
     // Unsigned |kvalues_iq4nl[k]| LUT + bit-3 sign mask eliminates both vpsignb(x,x) and dual 128-bit shuffles.
-    static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
-    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
+    alignas(16) static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*) kAbsIq4nl));
     const __m256i m4b = _mm256_set1_epi8(0x0F);
     const __m256i bit3 = _mm256_set1_epi8(0x08);
 
@@ -341,12 +374,16 @@ void dot_iq4_xs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
 }
 
 void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_iq3_xxs* STRATA_RESTRICT x = (const block_iq3_xxs*) vx;
     const block_q8_K*    STRATA_RESTRICT y = (const block_q8_K*) vy;
     const int nb = n / QK_K;
 
-    const uint64_t* signs64 = (const uint64_t*) keven_signs_q2xs;
     uint32_t aux32[2];
 
     __m256 accumf = _mm256_setzero_ps();
@@ -376,11 +413,11 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
             std::memcpy(aux32, gas, 8);
             gas += 8;
             const __m256i s2_1 = _mm256_set_epi64x(
-                (long long) signs64[(aux32[0] >> 21) & 127], (long long) signs64[(aux32[0] >> 14) & 127],
-                (long long) signs64[(aux32[0] >>  7) & 127], (long long) signs64[(aux32[0] >>  0) & 127]);
+                load_sign64_q2xs((aux32[0] >> 21) & 127), load_sign64_q2xs((aux32[0] >> 14) & 127),
+                load_sign64_q2xs((aux32[0] >>  7) & 127), load_sign64_q2xs((aux32[0] >>  0) & 127));
             const __m256i s2_2 = _mm256_set_epi64x(
-                (long long) signs64[(aux32[1] >> 21) & 127], (long long) signs64[(aux32[1] >> 14) & 127],
-                (long long) signs64[(aux32[1] >>  7) & 127], (long long) signs64[(aux32[1] >>  0) & 127]);
+                load_sign64_q2xs((aux32[1] >> 21) & 127), load_sign64_q2xs((aux32[1] >> 14) & 127),
+                load_sign64_q2xs((aux32[1] >>  7) & 127), load_sign64_q2xs((aux32[1] >>  0) & 127));
             const __m256i dot1 = _mm256_maddubs_epi16(q2_1, _mm256_sign_epi8(q8_1, s2_1));
             const __m256i dot2 = _mm256_maddubs_epi16(q2_2, _mm256_sign_epi8(q8_2, s2_2));
             const int16_t ls1 = (int16_t) (2 * (aux32[0] >> 28) + 1);
@@ -397,6 +434,11 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
 // ---- 4-row shared-activation AVX2 kernels (zero EVEX/ZMM instructions; Alder/Raptor Lake safe) ----
 
 void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
@@ -417,11 +459,14 @@ void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_ba
 
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                const char* pr = (const char*) &rows[r][i + 2];
+                _mm_prefetch(pr,      _MM_HINT_T0);
+                _mm_prefetch(pr + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
-        const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
-        const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
+        const __m128i q8s = load_q8k_bsums_pair_avx2(y[i].bsums);
         const __m256i q8v[8] = {
             _mm256_loadu_si256((const __m256i*) (y[i].qs +   0)),
             _mm256_loadu_si256((const __m256i*) (y[i].qs +  32)),
@@ -473,6 +518,11 @@ void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_ba
 }
 
 void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
@@ -484,15 +534,19 @@ void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_
     };
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
-    static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
-    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
+    alignas(16) static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*) kAbsIq4nl));
     const __m256i m4b = _mm256_set1_epi8(0x0F);
     const __m256i bit3 = _mm256_set1_epi8(0x08);
 
     __m256 accum[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     for (int ibl = 0; ibl < nb; ++ibl) {
         if (ibl + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][ibl + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                const char* pr = (const char*) &rows[r][ibl + 2];
+                _mm_prefetch(pr,      _MM_HINT_T0);
+                _mm_prefetch(pr + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[ibl].d;
         const __m256i q8v[8] = {
@@ -537,6 +591,11 @@ void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_
 }
 
 void dot_q8_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     assert(n % QK8_0 == 0);
     const int nb = n / QK8_0;
     const uint8_t* wb = (const uint8_t*) w_base;

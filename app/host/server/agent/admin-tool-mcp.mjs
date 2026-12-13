@@ -92,26 +92,37 @@ export async function runAsAdministrator(args, { platform = process.platform, ru
   if (platform !== 'win32') return { ok: false, text: 'Run as administrator works on Windows only.' };
   if (!command) return { ok: false, text: 'Give the PowerShell command to run.' };
   const dir = mkdtempSync(join(tmpdir(), 'strata-admin-'));
-  const inner = join(dir, 'command.ps1'), launcher = join(dir, 'ask.ps1'), out = join(dir, 'output.txt'), statusFile = join(dir, 'status.json');
-  // a byte-order mark, so Windows PowerShell 5.1 reads the command's own non-ASCII text as UTF-8
-  writeFileSync(inner, '﻿' + innerScript(command, out, statusFile), 'utf8');
-  writeFileSync(launcher, '﻿' + launcherScript(inner), 'utf8');
-  const ended = await run(launcher, timeoutMs);
-  const read = f => { try { return readFileSync(f, 'utf8').replace(/^﻿/, ''); } catch { return null; } };
-  let status = null;
-  try { status = JSON.parse(read(statusFile) ?? 'null'); } catch { status = null; }
-  const result = resultText({ ...ended, output: read(out) ?? '', status });
-  if (!ended.timedOut) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* the elevated side may still hold a file */ } }
-  return result;
+  let timedOut = false;
+  try {
+    const inner = join(dir, 'command.ps1'), launcher = join(dir, 'ask.ps1'), out = join(dir, 'output.txt'), statusFile = join(dir, 'status.json');
+    // a byte-order mark, so Windows PowerShell 5.1 reads the command's own non-ASCII text as UTF-8
+    writeFileSync(inner, '\uFEFF' + innerScript(command, out, statusFile), { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(launcher, '\uFEFF' + launcherScript(inner), { encoding: 'utf8', mode: 0o600 });
+    const ended = await run(launcher, timeoutMs);
+    timedOut = Boolean(ended?.timedOut);
+    const read = f => { try { return readFileSync(f, 'utf8').replace(/^\uFEFF/, ''); } catch { return null; } };
+    let status = null;
+    try { status = JSON.parse(read(statusFile) ?? 'null'); } catch { status = null; }
+    return resultText({ ...ended, output: read(out) ?? '', status });
+  } finally {
+    if (!timedOut) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* the elevated side may still hold a file */ } }
+  }
 }
 
 /** Start the launcher (not elevated itself) and wait for it, at most `timeoutMs`. */
 export function runLauncher(launcher, timeoutMs) {
+  const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS;
   return new Promise(resolve => {
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', launcher], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '', done = false;
-    child.stderr.on('data', d => { stderr += d; });
-    const timer = setTimeout(() => { if (done) return; done = true; child.kill(); resolve({ code: null, timedOut: true, stderr }); }, timeoutMs);
+    child.stderr.on('data', d => { if (stderr.length < MAX_OUTPUT) stderr += d.toString().slice(0, MAX_OUTPUT - stderr.length); });
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { child.kill(); } catch { /* already exited */ }
+      resolve({ code: null, timedOut: true, stderr });
+    }, safeTimeoutMs);
+    timer.unref?.();
     child.on('error', e => { if (done) return; done = true; clearTimeout(timer); resolve({ code: NOT_STARTED, stderr: String(e.message) }); });
     child.on('close', code => { if (done) return; done = true; clearTimeout(timer); resolve({ code, stderr }); });
   });
@@ -122,6 +133,7 @@ const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ..
 async function handle(line) {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
   const { id, method, params } = msg;
   if (id === undefined) return;
   try {
@@ -142,5 +154,9 @@ async function handle(line) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  createInterface({ input: process.stdin }).on('line', line => { void handle(line); }).on('close', () => process.exit(0));
+  let pending = 0, closed = false;
+  const finish = () => { if (closed && pending === 0) process.exit(0); };
+  createInterface({ input: process.stdin })
+    .on('line', line => { pending++; void handle(line).finally(() => { pending--; finish(); }); })
+    .on('close', () => { closed = true; finish(); });
 }

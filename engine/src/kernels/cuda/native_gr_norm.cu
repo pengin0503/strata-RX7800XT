@@ -34,45 +34,104 @@
 namespace strata::kernels {
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kNormWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kNormWarpFullMask = 0xffffffffu;
+#endif
+
 __device__ __forceinline__ float norm_warp_sum(float value) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x168, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x164, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x162, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x161, 0xF, 0xF, false));
+    return value;
+#else
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += __shfl_xor_sync(kNormWarpFullMask, value, offset, 32);
     }
     return value;
+#endif
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_GR_NORM_LAUNCH_BOUNDS(BS) __launch_bounds__((BS), (BS) <= 256 ? 4 : 1)
+#else
+#define STRATA_GR_NORM_LAUNCH_BOUNDS(BS) __launch_bounds__((BS))
+#endif
+
+__device__ __forceinline__ void norm_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 template<int BlockSize>
-__global__ void weighted_rms_norm(const float* __restrict__ input,
+__global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const float* input,
                                    const float* __restrict__ gamma,
-                                   float* __restrict__ output, int n_cols, float epsilon) {
+                                   float* output, int n_cols, float epsilon) {
     const int tid = threadIdx.x;
     const std::size_t row = std::size_t(blockIdx.y) * gridDim.x + blockIdx.x;
     const std::size_t row_offset = row * n_cols;
     input += row_offset;
     gamma += std::size_t(blockIdx.x) * n_cols;
     output += row_offset;
+    // Cache up to 4 elements/thread in registers (covers all n_cols <= 4096 with BlockSize=1024 and
+    // all n_cols < 1024 with BlockSize=256) to halve global reads of `input` while remaining bit-exact.
+    constexpr int kRegCap = 4;
+    float vals[kRegCap];
     float partial = 0.0f;
-    for (int col = tid; col < n_cols; col += BlockSize) {
-        const float value = input[col];
-        partial += value * value;
+    const bool cached = (n_cols <= BlockSize * kRegCap);
+    if (cached) {
+#pragma unroll
+        for (int r = 0; r < kRegCap; ++r) {
+            if (r * BlockSize >= n_cols) break;
+            const int col = tid + r * BlockSize;
+            const float value = (col < n_cols) ? input[col] : 0.0f;
+            vals[r] = value;
+            partial += value * value;
+        }
+    } else {
+        for (int col = tid; col < n_cols; col += BlockSize) {
+            const float value = input[col];
+            partial += value * value;
+        }
     }
 
     // Pinned block_reduce<SUM,BlockSize>: every warp repeats the final XOR
     // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
     __shared__ float sums[32];
     partial = norm_warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = 0.0f;
-    if (lane < BlockSize / 32) partial = sums[lane];
+    const int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = partial;
+    norm_lds_barrier();
+    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
     partial = norm_warp_sum(partial);
 
     const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (int col = tid; col < n_cols; col += BlockSize) {
-        output[col] = scale * input[col] * gamma[col];
+    const float denom = mean + epsilon;
+    const float scale = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    if (cached) {
+#pragma unroll
+        for (int r = 0; r < kRegCap; ++r) {
+            if (r * BlockSize >= n_cols) break;
+            const int col = tid + r * BlockSize;
+            if (col < n_cols) output[col] = scale * vals[r] * __ldg(gamma + col);
+        }
+    } else {
+        for (int col = tid; col < n_cols; col += BlockSize) {
+            output[col] = scale * input[col] * __ldg(gamma + col);
+        }
     }
 }
 
@@ -96,14 +155,21 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
     check_pointer(gamma);
     check_pointer(output);
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
-    const dim3 grid{unsigned(n_rows), unsigned(n_tok), 1u};
-    if (n_cols < 1024)
-        weighted_rms_norm<256><<<grid, 256, 0, cuda_stream>>>(input, gamma, output, n_cols, epsilon);
-    else
-        weighted_rms_norm<1024><<<grid, 1024, 0, cuda_stream>>>(input, gamma, output, n_cols, epsilon);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        throw std::runtime_error(std::string("native GR RMSNorm launch: ") + cudaGetErrorString(error));
+    constexpr int kMaxGridY = 65535;
+    const std::size_t tok_stride = std::size_t(n_rows) * std::size_t(n_cols);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+        const dim3 grid{unsigned(n_rows), unsigned(chunk), 1u};
+        const float* in_ptr = input + std::size_t(t0) * tok_stride;
+        float* out_ptr = output + std::size_t(t0) * tok_stride;
+        if (n_cols < 1024)
+            weighted_rms_norm<256><<<grid, 256, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);
+        else
+            weighted_rms_norm<1024><<<grid, 1024, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);
+        const auto error = cudaGetLastError();
+        if (error != cudaSuccess)
+            throw std::runtime_error(std::string("native GR RMSNorm launch: ") + cudaGetErrorString(error));
+    }
 }
 
 } // namespace strata::kernels

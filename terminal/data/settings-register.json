@@ -26804,7 +26804,8 @@
     }
    ],
    "group": "engine",
-   "description": "Use non-temporal (__builtin_nontemporal_load) reads for the B=1 MoE expert weights on gfx1101 (W13 types IQ3_S/IQ3_XXS/IQ2_XXS and W2 type IQ4_NL) to bypass the 64 MiB Infinity Cache (MALL) and keep the KV cache resident (default 1 on gfx1101; 0 disables)."
+   "description": "Use non-temporal (__builtin_nontemporal_load) reads for the B=1 MoE expert weights on gfx1101 (W13 types IQ3_S/IQ3_XXS/IQ2_XXS and W2 type IQ4_NL) to bypass the 64 MiB Infinity Cache (MALL) and keep the KV cache resident (default 1 on gfx1101; 0 disables).",
+   "status": "default"
   },
   {
    "name": "STRATA_INK_RDNA3_SPLITKV8",

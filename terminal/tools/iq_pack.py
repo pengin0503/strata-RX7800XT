@@ -47,12 +47,14 @@ if sys.platform == "win32":
 import argparse
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
-import sys
+import tempfile
 
 import numpy as np
 
@@ -146,7 +148,6 @@ class Model:
     """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
 
     def __init__(self, first: pathlib.Path):
-        import re
         m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", first.name)
         paths = [first]
         if m:
@@ -161,19 +162,30 @@ class Model:
         self.sizes = [p.stat().st_size for p in paths]
         check_split(self.files)
         self.where = {}
-        for p, g in zip(paths, self.files):
-            mm = np.memmap(p, dtype=np.uint8, mode="r")
-            for t in g.tensors:
-                size = t.expected_bytes()
-                if size is None or g.data_start + t.offset + size > mm.size:
-                    raise ValueError(f"{p.name}: unsupported or truncated tensor {t.name}")
-                if t.name in self.where:
-                    raise ValueError(f"{p.name}: duplicate tensor {t.name}")
-                self.where[t.name] = (g, t, mm, p)
+        self.mmaps = []
+        try:
+            for p, g in zip(paths, self.files):
+                mm = np.memmap(p, dtype=np.uint8, mode="r")
+                self.mmaps.append(mm)
+                for t in g.tensors:
+                    size = t.expected_bytes()
+                    if size is None or g.data_start + t.offset + size > mm.size:
+                        raise ValueError(f"{p.name}: unsupported or truncated tensor {t.name}")
+                    if t.name in self.where:
+                        raise ValueError(f"{p.name}: duplicate tensor {t.name}")
+                    self.where[t.name] = (g, t, mm, p)
+        except BaseException:
+            self.close()
+            raise
 
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]
         return tensor_bytes(mm, g, t)
+
+    def close(self) -> None:
+        for mm in self.mmaps:
+            _close_memmap(mm)
+        self.mmaps.clear()
 
 
 def check_split(files) -> None:
@@ -208,13 +220,86 @@ ALIGN = 64
 NVFP4_TAIL = 16          # {s_gate, s_up, s_down, 0} after an NVFP4 expert blob
 
 
+def _reject_non_finite_json(token: str):
+    raise ValueError("non-finite JSON constant: %s" % token)
+
+
+def _run_subprocess_checked(cmd: list[str], timeout: float = 300.0) -> None:
+    popen_kwargs: dict = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        rc = proc.wait(timeout=timeout)
+    except BaseException:
+        if proc.poll() is None:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        raise
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
+def _close_memmap(mm) -> None:
+    m = getattr(mm, "_mmap", None)
+    if m is not None:
+        try:
+            m.close()
+        except OSError:
+            pass
+
+
+def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def read_index(path: pathlib.Path):
     rows, header = {}, []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.startswith("#"):
             header.append(line)
             continue
         f = line.split()
+        if not f:
+            continue
         rows[f[0]] = f
     return header, rows
 
@@ -251,15 +336,17 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
         got = (np.frombuffer(data, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
         rec.update(method="dequantize->bf16 round-to-nearest-even (--compat-bf16)" if type_name not in FLOAT else
                    "%s->bf16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
+        err_bf16 = float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0
         rec.update(exact=bool(np.array_equal(got, values)),
-                   max_abs_err=float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0)
+                   max_abs_err=err_bf16 if math.isfinite(err_bf16) else None)
         return "4", data, len(data), rec
     if form == "F16":
         if type_name != "F32" and not compat_bf16:
             return f"{name} is {type_name}, but the engine reads F16; use --compat-bf16 (rounds to nearest-even)"
         h = f16_values(values, name)
         err = float(np.max(np.abs(h.astype(np.float64) - values))) if values.size else 0.0
-        rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)), max_abs_err=err)
+        rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)),
+                   max_abs_err=err if math.isfinite(err) else None)
         if type_name == "F32":
             # The F32 bytes go into dense.bin as index kind 3 and the loader narrows them to F16 (nearest-even), the
             # form the PLE conv kernel reads (#255, gopinath87607): 4 B/elem in, 2 B/elem out.
@@ -308,65 +395,72 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     rows, at = [], 0
     served = 0
     converted, records = [], []
-    with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
-            ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
-            # Use zero for an absent third dimension, as for absent ne1.
-            ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
-            if native:
-                served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
-                            + ["0"] * 7)
-                continue
-            raw = tensor_bytes(mm, g, t)
-            try:
-                got = convert(name, t.type_name, raw, compat_bf16)
-            except ValueError as e:
-                got = str(e)
-            if isinstance(got, str):
-                print(got)
-                fo.close()
-                (out / "dense.bin.tmp").unlink(missing_ok=True)
-                return 1
-            kind, data, dst_bytes, rec = got
-            if rec is not None:
-                rec = {"name": name, "shard": p.name, **rec,
-                       "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
-                records.append(rec)
-                if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
-                    converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
-                         str(ne2), "0", "0", "1"] + ["0"] * 7)
-            fo.write(data)
-            pad = (-len(data)) % ALIGN
-            fo.write(b"\0" * pad)
-            at += len(data) + pad
+    dense_tmp = out / "dense.bin.tmp"
+    try:
+        with open(dense_tmp, "wb") as fo:
+            for name, g, t, mm, p, native in todo:
+                ne0 = int(t.shape[0])
+                ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+                # Use zero for an absent third dimension, as for absent ne1.
+                ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
+                if native:
+                    served += 1
+                    rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
+                                + ["0"] * 7)
+                    continue
+                raw = tensor_bytes(mm, g, t)
+                try:
+                    got = convert(name, t.type_name, raw, compat_bf16)
+                except ValueError as e:
+                    got = str(e)
+                if isinstance(got, str):
+                    print(got)
+                    fo.close()
+                    dense_tmp.unlink(missing_ok=True)
+                    return 1
+                kind, data, dst_bytes, rec = got
+                if rec is not None:
+                    rec = {"name": name, "shard": p.name, **rec,
+                           "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
+                    records.append(rec)
+                    if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
+                        converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
+                rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+                             str(ne2), "0", "0", "1"] + ["0"] * 7)
+                fo.write(data)
+                pad = (-len(data)) % ALIGN
+                fo.write(b"\0" * pad)
+                at += len(data) + pad
+            fo.flush()
+            os.fsync(fo.fileno())
+    except BaseException:
+        dense_tmp.unlink(missing_ok=True)
+        raise
     write_index(out, rows, src, served, 0, publish=False)
-    conv = out / "conversions.json.tmp"
-    conv.write_text(json.dumps({
+    conv_bytes = (json.dumps({
         "schema": 1, "tool": "tools/iq_pack.py", "compat_bf16": compat_bf16,
         "source_shards": [{"name": q.name, "size": s} for q, s in zip(model.paths, model.sizes)],
         "tensors": records,
-    }, indent=1) + "\n", encoding="utf-8")
+    }, indent=1, allow_nan=False) + "\n").encode("utf-8")
     # published together, and the completion marker (native_experts.txt, written last by main) goes first: a stop
     # from here on leaves a pack that setup and the engine see as unfinished, never a new dense.bin under an old
     # index or the reverse
     (out / "native_experts.txt").unlink(missing_ok=True)
-    (out / "dense.bin.tmp").replace(out / "dense.bin")
+    dense_tmp.replace(out / "dense.bin")
     (out / "index.txt.tmp").replace(out / "index.txt")
-    conv.replace(out / "conversions.json")
+    _atomic_write_bytes(out / "conversions.json", conv_bytes)
     if records:
         exact = sum(1 for r in records if r["exact"])
+        max_err = max((r["max_abs_err"] for r in records if r.get("max_abs_err") is not None), default=0.0)
         print("conversions.json: %d tensors converted to the engine's form (%d exact, %d rounded; max |err| %.3g)"
-              % (len(records), exact, len(records) - exact, max(r["max_abs_err"] for r in records)))
+              % (len(records), exact, len(records) - exact, max_err))
         for r in records:
             if r["dst_type"] == "F16":
                 print("narrowed to F16 by the loader: %s (%s, index kind 3)" % (r["name"], r["method"]))
     if compat_bf16:
-        (out / "compat-bf16.json").write_text(json.dumps({
+        _atomic_write_bytes(out / "compat-bf16.json", (json.dumps({
             "source": str(src), "rounding": "nearest-even", "tensors": converted,
-        }, indent=2) + "\n", encoding="utf-8")
+        }, indent=2, allow_nan=False) + "\n").encode("utf-8"))
         print("compat-bf16: %d tensors, %.2f GiB; expert and PLE table bytes unchanged"
               % (len(converted), sum(t["bytes"] for t in converted) / 2**30))
     return 0
@@ -383,57 +477,77 @@ def write_index(out, rows, src, served, n_extra, publish=True):
         # Drop an all-zero ne2 column rather than writing a v4 file no model needs: an engine that reads only
         # v3 then keeps working on a pack that has nothing new in it.
         rows = [r[:9] + r[10:] if len(r) >= 20 else r for r in rows]
-    with open(out / "index.txt.tmp", "w", encoding="utf-8", newline="\n") as fo:
-        fo.write("# strata pack index v%d -- generated by tools/iq_pack.py (native experts) from %s\n"
-                 % (version, src.name))
-        fo.write("# align %d pool %d tensors %d\n" % (ALIGN, at, len(rows)))
-        for r in rows:
-            fo.write(" ".join(r) + "\n")
-    if publish:
-        (out / "index.txt.tmp").replace(out / "index.txt")
+    idx_tmp = out / "index.txt.tmp"
+    try:
+        with open(idx_tmp, "w", encoding="utf-8", newline="\n") as fo:
+            fo.write("# strata pack index v%d -- generated by tools/iq_pack.py (native experts) from %s\n"
+                     % (version, src.name))
+            fo.write("# align %d pool %d tensors %d\n" % (ALIGN, at, len(rows)))
+            for r in rows:
+                fo.write(" ".join(r) + "\n")
+            fo.flush()
+            os.fsync(fo.fileno())
+        if publish:
+            idx_tmp.replace(out / "index.txt")
+    except BaseException:
+        idx_tmp.unlink(missing_ok=True)
+        raise
     print("index.txt: %d tensors, %d served natively, %d in extra.bin, arena %.2f GiB"
           % (len(rows), served, n_extra, at / 2**30))
 
 
 def index_from_base(a, src, base, out, g, T, mm) -> int:
-    base_src = pathlib.Path(json.loads((base / "manifest.json").read_text(encoding="utf-8"))["source"]["shard1"])
+    try:
+        manifest = json.loads((base / "manifest.json").read_text(encoding="utf-8", errors="replace"),
+                              parse_constant=_reject_non_finite_json)
+        shard1 = manifest.get("source", {}).get("shard1") if isinstance(manifest, dict) and isinstance(manifest.get("source"), dict) else None
+    except (OSError, ValueError):
+        shard1 = None
+    if not isinstance(shard1, str) or not shard1:
+        print("cannot read source.shard1 from the base pack's manifest.json")
+        return 1
+    base_src = pathlib.Path(shard1)
     if not base_src.exists():
         print("cannot find the base pack's shard 1 from its manifest.json")
         return 1
     bg = G.GGUFFile(base_src)
     BT = {t.name: t for t in bg.tensors}
     bmm = np.memmap(base_src, dtype=np.uint8, mode="r")
-    header, rows = read_index(base / "index.txt")
-    new_rows, extra = [], []
-    served = 0
-    for name, f in rows.items():
-        t, bt = T.get(name), BT.get(name)
-        if t is None or bt is None:
-            print("tensor %s missing from one of the models" % name)
-            return 1
-        if t.type_name in FLOAT and bt.type_name in FLOAT:
-            if t.type_name != bt.type_name or t.shape != bt.shape or \
-                    not np.array_equal(tensor_bytes(mm, g, t), tensor_bytes(bmm, bg, bt)):
-                print("float tensor %s differs from the base model; this pack cannot reuse its dense.bin" % name)
+    try:
+        header, rows = read_index(base / "index.txt")
+        new_rows, extra = [], []
+        served = 0
+        for name, f in rows.items():
+            t, bt = T.get(name), BT.get(name)
+            if t is None or bt is None:
+                print("tensor %s missing from one of the models" % name)
                 return 1
-            new_rows.append(list(f))
-        elif t.type_name in FLOAT:
-            if t.type_name != "BF16":
-                print("unexpected float type %s for %s" % (t.type_name, name))
-                return 1
-            nbytes = t.expected_bytes()
-            off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
-            extra.append(tensor_bytes(mm, g, t).tobytes())
-            # file 3 = extra.bin, raw BF16 (index kind 4)
-            new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
-        else:
-            served += 1
-            new_rows.append([name, f[1], "0", "0", "0", "0", "0", f[7], f[8], "8", "0", "32"] + ["0"] * 7)
+            if t.type_name in FLOAT and bt.type_name in FLOAT:
+                if t.type_name != bt.type_name or t.shape != bt.shape or \
+                        not np.array_equal(tensor_bytes(mm, g, t), tensor_bytes(bmm, bg, bt)):
+                    print("float tensor %s differs from the base model; this pack cannot reuse its dense.bin" % name)
+                    return 1
+                new_rows.append(list(f))
+            elif t.type_name in FLOAT:
+                if t.type_name != "BF16":
+                    print("unexpected float type %s for %s" % (t.type_name, name))
+                    return 1
+                nbytes = t.expected_bytes()
+                off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
+                extra.append(tensor_bytes(mm, g, t).tobytes())
+                # file 3 = extra.bin, raw BF16 (index kind 4)
+                new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
+            else:
+                served += 1
+                new_rows.append([name, f[1], "0", "0", "0", "0", "0", f[7], f[8], "8", "0", "32"] + ["0"] * 7)
+    finally:
+        _close_memmap(bmm)
+    extra_buf = bytearray()
+    for b in extra:
+        extra_buf += b
+        extra_buf += b"\0" * ((-len(b)) % ALIGN)
+    _atomic_write_bytes(out / "extra.bin", bytes(extra_buf))
     write_index(out, new_rows, src, served, len(extra))
-    with open(out / "extra.bin", "wb") as fo:
-        for b in extra:
-            fo.write(b)
-            fo.write(b"\0" * ((-len(b)) % ALIGN))
     dense = out / "dense.bin"
     if not dense.exists():
         try:
@@ -451,13 +565,17 @@ def expert_layout(model: Model, src: pathlib.Path):
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
     T = {n: w[1] for n, w in model.where.items()}
-    meta = model.files[0].metadata
+    files = getattr(model, "files", None)
+    meta = files[0].metadata if files else (next(iter(model.where.values()))[0].metadata if model.where else {})
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     # An in-file MTP block is not a routing layer of the trunk: the engine's table has exactly n_layers entries
     # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40).  Its experts come from the drafter, if any.
     n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
     if n_mtp > 0:
-        trunk = int(meta["qwen4exp.block_count"]) - n_mtp
+        bc = meta.get("qwen4exp.block_count")
+        if not isinstance(bc, int) or isinstance(bc, bool) or bc <= n_mtp:
+            return "missing or invalid qwen4exp.block_count for MTP model"
+        trunk = bc - n_mtp
         exps = [n for n in exps if int(n.split(".")[1]) < trunk]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
@@ -473,8 +591,12 @@ def expert_layout(model: Model, src: pathlib.Path):
     missing = [n for n in routers if n not in T]
     if missing:
         return "no router for %s" % ", ".join(missing)
+    if len(T[routers[0]].shape) < 2:
+        return "router %s has unexpected rank %d" % (routers[0], len(T[routers[0]].shape))
     n_expert = int(T[routers[0]].shape[1])   # router rows = experts kept (pruned models ship < 512)
-    if any(int(T[n].shape[1]) != n_expert for n in routers):
+    if n_expert <= 0:
+        return "router %s reports non-positive expert count %d" % (routers[0], n_expert)
+    if any(len(T[n].shape) < 2 or int(T[n].shape[1]) != n_expert for n in routers):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
     layout, lines, offset, n_split = [], [], 0, 0
     for b in blocks:
@@ -553,9 +675,22 @@ def hadamard_spec(meta: dict, layout, n_embd: int, n_ff: int):
     folded weight it would run unrotated computes plausible garbage."""
     if "prism.hadamard.version" not in meta:
         return None
-    if int(meta["prism.hadamard.version"]) != 1:
-        return "unsupported prism.hadamard.version %s" % meta["prism.hadamard.version"]
-    block = int(meta.get("prism.hadamard.block_size", 0))
+    raw_ver = meta["prism.hadamard.version"]
+    if isinstance(raw_ver, bool):
+        return "unsupported prism.hadamard.version %r" % (raw_ver,)
+    try:
+        ver = int(raw_ver)
+    except (TypeError, ValueError):
+        return "unsupported prism.hadamard.version %r" % (raw_ver,)
+    if ver != 1:
+        return "unsupported prism.hadamard.version %s" % raw_ver
+    raw_block = meta.get("prism.hadamard.block_size", 0)
+    if isinstance(raw_block, bool):
+        return "invalid prism.hadamard.block_size %r" % (raw_block,)
+    try:
+        block = int(raw_block)
+    except (TypeError, ValueError):
+        return "invalid prism.hadamard.block_size %r" % (raw_block,)
     if block <= 1 or block & (block - 1):
         return "invalid prism.hadamard.block_size %r" % block
     if meta.get("prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard":
@@ -593,8 +728,15 @@ def hadamard_spec(meta: dict, layout, n_embd: int, n_ff: int):
     if any(w % block for w in widths):
         return "prism.hadamard block %d does not divide the expert widths %s" % (block, sorted(widths))
     if mode == "explicit":
-        sw = [int(w) for w in meta.get("prism.hadamard.sign_widths") or []]
-        sv = [int(v) for v in meta.get("prism.hadamard.sign_values") or []]
+        raw_sw = meta.get("prism.hadamard.sign_widths") or []
+        raw_sv = meta.get("prism.hadamard.sign_values") or []
+        if any(isinstance(x, bool) for x in raw_sw) or any(isinstance(x, bool) for x in raw_sv):
+            return "prism.hadamard sign_widths / sign_values contain non-integer entries"
+        try:
+            sw = [int(w) for w in raw_sw]
+            sv = [int(v) for v in raw_sv]
+        except (TypeError, ValueError):
+            return "prism.hadamard sign_widths / sign_values contain non-integer entries"
         if not sw or sum(sw) != len(sv) or any(w <= 0 or w % block for w in sw) or len(set(sw)) != len(sw):
             return "prism.hadamard sign_widths / sign_values are inconsistent"
         if any(v not in (1, -1) for v in sv):
@@ -626,7 +768,8 @@ def experts_source(model: Model, text: str, total: int) -> dict:
 
 def read_json(path: pathlib.Path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"),
+                          parse_constant=_reject_non_finite_json)
     except (OSError, ValueError):
         return None
 
@@ -674,7 +817,19 @@ def main() -> int:
 
     g = G.GGUFFile(src)
     mm = np.memmap(src, dtype=np.uint8, mode="r")
-    model = Model(src)
+    try:
+        model = Model(src)
+    except BaseException:
+        _close_memmap(mm)
+        raise
+    try:
+        return _run_pack(a, src, base, out, g, mm, model)
+    finally:
+        _close_memmap(mm)
+        model.close()
+
+
+def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path, g, mm, model: Model) -> int:
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
@@ -711,6 +866,9 @@ def main() -> int:
         another format gets exactly 1.0 (the engine multiplies by the tail unconditionally). None for a bad scale."""
         s = [np.frombuffer(model.bytes("blk.%d.ffn_%s_exps.scale" % (l, r)).tobytes(), dtype=np.float32)
              if t.type_name == "NVFP4" else np.ones(n_expert, dtype=np.float32) for t, r in zip(ts, ROLES)]
+        if any(len(arr) != n_expert for arr in s):
+            print("layer %d: NVFP4 scale length does not match n_expert (%d)" % (l, n_expert))
+            return None
         tail = np.zeros((n_expert, NVFP4_TAIL // 4), dtype=np.float32)
         tail[:, 0], tail[:, 1], tail[:, 2] = s[0], s[1], s[2]
         if not np.isfinite(tail).all() or (tail[:, :3] <= 0).any():
@@ -764,15 +922,12 @@ def main() -> int:
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
-        subprocess.run([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(src), "--out", str(out)],
-                       check=True)   # writes <out>/tokenizer/
+        _run_subprocess_checked([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(src), "--out", str(out)])   # writes <out>/tokenizer/
 
     # Store the Engram token remapping in the pack for runtime lookup.
     tmap = engram_token_map(model)
     if tmap is not None:
-        mtmp = out / "engram_token_map.bin.tmp"
-        mtmp.write_bytes(tmap.astype("<i4").tobytes())
-        mtmp.replace(out / "engram_token_map.bin")
+        _atomic_write_bytes(out / "engram_token_map.bin", tmap.astype("<i4").tobytes())
         print("engram token map: %d entries -> engram_token_map.bin" % len(tmap))
     else:
         (out / "engram_token_map.bin").unlink(missing_ok=True)   # a previous model's, packed into this folder
@@ -780,16 +935,11 @@ def main() -> int:
     # ---- the experts.  native_experts.txt is written to a temporary name and renamed only when every layer is
     # in: a stop part-way (a layer split across shards, #171) left a partial native_experts.txt that the next setup
     # run took as a finished pack (#172).  It is the pack's completion marker, so it is published last.
-    htmp = out / "hadamard.txt.tmp"
     if had is not None:
-        htmp.write_text(had, encoding="utf-8", newline="\n")
-        htmp.replace(out / "hadamard.txt")
+        _atomic_write_bytes(out / "hadamard.txt", had.replace("\r\n", "\n").encode("utf-8"))
     else:
         (out / "hadamard.txt").unlink(missing_ok=True)      # a previous Hadamard model's, packed into this folder
-    tmp = out / "native_experts.txt.tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fo:
-        fo.write(text)
-    tmp.replace(out / "native_experts.txt")
+    _atomic_write_bytes(out / "native_experts.txt", text.replace("\r\n", "\n").encode("utf-8"))
     if a.skip_experts or not a.experts_bin:
         if path.exists() and not a.experts_bin:
             print("note: %s/experts.bin exists; the engine reads it instead of the GGUF" % out)
@@ -835,17 +985,13 @@ def main() -> int:
             fo.write(chunk.tobytes())
             fo.flush()
             os.fsync(fo.fileno())
-            note = out / "experts.bin.tmp.json.new"
-            note.write_text(json.dumps({"want": want, "layers": l + 1}), encoding="utf-8")
-            note.replace(progress)
+            _atomic_write_bytes(progress, json.dumps({"want": want, "layers": l + 1}, allow_nan=False).encode("utf-8"))
             if l % 8 == 0:
                 print("  layer %2d  %-8s/%-7s blob %8d  at %.2f GiB" % (l, ts[0].type_name, ts[2].type_name, blob,
                                                                         off / 2**30), flush=True)
     part.replace(path)
     progress.unlink(missing_ok=True)
-    side_tmp = out / "experts.bin.src.json.tmp"
-    side_tmp.write_text(json.dumps(want, indent=2) + "\n", encoding="utf-8")
-    side_tmp.replace(sidecar)
+    _atomic_write_bytes(sidecar, (json.dumps(want, indent=2, allow_nan=False) + "\n").encode("utf-8"))
     print("experts.bin: %d layers, %.2f GiB" % (len(layout), offset / 2**30))
     return 0
 

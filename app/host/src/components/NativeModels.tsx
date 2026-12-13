@@ -21,6 +21,7 @@ import { plainFailureText } from '../lib/plain-errors';
 import { api } from '../lib/client';
 import { go, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
 import { installedListPending, nativeAction, useNative, type NativeJob } from '../lib/native';
+import { saveLastLoadedModel } from '../lib/mixServeDesktopBridge.mjs';
 import { tuneEffective } from '../lib/native-tune';
 import { tunedFields } from '../lib/tune-values';
 import { shownVision, steadyNoReader } from '../lib/pictures-choice';
@@ -50,12 +51,13 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const [drafting, setDrafting] = useState('auto');
     const [pending, setPending] = useState(false), [error, setError] = useState(''), [plan, setPlan] = useState<Record<string, any> | null>(null), [drafterGb, setDrafterGb] = useState<number | null>(null), [loadedError, setLoadedError] = useState(''), [tuneOpen, setTuneOpen] = useState(false), [jobId, setJobId] = useKept('models.job', ''), [manage, setManage] = useState(false);
     const [toastedJob, setToastedJob] = useKept('models.toasted', ''), [appliedSig, setAppliedSig] = useKept('models.applied', '');
+    const mounted = useRef(true); useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     const presetPending = useRef(false), visionPicks = useRef(new Map<string, string>());   // Read pictures per version: what the person set, or what the version opened with; later reports of the host never overwrite it
     const [deleting, setDeleting] = useState<string | null>(null);
     const families = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0], selectedSize = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const isHy4Selected = selectedFamily?.family === HY4_FAMILY || selectedFamily?.family === INKLING_FAMILY;
-    const installed = native?.installed?.models.find(m => m.model === selectedSize?.id), listPending = installedListPending(native);
+    const installed = (native?.installed?.models ?? []).find(m => m.model === selectedSize?.id), listPending = installedListPending(native);
     // The sizes this model offers for the conversation context; it opens at 128K (or its largest size when that is smaller).
     const contextList = native?.catalog?.contexts ?? [8192, 32768, 65536, 131072, 262144];
     // The model that is running is shown as running, with Unload: not offered for loading again.
@@ -64,25 +66,35 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const retiredModels = downloaded.filter(m => m.retired);
     // This computer for the fit figures: the biggest usable graphics card, or the ones chosen under Expert settings.
     const engineVendor = native?.hardware?.engine_vendor ?? null, roleCards: RoleCard[] = roleRows(native?.hardware?.gpus as RoleCard[] | undefined, engineVendor);
-    const pcGpus = (native?.hardware?.gpus ?? []).filter(g => g.usable !== false), pcGpu = [...pcGpus].sort((x, y) => y.vram_gb - x.vram_gb)[0] ?? null;
-    const pcRam = native?.hardware?.ram_gb || hardware?.memory.totalGb || null, pcVram = pcGpu?.vram_gb ?? 0;
+    const pcGpus = (native?.hardware?.gpus ?? []).filter(g => g && g.usable !== false), pcGpu = [...pcGpus].sort((x, y) => (Number.isFinite(y.vram_gb) ? y.vram_gb : 0) - (Number.isFinite(x.vram_gb) ? x.vram_gb : 0))[0] ?? null;
+    const pcRam = (Number.isFinite(native?.hardware?.ram_gb) && native!.hardware!.ram_gb! > 0 ? native!.hardware!.ram_gb! : null) || (Number.isFinite(hardware?.memory?.totalGb) && hardware!.memory!.totalGb > 0 ? hardware!.memory!.totalGb : null), pcVram = Number.isFinite(pcGpu?.vram_gb) && pcGpu!.vram_gb > 0 ? pcGpu!.vram_gb : 0;
     // What the models that stay loaded (Run multiple models) already take: the fit figures are for what is left.
     const sizeOf = (id: string) => allSizes.find(s => s.id === id);
     const keptModels = expert && multiple ? (native?.instances ?? []).filter(i => i.status !== 'error' && i.model !== selectedSize?.id) : [];
-    const keptUse = keptModels.map(i => { const s = sizeOf(i.model); const card = pcGpus.find(g => g.index === i.gpus[0]); const f = s && pcRam ? fitOn(s, { ram_gb: pcRam, vram_gb: card?.vram_gb ?? pcVram }) : null; return { gpus: i.gpus, ram: f?.ramUseGb ?? 0, vram: f?.vramUseGb ?? 0 }; });
-    const keptRam = keptUse.reduce((n, u) => n + u.ram, 0);
-    const keptVramOn = (cards: number[]) => keptUse.filter(u => u.gpus.some(g => cards.includes(g))).reduce((n, u) => n + u.vram, 0);
+    const keptUse = keptModels.map(i => { const ig = Array.isArray(i.gpus) ? i.gpus : []; const s = sizeOf(i.model); const card = pcGpus.find(g => g.index === ig[0]); const f = s && pcRam ? fitOn(s, { ram_gb: pcRam, vram_gb: Number.isFinite(card?.vram_gb) ? card!.vram_gb : pcVram }) : null; return { gpus: ig, ram: Number.isFinite(f?.ramUseGb) ? f!.ramUseGb : 0, vram: Number.isFinite(f?.vramUseGb) ? f!.vramUseGb : 0 }; });
+    const keptRam = keptUse.reduce((n, u) => n + (Number.isFinite(u.ram) ? u.ram : 0), 0);
+    const keptVramOn = (cards: number[]) => keptUse.filter(u => u.gpus.some(g => cards.includes(g))).reduce((n, u) => n + (Number.isFinite(u.vram) ? u.vram : 0), 0);
     // The models that are loaded now, with what each takes of graphics memory, RAM and SSD (the app's estimate from the same rule the fit uses: the engine does not report this split).
-    const loadedModels = (native?.instances ?? []).filter(i => i.status === 'ready' || i.status === 'loading').flatMap(i => { const s = sizeOf(i.model); if (!s || !pcRam) return []; const card = pcGpus.find(g => g.index === i.gpus[0]); const label = i.label.toLowerCase().includes(s.model.toLowerCase()) ? i.label : `${i.label} · ${s.model}`; return [{ id: i.model, label, fit: fitOn(s, { ram_gb: pcRam, vram_gb: cardRoomGb([card ?? pcGpu].filter(c => !!c)) }, true, { context: i.context ?? context, kv }) }]; });
+    const loadedModels = (native?.instances ?? []).filter(i => i.status === 'ready' || i.status === 'loading').flatMap(i => { const s = sizeOf(i.model); if (!s || !pcRam) return []; const ig = Array.isArray(i.gpus) ? i.gpus : []; const card = pcGpus.find(g => g.index === ig[0]); const baseLabel = i.label ?? ''; const label = baseLabel.toLowerCase().includes(s.model.toLowerCase()) ? baseLabel : `${baseLabel} · ${s.model}`; return [{ id: i.model, label, fit: fitOn(s, { ram_gb: pcRam, vram_gb: cardRoomGb([card ?? pcGpu].filter(c => !!c)) }, true, { context: i.context ?? context, kv }) }]; });
     // The versions that are really on this computer: a config whose files are all there (every part of a model in parts).
     const readyIds = useMemo(() => new Set(downloaded.filter(m => m.ready).map(m => m.model)), [downloaded]);
     // What a running job works on, by its name in the list: "Qwen3.8-Flash-Next · Gyro · Smallest".
     const jobLabel = (j: NativeJob) => { const v = allSizes.find(s => s.id === j.model || (s.model === j.model && (!j.family || s.sourceFamily === j.family))); const f = v && families.find(x => x.sizes.includes(v)); return v ? [f?.title, catalogVersionLabel(v)].filter(Boolean).join(' · ') : ''; };
-    const loadedSelected = native?.instances.find(i => i.model === selectedSize?.id && i.status === 'ready');
+    const loadedSelected = (native?.instances ?? []).find(i => i.model === selectedSize?.id && i.status === 'ready');
     const loadedCommit = commitWarning(loadedSelected?.metrics?.engine);   // #1607: the engine says the Windows commit limit is close
     // What the running model was really started with is what the page shows: after Load the highlight must still be the profile that was applied.
     useEffect(() => { if (loadedSelected?.resourceProfile)
         setResourceProfile(loadedSelected.resourceProfile); }, [loadedSelected?.id, loadedSelected?.resourceProfile]);
+    useEffect(() => {
+        if (!loadedSelected) return;
+        try { saveLastLoadedModel({
+            path: loadedSelected.model,
+            name: loadedSelected.label,
+            plePath: null,
+            format: 'native',
+            loadedAt: new Date().toISOString(),
+        }); } catch { /* ignore storage errors */ }
+    }, [loadedSelected?.id, loadedSelected?.model, loadedSelected?.label]);
     // After a tuning, Expert mode shows the values the tuning set (the active preset's), not the ones the model was prepared with.
     const [tunedNow, setTunedNow] = useState<{ name: string; fields: ReturnType<typeof tunedFields> } | null>(null);
     useEffect(() => {
@@ -90,7 +102,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         let alive = true;
         tuneEffective(selectedSize.id, resourceProfile, selectedSize.images ? vision : 'no').then(t => { if (alive) setTunedNow(t.applied && t.preset ? { name: t.preset.name, fields: tunedFields(t.changed) } : null); }).catch(() => { if (alive) setTunedNow(null); });
         return () => { alive = false; };
-    }, [selectedSize?.id, installed?.ready, resourceProfile, vision, native?.jobs.filter(j => j.state === 'done').length]);
+    }, [selectedSize?.id, installed?.ready, resourceProfile, vision, (native?.jobs ?? []).filter(j => j.state === 'done').length]);
     useEffect(() => { if (tunedNow?.fields.kv) setKv(tunedNow.fields.kv as typeof kv); if (tunedNow?.fields.lowRam) setLowRam(tunedNow.fields.lowRam as typeof lowRam); }, [tunedNow]);
     const active = native?.jobs.find(j => j.state === 'running');
     // Catalog groups share quantization names. A remembered job must still belong
@@ -106,7 +118,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const noReader = noReaderSeen.current.value;
     // Graphics cards (strata_control/gpu_fit.py: the one rule of the app, the Terminal and setup): the recommended option is pre-selected, the person may pick another
     // A card a loaded model already uses (a second model on it usually does not fit): said on its row, and not the pre-selected one while another is free.
-    const usedBy = (cards: number[]) => (native?.instances ?? []).filter(i => i.status !== 'error' && i.model !== selectedSize?.id && i.gpus.some(g => cards.includes(g))).map(i => i.label);
+    const usedBy = (cards: number[]) => (native?.instances ?? []).filter(i => i.status !== 'error' && i.model !== selectedSize?.id && (i.gpus ?? []).some(g => cards.includes(g))).map(i => i.label);
     // Main / Helper / Off per card (src/lib/gpu-roles.ts, strata_control/gpu_roles.py): the recommendation until the person changes a role; a loaded model shows what it was started with.
     // With Run multiple models, a card another loaded model already uses starts Off for this one (while a free card exists).
     const busy = (i: number) => expert && multiple && usedBy([i]).length > 0, freeCards = roleCards.filter(c => !busy(c.index));
@@ -124,7 +136,8 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const backToRecommended = () => setRoles(savedDiffers ? recommended.roles : null);
     const cardsGpus: number[] = roleCards.length > 1 ? roleOrder(effectiveRoles, roleCards) : [];
     const chosenCards = cardsGpus;
-    const fitHardware = { ram_gb: pcRam ? Math.max(0, pcRam - keptRam) : pcRam, vram_gb: Math.max(0, (roleCards.length > 1 ? vramOn(effectiveRoles, roleCards) : pcVram) - keptVramOn(chosenCards)) };
+    const roleVram = roleCards.length > 1 ? vramOn(effectiveRoles, roleCards) : pcVram;
+    const fitHardware = { ram_gb: pcRam ? Math.max(0, pcRam - keptRam) : pcRam, vram_gb: Math.max(0, (Number.isFinite(roleVram) ? roleVram : 0) - keptVramOn(chosenCards)) };
     // The fit label's own figures (strata_control/fit_label.py): a unified-memory chip counts only its carve-out beside the RAM (lib/native-fit.ts cardRoomGb).
     const labelHardware = { ram_gb: fitHardware.ram_gb, vram_gb: roleCards.length > 1 ? fitHardware.vram_gb : Math.max(0, cardRoomGb(pcGpu ? [pcGpu] : []) - keptVramOn(chosenCards)) };
     // How the chosen version sits on this computer (the same rule as the version list): the page says a word only for "may run slower".
@@ -203,10 +216,10 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         await action();
     }
     catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     }
     finally {
-        setPending(false);
+        if (mounted.current) setPending(false);
     } }
     /* Load model: no pop-up. The press itself is the yes. The plan is read first (Control checks the free disk space); a disk that is too small is said
        here, in the page, and nothing starts. Otherwise the download or the apply-and-load starts at once, with its size and notes in the page. */
@@ -215,27 +228,29 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     async function load() { if (!selectedSize)
         return; setPlan(null); setDrafterGb(null); await perform(async () => { if (installed?.ready && context === installed.context && (!selectedSize?.images || vision === 'no' || picturesByLoad || installed.images && installed.images !== 'off') && (!installed.kv || kv === installed.kv || kv === tunedNow?.fields.kv) && (lowRam === (installed.lowRamMode ?? 'auto') || lowRam === tunedNow?.fields.lowRam)) {
         const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: expert && multiple, ...(draftingChoices ? { values: { drafting } } : {}), ...(roleCards.length > 1 ? (roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : cardsGpus.length ? { gpus: cardsGpus, gpusFromRecommendation: true, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : {}) : {}) } });
-        setJobId(result.id);
+        if (mounted.current && result?.id) setJobId(result.id);
     }
     else {
         const planned = await api.post<Record<string, any>>('/api/native/plan', downloadValues);
+        if (!mounted.current) return;
         if (planned?.plan?.disk_short) {
             setPlan(planned);
             return;
         }
-        setDrafterGb(planned?.drafting?.needed ? Number(planned.drafting.gb) || null : null);
+        const dGb = Number(planned?.drafting?.gb);
+        setDrafterGb(planned?.drafting?.needed && Number.isFinite(dGb) && dGb > 0 ? dGb : null);
         const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: downloadValues });
-        setJobId(result.id);
+        if (mounted.current && result?.id) setJobId(result.id);
     } }); }
     /* Unload / Use in chat: a refusal (a chat is still using the model) is said here, beside the button, not far below the page. */
     async function loadedAction(path: string) { setLoadedError(''); setPending(true); try {
         await nativeAction(path);
     }
     catch (e) {
-        setLoadedError(e instanceof Error ? e.message : String(e));
+        if (mounted.current) setLoadedError(e instanceof Error ? e.message : String(e));
     }
     finally {
-        setPending(false);
+        if (mounted.current) setPending(false);
     } }
     // The drafter note belongs to the download that is running; the not-enough-disk message belongs to the version it was said for.
     useEffect(() => { if (!active) setDrafterGb(null); }, [!!active]);
@@ -244,7 +259,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
   <div className="native-model-layout native-model-layout--fit">
    <div className="stack">
     {tr(retiredModels.length ? <section className="st-card native-retired" role="status">{retiredModels.map(m => <p key={m.model} className="small"><strong>{m.model_name ?? m.model}</strong> <span className="muted">{m.retired?.line}</span></p>)}</section> : null)}
-    {tr(native?.instances.length && expert ? <section className="st-card native-running"><h2 className="h4">{tr(native.instances.length === 1 ? 'Loaded model' : 'Loaded models')}</h2>{tr(native.instances.map(i => <div key={i.id}><span><strong>{tr(i.label)}</strong><small>{tr(i.gpus.length ? i.gpus.map((g, n) => `GPU ${g + 1}${i.gpus.length > 1 && n === i.gpus.length - 1 ? ' (Main)' : ''}`).join(' + ') : 'Automatic GPU')} · {tr(i.status === 'ready' ? i.phase : i.status)}{tr(native.defaultId === i.id ? ' · Chat default' : '')}</small>{tr(i.error ? <small className="inline-error">{tr(plainFailureText(i.error).message)}</small> : null)}</span>{tr(expert && multiple && native.defaultId !== i.id ? <Btn size="sm" variant="ghost" onClick={() => void loadedAction(`instances/${i.id}/default`)}>{tr("Use in chat")}</Btn> : null)}<Btn size="sm" disabled={pending || !!active} onClick={() => void loadedAction(`instances/${i.id}/unload`)}>{tr("Unload")}</Btn></div>))}{tr(loadedError ? <ErrorNotice message={loadedError} next={tr("Stop or answer the chat that is still using this model, then try again.")} onDismiss={() => setLoadedError('')}/> : null)}</section> : null)}
+    {tr((native?.instances ?? []).length && expert ? <section className="st-card native-running"><h2 className="h4">{tr(native!.instances.length === 1 ? 'Loaded model' : 'Loaded models')}</h2>{tr(native!.instances.map(i => <div key={i.id}><span><strong>{tr(i.label)}</strong><small>{tr((i.gpus ?? []).length ? i.gpus.map((g, n) => `GPU ${g + 1}${i.gpus.length > 1 && n === i.gpus.length - 1 ? ' (Main)' : ''}`).join(' + ') : 'Automatic GPU')} · {tr(i.status === 'ready' ? i.phase : i.status)}{tr(native.defaultId === i.id ? ' · Chat default' : '')}</small>{tr(i.error ? <small className="inline-error">{tr(plainFailureText(i.error).message)}</small> : null)}</span>{tr(expert && multiple && native.defaultId !== i.id ? <Btn size="sm" variant="ghost" onClick={() => void loadedAction(`instances/${i.id}/default`)}>{tr("Use in chat")}</Btn> : null)}<Btn size="sm" disabled={pending || !!active} onClick={() => void loadedAction(`instances/${i.id}/unload`)}>{tr("Unload")}</Btn></div>))}{tr(loadedError ? <ErrorNotice message={loadedError} next={tr("Stop or answer the chat that is still using this model, then try again.")} onDismiss={() => setLoadedError('')}/> : null)}</section> : null)}
     <section className="st-card native-choice">{tr(families.length ? <div className="native-family-block"><div className="native-choice__head"><span className="native-choice__label">{tr("Model")}</span></div><FamilySwitch families={families} selected={selectedFamily?.family} onPick={f => { setFamily(f.family); setSize((f.sizes.find(s => native?.installed?.models.some(m => m.model === s.id && m.ready)) ?? f.sizes.find(s => s.files_on_disk) ?? f.sizes[0])?.id ?? ''); setVision('yes'); setError(''); setLoadedError(''); }}/></div> : null)}{tr(selectedFamily && (!selectedSize || selectedSize.needsNewerEngine) ? <><h2 className="h3">{tr("This model needs a newer engine.")}</h2><p className="small muted">{tr("Update your engine or import a local GGUF for this model.")}</p><Btn onClick={() => { setSettingsSection('About'); go('settings'); }}>{tr("Update engine")}</Btn><Btn variant="ghost" onClick={onImport ?? onOtherModels}>{tr("Use a local GGUF\u2026")}</Btn></> : null)}{tr(!selectedFamily && !listPending ? <><h2 className="h3">{tr("Set up Strata")}</h2><p className="small muted">{tr("Connect your local installation to choose an optimized model.")}</p><Btn variant="primary" onClick={onConnectEngine ?? (() => { setSettingsSection('About'); go('settings'); })}>{tr("Connect engine")}</Btn>{tr(native?.error ? <p className="small inline-error">{tr(native.error)}</p> : null)}<Btn variant="ghost" onClick={onOtherModels}>{tr("Other local models")}</Btn></> : null)}
      {tr(selectedSize ? <>
       <div className="native-choice__head"><span className="native-choice__label">{tr("Version")}</span><span className="native-choice__tools">{expert ? <NativePresets values={values} onApply={v => { const f = families.find(f => f.family === v.family || f.sizes.some(s => s.sourceFamily === v.family)); if (!f)
@@ -252,15 +267,15 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
       <div className="native-version"><VersionPicker pick={native?.catalog?.recommendation} versions={selectedFamily?.sizes ?? []} details={expert} selectedId={selectedSize.id} hardware={labelHardware} cache={{ context, kv, drafter: fitDrafter }} downloaded={readyIds} onSelect={id => { const f = families.find(f => f.sizes.some(s => s.id === id)); if (f) { setFamily(f.family); setSize(id); setError(''); setLoadedError(''); } }} onOwnGguf={() => (onImport ?? onOtherModels)()}/></div>
       {tr(fitState === 'ssd' ? <p className="small muted native-spill-note"><Icon name="disk" size={16}/>{tr("may run slower")}</p> : null)}
       <div className="native-choice__row">
-       <div className="native-choice__col"><span className="native-choice__label">{tr("Conversation context")}</span><Slider value={context} steps={contextChoices(contextList, context)} formatValue={n => n % 1024 === 0 ? `${n / 1024}K` : `${n.toLocaleString()} tokens`} ariaLabel="Conversation context" onChange={n => { setContextPicked(true); setContext(n); }}/></div>
+       <div className="native-choice__col"><span className="native-choice__label">{tr("Conversation context")}</span><Slider value={context} steps={contextChoices(contextList, context)} formatValue={n => n % 1024 === 0 ? `${n / 1024}K` : `${n.toLocaleString()} tokens`} ariaLabel="Conversation context" onChange={n => { if (Number.isFinite(n) && n > 0) { setContextPicked(true); setContext(n); } }}/></div>
        {tr(draftingChoices ? <div className="native-choice__col"><span className="native-choice__label">{tr("Drafting")}</span><Select ariaLabel={tr("Drafting")} value={drafting} disabled={!!active} options={draftingChoices.map(v => ({ value: v, label: tr(draftingWords[v]) }))} onChange={v => setDrafting(String(v))}/></div> : null)}
        {tr(!isHy4Selected ? <div className="native-choice__col"><span className="native-choice__label">{tr("Computer use")}</span><div className="native-resource-choice"><button aria-pressed={resourceProfile === 'work'} data-selected={resourceProfile === 'work'} onClick={() => setResourceProfile('work')}><Icon name="computer" size={20}/><span><strong>{tr("Leave room for my work")}</strong><small>{tr("Keeps 5-8 GB of memory free for other programs.")}</small></span>{tr(resourceProfile === 'work' ? <Icon name="check" size={15}/> : null)}</button><button aria-pressed={resourceProfile === 'performance'} data-selected={resourceProfile === 'performance'} onClick={() => setResourceProfile('performance')}><Icon name="bolt" size={20}/><span><strong>{tr("Full performance")}</strong><small>{tr("Give Strata priority")}</small></span>{tr(resourceProfile === 'performance' ? <Icon name="check" size={15}/> : null)}</button></div></div> : null)}
       </div>
-      {tr(contextIsTight(fitHardware.vram_gb, context, kv, selectedSize?.context_fit) ? <p className="small muted native-spill-note"><Icon name="warning" size={16}/>{tr("This much context takes about {0} GB of graphics memory and leaves little room for the model on this card. Strata will try it; if it does not start, choose a shorter context.", [contextCacheGb(context, kv, selectedSize?.context_fit).toFixed(1)])}</p> : null)}
+      {tr(contextIsTight(fitHardware.vram_gb, context, kv, selectedSize?.context_fit) ? <p className="small muted native-spill-note"><Icon name="warning" size={16}/>{tr("This much context takes about {0} GB of graphics memory and leaves little room for the model on this card. Strata will try it; if it does not start, choose a shorter context.", [(() => { const g = contextCacheGb(context, kv, selectedSize?.context_fit); return (Number.isFinite(g) ? g : 0).toFixed(1); })()])}</p> : null)}
       {tr(loadedSelected?.metrics?.engine?.drafting_note ? <p className="small muted native-spill-note">{tr(String(loadedSelected.metrics.engine.drafting_note))}</p> : null)}
       {tr(loadedCommit ? <div className="native-commit-note" role="status"><p className="small"><Icon name="warning" size={16}/>{tr("Windows is close to its memory limit (memory plus page file). Strata may stop without a message. Make the Windows page file larger, or choose a shorter context.")}</p><p className="small muted">{tr("{0} GB of {1} GB are left.", [loadedCommit.left, loadedCommit.limit])}</p></div> : null)}
       {roleCards.length > 1 ? <GpuRoles cards={roleCards} roles={effectiveRoles} custom={customRoles} recommendedRoles={recommended.roles} vendor={engineVendor} disabled={!!active} onChange={changeRoles} onBack={backToRecommended} memoryGb={selectedSize ? memoryNeeded(selectedSize) || null : null} ramGb={pcRam} spillGb={selectedSize ? fitOn(selectedSize, fitHardware).spillGb : 0} usedBy={i => usedBy([i])}/> : null}
-      {tr(roleCards.length > 1 && (native?.hardware?.gpus ?? []).length > roleCards.length ? <p className="small muted native-cards__note">{tr('Not used: {0} (another make of graphics card than this engine drives).', [(native?.hardware?.gpus ?? []).filter(g => !roleCards.some(r => r.index === g.index && r.vendor === g.vendor)).map(g => g.name).join(', ')])}</p> : null)}
+      {tr(roleCards.length > 1 && (native?.hardware?.gpus ?? []).length > roleCards.length ? <p className="small muted native-cards__note">{tr('Not used: {0} (another make of graphics card than this engine drives).', [(native?.hardware?.gpus ?? []).filter(g => !roleCards.some(r => r.index === g.index && r.vendor === g.vendor)).map(g => g?.name || 'GPU').join(', ')])}</p> : null)}
       {tr(selectedSize?.images || noReader ? <><div className="native-image-reading"><label title={noReader ? tr("Needs an engine update") : undefined}><input type="checkbox" checked={!noReader && vision !== 'no'} disabled={noReader || !!active} onChange={e => pickVision(e.target.checked ? 'yes' : 'no')}/><span><strong>{tr("Read pictures")}</strong></span></label>{tr(expert && !isHy4Selected && vision !== 'no' ? <Select ariaLabel={tr("Image encoder device")} value={vision === 'yes' ? 'yes' : vision} options={[{ value: 'yes', label: 'Automatic' }, { value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} onChange={pickVision}/> : null)}</div>{tr(vision !== 'no' && !noReader && !active && loadedSelected?.picturesNote ? <p className="small muted native-vision-note" role="status">{tr(loadedSelected.picturesNote)}</p> : null)}</> : null)}
      </> : null)}
      <EngineWarning native={native} family={selectedFamily?.family} onSetup={() => go('setup')}/>
@@ -275,9 +290,9 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
      <div className="native-model-actions">{tr(!loadedSelected && !listPending && !installed?.ready && selectedSize?.files_on_disk && !active ? <span className="native-download-size small muted">{(selectedSize.remaining_download_gb ?? 0) > 0 ? tr("Model files on disk · {0} extra download", [sizeGb(selectedSize.remaining_download_gb!)]) : tr("Model files on disk")}</span> : !loadedSelected && !listPending && !installed?.ready && selectedSize?.download_gb && !active ? <span className="native-download-size small muted">{tr("{0} download", [sizeGb(selectedSize.download_gb)])}</span> : null)}{tr(loadedSelected ? <>{tr(!expert ? <Btn disabled={pending || !!active} onClick={() => void perform(() => nativeAction(`instances/${loadedSelected.id}/unload`))}>{tr("Unload")}</Btn> : null)}{tr(onReady ? <Btn variant="primary" onClick={onReady}>{tr("Start chatting")}</Btn> : <span className="native-ready">{tr("Ready")}</span>)}</> : onReady && native?.instances.some(i => i.status === 'ready') ? <Btn variant="primary" onClick={onReady}>{tr("Start chatting")}</Btn> : <>{tr(!isHy4Selected ? <Btn icon="gauge" disabled={listPending || !installed?.ready || !native?.available || !!active || !selectedSize || selectedSize.needsNewerEngine} onClick={() => setTuneOpen(true)}>{tr("Tune model")}</Btn> : null)}<Btn variant="primary" icon="models" disabled={pending || listPending || !native?.available || !!active || !selectedSize || !!selectedSize.needsNewerEngine} onClick={() => void load()}>{selectedSize?.files_on_disk && !installed?.ready && !pending && !listPending ? tr('Set up & load') : tr(pending || listPending ? 'Checking…' : installed?.ready ? 'Load model' : 'Download & load')}</Btn></>)}</div>
     </section>
     {tr(expert && IMAGE_GENERATION_VISIBLE ? <><details className="native-generation"><summary>{tr("Image generation ")}<span className="muted">{tr("Optional")}</span></summary><RunImageModel library={imageLibrary} disabled={pending || !!active} onChange={() => { }}/></details></> : null)}
-    {tr(expert ? <section id="native-expert-settings" className="st-card native-execution"><h2 className="h4">{tr("Expert settings")}</h2>{tr(tunedNow ? <p className="small muted native-tuned-note">{tr("Showing the values of your tuning '{0}'.", [tunedNow.name])}</p> : null)}<label className="native-toggle"><span><strong>{tr("Run multiple models")}</strong><small>{tr("Loading another model keeps the others loaded.")}</small></span><button className="st-toggle" role="switch" aria-label={tr("Run multiple models")} aria-checked={multiple} onClick={() => setMultiple(v => !v)}/></label>{tr(cardsGpus.length > 1 && !isHy4Selected ? <label className="native-setting-row"><span><strong>{tr("Layer split")}</strong></span><input className="st-input" value={split} placeholder={tr("auto or 16,32")} onChange={e => setSplit(e.target.value)}/></label> : null)}{tr(hasKvChoice(selectedFamily?.family) || !isHy4Selected ? <div className="native-field-grid" data-single={!hasKvChoice(selectedFamily?.family) || isHy4Selected || undefined}>{tr(hasKvChoice(selectedFamily?.family) ? <label className="input-field"><span>{tr("Context memory")}</span><Select ariaLabel={tr("Native KV format")} value={kv} options={KV_CHOICES.map(c => ({ value: c.value, label: c.label, title: c.hint }))} onChange={setKv}/>{tr(KV_CHOICES.find(c => c.value === kv)?.hint ? <small className="muted native-kv-hint">{tr(KV_CHOICES.find(c => c.value === kv)!.hint)}</small> : null)}</label> : null)}{tr(!isHy4Selected ? <label className="input-field"><span>{tr("Low-RAM mode")}</span><Select ariaLabel={tr("Native low RAM mode")} value={lowRam} options={['auto', 'resident', 'mmap'].map(v => ({ value: v, label: v === 'auto' ? 'Automatic' : v === 'resident' ? 'Keep experts in RAM' : 'Read experts from disk' }))} onChange={setLowRam}/></label> : null)}</div> : null)}{tr(installed ? <><NativeSettingsFile model={installed.model}/><NativeSettings model={installed.model}/></> : <p className="small muted native-unprepared-note">{tr("More engine parameters become available after preparing this version.")}</p>)}</section> : null)}
+    {tr(expert ? <section id="native-expert-settings" className="st-card native-execution"><h2 className="h4">{tr("Expert settings")}</h2>{tr(tunedNow ? <p className="small muted native-tuned-note">{tr("Showing the values of your tuning '{0}'.", [tunedNow.name])}</p> : null)}<label className="native-toggle"><span><strong>{tr("Run multiple models")}</strong><small>{tr("Loading another model keeps the others loaded.")}</small></span><button className="st-toggle" role="switch" aria-label={tr("Run multiple models")} aria-checked={multiple} onClick={() => setMultiple(v => !v)}/></label>{tr(cardsGpus.length > 1 && !isHy4Selected ? <label className="native-setting-row"><span><strong>{tr("Layer split")}</strong></span><input className="st-input" value={split} placeholder={tr("auto or 16,32")} onKeyDown={e => { if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } }} onChange={e => setSplit(e.target.value)}/></label> : null)}{tr(hasKvChoice(selectedFamily?.family) || !isHy4Selected ? <div className="native-field-grid" data-single={!hasKvChoice(selectedFamily?.family) || isHy4Selected || undefined}>{tr(hasKvChoice(selectedFamily?.family) ? <label className="input-field"><span>{tr("Context memory")}</span><Select ariaLabel={tr("Native KV format")} value={kv} options={KV_CHOICES.map(c => ({ value: c.value, label: c.label, title: c.hint }))} onChange={setKv}/>{tr(KV_CHOICES.find(c => c.value === kv)?.hint ? <small className="muted native-kv-hint">{tr(KV_CHOICES.find(c => c.value === kv)!.hint)}</small> : null)}</label> : null)}{tr(!isHy4Selected ? <label className="input-field"><span>{tr("Low-RAM mode")}</span><Select ariaLabel={tr("Native low RAM mode")} value={lowRam} options={['auto', 'resident', 'mmap'].map(v => ({ value: v, label: v === 'auto' ? 'Automatic' : v === 'resident' ? 'Keep experts in RAM' : 'Read experts from disk' }))} onChange={setLowRam}/></label> : null)}</div> : null)}{tr(installed ? <><NativeSettingsFile model={installed.model}/><NativeSettings model={installed.model}/></> : <p className="small muted native-unprepared-note">{tr("More engine parameters become available after preparing this version.")}</p>)}</section> : null)}
    </div>
-   <aside className="stack stack--lg"><PcComputer gpuName={pcGpu?.name} ramGb={pcRam} vramGb={pcVram} vramAllGb={pcGpus.reduce((n, g) => n + g.vram_gb, 0) || undefined} loaded={loadedModels} selectedLoaded={!!selectedSize && loadedModels.some(m => m.id === selectedSize.id)} inUse={keptModels.length ? { ramGb: Math.round(keptRam), vramGb: Math.round(keptVramOn(chosenCards)) } : null} fit={selectedSize ? fitOn(selectedSize, labelHardware, true, { context, kv }) : null}/><section className="st-card"><h2 className="h4">{tr("Model files")}</h2><code className="native-path">{native?.downloadDirectory ?? installed?.dataFolder ?? native?.installed?.data_folder ?? 'Choose an installation'}</code><div className="model-files__actions"><Btn size="sm" variant="secondary" onClick={() => { setSettingsSection('Storage'); go('settings'); }}>{tr("Storage settings")}</Btn><Btn size="sm" variant="secondary" onClick={onOtherModels} className="other-models">{tr("Other local models\u2026")}</Btn></div></section><div className="native-api-link"><Btn size="sm" variant="ghost" icon="link" onClick={() => { setSettingsSection('Models'); go('settings'); }}>{tr("Connect an API model")}</Btn></div></aside>
+   <aside className="stack stack--lg"><PcComputer gpuName={pcGpu?.name} ramGb={pcRam} vramGb={pcVram} vramAllGb={pcGpus.reduce((n, g) => n + (Number.isFinite(g.vram_gb) && g.vram_gb > 0 ? g.vram_gb : 0), 0) || undefined} loaded={loadedModels} selectedLoaded={!!selectedSize && loadedModels.some(m => m.id === selectedSize.id)} inUse={keptModels.length ? { ramGb: Math.round(keptRam), vramGb: Math.round(keptVramOn(chosenCards)) } : null} fit={selectedSize ? fitOn(selectedSize, labelHardware, true, { context, kv }) : null}/><section className="st-card"><h2 className="h4">{tr("Model files")}</h2><code className="native-path">{native?.downloadDirectory ?? installed?.dataFolder ?? native?.installed?.data_folder ?? 'Choose an installation'}</code><div className="model-files__actions"><Btn size="sm" variant="secondary" onClick={() => { setSettingsSection('Storage'); go('settings'); }}>{tr("Storage settings")}</Btn><Btn size="sm" variant="secondary" onClick={onOtherModels} className="other-models">{tr("Other local models\u2026")}</Btn></div></section><div className="native-api-link"><Btn size="sm" variant="ghost" icon="link" onClick={() => { setSettingsSection('Models'); go('settings'); }}>{tr("Connect an API model")}</Btn></div></aside>
   </div>
   
   <NativeDeleteDialog id={deleting} onClose={() => setDeleting(null)}/>
@@ -288,8 +303,8 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
      const loaded = native?.instances.some(i => i.model === m.model && i.status === 'ready');
      const rowTitle = m.custom ? (m.display_name || (v ? versionName(v) : m.model_name ?? m.model)) : (v && fam ? `${fam.title} · ${versionName(v)}` : (m.model_name ?? m.model));
      const subParts = m.custom
-       ? [tr('Custom'), fam?.title ?? m.base_model ?? '', m.diskGb ? sizeGb(m.diskGb) : '']
-       : [v ? catalogVersionLabel(v) : '', m.diskGb ? sizeGb(m.diskGb) : ''];
+       ? [tr('Custom'), fam?.title ?? m.base_model ?? '', Number.isFinite(m.diskGb) && m.diskGb! > 0 ? sizeGb(m.diskGb!) : '']
+       : [v ? catalogVersionLabel(v) : '', Number.isFinite(m.diskGb) && m.diskGb! > 0 ? sizeGb(m.diskGb!) : ''];
      const rowSub = subParts.filter(part => part && (!v || part !== versionName(v))).join(' · ');
      const isCurrent = selectedSize?.id === m.model;
      return <div className="native-manage-row" role="listitem" key={m.model} data-selected={isCurrent || undefined}>
@@ -297,7 +312,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
        <span className="native-manage-title"><strong>{rowTitle}</strong><span className={loaded ? 'version-tag version-tag--have' : m.custom ? 'version-tag version-tag--custom' : 'version-tag'}>{tr(loaded ? 'Loaded' : m.custom ? 'Local' : 'Downloaded')}</span></span>
        {rowSub ? <small>{rowSub}</small> : null}
      </span>
-     <span className="native-manage-actions"><Btn size="sm" variant="secondary" disabled={!!active || !v || isCurrent} onClick={() => { if (v) { if (fam) setFamily(fam.family); setSize(v.id); } setManage(false); }}>{tr(isCurrent ? 'Selected' : 'Use version')}</Btn><Btn size="sm" variant="danger" disabled={!!active} onClick={() => setDeleting(m.model)}>{tr(m.custom ? "Remove from Strata" : "Delete")}</Btn></span>
+     <span className="native-manage-actions"><Btn size="sm" variant="secondary" disabled={!!active || (!v && !m.ready) || (v ? isCurrent : !!loaded)} onClick={() => { if (v) { if (fam) setFamily(fam.family); setSize(v.id); setManage(false); } else if (m.ready) { setManage(false); void perform(async () => { const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: m.model, resourceProfile, vision: 'no' } }); if (mounted.current && result?.id) setJobId(result.id); }); } }}>{tr((v ? isCurrent : loaded) ? 'Selected' : 'Use version')}</Btn><Btn size="sm" variant="danger" disabled={!!active} onClick={() => setDeleting(m.model)}>{tr(m.custom ? "Remove from Strata" : "Delete")}</Btn></span>
     </div>; }))}</div> : <p className="small muted native-manage-empty">{tr("No downloaded models")}</p>)}
   </div></Dialog>
  {selectedSize && !isHy4Selected ? <NativeTune open={tuneOpen} onClose={() => setTuneOpen(false)} model={selectedSize.id} resourceProfile={resourceProfile} vision={selectedSize.images ? vision : 'no'} visionUnavailable={noReader}/> : null}
@@ -306,7 +321,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
 /** setup's "5/7: downloading …" as a sentence a person can read. */
 /** The listed context sizes, plus the model's own when it is a size set by hand in its run config (the select would show nothing, and a load would silently pick another). */
 export function contextChoices(listed: number[], current: number): number[] {
-    return current > 0 && !listed.includes(current) ? [...listed, current].sort((a, b) => a - b) : listed;
+    return Number.isFinite(current) && current > 0 && !listed.includes(current) ? [...listed, current].sort((a, b) => a - b) : listed;
 }
 function installStepLabel(step?: string): string {
     const n = Number(step?.match(/^(\d+)\//)?.[1]);
@@ -331,15 +346,16 @@ export function NativeProgress({ job, label }: {
 }) {
     const download = installProgress(job.result?.install), detailsText = [job.details, job.result?.install?.engine?.details].filter(Boolean).join('\n');
     const eta = useDownloadEta(job.kind === 'install' ? download : undefined, job.id);
+    const mounted = useRef(true); useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     const [stopping, setStopping] = useState(false), [error, setError] = useState('');
     async function stop() { setStopping(true); setError(''); try {
         await nativeAction(`operations/${job.id}/cancel`);
     }
     catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     }
     finally {
-        setStopping(false);
+        if (mounted.current) setStopping(false);
     } }
     const running = job.state === 'running', stoppable = ['install', 'load', 'pictures', 'autotune', 'recheck'].includes(job.kind);
     const kindTitle = job.kind === 'install' ? (label ? tr('Preparing {0}', [label]) : 'Preparing your model') : job.kind === 'load' ? 'Loading model' : job.kind === 'pictures' ? 'Downloading the picture files' : job.kind === 'autotune' || job.kind === 'recheck' ? 'Tuning your model' : 'Engine operation';

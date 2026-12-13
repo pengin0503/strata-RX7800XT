@@ -13,13 +13,22 @@ import { createExaSearch, createPerplexitySearch } from '../../web-search-keyed.
 export const name = 'strata-web-search';
 export const inject = ['web'];
 
+const SAFE_KEY_ENV = /^STRATA_[A-Z0-9_]{1,64}$/;
+
 export function apply(ctx, config = {}) {
-  const keyOf = () => (config.keyEnv ? process.env[config.keyEnv] ?? '' : '');
+  if (typeof ctx?.web?.registerSearchProvider !== 'function') return;
+  const cfg = config && typeof config === 'object' ? config : {};
+  const keyEnv = typeof cfg.keyEnv === 'string' && SAFE_KEY_ENV.test(cfg.keyEnv) ? cfg.keyEnv : '';
+  const keyOf = () => (keyEnv ? String(process.env[keyEnv] ?? '').trim() : '');
   // Tests only (the bridge option `searchMock`): the same search code on a pretend web, so nothing leaves the machine.
-  const pretend = config.mock === 'offline' ? { fetch: async () => { throw new TypeError('fetch failed'); } } : config.mock === 'limited' ? { fetch: async url => new Response('<html>please verify you are human: captcha</html>', { status: /duckduckgo/.test(String(url)) ? 202 : 429 }) } : null;
+  const pretend = cfg.mock === 'offline'
+    ? { fetch: async (_url, opts) => { opts?.signal?.throwIfAborted(); throw new TypeError('fetch failed'); } }
+    : cfg.mock === 'limited'
+      ? { fetch: async (url, opts) => { opts?.signal?.throwIfAborted(); return new Response('<html>please verify you are human: captcha</html>', { status: /duckduckgo/.test(String(url)) ? 202 : 429 }); } }
+      : null;
   const provider = pretend ? createDuckDuckGoSearch(pretend)
-    : config.provider === 'exa' ? createExaSearch({ key: keyOf })
-    : config.provider === 'perplexity' ? createPerplexitySearch({ key: keyOf })
+    : cfg.provider === 'exa' ? createExaSearch({ key: keyOf })
+    : cfg.provider === 'perplexity' ? createPerplexitySearch({ key: keyOf })
     : createDuckDuckGoSearch();
   ctx.web.registerSearchProvider(provider);
 }

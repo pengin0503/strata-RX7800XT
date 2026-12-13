@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -50,7 +53,7 @@ def notice(root=None) -> dict | None:
     have = _installed_words(root)
     if not have["engine"]:                  # no engine yet: the launch installs the newest one itself, so there is nothing to update first
         return None
-    head ="A new " + f"engine {engine}" + (f" (you have {have['engine']})" if have["engine"] else "") + " is available"
+    head = f"A new engine {engine} (you have {have['engine']}) is available"
     return {"engine": engine, "have": have, "line": head}
 
 
@@ -66,8 +69,16 @@ CHECK_ENV = "STRATA_UPDATE_CHECK"        # "0" / "off": no daily check (a tester
 
 
 def _hours_since(text) -> float | None:
+    if not text:
+        return None
     try:
-        return (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(str(text))).total_seconds() / 3600.0
+        raw = str(text).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return (dt.datetime.now(dt.timezone.utc) - parsed).total_seconds() / 3600.0
     except (TypeError, ValueError):
         return None
 
@@ -77,28 +88,42 @@ def refresh_cache(check: Callable[[], object], root=None, *, max_age_hours: floa
     the last check nor the last ATTEMPT is younger than ``max_age_hours``.  The attempt is written BEFORE the network is touched, so a PC with no
     internet, a blocked DNS, a proxy, a captive portal that answers junk or a connection that never answers is asked once a day and not again until
     tomorrow.  Nothing is printed or logged, whatever happens.  True when it ran."""
-    import os
     if os.environ.get(CHECK_ENV, "").strip().lower() in ("0", "off", "no", "false", "never"):
         return False
     base = Path(root) if root else ec.components_dir()
     try:
-        last = json.loads((base / ec.UPDATE_STATE).read_text(encoding="utf-8-sig")).get("last_check", {}).get("at")
+        state_data = json.loads((base / ec.UPDATE_STATE).read_text(encoding="utf-8-sig"))
+        last = (state_data.get("last_check") or {}).get("at") if isinstance(state_data, dict) else None
     except (OSError, ValueError, AttributeError):
         last = None
     try:
-        tried = json.loads((base / updater.STATE_DIR / ATTEMPT_FILE).read_text(encoding="utf-8")).get("at")
+        attempt_data = json.loads((base / updater.STATE_DIR / ATTEMPT_FILE).read_text(encoding="utf-8"))
+        tried = attempt_data.get("at") if isinstance(attempt_data, dict) else None
     except (OSError, ValueError, AttributeError):
         tried = None
     for stamp in (last, tried):
         age = _hours_since(stamp)
         if age is not None and age < max_age_hours:
             return False
+    tmp_path: str | None = None
     try:
         folder = base / updater.STATE_DIR
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / ATTEMPT_FILE).write_text(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat()}), encoding="utf-8")
-    except OSError:
-        return False                                     # cannot remember the attempt: do not risk asking again and again
+        payload = json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat()})
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, prefix=".notice-attempt.", suffix=".tmp", delete=False) as tf:
+            tmp_path = tf.name
+            tf.write(payload)
+        os.replace(tmp_path, folder / ATTEMPT_FILE)
+        tmp_path = None
+    except BaseException as exc:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        if isinstance(exc, OSError):
+            return False                                 # cannot remember the attempt: do not risk asking again and again
+        raise
     try:
         check()
     except BaseException:                                # noqa: BLE001 - quiet: no network, no notice
@@ -109,7 +134,6 @@ def refresh_cache(check: Callable[[], object], root=None, *, max_age_hours: floa
 def start_daily_check(on_done: Callable[[], None] | None = None, root=None, *, feed: str | None = None) -> "threading.Thread | None":
     """Run the daily check in a thread of its own (a daemon: nothing ever waits for it, and a connection that never answers is simply left behind
     when the program ends).  ``on_done`` is called when a check finished well.  Used by the launch monitor only."""
-    import threading
     from strata_control import acquisition
     if acquisition.is_forbidden():
         return None
@@ -174,7 +198,8 @@ def _saved_choices(profile: str) -> dict | None:
     if folder is None or not profile.startswith("launch-"):
         return None
     try:
-        return json.loads((folder / f"{profile[7:]}.choices.json").read_text(encoding="utf-8"))
+        data = json.loads((folder / f"{profile[7:]}.choices.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -185,6 +210,8 @@ def running_models(serving: list[dict] | None = None) -> list[RunningModel]:
     items = updater.serving_now() if serving is None else serving
     out = []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         pid = str(item.get("profile", ""))
         state = str(item.get("state", "ready"))
         if not profiles.PROFILE_ID.fullmatch(pid):       # "a running Strata server": the shared lease, held by a process that is not Strata's own launch
@@ -195,7 +222,8 @@ def running_models(serving: list[dict] | None = None) -> list[RunningModel]:
             prof, _rev = profiles.load(pid)
             port = int((prof.get("overrides") or {}).get("port") or 0) or None
             cfg = json.loads(Path(prof["source_config"]).read_text(encoding="utf-8-sig")) if prof.get("source_config") else {}
-            name = str(cfg.get("model_name") or name)
+            if isinstance(cfg, dict):
+                name = str(cfg.get("model_name") or name)
         except Exception:                                # noqa: BLE001 - the name is a nicety
             pass
         out.append(RunningModel(pid, name, state, port, "launch" if pid.startswith("launch-") else "profile", True, _saved_choices(pid)))
@@ -204,6 +232,8 @@ def running_models(serving: list[dict] | None = None) -> list[RunningModel]:
 
 def _names(models: list[RunningModel]) -> str:
     labels = [m.label for m in models]
+    if not labels:
+        return ""
     return labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
 
 
@@ -300,6 +330,8 @@ class ModelGate:
     # -- before anything is downloaded
     def consent(self, serving: list[dict], plan: str) -> None:
         models = running_models(serving)
+        if not models:
+            return
         loose = [m for m in models if not m.can_stop]
         if loose:
             raise updater.UpdateError(
@@ -332,6 +364,11 @@ class ModelGate:
         models = running_models(serving)
         new = [m for m in models if m.profile not in self.consented]
         if new:                                          # started after the yes: not covered by it
+            loose_new = [m for m in new if not m.can_stop]
+            if loose_new:
+                raise updater.UpdateError(
+                    f"{_names(loose_new)} started while the update was running, and Strata cannot stop it from here. "
+                    f"Stop it yourself, then run {NEXT_STEP} again (the download is kept).", EXIT_BUSY)
             names = _names(new)
             if self.ask is not None and not self.allow_stop:
                 self.say(f"{names} started while the update was downloading.")
@@ -358,13 +395,15 @@ class ModelGate:
     def _settle(self, serving_now: Callable[[], list[dict]]) -> None:
         """A stopped engine lets go of the card and of the shared lease a moment later (a big DeepSeek model takes a while to unload): wait for that,
         up to ``settle_s``, before the update goes on. Found by the real DeepSeek flow, where the very next check still saw "a running Strata server"."""
-        import time
-        deadline = time.monotonic() + self.settle_s
+        settle = max(0.0, float(self.settle_s))
+        deadline = time.monotonic() + settle
+        step = max(0.05, min(1.0, settle / 10.0))
         while serving_now():
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise updater.UpdateError("The model was stopped but its engine has not let go of the graphics card yet, so nothing more was changed. "
                                           f"Wait a minute and run {NEXT_STEP} again.", EXIT_BUSY)
-            time.sleep(min(1.0, self.settle_s / 10 or 0.1))
+            time.sleep(min(step, remaining))
 
     # -- after the update, whatever happened
     def finish(self, update_ok: bool, changed: bool | None = None) -> bool:
@@ -411,7 +450,7 @@ def update_with_models(ctx: "updater.Context", gate: ModelGate, show: Callable[[
     try:
         out = updater.run_update(ctx, **kwargs)
         ok = out["exit_code"] == 0
-        changed = any(r.get("changed") for r in out["results"])
+        changed = any(r.get("changed") for r in (out.get("results") or []))
         if show is not None:
             show(out)                                    # what the update did comes before the questions about the models
     except Exception as exc:                             # noqa: BLE001 - restarted below, then re-raised
@@ -420,8 +459,8 @@ def update_with_models(ctx: "updater.Context", gate: ModelGate, show: Callable[[
     if error is not None:
         raise error
     out["models"] = gate.report()
-    if not restarted and out["exit_code"] in (0, 6):
-        out["exit_code"] = EXIT_NOT_RESTARTED if out["exit_code"] == 0 else out["exit_code"]
+    if not restarted and out["exit_code"] == 0:
+        out["exit_code"] = EXIT_NOT_RESTARTED
     return out
 
 
@@ -447,7 +486,8 @@ def summary(out: dict) -> str:
             parts.append(f"{name} was not changed: {str(r.get('error', '')).rstrip('.')}")
     text = "; ".join(parts) or "Nothing needed updating."
     for r in (out.get("models") or {}).get("restarts", []):
-        text += " " + (r.get("message") or (f"{r['name']} is stopped." if not r.get("restarted") else f"{r['name']} is serving again."))
+        rname = r.get("name", "Model")
+        text += " " + (r.get("message") or (f"{rname} is stopped." if not r.get("restarted") else f"{rname} is serving again."))
     return text
 
 

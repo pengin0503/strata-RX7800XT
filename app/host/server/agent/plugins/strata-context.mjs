@@ -28,10 +28,16 @@ export const inject = ['tokenMeter', 'llm'];
 
 /** Real prompt measurements per session: { real, estimated } for the last answer the model server reported. */
 const samples = new WeakMap();
+const MAX_SESSION_ENTRIES = 256;
 const bySessionId = new Map();
 const wrapped = new WeakSet();
 /** Densities that made a summary request fail on this server, per session id (the next request starts from a more careful one). */
 const careful = new Map();
+const setBounded = (map, key, value) => {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_SESSION_ENTRIES) map.delete(map.keys().next().value);
+};
 
 /** Give a new model the visible transcript and tool evidence. Native reasoning
  * remains on disk and is replayed verbatim only to the same provider and model. */
@@ -39,10 +45,11 @@ export function projectForeignReasoning(options) {
   if (!options?.provider || !options.model || !Array.isArray(options.messages)) return options;
   let changed = false;
   const messages = options.messages.flatMap(message => {
+    if (!message || typeof message !== 'object' || !Array.isArray(message.content)) return [message];
     const source = message.source;
     if (message.role !== 'assistant' || !source?.provider || !source.model
         || (source.provider === options.provider && source.model === options.model)) return [message];
-    const content = message.content.filter(block => block.type !== 'reasoning');
+    const content = message.content.filter(block => block?.type !== 'reasoning');
     if (content.length === message.content.length && source.replayState === undefined) return [message];
     changed = true;
     const { replayState: _native, ...neutral } = source;
@@ -52,13 +59,15 @@ export function projectForeignReasoning(options) {
 }
 
 export function apply(ctx, config = {}) {
-  const pauseFile = process.env.STRATA_UPDATE_PAUSE_FILE;
-  const paused = () => pauseFile && existsSync(pauseFile);
+  const cfg = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
+  const rawPauseFile = process.env.STRATA_UPDATE_PAUSE_FILE;
+  const pauseFile = typeof rawPauseFile === 'string' && rawPauseFile && !rawPauseFile.includes('\0') ? rawPauseFile : '';
+  const paused = () => Boolean(pauseFile) && existsSync(pauseFile);
   const pauseReason = 'Agent work is paused for the Strata update.';
   if (pauseFile) ctx.on('tools/pre-execute', (exec, next) => paused() ? { kind: 'deny', reason: pauseReason } : next());
   const meter = ctx.tokenMeter;
   const llm = ctx.llm;
-  const optimizer = savedContextOptimizer(config.contextOptimizer);
+  const optimizer = savedContextOptimizer(cfg.contextOptimizer);
   let optimizing = false;
   let lastOptimization = null;
   const log = (level, text) => { try { ctx.logger?.[level]?.(`strata-context: ${text}`); } catch { /* logging never blocks */ } };
@@ -69,15 +78,21 @@ export function apply(ctx, config = {}) {
     const original = meter.measure;
     meter.measure = function measure(session, requestHeader) {
       const m = original.call(this, session, requestHeader);
+      if (!m || typeof m !== 'object') return m;
       const sample = samples.get(session);
       if (!sample) return m;
-      const now = m.surfaceTokens + estimateTools(requestHeader ?? session.requestHeader?.());
-      const total = Math.max(m.totalTokens, pressureNow({ sample, now }));
-      if (total <= m.totalTokens) return m;
+      const surface = Number.isFinite(m.surfaceTokens) ? m.surfaceTokens : 0;
+      const baseTotal = Number.isFinite(m.totalTokens) ? m.totalTokens : 0;
+      const now = surface + estimateTools(requestHeader ?? session?.requestHeader?.());
+      const pressure = pressureNow({ sample, now });
+      const total = Number.isFinite(pressure) ? Math.max(baseTotal, pressure) : baseTotal;
+      if (total <= baseTotal) return m;
       const density = densityOf(sample.real, sample.estimated);
-      return { ...m, totalTokens: total, nodes: m.nodes.map(n => ({ ...n, tokens: Math.ceil(n.tokens * density) })) };
+      if (!Number.isFinite(density) || density <= 0) return m;
+      return { ...m, totalTokens: total, nodes: Array.isArray(m.nodes) ? m.nodes.map(n => ({ ...n, tokens: Math.ceil((Number.isFinite(n.tokens) ? n.tokens : 0) * density) })) : [] };
     };
     ctx.on('session/event', (session, event) => {
+      if (!session || !event) return;
       if (event.type === 'model/selection') {
         // The previous prompt was rendered for a different model or adapter.
         samples.delete(session);
@@ -93,13 +108,13 @@ export function apply(ctx, config = {}) {
       try {
         // The request that was just answered saw the conversation without this answer: its price is the surface before the answer's node.
         const m = original.call(meter, session);
-        const heuristic = m.nodes.reduce((n, x) => n + (x.seq === event.seq ? 0 : x.heuristicTokens), 0);
+        const heuristic = (Array.isArray(m?.nodes) ? m.nodes : []).reduce((n, x) => n + (x.seq === event.seq ? 0 : (Number.isFinite(x.heuristicTokens) ? x.heuristicTokens : 0)), 0);
         const estimated = heuristic + estimateTools(session.requestHeader?.());
         if (!(estimated > 0)) return;
         const sample = { real, estimated };
         samples.set(session, sample);
-        if (session.id) bySessionId.set(String(session.id), sample);
-      } catch (e) { log('warn', `could not record a measurement: ${e.message}`); }
+        if (session.id) setBounded(bySessionId, String(session.id), sample);
+      } catch (e) { log('warn', `could not record a measurement: ${e?.message ?? e}`); }
     });
   }
 
@@ -142,14 +157,16 @@ export function apply(ctx, config = {}) {
       if (paused()) throw new Error(pauseReason);
       let next = projectForeignReasoning(options);
       try {
-        if (isLocalRoute(options?.provider) && options.purpose === undefined) {
+        if (isLocalRoute(options?.provider) && options?.purpose === undefined) {
           const model = this.modelOf(snapshot, options.provider, options.model);
-          const asked = options.maxTokens ?? model.maxTokens ?? 0;
-          // Raise the profile's default agent budget. It is capped at 32K, even on windows larger than 128K.
-          // Auxiliary requests carry a purpose, and callers with a different explicit limit keep it.
-          if (model.contextWindow > 0 && asked === model.maxTokens) {
-            const cap = replyCap(model.contextWindow, asked);
-            if (cap > asked) next = { ...next, maxTokens: cap };
+          if (model && Number.isFinite(model.contextWindow) && model.contextWindow > 0) {
+            const asked = options.maxTokens ?? model.maxTokens ?? 0;
+            // Raise the profile's default agent budget. It is capped at 32K, even on windows larger than 128K.
+            // Auxiliary requests carry a purpose, and callers with a different explicit limit keep it.
+            if (asked === model.maxTokens) {
+              const cap = replyCap(model.contextWindow, asked);
+              if (Number.isFinite(cap) && cap > asked) next = { ...next, maxTokens: cap };
+            }
           }
         }
       } catch { /* keep the history projection even if no ceiling is available */ }
@@ -166,11 +183,16 @@ export function apply(ctx, config = {}) {
       description: 'Reports how many tokens the conversation holds now and the size of the model window',
       handler: async (invocation) => {
         try {
-          const session = invocation.agent.session;
-          const tokens = meter.measure(session).totalTokens;
-          const config = session.requestHeader?.()?.config;
+          const session = invocation?.agent?.session;
+          if (!session) return { kind: 'error', text: 'strata-context: no active session' };
+          const rawTokens = meter?.measure?.(session)?.totalTokens;
+          const tokens = Number.isFinite(rawTokens) ? rawTokens : 0;
+          const reqCfg = session.requestHeader?.()?.config;
           let window = 0;
-          if (config) window = (await llm.resolveModelInfo(config.provider, config.model))?.context?.contextWindow ?? 0;
+          if (reqCfg && typeof llm?.resolveModelInfo === 'function') {
+            const rawWin = (await llm.resolveModelInfo(reqCfg.provider, reqCfg.model))?.context?.contextWindow;
+            window = Number.isFinite(rawWin) && rawWin > 0 ? rawWin : 0;
+          }
           const outcome = lastOptimization?.sessionId === session.id ? lastOptimization.outcome : null;
           return { kind: 'success', text: JSON.stringify({ tokens, window, ...(outcome ? { optimizer: outcome } : {}) }) };
         } catch (e) { return { kind: 'error', text: `strata-context: ${e.message}` }; }
@@ -183,6 +205,7 @@ export function apply(ctx, config = {}) {
     let text = '', finish = null;
     const chunks = [];
     for await (const chunk of iterable) {
+      if (!chunk || typeof chunk !== 'object') continue;
       chunks.push(chunk);
       if (chunk.type === 'text-delta') text += chunk.text ?? '';
       else if (chunk.type === 'finish') finish = chunk.reason;
@@ -200,8 +223,8 @@ export function apply(ctx, config = {}) {
       catch { result = { reason: 'optimizer-failed' }; }
       finally { optimizing = false; }
       if (paused()) throw new Error(pauseReason);
-      options.signal?.throwIfAborted();
-      const elapsed = Math.round(performance.now() - started);
+      options.signal?.throwIfAborted?.();
+      const elapsed = Math.max(0, Math.round(performance.now() - started));
       const outcome = result.text
         ? { state: 'selected', sourceBytes: result.sourceBytes, outputBytes: result.outputBytes, durationMs: elapsed }
         : { state: 'fallback', reason: result.reason, durationMs: elapsed };
@@ -215,16 +238,17 @@ export function apply(ctx, config = {}) {
       log('info', `Context Optimizer used standard compaction (${result.reason}, ${elapsed} ms)`);
     }
     // Default compaction reasoning to 'off' (#7385) so summarization doesn't waste time and tokens thinking ('off' is the Harness effort key in profile.mjs).
-    const compactionReasoning = config.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
+    const compactionReasoning = cfg.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
     options = { ...options, ...(compactionReasoning ? {} : { reasoningEffort: 'off' }), messages: withSummaryLanguage(options.messages) };   // #4750: the summary follows the conversation's language
     let window = 0;
     try { window = (await llm.resolveModelInfo(options.provider, options.model, options.signal))?.context?.contextWindow ?? 0; } catch { window = 0; }
-    const messages = options.messages ?? [];
+    const messages = Array.isArray(options.messages) ? options.messages : [];
     const key = String(options.sessionId ?? '');
-    const summaryTokens = options.maxTokens ?? 4096;
-    if (!(window > 0) || messages.length < 2) { yield* original.call(this, options); return; }
+    const summaryTokens = Number.isFinite(options.maxTokens) && options.maxTokens > 0 ? options.maxTokens : 4096;
+    if (!Number.isFinite(window) || !(window > 0) || messages.length < 2) { yield* original.call(this, options); return; }
     const own = bySessionId.get(key);
-    let density = Math.max(careful.get(key) ?? 1, own ? densityOf(own.real, own.estimated) : 1);
+    const rawDensity = Math.max(careful.get(key) ?? 1, own ? densityOf(own.real, own.estimated) : 1);
+    let density = Number.isFinite(rawDensity) && rawDensity > 0 ? rawDensity : 1;
     const price = list => list.reduce((n, m) => n + estimateMessage(m), 0) * density;
     const limit = window - summaryTokens - WINDOW_SLACK;
     // The whole request fits by this price: ask as the Harness would (the model server's cache of the conversation is reused).
@@ -232,7 +256,7 @@ export function apply(ctx, config = {}) {
       const first = await drain(original.call(this, options));
       if (!refusedForSize(first.finish)) { for (const chunk of first.chunks) yield chunk; return; }
       density = Math.min(MAX_DENSITY, density * 1.6);
-      careful.set(key, density);
+      if (key) setBounded(careful, key, density);
       log('warn', 'the summary request did not fit the window; asking in pieces');
     }
     // In pieces. The instruction is the last message; the system prompt, when there is one, the first.
@@ -241,14 +265,17 @@ export function apply(ctx, config = {}) {
     const body = messages.slice(system ? 1 : 0, -1);
     let tools = options.tools;
     if (tools && estimateTools({ tools }) * density > window / 3) tools = undefined;   // a long tool list only describes tools: the summary does not need it
-    const fixed = (system ? estimateMessage(system) : 0) * density + estimateTools({ tools }) * density + estimateMessage(instruction) * density;
-    let budget = summaryBudget({ window, summaryTokens: summaryTokens * 2, systemTokens: fixed, instructionTokens: 0 });
+    const rawFixed = (system ? estimateMessage(system) : 0) * density + estimateTools({ tools }) * density + estimateMessage(instruction) * density;
+    const fixed = Number.isFinite(rawFixed) && rawFixed >= 0 ? rawFixed : 0;
+    const rawBudget = summaryBudget({ window, summaryTokens: summaryTokens * 2, systemTokens: fixed, instructionTokens: 0 });
+    let budget = Number.isFinite(rawBudget) && rawBudget >= 1024 ? rawBudget : 1024;
     // Keep completed work across a size retry. Re-split the original messages
     // after that boundary, so a retry never clips an already clipped copy.
     let summarised = 0, summary = '';
     for (let attempt = 0; ; attempt++) {
       const remaining = body.slice(summarised);
       const runs = splitMessages(remaining, Math.max(1024, budget), density);
+      if (!runs.length) throw Object.assign(new Error('the summary request does not fit the window'), { code: 'CONTEXT_WINDOW_EXCEEDED' });
       log('info', `summarising ${remaining.length} messages in ${runs.length} piece(s) for a ${window}-token window (density ${density.toFixed(2)}, about ${Math.round(budget)} tokens a piece)`);
       let failed = null;
       for (let i = 0; i < runs.length && !failed; i++) {
@@ -265,7 +292,7 @@ export function apply(ctx, config = {}) {
       }
       if (!failed || attempt >= 3) throw Object.assign(new Error(failed?.failure?.message ?? 'the summary request does not fit the window'), { code: 'CONTEXT_WINDOW_EXCEEDED' });
       density = Math.min(MAX_DENSITY, density * 1.6);
-      careful.set(key, density);
+      if (key) setBounded(careful, key, density);
       budget = Math.max(1024, budget / 2);
       log('warn', `a piece did not fit; asking again with pieces of about ${Math.round(budget)} tokens`);
     }

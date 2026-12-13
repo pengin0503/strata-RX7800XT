@@ -38,11 +38,11 @@ export const SNAPSHOT_EXPRESSION = `(() => {
 
   const landmarkSelector = 'h1, h2, h3, nav, header, main, section, article, form, footer, canvas, svg, img[alt]';
 
-  const isVisible = (el) => {
+  const visibleRect = (el) => {
     const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.03) return false;
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.03) return null;
     const r = el.getBoundingClientRect();
-    return r.width >= 4 && r.height >= 4 && r.bottom > -vh * 2 && r.top < vh * 6;
+    return r.width >= 4 && r.height >= 4 && r.bottom > -vh * 2 && r.top < vh * 6 ? r : null;
   };
 
   const roleOf = (el) => {
@@ -63,8 +63,8 @@ export const SNAPSHOT_EXPRESSION = `(() => {
     if (aria) return clean(aria);
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
-      const refText = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ');
-      if (clean(refText)) return clean(refText);
+      const refText = clean(labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' '));
+      if (refText) return refText;
     }
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
       if (el.labels?.length) {
@@ -85,9 +85,10 @@ export const SNAPSHOT_EXPRESSION = `(() => {
   let seq = 0;
 
   const pushCandidate = (el, interactive) => {
-    if (seen.has(el) || elements.length >= 75 || !isVisible(el)) return;
+    if (seen.has(el) || elements.length >= 75) return;
+    const r = visibleRect(el);
+    if (!r) return;
     seen.add(el);
-    const r = el.getBoundingClientRect();
     const ref = 'e' + (++seq);
     el.setAttribute('data-strata-ref', ref);
     const item = {
@@ -139,7 +140,8 @@ export const SNAPSHOT_EXPRESSION = `(() => {
 
 /** Look up the fresh viewport rect + label for a previously assigned `@eN` element (even after scrolling). */
 export function resolveRefExpression(ref) {
-  const cleanRef = String(ref ?? '').replace(/^@/, '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const cleanRef = String(ref ?? '').replace(/^@/, '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+  if (!cleanRef) return '(() => null)()';
   return `(() => {
     const el = document.querySelector('[data-strata-ref="${cleanRef}"]');
     if (!el) return null;
@@ -168,7 +170,10 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
   const parseRgba = (str) => {
     const m = String(str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/i);
     if (!m) return null;
-    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1];
+    const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+    const a = m[4] !== undefined ? Number(m[4]) : 1;
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) return null;
+    return [Math.min(255, Math.max(0, r)), Math.min(255, Math.max(0, g)), Math.min(255, Math.max(0, b)), Math.min(1, Math.max(0, a))];
   };
   const blend = (fg, bg) => {
     const a = fg[3];
@@ -213,7 +218,7 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
         culprits.push({
           tag: el.tagName.toLowerCase(),
           ref: el.getAttribute('data-strata-ref') || null,
-          label: clean(el.className || el.id || el.tagName),
+          label: clean((typeof el.className === 'string' ? el.className : el.className?.baseVal || '') || el.id || el.tagName),
           overflowPx: Math.round(r.right - vw),
           rect: { x: Math.max(0, Math.round(r.left)), y: Math.max(0, Math.round(r.top)), width: Math.min(vw, Math.round(r.width)), height: Math.round(r.height) },
         });
@@ -230,8 +235,9 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
   }
 
   let contrastChecked = 0;
+  let lowContrastCount = 0;
   for (const el of document.querySelectorAll('h1, h2, h3, h4, p, a, button, label, span, li, td, th')) {
-    if (contrastChecked >= 120 || issues.filter(i => i.kind === 'low-contrast').length >= 5) break;
+    if (contrastChecked >= 120 || lowContrastCount >= 5) break;
     const directText = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
     if (!directText) continue;
     const r = el.getBoundingClientRect();
@@ -243,11 +249,13 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
     const bg = effectiveBg(el);
     const fg = blend(fgRaw, bg);
     const cr = ratio(fg, bg);
-    const fs = parseFloat(cs.fontSize || '16');
+    const rawFs = parseFloat(cs.fontSize || '16');
+    const fs = Number.isFinite(rawFs) && rawFs > 0 ? rawFs : 16;
     const bold = Number(cs.fontWeight) >= 700 || cs.fontWeight === 'bold';
     const minCr = (fs >= 24 || (fs >= 18.5 && bold)) ? 3.0 : 4.5;
     contrastChecked++;
-    if (cr < minCr) {
+    if (Number.isFinite(cr) && cr < minCr) {
+      lowContrastCount++;
       issues.push({
         kind: 'low-contrast',
         severity: cr < 2.5 ? 'high' : 'medium',
@@ -258,10 +266,12 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
     }
   }
 
+  let tinyTargetCount = 0;
   for (const el of document.querySelectorAll('button, a[href], input, select, [role="button"]')) {
-    if (issues.filter(i => i.kind === 'tiny-target').length >= 3) break;
+    if (tinyTargetCount >= 3) break;
     const r = el.getBoundingClientRect();
     if (r.width >= 4 && r.height >= 4 && (r.width < 24 || r.height < 22) && r.bottom > 0 && r.top < vh * 2) {
+      tinyTargetCount++;
       issues.push({
         kind: 'tiny-target',
         severity: 'low',
@@ -322,18 +332,22 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
 
 /** Format snapshot data into compact `@eN` text lines for LLM consumption. */
 export function formatSnapshotForModel(snap, consoleErrors = []) {
-  if (!snap) return 'No page is open.';
+  if (!snap || typeof snap !== 'object') return 'No page is open.';
+  const vp = snap.viewport && typeof snap.viewport === 'object' ? snap.viewport : { width: 0, height: 0, scrollY: 0, docHeight: 0 };
+  const errs = Array.isArray(consoleErrors) ? consoleErrors : [];
   const lines = [
-    `Page: ${snap.title}`,
-    `URL: ${snap.url}`,
-    `Viewport: ${snap.viewport.width}x${snap.viewport.height} (scroll ${snap.viewport.scrollY}/${snap.viewport.docHeight}px)`,
+    `Page: ${snap.title ?? 'Untitled'}`,
+    `URL: ${snap.url ?? ''}`,
+    `Viewport: ${vp.width ?? 0}x${vp.height ?? 0} (scroll ${vp.scrollY ?? 0}/${vp.docHeight ?? 0}px)`,
   ];
-  if (consoleErrors.length) {
-    lines.push(`Console errors (${consoleErrors.length}): ${consoleErrors.slice(-4).join(' | ')}`);
+  if (errs.length) {
+    lines.push(`Console errors (${errs.length}): ${errs.slice(-4).join(' | ')}`);
   }
   if (Array.isArray(snap.elements) && snap.elements.length) {
     lines.push('', 'Interactive & key elements (use ref like "e1" in click/hover/type/scroll):');
     for (const el of snap.elements) {
+      if (!el || typeof el !== 'object') continue;
+      const rect = el.rect && typeof el.rect === 'object' ? el.rect : null;
       const attrs = [
         el.role,
         el.name ? `"${el.name}"` : '',
@@ -342,13 +356,13 @@ export function formatSnapshotForModel(snap, consoleErrors = []) {
         el.href ? `-> ${el.href}` : '',
         el.disabled ? '[disabled]' : '',
         el.checked === true ? '[checked]' : el.checked === false ? '[unchecked]' : '',
-        `(${el.rect.x},${el.rect.y} ${el.rect.width}x${el.rect.height})`,
+        rect ? `(${rect.x ?? 0},${rect.y ?? 0} ${rect.width ?? 0}x${rect.height ?? 0})` : '',
         !el.inViewport ? '[offscreen]' : '',
       ].filter(Boolean).join(' ');
-      lines.push(`  @${el.ref} ${attrs}`);
+      lines.push(`  @${el.ref ?? '?'} ${attrs}`);
     }
   }
-  if (snap.excerpt) {
+  if (typeof snap.excerpt === 'string' && snap.excerpt) {
     lines.push('', 'Visible text excerpt:', snap.excerpt.slice(0, 2400));
   }
   return lines.join('\n');
@@ -356,21 +370,25 @@ export function formatSnapshotForModel(snap, consoleErrors = []) {
 
 /** Format `DESIGN_AUDIT_EXPRESSION` output into actionable design feedback for the model. */
 export function formatDesignAuditForModel(audit, consoleErrors = []) {
-  if (!audit) return 'Could not audit page design.';
+  if (!audit || typeof audit !== 'object') return 'Could not audit page design.';
+  const vp = audit.viewport && typeof audit.viewport === 'object' ? audit.viewport : { width: 0, height: 0, docWidth: 0, docHeight: 0 };
+  const palette = audit.palette && typeof audit.palette === 'object' ? audit.palette : {};
+  const issues = Array.isArray(audit.issues) ? audit.issues.filter(i => i && typeof i === 'object') : [];
+  const errs = Array.isArray(consoleErrors) ? consoleErrors : [];
   const lines = [
-    `Design & Layout Audit (${audit.viewport.width}x${audit.viewport.height}, document ${audit.viewport.docWidth}x${audit.viewport.docHeight}px)`,
-    `Typography & Surface: font=${audit.palette.fontFamily || 'default'}, bg=${audit.palette.bodyBg}, text=${audit.palette.bodyColor}${audit.palette.h1Size ? `, h1=${audit.palette.h1Size}` : ''}`,
+    `Design & Layout Audit (${vp.width ?? 0}x${vp.height ?? 0}, document ${vp.docWidth ?? 0}x${vp.docHeight ?? 0}px)`,
+    `Typography & Surface: font=${palette.fontFamily || 'default'}, bg=${palette.bodyBg ?? ''}, text=${palette.bodyColor ?? ''}${palette.h1Size ? `, h1=${palette.h1Size}` : ''}`,
   ];
-  if (consoleErrors.length) {
-    lines.push(`Runtime/Console errors (${consoleErrors.length}):`);
-    for (const err of consoleErrors.slice(-5)) lines.push(`  - ${err}`);
+  if (errs.length) {
+    lines.push(`Runtime/Console errors (${errs.length}):`);
+    for (const err of errs.slice(-5)) lines.push(`  - ${err}`);
   }
-  if (!audit.issues.length && !consoleErrors.length) {
+  if (!issues.length && !errs.length) {
     lines.push('Automated checks: 0 contrast, overflow, clipping, or broken-image issues detected.');
-  } else if (audit.issues.length) {
-    lines.push(`Detected ${audit.issues.length} layout/design issue(s):`);
-    for (const issue of audit.issues) {
-      lines.push(`  - [${issue.severity.toUpperCase()}] ${issue.ref ? `@${issue.ref} ` : ''}${issue.summary}`);
+  } else if (issues.length) {
+    lines.push(`Detected ${issues.length} layout/design issue(s):`);
+    for (const issue of issues) {
+      lines.push(`  - [${String(issue.severity ?? 'info').toUpperCase()}] ${issue.ref ? `@${issue.ref} ` : ''}${issue.summary ?? ''}`);
     }
   }
   return lines.join('\n');
@@ -381,18 +399,34 @@ function escHtml(s) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function parseSafeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw ?? ''));
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return { href: u.href, host: u.hostname.replace(/^www\./, '') };
+    }
+  } catch { /* invalid url */ }
+  return null;
 }
 
 /** Render a clean, responsive HTML page for `browser_search` results so the user sees the search & clicks live in the sidebar. */
 export function renderSearchResultsHtml(query, sources = []) {
-  const cards = sources.length
-    ? sources.map((s, idx) => {
-        let host = '';
-        try { host = new URL(s.url).hostname.replace(/^www\./, ''); } catch { host = s.url; }
+  const list = Array.isArray(sources) ? sources.filter(s => s && typeof s === 'object') : [];
+  const cards = list.length
+    ? list.map((s, idx) => {
+        const parsedUrl = parseSafeHttpUrl(s.url);
+        const host = parsedUrl ? parsedUrl.host : String(s.url ?? '');
+        const label = escHtml(s.title || s.url || 'Result');
+        const heading = parsedUrl
+          ? `<a href="${escHtml(parsedUrl.href)}">${label}</a>`
+          : `<span>${label}</span>`;
         return `<article class="result">
           <div class="meta"><span class="rank">${idx + 1}</span><span class="host">${escHtml(host)}</span></div>
-          <h2><a href="${escHtml(s.url)}">${escHtml(s.title || s.url)}</a></h2>
+          <h2>${heading}</h2>
           ${s.snippet ? `<p>${escHtml(s.snippet)}</p>` : ''}
         </article>`;
       }).join('\n')
@@ -443,7 +477,7 @@ export function renderSearchResultsHtml(query, sources = []) {
 <body>
   <header>
     <div class="pill">${escHtml(query)}</div>
-    <span class="count">${sources.length} results</span>
+    <span class="count">${list.length} results</span>
   </header>
   <main>${cards}</main>
 </body>

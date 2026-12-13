@@ -72,6 +72,8 @@ def inventory(data: Path) -> list[Entry]:
                 if name.endswith(".part"):
                     continue
                 path = Path(root) / name
+                if path.is_symlink():
+                    continue
                 try:
                     size = path.stat().st_size
                 except OSError:
@@ -112,24 +114,36 @@ def same_drive(a: Path, b: Path) -> bool:
 
 
 def _same(a: Path, b: Path) -> bool:
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def _inside(child: Path, parent: Path) -> bool:
-    c, p = os.path.normcase(os.path.abspath(child)), os.path.normcase(os.path.abspath(parent))
+    c, p = os.path.normcase(os.path.realpath(child)), os.path.normcase(os.path.realpath(parent))
     return c != p and c.startswith(p.rstrip(os.sep) + os.sep)
 
 
 def _write_test(folder: Path) -> str | None:
     """None when files can be written in ``folder`` (made if missing); else the raw refusal."""
+    fd = None
+    name = None
     try:
         folder.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".strata-write-test", dir=folder)
         os.close(fd)
+        fd = None
         os.remove(name)
+        name = None
         return None
     except OSError as e:
         return f"{errno.errorcode.get(e.errno, e.errno)}: {e.strerror or e}, {e.filename or folder}"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if name is not None:
+            _quiet_remove(Path(name))
 
 
 # ----------------------------------------------------------------------------------------------- plan
@@ -252,6 +266,8 @@ def _copy_verified(src: Path, dst: Path, size: int, stop: Callable[[], bool], ti
         _quiet_remove(part)
         if _disk_full(e):
             raise MoveError("disk_full", "The drive ran out of space.", f"{errno.errorcode.get(e.errno, e.errno)}: {e.strerror}, {e.filename or dst}") from e
+        if e.errno == errno.EROFS:
+            raise MoveError("not_writable", f"Strata can't save files in {dst.parent} (read-only filesystem).", f"{errno.errorcode.get(e.errno, e.errno)}: {e.strerror}, {e.filename or dst}") from e
         raise MoveError("io", f"Strata could not copy {src.name}.", f"{type(e).__name__}: {e}") from e
     except BaseException:
         _quiet_remove(part)
@@ -272,11 +288,31 @@ def _read_state(new: Path) -> dict:
         return {}
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd_owned = False
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _quiet_remove(tmp)
+        raise
+
+
 def _write_state(new: Path, **fields) -> None:
     try:
-        tmp = new / (STATE_FILE + ".tmp")
-        tmp.write_text(json.dumps(fields, indent=1), encoding="utf-8")
-        os.replace(tmp, new / STATE_FILE)
+        _atomic_write_text(new / STATE_FILE, json.dumps(fields, indent=1))
     except OSError:
         pass
 
@@ -352,9 +388,7 @@ def repoint_config(cfg_file: Path, old: Path, new: Path) -> bool:
     fixed = fix(cfg)
     if fixed == cfg:
         return False
-    tmp = cfg_file.with_name(cfg_file.name + ".move-tmp")
-    tmp.write_text(json.dumps(fixed, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_file)
+    _atomic_write_text(cfg_file, json.dumps(fixed, indent=2) + "\n")
     return True
 
 
@@ -397,7 +431,9 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
         for root, _d, files in os.walk(top):
             for name in files:
                 if name.endswith(".part"):
-                    _quiet_remove(Path(root) / name)
+                    part_path = Path(root) / name
+                    if not part_path.is_symlink():
+                        _quiet_remove(part_path)
     same = p["same_drive"]
     todo = {e.group: [] for e in entries}
     for e in entries:
@@ -431,7 +467,7 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
         emit(base_event(done=done_bytes, file=current, group=group, index=index, count=len(entries),
                         seconds_left=(int((total - done_bytes) / rate) if rate > 0 and not same else 0)))
 
-    def repoint(only_whole: bool = True):
+    def repoint():
         for cfg in (configs or []):
             try:
                 repoint_config(cfg, old, new)
@@ -451,12 +487,29 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
                 if same:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     try:
-                        if dst.exists():
-                            os.remove(dst)
                         os.replace(src, dst)
+                        done_bytes += e.size
                     except OSError as err:
-                        raise MoveError("io", f"Strata could not move {src.name}.", f"{type(err).__name__}: {err}") from err
-                    done_bytes += e.size
+                        if err.errno == errno.EXDEV:
+                            def tick(n, group=e.group, rel=e.rel, idx=index):
+                                nonlocal done_bytes
+                                done_bytes += n
+                                progress(rel, group, idx)
+                            prev_bytes = done_bytes
+                            try:
+                                _copy_verified(src, dst, e.size, stop, tick)
+                            except BaseException:
+                                done_bytes = prev_bytes
+                                raise
+                            try:
+                                os.remove(src)
+                            except OSError as rm_err:
+                                code = "not_writable" if rm_err.errno == errno.EROFS else "io"
+                                raise MoveError(code, f"Strata copied {src.name} but could not remove the old copy.", f"{type(rm_err).__name__}: {rm_err}") from rm_err
+                        elif err.errno == errno.EROFS:
+                            raise MoveError("not_writable", f"Strata could not move {src.name} (read-only filesystem).", f"{type(err).__name__}: {err}") from err
+                        else:
+                            raise MoveError("io", f"Strata could not move {src.name}.", f"{type(err).__name__}: {err}") from err
                 else:
                     ino = None
                     try:
@@ -476,9 +529,12 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
                         done_bytes += e.size
                     else:
                         resumed = False
-                        if dst.exists() and dst.stat().st_size == e.size:
-                            # a crash between the rename and the delete: the copy may be whole; prove it before the original goes
-                            resumed = _sha256_of(dst, stop) == _sha256_of(src, stop)
+                        try:
+                            if dst.exists() and not dst.is_symlink() and dst.stat().st_size == e.size:
+                                # a crash between the rename and the delete: the copy may be whole; prove it before the original goes
+                                resumed = _sha256_of(dst, stop) == _sha256_of(src, stop)
+                        except OSError:
+                            resumed = False
                         if resumed:
                             done_bytes += e.size
                         else:
@@ -486,18 +542,19 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
                                 nonlocal done_bytes
                                 done_bytes += n
                                 progress(rel, group, idx)
-                            before = done_bytes
+                            prev_bytes = done_bytes
                             try:
                                 _copy_verified(src, dst, e.size, stop, tick)
                             except BaseException:
-                                done_bytes = before
+                                done_bytes = prev_bytes
                                 raise
                     if ino:
                         seen_inodes[ino] = dst
                     try:
                         os.remove(src)
                     except OSError as err:
-                        raise MoveError("io", f"Strata copied {src.name} but could not remove the old copy.", f"{type(err).__name__}: {err}") from err
+                        code = "not_writable" if err.errno == errno.EROFS else "io"
+                        raise MoveError(code, f"Strata copied {src.name} but could not remove the old copy.", f"{type(err).__name__}: {err}") from err
                 _prune(src.parent, old)
                 files_moved += 1
                 left[e.group] -= 1
@@ -540,12 +597,24 @@ def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
     """
     old, new = Path(old), Path(new)
     st = _read_state(old) or _read_state(new)
-    rels = [r for r in (st.get("files") or []) if isinstance(r, str) and r and ".." not in Path(r).parts and not Path(r).is_absolute()]
+    rels: list[str] = []
+    for r in (st.get("files") or []):
+        if not isinstance(r, str) or not r:
+            continue
+        norm = r.replace("\\", "/")
+        rp = Path(norm)
+        if rp.is_absolute() or rp.drive or ".." in rp.parts:
+            continue
+        rels.append(norm)
     removed = restored = bytes_removed = 0
     for rel in rels:
         src, dst = old / rel, new / rel
-        _quiet_remove(Path(str(dst) + ".part"))
-        if not dst.exists():
+        if not (_inside(src, old) and _inside(dst, new)):
+            continue
+        part = Path(str(dst) + ".part")
+        if not part.is_symlink():
+            _quiet_remove(part)
+        if dst.is_symlink() or not dst.exists():
             continue
         try:
             size = dst.stat().st_size
@@ -556,13 +625,20 @@ def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
             else:
                 src.parent.mkdir(parents=True, exist_ok=True)
                 if same_drive(old, new):
-                    os.replace(dst, src)
+                    try:
+                        os.replace(dst, src)
+                    except OSError as ex:
+                        if ex.errno != errno.EXDEV:
+                            raise
+                        _copy_verified(dst, src, size, lambda: False, lambda n: None)
+                        os.remove(dst)
                 else:
                     _copy_verified(dst, src, size, lambda: False, lambda n: None)
                     os.remove(dst)
                 restored += 1
         except OSError as e:
-            raise MoveError("io", f"Strata could not clean up {dst.name}.", f"{type(e).__name__}: {e}") from e
+            code = "not_writable" if e.errno == errno.EROFS else "io"
+            raise MoveError(code, f"Strata could not clean up {dst.name}.", f"{type(e).__name__}: {e}") from e
         _prune(dst.parent, new)
     for cfg in (configs or []):
         try:

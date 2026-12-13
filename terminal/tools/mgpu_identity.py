@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -208,11 +209,45 @@ def load_prompts(path: str | None, long_lens: list[int]) -> list[dict]:
     if len(set(names)) != len(names):
         raise ValueError("prompt names must be unique")
     for n in long_lens:
+        if n <= 20:
+            raise ValueError(f"--long length must be > 20 (got {n})")
         prompts.append({"name": f"long-{n}", "long": n, "max_new": 48})
     return prompts
 
 
 # ------------------------------------------------------------------------------------------------------------------ running an arm
+
+def _ensure_sys_path(*paths: Path) -> None:
+    for p in reversed(paths):
+        s = str(p)
+        if s not in sys.path:
+            sys.path.insert(0, s)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd_owned = False
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 
 class HarnessError(RuntimeError):
     """An arm could not run (engine died, config unreadable): the run stops, exit 2."""
@@ -236,14 +271,18 @@ class EngineRunner:
 
     def tokenizer(self):
         if self._tok is None:
-            sys.path[:0] = [str(HERE), str(TERMINAL)]
+            _ensure_sys_path(HERE, TERMINAL)
             import strata_tokenizer as ST
             tp = Path(self.cfg["tokenizer"])
             vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
             toks = [None] * len(vocab)
             for t, i in vocab.items():
                 toks[i] = t
-            self._tok = ST.Tokenizer(toks, (tp / "merges.txt").read_text(encoding="utf-8").split("\n"), json.loads((tp / "token_type.json").read_text()))
+            self._tok = ST.Tokenizer(
+                toks,
+                (tp / "merges.txt").read_text(encoding="utf-8").split("\n"),
+                json.loads((tp / "token_type.json").read_text(encoding="utf-8")),
+            )
         return self._tok
 
     def ids_of(self, p: dict) -> list[int]:
@@ -251,7 +290,7 @@ class EngineRunner:
             return [int(t) for t in p["ids"]]
         tok = self.tokenizer()
         if "long" in p:
-            sys.path[:0] = [str(HERE), str(TERMINAL)]
+            _ensure_sys_path(HERE, TERMINAL)
             import needle_bench as NB
             n = int(p["long"])
             text = NB.haystack(int(n * NB.CHARS_PER_TOKEN * 1.05))
@@ -261,7 +300,7 @@ class EngineRunner:
         return tok.encode(text, parse_special=True)
 
     def run_arm(self, label: str, args: list[str], env_extra: dict[str, str], prompts: list[dict]) -> list[PromptResult]:
-        sys.path[:0] = [str(TERMINAL)]
+        _ensure_sys_path(TERMINAL)
         from serve.server import StrataEngine, child_env
         results: list[PromptResult] = []
         shared = [p for p in prompts if "long" not in p]
@@ -281,19 +320,24 @@ class EngineRunner:
 
         def stop(eng):
             try:
-                eng.proc.stdin.close()
+                if eng.proc.stdin is not None:
+                    eng.proc.stdin.close()
                 eng.proc.wait(60)
             except Exception:                               # noqa: BLE001
-                eng.proc.kill()
+                try:
+                    eng.proc.kill()
+                    eng.proc.wait(10)
+                except Exception:                           # noqa: BLE001
+                    pass
 
         def one(eng, p, dump: Path | None) -> PromptResult:
             ids = self.ids_of(p)
-            t0 = time.time()
+            t0 = time.monotonic()
             try:
                 out = [t for t in eng.generate(ids, int(p.get("max_new", 128)), {"temperature": 0}, threading.Event()) if t is not None]
             except Exception as exc:                        # noqa: BLE001
                 raise HarnessError(f"[{label}] the engine died on prompt {p['name']!r} ({type(exc).__name__}: {exc})") from exc
-            dt = max(time.time() - t0, 1e-9)
+            dt = max(time.monotonic() - t0, 1e-9)
             dh = None
             if dump is not None and dump.exists():
                 dh = hashlib.sha256(dump.read_bytes()).hexdigest()
@@ -329,6 +373,36 @@ def arm_env(base_env: dict, arm_env_extra: dict, gpus: str | None, backend: str)
     if gpus is not None:
         if backend == "hip":
             env["HIP_VISIBLE_DEVICES"] = gpus
+        elif backend == "mixed":
+            tokens = [t.strip() for t in gpus.split(",") if t.strip()]
+            if any(":" in t for t in tokens):
+                hip_ids, cuda_ids = [], []
+                for t in tokens:
+                    if ":" not in t:
+                        raise ValueError(f"mixed GPU spec requires vendor prefix on every entry (got {t!r}; use hip:<id> or cuda:<id>)")
+                    vendor, _, dev = t.partition(":")
+                    v = vendor.strip().lower()
+                    d = dev.strip()
+                    if not d:
+                        raise ValueError(f"empty GPU device id in {t!r} (use hip:<id> or cuda:<id>)")
+                    if v in ("hip", "rocm", "amd"):
+                        hip_ids.append(d)
+                    elif v in ("cuda", "nvidia", "nv"):
+                        cuda_ids.append(d)
+                    else:
+                        raise ValueError(f"unknown GPU vendor prefix in {t!r} (use hip:<id> or cuda:<id>)")
+                if hip_ids:
+                    hip_val = ",".join(hip_ids)
+                    env["HIP_VISIBLE_DEVICES"] = hip_val
+                    env.setdefault("ROCR_VISIBLE_DEVICES", hip_val)
+                if cuda_ids:
+                    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                    env["CUDA_VISIBLE_DEVICES"] = ",".join(cuda_ids)
+            else:
+                env["HIP_VISIBLE_DEVICES"] = gpus
+                env.setdefault("ROCR_VISIBLE_DEVICES", gpus)
+                env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                env["CUDA_VISIBLE_DEVICES"] = gpus
         else:
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
             env["CUDA_VISIBLE_DEVICES"] = gpus
@@ -350,7 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--multi-args", default="", help="engine arguments of the multi-GPU arm only (--peer-device 1 ...)")
     ap.add_argument("--multi-env", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("--multi-gpus", default="0,1", help="cards the multi arm sees (default 0,1, 'all' = leave it)")
-    ap.add_argument("--backend", choices=("cuda", "hip"), default="cuda", help="which variable hides the cards (default cuda)")
+    ap.add_argument("--backend", choices=("cuda", "hip", "mixed"), default="cuda", help="which variable hides the cards (default cuda; mixed for dual-vendor ROCm+CUDA)")
     ap.add_argument("--long", default="", metavar="4096,20000", help="add long-prompt cases of these token counts (one fresh engine each)")
     ap.add_argument("--dump-r", action="store_true", help="with --long: also compare the prompt path's residual dumps byte for byte")
     ap.add_argument("--record", metavar="FILE", help="run the single-GPU arm only and write its ids as a golden file")
@@ -383,6 +457,7 @@ def main(argv=None, runner=None) -> int:
     multi_args = merge_args(common_args, a.multi_args.split())
     single_cards = None if a.single_gpus == "all" else a.single_gpus
     multi_cards = None if a.multi_gpus == "all" else a.multi_gpus
+    auto_workdir = not bool(a.workdir)
     workdir = Path(a.workdir) if a.workdir else Path(tempfile.mkdtemp(prefix="strata-mgpu-identity-"))
     workdir.mkdir(parents=True, exist_ok=True)
     try:
@@ -390,14 +465,16 @@ def main(argv=None, runner=None) -> int:
         report = {"family": a.family, "single": {"args": single_args, "cards": single_cards}, "multi": {"args": multi_args, "cards": multi_cards}}
         single = None
         if a.against:
-            fam_g, single = golden_from_json(json.loads(Path(a.against).read_text(encoding="utf-8")))
+            fam_g, single = golden_from_json(json.loads(Path(a.against).read_text(encoding="utf-8-sig")))
             if fam_g and fam_g != a.family:
                 raise ValueError(f"the golden file is for family {fam_g!r}, not {a.family!r}")
         else:
             single = run.run_arm("single", single_args, arm_env({}, {**common_env, **single_env}, single_cards, a.backend), prompts)
         if a.record:
-            Path(a.record).write_text(json.dumps(golden_to_json(a.family, report["single"], single), indent=1), encoding="utf-8")
+            _atomic_write_text(Path(a.record), json.dumps(golden_to_json(a.family, report["single"], single), indent=1))
             print(f"recorded {len(single)} prompts to {a.record}")
+            if auto_workdir:
+                shutil.rmtree(workdir, ignore_errors=True)
             return 0
         multi = run.run_arm("multi", multi_args, arm_env({}, {**common_env, **fam.get("multi_env", {}), **multi_env}, multi_cards, a.backend), prompts)
     except (HarnessError, ValueError, OSError, KeyError) as exc:
@@ -409,7 +486,9 @@ def main(argv=None, runner=None) -> int:
     print(line)
     if a.out:
         report.update({"rows": [r.__dict__ for r in rows], "summary": line})
-        Path(a.out).write_text(json.dumps(report, indent=1), encoding="utf-8")
+        _atomic_write_text(Path(a.out), json.dumps(report, indent=1))
+    if auto_workdir:
+        shutil.rmtree(workdir, ignore_errors=True)
     return 0 if rows and all(r.status == "IDENTICAL" for r in rows) else 1
 
 

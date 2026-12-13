@@ -15,6 +15,7 @@ import { uploadChatFile, FILE_ACCEPT } from '../lib/chat-attach-file';
 import { useNative } from '../lib/native';
 import { pictureStatus } from '../lib/pictures';
 import { busyDropKind } from '../lib/busy-drop';
+import { useImeKeys } from '../lib/ime-keys';
 const modes: {
     value: ChatMode;
     icon: IconName;
@@ -30,6 +31,11 @@ const efforts = ['Off', 'Low', 'Medium', 'High', 'Max'];
 const hy4Efforts = ['Off', 'High', 'Max'];
 const textTypes = /\.(txt|md|markdown|csv|tsx?|jsx?|py|json|css|rs|go|sh|html?|ya?ml|toml|xml|log)$/i;
 const photoTypes = /\.(png|jpe?g|webp|gif|svg)$/i;
+function previewId(): string {
+    return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `preview_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
 export function ComposerControls({ session, onPreview, onAttach, onAttachFile, onError, onSlash, streaming, draft, onDraft }: {
     draft: string;
     onDraft: (text: string) => void;
@@ -45,13 +51,20 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     const hardwarePlatform = useStore(s => s.hardware?.host?.platform);
     const defaultMode = useStore(s => s.chatDefaults.mode);
     const native = useNative();
-    const nativeModel = native?.instances.find(i => i.id === native.defaultId);
+    const ime = useImeKeys();
+    const nativeModel = native?.instances?.find(i => i.id === native.defaultId);
     const [toolsOpen, setToolsOpen] = useState(false);
     const library = useStore(s => s.library);
-    const loaded = library?.variants.find(v => v.id === library.loaded);
+    const loaded = library?.variants?.find(v => v.id === library.loaded);
     const remote = useStore(s => s.remoteModel), providers = useStore(s => s.providers);
-    const apiModel = providers?.connections.find(c => c.id === remote?.connectionId)?.models.find(m => m.id === remote?.modelId);
+    const apiModel = providers?.connections?.find(c => c.id === remote?.connectionId)?.models?.find(m => m.id === remote?.modelId);
     const [menu, setMenu] = useState(false), [preferences, setPreferences] = useState<'mode' | 'thinking' | null>(null), [reading, setReading] = useState(false);
+    const [budgetExpanded, setBudgetExpanded] = useState(false);
+    const mountedRef = useRef(true);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
 
     // The mode menu prints 1–3 beside its rows. They were decoration: make those
     // keys pick the mode while the menu is open, and leave modified keys to the app.
@@ -59,7 +72,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
         if (preferences !== 'mode')
             return;
         const onKey = (event: KeyboardEvent) => {
-            if (event.metaKey || event.ctrlKey || event.altKey)
+            if (event.isComposing || event.keyCode === 229 || event.key === 'Process' || event.metaKey || event.ctrlKey || event.altKey)
                 return;
             const option = modes[Number(event.key) - 1];
             if (!option)
@@ -87,12 +100,27 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     const mode = modes.find(m => m.value === (session?.preferences?.mode ?? defaultMode)) ?? modes.find(m => m.value === 'manual') ?? modes[0];
     const effort = activeEfforts.includes(session?.preferences?.thinking ?? '') ? session!.preferences!.thinking! : (isHy4Active ? 'High' : isInklingActive ? 'Low' : 'Medium');
     const budget = session?.preferences?.thinkingBudget ?? 0;
-    const usedTokens = (session?.tokensIn ?? 0) + (session?.tokensOut ?? 0);
+    const tokensIn = typeof session?.tokensIn === 'number' && Number.isFinite(session.tokensIn) ? session.tokensIn : 0;
+    const tokensOut = typeof session?.tokensOut === 'number' && Number.isFinite(session.tokensOut) ? session.tokensOut : 0;
+    const usedTokens = Math.max(0, tokensIn + tokensOut);
     const promptTokens = draft ? Math.ceil(draft.length / 4) : 0;
     const defaultOsProfile: OsProfileId = hardwarePlatform === 'win32'
         ? 'windows_11_wddm'
         : 'ubuntu_2404_display';
     const shortcut = MOD === '⌘' ? '⌘⇧A' : 'Ctrl+Shift+A';
+    function submitUrl() {
+        const trimmed = url.trim();
+        if (!trimmed)
+            return;
+        const a = artifactFromUrl(trimmed);
+        if (!a || !/^https?:\/\//i.test(trimmed)) {
+            setError('Enter a full http:// or https:// address.');
+            return;
+        }
+        onPreview(a);
+        setUrlOpen(false);
+        setUrl('');
+    }
     async function openFile(selected: File | undefined) {
         if (!selected)
             return;
@@ -102,10 +130,14 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
         }
         const isPdf = /\.pdf$/i.test(selected.name), isImage = photoTypes.test(selected.name), isTable = /\.csv$/i.test(selected.name), isCode = /\.(tsx?|jsx?|py|json|css|rs|go|sh)$/i.test(selected.name), isHtml = /\.html?$/i.test(selected.name);
         try {
-            onPreview({ id: crypto.randomUUID(), kind: isPdf ? 'pdf' : isImage ? 'image' : isTable ? 'table' : isCode ? 'code' : isHtml ? 'website' : 'markdown', title: selected.name, ...(isPdf || isImage ? { url: URL.createObjectURL(selected) } : { content: await selected.text() }) });
+            const payload = isPdf || isImage ? { url: URL.createObjectURL(selected) } : { content: await selected.text() };
+            if (!mountedRef.current)
+                return;
+            onPreview({ id: previewId(), kind: isPdf ? 'pdf' : isImage ? 'image' : isTable ? 'table' : isCode ? 'code' : isHtml ? 'website' : 'markdown', title: selected.name, ...payload });
         }
         catch {
-            onError('Could not read the file.');
+            if (mountedRef.current)
+                onError('Could not read the file.');
         }
     }
     async function addFiles(selected: File[], directory = false) {
@@ -118,6 +150,8 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
         let skipped = 0;
         try {
             for (const file of selected.slice(0, 64)) {
+                if (!mountedRef.current)
+                    return;
                 const path = file.webkitRelativePath || file.name;
                 if (directory && /(^|\/)(node_modules|\.git|\.strata)(\/|$)/.test(path)) {
                     skipped++;
@@ -130,6 +164,8 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                 if (!directory && session?.id && /\.pdf$/i.test(file.name) && file.size <= 12 * 1024 * 1024) {
                     // A PDF goes to the chat's folder and is named in the next message; "Open a file" still previews it.
                     const saved = await uploadChatFile(file, session.id);
+                    if (!mountedRef.current)
+                        return;
                     if (onAttachFile)
                         onAttachFile({ name: saved.name, kind: 'pdf' });
                     else
@@ -138,6 +174,8 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                 }
                 if (!directory && (photoTypes.test(file.name) || /\.pdf$/i.test(file.name))) {
                     await openFile(file);
+                    if (!mountedRef.current)
+                        return;
                     if (photoTypes.test(file.name))
                         onError(`${pictures.ok ? '' : tr(pictures.message)} ${tr('It is open in preview.')}`);
                     continue;
@@ -147,6 +185,8 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                     continue;
                 }
                 const text = await file.text();
+                if (!mountedRef.current)
+                    return;
                 if (text.includes('\u0000')) {
                     skipped++;
                     continue;
@@ -154,23 +194,28 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                 bytes += file.size;
                 texts.push(`File: ${path}\n\n${text}`);
             }
+            if (!mountedRef.current)
+                return;
             if (texts.length)
-                attachLatest.current(directory ? (selected[0].webkitRelativePath.split('/')[0] || 'Folder') : selected.filter(f => textTypes.test(f.name)).map(f => f.name).join(', '), texts.join('\n\n'));
+                attachLatest.current(directory ? (selected[0]?.webkitRelativePath?.split('/')[0] || 'Folder') : selected.filter(f => textTypes.test(f.name)).map(f => f.name).join(', '), texts.join('\n\n'));
             skipped += Math.max(0, selected.length - 64);
             if (skipped)
                 onError(`${skipped} file${skipped === 1 ? ' was' : 's were'} skipped. Add up to 64 text files, with 256 KB of text in total. Photos and PDFs can be opened separately.`);
         }
         catch {
-            onError('Some files could not be read. Try adding them separately.');
+            if (mountedRef.current)
+                onError('Some files could not be read. Try adding them separately.');
         }
         finally {
-            setReading(false);
+            if (mountedRef.current)
+                setReading(false);
         }
     }
     addFilesLatest.current = files => addFiles(files);
     useEffect(() => {
         folder.current?.setAttribute('webkitdirectory', '');
         const key = (e: KeyboardEvent) => {
+            if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
             if (!e.defaultPrevented && (e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a' && !document.querySelector('.dialog-layer') && !streaming && !reading) {
                 e.preventDefault();
                 files.current?.click();
@@ -179,7 +224,8 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
         const website = () => { setUrlOpen(true); setError(''); };
         const preview = () => previewFile.current?.click();
         const dropped = (e: Event) => {
-            const incoming = (e as CustomEvent<File[]>).detail ?? [];
+            const detail = (e as CustomEvent<File[]>).detail;
+            const incoming = Array.isArray(detail) ? detail : [];
             if (!streaming && !reading) { void addFilesLatest.current(incoming); return; }
             // #5960: not taken while an answer is written or a file is read; it used to vanish without a word.
             const kind = busyDropKind(incoming);
@@ -198,7 +244,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     <input ref={folder} type="file" multiple hidden onChange={e => { void addFiles(Array.from(e.target.files ?? []), true); e.target.value = ''; }}/>
     <input ref={previewFile} type="file" hidden onChange={e => { void openFile(e.target.files?.[0]); e.target.value = ''; }}/>
     <button ref={trigger} className="composer-add" aria-label={tr("Add or open")} title={tr("Add or open")} disabled={reading || streaming} aria-haspopup="menu" aria-expanded={menu} onClick={() => { setPreferences(null); setMenu(v => !v); }}><Icon name="plus" size={20}/></button>
-    {<button ref={thinkingTrigger} className="composer-choice composer-effort" disabled={apiOnlyDefault} title={tr(apiOnlyDefault ? "Reasoning uses the API provider’s defaults." : undefined)} aria-label={tr("Reasoning effort: {0}", [apiOnlyDefault ? tr('Provider default') : effort])} aria-haspopup="menu" aria-expanded={preferences === 'thinking'} onClick={() => { setMenu(false); setPreferences(v => v === 'thinking' ? null : 'thinking'); }}><Icon name="thinking" size={15}/><span>{tr(apiOnlyDefault ? 'Default' : effort)}</span><Icon name="chevron" size={12}/></button>}
+    {<button ref={thinkingTrigger} className="composer-choice composer-effort" disabled={apiOnlyDefault} title={tr(apiOnlyDefault ? "Reasoning uses the API provider’s defaults." : undefined)} aria-label={tr("Reasoning effort: {0}", [apiOnlyDefault ? tr('Provider default') : effort])} aria-haspopup="dialog" aria-expanded={preferences === 'thinking'} onClick={() => { setMenu(false); if (preferences !== 'thinking') setBudgetExpanded(budget !== 0); setPreferences(v => v === 'thinking' ? null : 'thinking'); }}><Icon name="thinking" size={15}/><span>{tr(apiOnlyDefault ? 'Default' : effort)}</span><Icon name="chevron" size={12}/></button>}
     <button ref={modeTrigger} className="composer-choice composer-mode" aria-label={tr("Mode: {0}", [tr(mode.label)])} aria-haspopup="menu" aria-expanded={preferences === 'mode'} onClick={() => { setMenu(false); setPreferences(v => v === 'mode' ? null : 'mode'); }}><ModeDuotoneIcon mode={mode.value} size={15}/><span>{tr(mode.label)}</span><Icon name="chevron" size={12}/></button>
     <span className="spacer"/>
     {tr(!remoteModel && nativeModel?.metrics?.mcp?.servers?.length ? <button className="composer-choice" aria-label={tr("Use connected MCP tools")} aria-pressed={session?.preferences?.useTools === true} onClick={() => session?.preferences?.useTools ? setChatPreferences(session.id, { useTools: false }) : setToolsOpen(true)}><Icon name="skills" size={16}/>{tr("Tools")}{tr(session?.preferences?.useTools ? ' on' : '')}</button> : null)}
@@ -218,19 +264,22 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); folder.current?.click(); }}><Icon name="folder-plus"/>{tr("Add folder")}</button>
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); onSlash(); }}><span className="slash-command-icon" aria-hidden="true">/</span>{tr("Slash commands")}</button>
     </FloatingMenu> : null)}
-    {tr(preferences ? <FloatingMenu anchor={preferences === 'mode' ? modeTrigger.current : thinkingTrigger.current} title={tr(preferences === 'mode' ? 'Mode' : 'Reasoning effort')} width={preferences === 'mode' ? 364 : 280} onClose={() => setPreferences(null)}>
-      {tr(preferences === 'mode' ? <>{tr(modes.map((option, index) => <button key={option.value} role="menuitemradio" aria-checked={mode.value === option.value} className="menu__item composer-mode-option" onClick={() => { setChatPreferences(session?.id, { mode: option.value }); setChatDefaults({ mode: option.value }); setPreferences(null); }}><span className="composer-mode-icon" aria-hidden="true"><ModeDuotoneIcon mode={option.value} size={21}/></span><span className="composer-mode-copy"><strong>{tr(option.label)}</strong><small>{tr(option.hint)}</small></span>{tr(mode.value === option.value ? <Icon name="check" size={16} className="composer-mode-check"/> : null)}<kbd className="menu-shortcut">{tr(index + 1)}</kbd></button>))}</> : <><div className="reasoning-menu-model"><Icon name={apiModel ? 'link' : modelFamilyIcon(loaded?.family ?? nativeModel?.label)} size={18}/><strong>{tr(apiModel?.name ?? (nativeModel && nativeModel.status === 'ready' ? nativeModel.label : null) ?? loaded?.family ?? 'No model loaded')}</strong></div><p className="composer-menu-heading">{tr("Reasoning effort")}</p><Slider value={Math.max(0, activeEfforts.indexOf(effort))} steps={activeEfforts.map((_, index) => index)} formatValue={index => activeEfforts[index] ?? effort} ariaLabel="Reasoning effort" disabled={apiOnlyDefault} onChange={index => { const option = activeEfforts[index]; if (option) setChatPreferences(session?.id, { thinking: option }); }}/><div className="composer-slider-endpoints" aria-hidden="true"><span>{tr(activeEfforts[0])}</span><span>{tr(activeEfforts[activeEfforts.length - 1])}</span></div>{tr(apiModel ? null : <details className="disclosure" open={budget !== 0}><summary className="composer-menu-heading">{tr("Token limit")}</summary><Slider value={budget} steps={CHAT_BUDGET_STEPS} formatValue={formatThinkingBudget} ariaLabel="Token limit" disabled={effort === 'Off'} onChange={value => setChatPreferences(session?.id, { thinkingBudget: value })}/></details>)}</>)}
+    {tr(preferences ? <FloatingMenu anchor={preferences === 'mode' ? modeTrigger.current : thinkingTrigger.current} title={tr(preferences === 'mode' ? 'Mode' : 'Reasoning effort')} width={preferences === 'mode' ? 364 : 280} interactive={preferences === 'thinking'} onClose={() => setPreferences(null)}>
+      {tr(preferences === 'mode' ? <>{tr(modes.map((option, index) => <button key={option.value} role="menuitemradio" aria-checked={mode.value === option.value} className="menu__item composer-mode-option" onClick={() => { setChatPreferences(session?.id, { mode: option.value }); setChatDefaults({ mode: option.value }); setPreferences(null); }}><span className="composer-mode-icon" aria-hidden="true"><ModeDuotoneIcon mode={option.value} size={21}/></span><span className="composer-mode-copy"><strong>{tr(option.label)}</strong><small>{tr(option.hint)}</small></span>{tr(mode.value === option.value ? <Icon name="check" size={16} className="composer-mode-check"/> : null)}<kbd className="menu-shortcut">{tr(index + 1)}</kbd></button>))}</> : <><div className="reasoning-menu-model"><Icon name={apiModel ? 'link' : modelFamilyIcon(loaded?.family ?? nativeModel?.label)} size={18}/><strong>{tr(apiModel?.name ?? (nativeModel && nativeModel.status === 'ready' ? nativeModel.label : null) ?? loaded?.family ?? 'No model loaded')}</strong></div><p className="composer-menu-heading">{tr("Reasoning effort")}</p><Slider value={Math.max(0, activeEfforts.indexOf(effort))} steps={activeEfforts.map((_, index) => index)} formatValue={index => activeEfforts[index] ?? effort} ariaLabel="Reasoning effort" disabled={apiOnlyDefault} onChange={index => { const option = activeEfforts[index]; if (option) setChatPreferences(session?.id, { thinking: option }); }}/><div className="composer-slider-endpoints" aria-hidden="true"><span>{tr(activeEfforts[0])}</span><span>{tr(activeEfforts[activeEfforts.length - 1])}</span></div>{tr(apiModel ? null : <details className="disclosure" open={budgetExpanded} onToggle={e => setBudgetExpanded(e.currentTarget.open)}><summary className="composer-menu-heading">{tr("Token limit")}</summary><Slider value={budget} steps={CHAT_BUDGET_STEPS} formatValue={formatThinkingBudget} ariaLabel="Token limit" disabled={effort === 'Off'} onChange={value => setChatPreferences(session?.id, { thinkingBudget: value })}/></details>)}</>)}
     </FloatingMenu> : null)}
 
-    <Dialog open={urlOpen} title={tr("Open a website")} onClose={() => setUrlOpen(false)} actions={<><Btn onClick={() => setUrlOpen(false)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!url.trim()} onClick={() => {
-                const a = artifactFromUrl(url.trim());
-                if (!a || !/^https?:\/\//i.test(url.trim())) {
-                    setError('Enter a full http:// or https:// address.');
+    <Dialog open={urlOpen} title={tr("Open a website")} onClose={() => setUrlOpen(false)} actions={<><Btn onClick={() => setUrlOpen(false)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!url.trim()} onClick={submitUrl}>{tr("Open preview")}</Btn></>}><div className="form-stack"><label className="input-field"><span>{tr("Website address")}</span><input className="st-input" type="url" aria-invalid={!!error} value={url} onChange={e => { setUrl(e.target.value); setError(''); }} {...ime.events} onKeyDown={e => {
+                if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+                    if (e.key === 'Enter' || e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                    }
                     return;
                 }
-                onPreview(a);
-                setUrlOpen(false);
-                setUrl('');
-            }}>{tr("Open preview")}</Btn></>}><div className="form-stack"><label className="input-field"><span>{tr("Website address")}</span><input className="st-input" type="url" aria-invalid={!!error} value={url} onChange={e => { setUrl(e.target.value); setError(''); }} placeholder={tr("https://example.com")}/></label>{tr(error ? <ErrorNotice message={error}/> : null)}</div></Dialog>
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    submitUrl();
+                }
+            }} placeholder={tr("https://example.com")}/></label>{tr(error ? <ErrorNotice message={error}/> : null)}</div></Dialog>
   </>;
 }

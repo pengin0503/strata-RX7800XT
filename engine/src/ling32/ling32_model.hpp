@@ -1,4 +1,4 @@
-// src/ling32/ling32_model.hpp - the Ling-3.2-Air weights on the GPU (Mode A: everything resident) and the layer table.
+// src/ling32/ling32_model.hpp - the Ling-3.2-Air weights on the GPU (RX 7800 XT gfx1101 / ROCm 10.2 HIP + Zen 5 Linux) and the layer table.
 //
 // Section 1 (the trunk) is uploaded tensor by tensor into one arena; the routed experts (Section 4) go as one block, addressed through the
 // Section 3 directory.  The MLA `kv_b_proj` ([H*(nope+v), kv_lora], BF16 on the real file) is split at load time into wk_b [H, nope, kv_lora]
@@ -19,13 +19,18 @@
 
 namespace strata::ling32 {
 
+// Target hardware defaults: AMD RX 7800 XT (16 GiB VRAM, 64 MiB Infinity Cache) + Ryzen 7 9700X (8 physical Zen 5 cores).
+inline constexpr uint64_t kRx7800XtVramBytes = 16ull << 30;
+inline constexpr uint64_t kRx7800XtL3Bytes = 64ull << 20;
+inline constexpr int kZen5PhysicalCores = 8;
+
 // An S_K matrix on the device: rows x cols (cols % 256 == 0), row-contiguous superblocks of codec `code` (4, 5, 6 or 8).
 struct DevMat {
     const uint8_t* p = nullptr;
     int code = 0, rows = 0, cols = 0;
     const int8_t* qp = nullptr;   // S8_K only: the packed copy for single-token decode (build_packed_s8): q int8 [rows][cols] and the group scales ep fp32 [rows][cols / 64]
     const float* ep = nullptr;
-    explicit operator bool() const { return p != nullptr; }
+    explicit operator bool() const noexcept { return p != nullptr; }
 };
 
 struct KdaLayer {
@@ -44,7 +49,7 @@ struct MlaLayer {
     const float *g_proj = nullptr;     // [H, D]  head-wise sigmoid gate
     const uint16_t *wk_b = nullptr;    // BF16 [H, nope, kv_lora]
     const uint16_t *wv_b = nullptr;    // BF16 [H, v, kv_lora]
-    const uint16_t *wk16 = nullptr, *wv16 = nullptr;   // fp16 x 256 copies of wk_b / wv_b for the expanded-form prefill (build_mla_expanded)
+    const uint16_t *wk16 = nullptr, *wv16 = nullptr;   // fp16 x 256 copies of wk_b / wv_b for the expanded-form WMMA prefill (build_mla_expanded)
 };
 
 struct DenseMlp { DevMat gate, up, down; };
@@ -78,7 +83,7 @@ struct MtpWeights {
     const uint8_t* d_sec4 = nullptr;
     ExpertDesc* d_experts = nullptr;
     const uint8_t* const* d_slab_ptrs = nullptr;
-    int gu_code = 0, dn_code = 0, dense_code = 0, min_code = 8;   // codes declared by the manifest; min_code: the smallest code among the 512 experts (< 4: no grouped tensor-core path)
+    int gu_code = 0, dn_code = 0, dense_code = 0, min_code = 8;   // codes declared by the manifest; min_code: the smallest code among the 512 experts (< 4: no grouped WMMA path)
     uint64_t bytes = 0;
     std::string build, license_spdx;
     // GpuModel::mtp_pool: the 512 experts are NOT on the card; they sit in this pinned block (the sidecar's Section 4) and the tier store serves them like trunk experts (LRU slots)
@@ -91,14 +96,14 @@ struct LoadOptions {
     bool load_lookahead = false;       // Section 2 lookahead routers (Mode B / C use them; Mode A only for the coverage log)
     int lookahead_ks = 3;              // which of the Section 2 predictors to load: bit 0 = k 2, bit 1 = k 4 (51 MiB each)
     bool load_experts = true;          // false: the trunk only (tests of the trunk on a card too small for Mode A)
-    bool map_experts = false;          // Linux, unified memory (GPU reads pageable host memory): map Section 4 of the file in place and let the kernels read the page cache; no copy, no 77 GiB of VRAM
+    bool map_experts = false;          // Linux read-only mmap (O_RDONLY / MADV_HUGEPAGE): map Section 4 of the file in place without SSD writes
     bool lock_mapped = false;          // mlock the mapping (needs RLIMIT_MEMLOCK); keeps the kernel from evicting slabs the GPU is reading
-    int  map_threads = 8;              // threads that read the mapping once at load so that the page cache is warm
+    int  map_threads = kZen5PhysicalCores;  // 8 threads matching Ryzen 7 9700X physical Zen 5 cores to warm the page cache at load
     bool verify_upload = true;         // compare a checksum of every uploaded tensor with the file's bytes
     int device = 0;
     uint64_t reserve_bytes = 0;        // VRAM to leave free (activations, KV, state)
-    bool segmented_experts = false;    // do not allocate Section 4 as one block: 1 GiB chunks of device memory as far as the driver gives them (a Windows iGPU stops near 62 GiB per process), the rest in pinned host memory the GPU reads at the same speed; the slab table points into the chunks.  Chosen automatically when the single allocation fails.
-    uint64_t host_free_floor = 8ull << 30;   // pinned host chunks only while this much system RAM stays free (Windows)
+    bool segmented_experts = false;    // allocate Section 4 in 1 GiB device chunks + pinned host memory overflow; chosen automatically when single allocation fails
+    uint64_t host_free_floor = 8ull << 30;   // pinned host chunks only while this much system RAM stays free
 };
 
 class GpuModel {
@@ -119,7 +124,7 @@ public:
     bool build_packed_s8(uint64_t keep_free, std::string& err);
     uint64_t packed_bytes = 0;
     std::vector<void*> packed_bufs_;
-    bool build_mla_expanded(std::string& err);   // fp16 x 256 copies of wk_b / wv_b of every MLA layer (expanded-form prefill, CUDA)
+    bool build_mla_expanded(std::string& err);   // fp16 x 256 copies of wk_b / wv_b of every MLA layer (expanded-form WMMA prefill, HIP)
     uint64_t mla_exp_bytes = 0;
     std::vector<void*> mla_exp_bufs_;
     void release();

@@ -8,21 +8,47 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
+import math
+import os
 import re
 import statistics
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import win11_hwinfo_telemetry as hw
+try:
+    import win11_hwinfo_telemetry as hw
+except Exception:
+    hw = None  # type: ignore[assignment]
 
 RE_REPLACED = re.compile(r"the reply this request replaces is not parked \((\d+) tokens past the turn checkpoint at (\d+)\)")
 RE_REWIND = re.compile(r"park not needed \(the rewind keeps (\d+) of (\d+) tokens live; (\d+) past the resume point")
 RE_PARK = re.compile(r"conversation cache:.*parked")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False, newline="") as f:
+            tmp_path = f.name
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def strip_think(text: str) -> str:
@@ -41,8 +67,10 @@ def run_turn(base_url: str, messages: List[Dict[str, str]], max_tokens: int, see
         "temperature": 0.0,
         "seed": seed,
     }
+    base = base_url.rstrip("/")
+    endpoint = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
     req = urllib.request.Request(
-        f"{base_url}/v1/chat/completions",
+        endpoint,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
@@ -56,10 +84,21 @@ def run_turn(base_url: str, messages: List[Dict[str, str]], max_tokens: int, see
     with urllib.request.urlopen(req, timeout=300) as resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
+            if not line.startswith("data:"):
                 continue
-            ev = json.loads(line[6:])
-            delta = (ev.get("choices") or [{}])[0].get("delta") or {}
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                ev = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            choices = ev.get("choices") or []
+            first_choice = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+            raw_delta = first_choice.get("delta")
+            delta = raw_delta if isinstance(raw_delta, dict) else {}
             if ttft_ms is None and (delta.get("content") or delta.get("reasoning_content")):
                 ttft_ms = (time.perf_counter() - t0) * 1000.0
             if delta.get("content"):
@@ -71,7 +110,7 @@ def run_turn(base_url: str, messages: List[Dict[str, str]], max_tokens: int, see
             if ev.get("timings"):
                 timings = ev["timings"]
 
-    wall_ms = (time.perf_counter() - t0) * 1000.0
+    wall_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
     rewind_mode, discarded_tok = "live", 0
     if stderr_fh is not None:
         err_chunk = stderr_fh.read()
@@ -90,7 +129,7 @@ def run_turn(base_url: str, messages: List[Dict[str, str]], max_tokens: int, see
     return {
         "prompt_tokens": pt,
         "cached_tokens": cached,
-        "reuse_pct": round(100.0 * cached / pt, 2) if pt else 0.0,
+        "reuse_pct": round(100.0 * cached / pt, 2) if pt > 0 else 0.0,
         "prompt_n": int(timings.get("prompt_n") or max(0, pt - cached)),
         "prompt_ms": timings.get("prompt_ms"),
         "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
@@ -120,24 +159,30 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, default=Path("bench-results/multiturn_20t"))
     args = ap.parse_args()
 
+    if args.use_hwinfo and hw is None:
+        raise RuntimeError("--use-hwinfo requested but win11_hwinfo_telemetry could not be imported")
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     prompts = [json.loads(line) for line in args.dataset.read_text(encoding="utf-8").splitlines() if line.strip()]
-    stderr_fh = args.server_stderr.open("r", encoding="utf-8", errors="replace") if (args.server_stderr and args.server_stderr.exists()) else None
-
-    reader = hw.HWiNFOSharedMemoryReader() if args.use_hwinfo else None
-    sampler = hw.PowerSamplerThread(reader, interval_s=0.2) if reader else None
-    if sampler:
-        sampler.start()
-
     system_prompt = (
         "あなたはWindows 11およびAMD Radeon RX 7800 XTに精通したシニアシステムエンジニアです。"
         "日本語の質問には自然な日本語で、コード実装の依頼にはPython 3.11標準ライブラリのみで動作する正確なコードを回答してください。"
     )
     messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
     turn_rows: List[Dict[str, Any]] = []
+    samples: List[Any] = []
+    stderr_fh = None
+    reader = None
+    sampler = None
     t_sess_0 = time.perf_counter()
 
     try:
+        stderr_fh = args.server_stderr.open("r", encoding="utf-8", errors="replace") if (args.server_stderr and args.server_stderr.exists()) else None
+        reader = hw.HWiNFOSharedMemoryReader() if (args.use_hwinfo and hw is not None) else None
+        sampler = hw.PowerSamplerThread(reader, interval_s=0.2) if (reader is not None and hw is not None) else None
+        if sampler:
+            sampler.start()
+        t_sess_0 = time.perf_counter()
         for item in prompts:
             turn = int(item["turn"])
             if item.get("category") == "retry_edit" and len(messages) >= 3:
@@ -155,36 +200,52 @@ def main() -> int:
             turn_rows.append(row)
             print(f"[T{turn:02d}] pt={row['prompt_tokens']} cached={row['cached_tokens']} ({row['reuse_pct']}%) pp={row['prompt_ms']}ms ttft={row['ttft_ms']}ms dec={row['decode_tps']}tok/s mode={row['rewind_mode']}")
     finally:
-        if stderr_fh:
-            stderr_fh.close()
-        samples = sampler.stop() if sampler else []
-        if reader:
-            reader.close()
+        if stderr_fh is not None:
+            try:
+                stderr_fh.close()
+            except OSError:
+                pass
+        if sampler is not None:
+            try:
+                samples = sampler.stop()
+            except Exception:
+                samples = []
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
 
-    sess_s = time.perf_counter() - t_sess_0
+    sess_s = max(0.0, time.perf_counter() - t_sess_0)
     t2_plus = [r for r in turn_rows if r["turn"] >= 2]
     total_out = sum(r["predicted_n"] for r in turn_rows)
     total_uncached_in = sum(r["prompt_n"] for r in turn_rows)
     total_cached_in = sum(r["cached_tokens"] for r in turn_rows)
 
     csv_path = args.out_dir / f"{args.arm}_turns.csv"
-    with csv_path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(turn_rows[0].keys()))
+    if turn_rows:
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=list(turn_rows[0].keys()))
         writer.writeheader()
         writer.writerows(turn_rows)
+        _atomic_write_text(csv_path, buf.getvalue())
+
+    reuse_vals = [r["reuse_pct"] for r in t2_plus if isinstance(r.get("reuse_pct"), (int, float)) and not isinstance(r.get("reuse_pct"), bool) and math.isfinite(r["reuse_pct"])]
+    prompt_ms_vals = [r["prompt_ms"] for r in t2_plus if isinstance(r.get("prompt_ms"), (int, float)) and not isinstance(r.get("prompt_ms"), bool) and math.isfinite(r["prompt_ms"])]
+    ttft_ms_vals = [r["ttft_ms"] for r in t2_plus if isinstance(r.get("ttft_ms"), (int, float)) and not isinstance(r.get("ttft_ms"), bool) and math.isfinite(r["ttft_ms"])]
 
     summary: Dict[str, Any] = {
         "arm": args.arm,
         "keep_think": args.keep_think,
         "turns": len(turn_rows),
         "session_total_s": round(sess_s, 2),
-        "effective_tok_s": round(total_out / max(1e-6, sess_s), 2),
-        "t2_plus_reuse_pct_avg": round(statistics.mean([r["reuse_pct"] for r in t2_plus]), 2) if t2_plus else 0.0,
-        "t2_plus_prompt_ms_p50": round(statistics.median([r["prompt_ms"] for r in t2_plus if r["prompt_ms"] is not None]), 1) if any(r["prompt_ms"] is not None for r in t2_plus) else None,
-        "t2_plus_ttft_ms_p50": round(statistics.median([r["ttft_ms"] for r in t2_plus if r["ttft_ms"] is not None]), 1) if any(r["ttft_ms"] is not None for r in t2_plus) else None,
+        "effective_tok_s": round(total_out / sess_s, 2) if (sess_s > 0.0 and math.isfinite(sess_s)) else 0.0,
+        "t2_plus_reuse_pct_avg": round(statistics.mean(reuse_vals), 2) if reuse_vals else 0.0,
+        "t2_plus_prompt_ms_p50": round(statistics.median(prompt_ms_vals), 1) if prompt_ms_vals else None,
+        "t2_plus_ttft_ms_p50": round(statistics.median(ttft_ms_vals), 1) if ttft_ms_vals else None,
         "rewind_counts": {m: sum(1 for r in turn_rows if r["rewind_mode"] == m) for m in ("live", "reply_replaced", "rewind_keep", "full_park")},
     }
-    if samples:
+    if samples and hw is not None:
         summary["power_and_cost"] = hw.summarize_telemetry_and_cost(
             samples,
             tokens_out=max(1, total_out),
@@ -192,7 +253,7 @@ def main() -> int:
             tokens_in_cached=total_cached_in,
             cfg=hw.CostConfig(yen_per_kwh=args.yen_per_kwh),
         )
-    (args.out_dir / f"{args.arm}_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(args.out_dir / f"{args.arm}_summary.json", json.dumps(summary, ensure_ascii=False, indent=2))
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

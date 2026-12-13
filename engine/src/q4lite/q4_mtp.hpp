@@ -106,9 +106,9 @@ struct SpecSampling {
     int pen_last_n = 64, pen_from = -1;
     float think_temp = -1.0f, answer_temp = -1.0f;
     int think_start_id = 248068, think_end_id = 248069;
-    bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
-    bool phase_enabled() const { return think_temp >= 0.0f || answer_temp >= 0.0f; }
-    bool needs_host_sampling() const { return temperature > 0.0f || think_temp > 0.0f || answer_temp > 0.0f || has_penalty(); }
+    constexpr bool has_penalty() const noexcept { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+    constexpr bool phase_enabled() const noexcept { return think_temp >= 0.0f || answer_temp >= 0.0f; }
+    constexpr bool needs_host_sampling() const noexcept { return temperature > 0.0f || think_temp > 0.0f || answer_temp > 0.0f || has_penalty(); }
 };
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
 
@@ -129,10 +129,10 @@ public:
     bool start(const int* ids, int n, int done, int first_tok, std::string& err);
     bool decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
                 const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
-    int drafter_pos() const { return mtp_pos_; }
+    int drafter_pos() const noexcept { return mtp_pos_; }
     // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
     void set_lookup(const LookupCfg& cfg, size_t capacity);
-    const LookupCfg& lookup() const { return lk_; }
+    const LookupCfg& lookup() const noexcept { return lk_; }
     // runs every window size 2..lookup().max_t once (eager, capture, launch) on the empty engine so that no request pays for graph capture; leaves engine and drafter empty
     bool warm(std::string& err);
 private:
@@ -144,6 +144,7 @@ private:
     int mtp_pos_ = 0;
     LookupCfg lk_;
     std::unique_ptr<HostDrafter> hd_;
+    std::vector<int> nt_buf_;          // Wave 11: reusable next-token shift buffer for chunk()/start()
 };
 
 }  // namespace strata::q4lite

@@ -38,6 +38,17 @@ JOBQ = os.environ.get("GRID_JOBQ") or r"C:\Users\AI-Server\Desktop\Strata\phaseA
 GH_DOWNLOAD = "https://github.com/Niko1221/Strata/releases/download/%s"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 # ---------------------------------------------------------------------------------------------------------------- plan
 def unmsys(path):
     """Git Bash rewrites an argument like /workspace/x into C:/Program Files/Git/workspace/x before Python sees it: undo that (set MSYS_NO_PATHCONV=1 to avoid it)."""
@@ -64,18 +75,20 @@ def merged_profile(data, box, model_id, entry):
     return prof
 
 
-def model_spec(data, box, model_id, entry):
+def model_spec(data, box, model_id, entry, lock=None):
     spec = {"launch_args": list(data["models"][model_id].get("launch_args") or [])}
     if entry.get("files"):
         spec["files"] = entry["files"]
-        lock = json.loads(gl.LOCK_FILE.read_text(encoding="utf-8"))["models"]
+        if lock is None:
+            lock = json.loads(gl.LOCK_FILE.read_text(encoding="utf-8"))["models"]
         pinned = {f["name"]: f["bytes"] for f in lock.get(data["models"][model_id]["pins"], {}).get("files", [])}
         spec["sizes"] = {os.path.basename(f): pinned[os.path.basename(f)] for f in entry["files"] if os.path.basename(f) in pinned}
     elif entry.get("path"):
         spec["path"] = entry["path"]
     elif entry.get("fetch"):
         key = data["models"][model_id]["pins"]
-        lock = json.loads(gl.LOCK_FILE.read_text(encoding="utf-8"))["models"]
+        if lock is None:
+            lock = json.loads(gl.LOCK_FILE.read_text(encoding="utf-8"))["models"]
         spec["path"] = "%s/models/%s" % (box["grid_dir"].rstrip("/"), lock[key]["folder"])
     if entry.get("vision_files"):
         spec["vision_files"] = entry["vision_files"]
@@ -86,6 +99,7 @@ def model_spec(data, box, model_id, entry):
 def build_specs(data, releases, boxes=None, models=None, tier=None, drafters=None, trust=None):
     """releases: [(label, feed), ...], previous first. -> {box id: [spec, ...]} with the cells of each release interleaved per cell."""
     out = {}
+    lock = json.loads(gl.LOCK_FILE.read_text(encoding="utf-8"))["models"] if gl.LOCK_FILE.is_file() else None
     for c in gl.expand(data, boxes, models, tier, drafters):
         box = data["boxes"][c["box"]]
         entry = box["models"][c["model"]]
@@ -101,14 +115,14 @@ def build_specs(data, releases, boxes=None, models=None, tier=None, drafters=Non
             if c["skip"]:
                 spec["skip"] = c["skip"]
             else:
-                spec["model_spec"] = model_spec(data, box, c["model"], entry)
+                spec["model_spec"] = model_spec(data, box, c["model"], entry, lock=lock)
             out.setdefault(c["box"], []).append(spec)
     return out
 
 
 # ---------------------------------------------------------------------------------------------------------------- remote
 def sh(cmd, check=True, timeout=300):
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if check and r.returncode != 0:
         raise SystemExit("command failed (%s): %s\n%s" % (r.returncode, " ".join(cmd[:4]), (r.stdout + r.stderr)[-600:]))
     return r
@@ -136,7 +150,7 @@ def push(box: dict) -> str:
 
 def jobq(*args, check=True):
     env = dict(os.environ, MSYS_NO_PATHCONV="1")
-    r = subprocess.run([sys.executable, JOBQ] + list(args), capture_output=True, text=True, env=env, timeout=600)
+    r = subprocess.run([sys.executable, JOBQ] + list(args), capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=600)
     if check and r.returncode != 0:
         raise SystemExit("jobq %s failed: %s" % (args[0], (r.stdout + r.stderr)[-500:]))
     return r.stdout.strip()
@@ -149,7 +163,10 @@ def submit(box_id, box, name, cmd, timeout, locks):
     args += ["--", cmd]
     out = jobq(*args)
     m = re.search(r"\b(%s-\d{8}-\d{4}-[0-9a-f]{4})\b" % re.escape(box["jobq"]), out)
-    return m.group(1) if m else out.splitlines()[-1]
+    if m:
+        return m.group(1)
+    lines = out.splitlines()
+    return lines[-1] if lines else ""
 
 
 def runner_cmd(box, folder, plan_remote, results_remote, only=None, minutes=360):
@@ -214,7 +231,7 @@ def cmd_run(a, data):
     work = Path(a.work)
     work.mkdir(parents=True, exist_ok=True)
     jobs_file = work / "jobs.json"
-    jobs = json.loads(jobs_file.read_text()) if jobs_file.exists() else []
+    jobs = json.loads(jobs_file.read_text(encoding="utf-8")) if jobs_file.exists() else []
     stamp = time.strftime("%m%d-%H%M%S")
     for bid, lst in specs.items():
         box = data["boxes"][bid]
@@ -228,7 +245,7 @@ def cmd_run(a, data):
         folder = push(box)
         plan_name = "plan-%s-%s-%s.json" % (rel[-1][0], bid, stamp)
         local = work / plan_name
-        local.write_text(json.dumps({"cells": runnable, "made": stamp}, indent=1), encoding="utf-8")
+        _atomic_write_text(local, json.dumps({"cells": runnable, "made": stamp}, indent=1))
         sh(["scp", "-o", "BatchMode=yes", "-q", str(local), "%s:%s/plans/" % (box["ssh"], remote_rel(box["grid_dir"].rstrip("/")))])
         ids = []
         for cid in dict.fromkeys(s["cell"] for s in runnable):          # one job per cell (both releases): the box lock is free between cells
@@ -238,7 +255,7 @@ def cmd_run(a, data):
             ids.append(jid)
             jobs.append({"box": bid, "cell": cid, "job": jid, "plan": plan_name, "cand": rel[-1][0], "prev": rel[0][0] if a.prev else None, "bin": folder})
         print("%s: submitted %d jobs: %s" % (bid, len(ids), ", ".join(ids)))
-    jobs_file.write_text(json.dumps(jobs, indent=1), encoding="utf-8")
+    _atomic_write_text(jobs_file, json.dumps(jobs, indent=1))
 
 
 def cmd_planfile(a, data):
@@ -249,7 +266,7 @@ def cmd_planfile(a, data):
     work.mkdir(parents=True, exist_ok=True)
     for bid, lst in specs.items():
         out = work / ("plan-%s-%s.json" % (rel[-1][0], bid))
-        out.write_text(json.dumps({"cells": [s for s in lst if not s.get("skip")], "made": time.strftime("%m%d-%H%M%S")}, indent=1), encoding="utf-8")
+        _atomic_write_text(out, json.dumps({"cells": [s for s in lst if not s.get("skip")], "made": time.strftime("%m%d-%H%M%S")}, indent=1))
         print("wrote", out)
 
 
@@ -281,11 +298,12 @@ def cmd_stage(a, data):
 
 def cmd_fetch(a, data):
     lock = json.loads(gl.LOCK_FILE.read_text(encoding="utf-8"))["models"]
-    for bid in _csv(a.boxes):
+    models_filter = _csv(a.models)
+    for bid in _csv(a.boxes) or []:
         box = data["boxes"][bid]
         keys = list(_csv(a.keys) or [])
         for mid, entry in ([] if keys else box["models"].items()):
-            if entry.get("fetch") and (not a.models or mid in _csv(a.models)):
+            if entry.get("fetch") and (not models_filter or mid in models_filter):
                 if entry.get("skip") and not a.include_skipped:
                     continue
                 if entry.get("tier") == "full" and a.tier == "core":
@@ -321,7 +339,7 @@ def cmd_summary(a, data):
     prev = parse_release(a.prev)[0] if a.prev else None
     results = gl.load_results(work / "results" / cand)
     prev_results = gl.load_results(work / "results" / prev) if prev else {}
-    declared = json.loads(Path(a.declared).read_text()) if a.declared and Path(a.declared).exists() else {}
+    declared = json.loads(Path(a.declared).read_text(encoding="utf-8")) if a.declared and Path(a.declared).exists() else {}
     expected = gl.expand(data, _csv(a.boxes), _csv(a.models), a.tier, _csv(a.drafters))
     if not a.boxes:                                   # without --boxes: the boxes that ran, plus every cell that has a skip reason
         ran = {r.get("box") for r in results.values()}

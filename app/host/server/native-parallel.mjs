@@ -71,27 +71,37 @@ export const BATCH_MTP_MIN_VRAM_GB = 24;
 export const BATCH_MTP_DRAFTER_GB = 0.25;
 export const BATCH_MTP_MARGIN_GB = 2;
 
-const argValue = (args, flag) => { const at = args.indexOf(flag); return at >= 0 ? args[at + 1] : undefined; };
+const argValue = (args, flag) => {
+  const at = args.indexOf(flag);
+  if (at >= 0 && at + 1 < args.length) return args[at + 1];
+  const prefix = `${flag}=`;
+  const eq = args.find(a => a.startsWith(prefix));
+  return eq !== undefined ? eq.slice(prefix.length) : undefined;
+};
 
 /** Graphics memory (GB) one slot's session takes at `context` tokens. Flash-Next: 12 attention layers; Qwen3.6: 45 KB per token. */
-export function slotGb({ context, kv = 'int8', family = 'flash' }) {
-  const ctx = Number(context) > 0 ? Number(context) : 32768;
+export function slotGb(opts) {
+  const { context, kv = 'int8', family = 'flash' } = opts && typeof opts === 'object' ? opts : {};
+  const rawCtx = Number(context);
+  const ctx = Number.isFinite(rawCtx) && rawCtx > 0 ? rawCtx : 32768;
   if (family === 'q36') return (ctx * 45_000) / 1e9 + 0.07;
   return (ctx * 12 * (kv === 'q4_0' ? 1150 : 2100)) / 1e9 + 0.17; // measured on the 0.1.45 engine: 0.92 GiB per slot at 32K
 }
 
 /** What the saved settings say about the engine, read from the config (never from the screen). */
 export function engineFacts(config = {}) {
-  const args = Array.isArray(config.args) ? config.args.map(String) : [];
-  const context = Number(argValue(args, '--max-context') ?? argValue(args, '--context') ?? config.max_context ?? config.context) || null;
+  const cfg = config && typeof config === 'object' ? config : {};
+  const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+  const rawCtx = Number(argValue(args, '--max-context') ?? argValue(args, '--context') ?? cfg.max_context ?? cfg.context);
+  const context = Number.isFinite(rawCtx) && rawCtx > 0 ? rawCtx : null;
   const kv = /q4/i.test(argValue(args, '--kv') ?? argValue(args, '--kv-type') ?? '') ? 'q4_0' : 'int8';
-  const family = /qwen3\.6|qwen36|35b-a3b/i.test(`${config.model_name ?? ''} ${args.join(' ')}`) ? 'q36' : 'flash';
-  const gpus = Array.isArray(config.gpu) ? config.gpu : config.gpu === undefined || config.gpu === null ? [0] : [config.gpu];
+  const family = /qwen3\.6|qwen36|35b-a3b/i.test(`${cfg.model_name ?? ''} ${args.join(' ')}`) ? 'q36' : 'flash';
+  const gpus = Array.isArray(cfg.gpu) ? cfg.gpu : cfg.gpu === undefined || cfg.gpu === null ? [0] : [cfg.gpu];
   return {
     args, context, kv, family, gpus,
-    mtp: args.includes('--mtp') && config.mtp !== false,
+    mtp: args.some(a => a === '--mtp' || a.startsWith('--mtp=')) && cfg.mtp !== false,
     batchMtp: args.includes('--batch-mtp'),
-    explicitBatch: args.includes('--batch') || args.includes('--slots'),
+    explicitBatch: args.some(a => a === '--batch' || a === '--slots' || a.startsWith('--batch=') || a.startsWith('--slots=')),
   };
 }
 
@@ -104,35 +114,52 @@ export function engineFacts(config = {}) {
  * @param {string} [input.drafter]         the drafter this load runs (resolveDrafter): with dflash2 the app fills in one request at a time unless the person chose a number
  * @returns {{slots:number, batchMtp:boolean, explicit:boolean, requested:number, note:string|null, slotGb:number}}
  */
-export function chooseParallel({ config = {}, values = {}, hardware = null, requested = DEFAULT_SLOTS, drafter = null }) {
-  const facts = engineFacts(config);
+export function chooseParallel(opts) {
+  const { config = {}, values = {}, hardware = null, requested: rawRequested = DEFAULT_SLOTS, drafter = null } = opts && typeof opts === 'object' ? opts : {};
+  const safeCfg = config && typeof config === 'object' ? config : {};
+  const safeValues = values && typeof values === 'object' ? values : {};
+  const reqNum = Number(rawRequested);
+  const requested = Number.isFinite(reqNum) && reqNum >= 1 ? Math.min(1024, Math.trunc(reqNum)) : DEFAULT_SLOTS;
+  const facts = engineFacts(safeCfg);
   const slot = slotGb({ context: facts.context, kv: facts.kv, family: facts.family });
-  const chosen = values.parallel !== undefined && values.parallel !== null ? Number(values.parallel)
-    : config.parallel !== undefined && config.parallel !== null ? Number(config.parallel) : null;
+  const toNum = v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) ? Number(v) : null;
+  const chosen = safeValues.parallel !== undefined && safeValues.parallel !== null ? toNum(safeValues.parallel)
+    : safeCfg.parallel !== undefined && safeCfg.parallel !== null ? toNum(safeCfg.parallel) : null;
   // A number someone chose (including 1) is the person's decision, and so is an explicit --batch in the engine arguments.
   if (facts.explicitBatch || (chosen !== null && Number.isFinite(chosen))) {
     const slots = facts.explicitBatch ? null : Math.max(1, Math.min(1024, Math.trunc(chosen)));
     // DFlash2 chosen by name with a number of requests (owner, 2026-11-03: the person's own choice wins) runs DFlash2 with that many requests, a drafter per request
     // (strata_control/drafting.py blocked_by `named`). Expert mode's batch-mtp wish is still added here as in 0.2.10: the server knows the backend and the engine, takes
     // --batch-mtp out when DFlash2 runs, and keeps it when the MTP runs instead (Metal, which has no per-request drafters).
-    const wantMtp = (values.batchMtp ?? config.batchMtp) === true && !facts.batchMtp && facts.mtp && facts.gpus.length === 1 && (slots ?? 0) > 1;
+    const wantMtp = (safeValues.batchMtp ?? safeCfg.batchMtp) === true && !facts.batchMtp && facts.mtp && facts.gpus.length === 1 && (slots ?? 0) > 1;
     return { slots: slots ?? 0, batchMtp: wantMtp, explicit: true, requested, note: null, slotGb: slot };
   }
   // DFlash2 (named, or Auto where the engine has it) and nobody chose a number of requests: one at a time, the app does not fill in slots beside it. (A number the person chose is kept
   // above: DFlash2 named runs it with that many requests; Auto keeps the MTP for several.)
-  if ((drafter ?? ((values.drafting ?? config.drafting) === 'dflash2' ? 'dflash2' : null)) === 'dflash2') return { slots: 1, batchMtp: false, explicit: false, requested, note: DFLASH2_NOTE, slotGb: slot };
-  const cards = (hardware?.gpus ?? []).filter(g => facts.gpus.includes(g.index)).map(g => Number(g.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
+  if ((drafter ?? ((safeValues.drafting ?? safeCfg.drafting) === 'dflash2' ? 'dflash2' : null)) === 'dflash2') return { slots: 1, batchMtp: false, explicit: false, requested, note: DFLASH2_NOTE, slotGb: slot };
+  const seenGpuIdx = new Set();
+  const cards = [];
+  for (const g of Array.isArray(hardware?.gpus) ? hardware.gpus : []) {
+    if (!g || typeof g !== 'object' || !facts.gpus.includes(g.index) || seenGpuIdx.has(g.index)) continue;
+    const vram = Number(g.vram_gb);
+    if (Number.isFinite(vram) && vram > 0) { seenGpuIdx.add(g.index); cards.push(vram); }
+  }
   // Without a hardware read nothing can be sized: one at a time is the safe default (a number can still be chosen).
   if (!cards.length) return { slots: PARALLEL_POLICY === 'fixed' ? requested : 1, batchMtp: false, explicit: false, requested, note: null, slotGb: slot };
   const total = cards.reduce((a, b) => a + b, 0);
   const oneCard = facts.gpus.length === 1 && cards.length === 1;
-  const soloCache = Math.max(0, total - (FIRST_CARD_OTHER_GB - MTP_VRAM_GB + (facts.mtp ? MTP_VRAM_GB : 0)) - NEXT_CARD_OTHER_GB * (cards.length - 1));
+  const firstCardOther = facts.mtp ? FIRST_CARD_OTHER_GB : FIRST_CARD_OTHER_GB - MTP_VRAM_GB;
+  const soloCache = Math.max(0, total - firstCardOther - NEXT_CARD_OTHER_GB * (cards.length - 1));
   let slots = requested;
-  if (PARALLEL_POLICY === 'fit') while (slots > 1 && slots * slot > CACHE_LOSS_SHARE * soloCache) slots -= 1;
+  if (PARALLEL_POLICY === 'fit' && slot > 0) {
+    const budget = CACHE_LOSS_SHARE * soloCache;
+    slots = Math.max(1, Math.min(requested, Math.floor(budget / slot) + 1));
+    while (slots > 1 && slots * slot > budget) slots -= 1;
+  }
   const note = slots >= requested ? null
     : slots > 1 ? `Your graphics card has room for ${slots} requests at once with this context size, so Strata set that. A smaller context size leaves room for more.`
       : 'Strata set this model to one request at a time: your graphics card is best used that way, because more at once would make every answer slower. Helper agents and a second chat take their turn instead. A smaller context size leaves room for more at once.';
-  const wish = values.batchMtp ?? config.batchMtp;   // Expert mode: true adds it by hand, false keeps it off
+  const wish = safeValues.batchMtp ?? safeCfg.batchMtp;   // Expert mode: true adds it by hand, false keeps it off
   const roomLeft = soloCache - slots * (slot + BATCH_MTP_DRAFTER_GB);
   const auto = BATCH_MTP_POLICY === 'auto' && oneCard && cards[0] >= BATCH_MTP_MIN_VRAM_GB && roomLeft >= BATCH_MTP_MARGIN_GB;
   const batchMtp = slots > 1 && facts.mtp && !facts.batchMtp && wish !== false && (wish === true ? oneCard : auto);
@@ -144,21 +171,25 @@ export function chooseParallel({ config = {}, values = {}, hardware = null, requ
  * Returns the configuration and the plain-words note (or null).
  */
 export function applyParallel(cfg, choice) {
+  const safeCfg = cfg && typeof cfg === 'object' ? cfg : {};
+  const safeChoice = choice && typeof choice === 'object' ? choice : {};
   // `batchMtp` is the app's own setting (Expert mode); the engine's config does not know it, the argument is what it reads.
-  const { batchMtp: _wish, ...clean } = cfg;
-  if (choice.explicit && !choice.batchMtp) return { cfg: 'batchMtp' in cfg ? clean : cfg, note: null };
-  if (choice.explicit) return { cfg: { ...clean, args: [...(clean.args ?? []), '--batch-mtp'] }, note: null };
+  const { batchMtp: _wish, ...clean } = safeCfg;
+  const baseArgs = Array.isArray(clean.args) ? clean.args : [];
+  const withBatchMtp = () => baseArgs.includes('--batch-mtp') ? [...baseArgs] : [...baseArgs, '--batch-mtp'];
+  if (safeChoice.explicit && !safeChoice.batchMtp) return { cfg: 'batchMtp' in safeCfg ? clean : safeCfg, note: null };
+  if (safeChoice.explicit) return { cfg: { ...clean, args: withBatchMtp() }, note: null };
   const next = { ...clean };
-  if (choice.slots > 1) next.parallel = choice.slots; else delete next.parallel;
-  if (choice.batchMtp) next.args = [...(next.args ?? []), '--batch-mtp'];
-  return { cfg: next, note: choice.note };
+  if (Number.isFinite(safeChoice.slots) && safeChoice.slots > 1) next.parallel = Math.trunc(safeChoice.slots); else delete next.parallel;
+  if (safeChoice.batchMtp) next.args = withBatchMtp();
+  return { cfg: next, note: safeChoice.note ?? null };
 }
 
 /** The same configuration with one request at a time, for the second try after a load that failed with several. */
 export function withoutParallel(cfg) {
-  const next = { ...cfg };
+  const next = { ...(cfg && typeof cfg === 'object' ? cfg : {}) };
   delete next.parallel;
-  next.args = (next.args ?? []).filter(a => a !== '--batch-mtp');
+  next.args = (Array.isArray(next.args) ? next.args : []).filter(a => a !== '--batch-mtp');
   return next;
 }
 

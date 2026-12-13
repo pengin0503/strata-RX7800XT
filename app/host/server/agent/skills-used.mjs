@@ -6,9 +6,12 @@
  * name the person gave it and its one-line description from the skill's own file. A skill the app does not know by file (a folder the agent
  * found elsewhere) is named from its folder name. Pure apart from reading `<dir>/<name>/SKILL.md`.
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { join, relative, isAbsolute } from 'node:path';
 import { parseSkillFile } from '../skill-files.mjs';
+
+const MAX_SKILL_BYTES = 256 * 1024;
+const MAX_USED_SKILLS = 64;
 
 /** "weekly-report" -> "Weekly report" */
 export const skillLabel = slug => {
@@ -16,12 +19,27 @@ export const skillLabel = slug => {
   return text ? text[0].toUpperCase() + text.slice(1) : '';
 };
 
+function isWithin(baseDir, targetPath) {
+  const rel = relative(baseDir, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
 /** A function from the skill's folder name to `{ name, description }`, read from the app's skills folder. */
 export function skillInfoFrom(dir) {
   return slug => {
-    const safe = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(String(slug)) ? String(slug) : null;
+    const raw = String(slug ?? '');
+    const safe = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(raw) && !raw.includes('..') ? raw : null;
     let parsed = null;
-    if (safe && dir) { try { parsed = parseSkillFile(readFileSync(join(dir, safe, 'SKILL.md'), 'utf8')); } catch { /* not a file of ours */ } }
+    if (safe && dir) {
+      try {
+        const realBase = realpathSync(dir);
+        const realFile = realpathSync(join(realBase, safe, 'SKILL.md'));
+        if (isWithin(realBase, realFile)) {
+          const st = statSync(realFile);
+          if (st.isFile() && st.size <= MAX_SKILL_BYTES) parsed = parseSkillFile(readFileSync(realFile, 'utf8'));
+        }
+      } catch { /* not a file of ours */ }
+    }
     const name = (parsed?.title || skillLabel(slug)).slice(0, 80);
     // the app writes "<name>. <description>" into the file so the agent's catalog names the skill: the line shows only the description
     let description = String(parsed?.description ?? '').replace(/\s+/g, ' ').trim();
@@ -31,13 +49,20 @@ export function skillInfoFrom(dir) {
 }
 
 export class SkillsUsed {
-  constructor({ emit, info = slug => ({ name: skillLabel(slug), description: '' }) }) { this.emit = emit; this.info = info; this.used = new Map(); }
+  constructor({ emit, info = slug => ({ name: skillLabel(slug), description: '' }) } = {}) {
+    this.emit = typeof emit === 'function' ? emit : () => {};
+    this.info = typeof info === 'function' ? info : slug => ({ name: skillLabel(slug), description: '' });
+    this.used = new Map();
+  }
   /** A tool card frame (every state change). Counts a `skill` call once, when it has worked. */
   card(tool) {
     if (!tool || tool.name !== 'skill' || tool.state !== 'done') return;
+    if (this.used.size >= MAX_USED_SKILLS) return;
     const slug = String(tool.args?.name ?? tool.args?.skill ?? '').trim();
     if (!slug || this.used.has(slug)) return;
-    this.used.set(slug, this.info(slug));
+    let entry;
+    try { entry = this.info(slug); } catch { entry = { name: skillLabel(slug), description: '' }; }
+    this.used.set(slug, entry);
     this.emit({ type: 'skills-used', skills: [...this.used.values()] });
   }
 }

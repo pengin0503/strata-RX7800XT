@@ -281,7 +281,7 @@ constexpr uint32_t kZeroSyncArgmaxBlockSize = 256u;
 static_assert(sizeof(ArgmaxPair) * kZeroSyncArgmaxBlockSize <= kZeroSyncMaxLdsBytes,
               "HIP argmax LDS usage exceeds 64 KiB WGP limit");
 
-__global__ void zero_sync_argmax_stage1_kernel(const float* __restrict__ logits,
+static __global__ void zero_sync_argmax_stage1_kernel(const float* __restrict__ logits,
                                                uint32_t vocab_size,
                                                ArgmaxPair* __restrict__ block_partials) {
     __shared__ ArgmaxPair smem[kZeroSyncArgmaxBlockSize];
@@ -301,7 +301,7 @@ __global__ void zero_sync_argmax_stage1_kernel(const float* __restrict__ logits,
     if (tid == 0u) block_partials[bid] = smem[0];
 }
 
-__global__ void zero_sync_argmax_stage2_kernel(const ArgmaxPair* __restrict__ block_partials,
+static __global__ void zero_sync_argmax_stage2_kernel(const ArgmaxPair* __restrict__ block_partials,
                                                uint32_t num_blocks,
                                                DeviceDecodeRing ring,
                                                uint32_t step) {

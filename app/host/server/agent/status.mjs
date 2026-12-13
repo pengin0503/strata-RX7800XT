@@ -12,20 +12,26 @@
  */
 
 /** Fill the `{0}` slots of a template (the catalog key of a sentence) with values. */
-export const fillTemplate = (key, values = []) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? ''));
+export const fillTemplate = (key, values = []) => {
+  const vals = Array.isArray(values) ? values : [];
+  return String(key ?? '').replace(/\{(\d+)\}/g, (_, i) => String(vals[Number(i)] ?? ''));
+};
 
 /**
  * The sentence for a tool, in the person's words: what it is doing to what ("Writing pagoda.html…"), as a catalog template and its values
  * so the page can translate it: `{ key: 'Writing {0}…', values: ['pagoda.html'] }`.
  */
-export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
+export function toolStatus(name, args = {}, options = {}) {
+  const s = String(name ?? '');
+  const a = args && typeof args === 'object' ? args : {};
+  const bytes = Number.isFinite(options?.bytes) ? options.bytes : 0;
   const base = value => String(value ?? '').split(/[\\/]/).filter(Boolean).pop() ?? '';
-  const file = base(args.file_path ?? args.path ?? args.filePath);
+  const file = base(a.file_path ?? a.path ?? a.filePath);
   const kb = bytes >= 1500 ? (bytes / 1024).toFixed(bytes >= 10240 ? 0 : 1) : null;
   const act = (verb, noun) => file
     ? (kb ? { key: `${verb} {0}… ({1} KB)`, values: [file, kb] } : { key: `${verb} {0}…`, values: [file] })
     : (kb ? { key: `${verb} ${noun}… ({0} KB)`, values: [kb] } : { key: `${verb} ${noun}…`, values: [] });
-  switch (name) {
+  switch (s) {
     case 'write': return act('Writing', 'a file');
     case 'edit': return act('Changing', 'a file');
     case 'read': return file ? { key: 'Reading {0}…', values: [file] } : { key: 'Reading a file…', values: [] };
@@ -33,7 +39,7 @@ export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
     case 'pwsh': case 'bash': return { key: 'Running a command…', values: [] };
     case 'glob': case 'grep': return { key: 'Searching your files…', values: [] };
     case 'web_search': return { key: 'Searching the web…', values: [] };
-    case 'web_fetch': { let host = ''; try { host = new URL(args.url).hostname; } catch { /* partial address */ } return host ? { key: 'Opening {0}…', values: [host] } : { key: 'Opening a web page…', values: [] }; }
+    case 'web_fetch': { let host = ''; try { host = new URL(a.url).hostname; } catch { /* partial address */ } return host ? { key: 'Opening {0}…', values: [host] } : { key: 'Opening a web page…', values: [] }; }
     case 'create_goal': return { key: 'Setting the goal…', values: [] };
     case 'update_goal': return { key: 'Updating the goal…', values: [] };
     case 'get_goal': return { key: 'Checking the goal…', values: [] };
@@ -43,12 +49,12 @@ export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
     case 'workflow': return { key: 'Running a multi-step plan…', values: [] };
     case 'job_list': case 'job_output': case 'job_kill': return { key: 'Checking background tasks…', values: [] };
     default:
-      if (name.startsWith('mcp__browser__') || name.startsWith('mcp__strata-visual-browser__')) return (name.endsWith('navigate') || name.endsWith('__open')) ? (args.url ? { key: 'Opening {0}…', values: [String(args.url)] } : { key: 'Opening a page…', values: [] }) : { key: 'Using the browser…', values: [] };
-      if (name === 'mcp__strata-memory__workspace_search') return { key: 'Searching your files…', values: [] };
-      if (name === 'mcp__strata-memory__memory_remember') return { key: 'Saving to memory…', values: [] };
-      if (name.startsWith('mcp__strata-memory__')) return { key: 'Checking saved memory…', values: [] };
-      if (name.startsWith('mcp__strata-instructions__')) return { key: 'Reading your instructions…', values: [] };
-      if (name.startsWith('mcp__strata-commands__')) return { key: 'Running your tool…', values: [] };
+      if (s.startsWith('mcp__browser__') || s.startsWith('mcp__strata-visual-browser__')) return (s.endsWith('navigate') || s.endsWith('__open')) ? (a.url ? { key: 'Opening {0}…', values: [String(a.url)] } : { key: 'Opening a page…', values: [] }) : { key: 'Using the browser…', values: [] };
+      if (s === 'mcp__strata-memory__workspace_search') return { key: 'Searching your files…', values: [] };
+      if (s === 'mcp__strata-memory__memory_remember') return { key: 'Saving to memory…', values: [] };
+      if (s.startsWith('mcp__strata-memory__')) return { key: 'Checking saved memory…', values: [] };
+      if (s.startsWith('mcp__strata-instructions__')) return { key: 'Reading your instructions…', values: [] };
+      if (s.startsWith('mcp__strata-commands__')) return { key: 'Running your tool…', values: [] };
       return { key: 'Using a tool…', values: [] };
   }
 }
@@ -66,14 +72,27 @@ export function toolUpdate(phase, code, name, args, options, extra = {}) {
 }
 
 const COUNTERS = new Set(['tokens', 'bytes']);
-const keyOf = u => `${u.phase}|${u.code}|${JSON.stringify(Object.fromEntries(Object.entries(u.args ?? {}).filter(([k]) => !COUNTERS.has(k))))}`;
+const keyOf = u => {
+  const filtered = u.args && typeof u.args === 'object'
+    ? Object.fromEntries(Object.entries(u.args).filter(([k]) => !COUNTERS.has(k)))
+    : {};
+  let serialized = '{}';
+  try { serialized = JSON.stringify(filtered); } catch { /* ignore unserializable args */ }
+  return `${u.phase}|${u.code}|${serialized}`;
+};
 
 export class StatusReporter {
   /**
    * @param {{emit: (frame: object) => void, now?: () => number, gapMs?: number, beatMs?: number, timers?: {set: Function, clear: Function}}} options
    */
   constructor({ emit, now = Date.now, gapMs = 300, beatMs = 2000, timers = { set: setTimeout, clear: clearTimeout } }) {
-    Object.assign(this, { emitFrame: emit, now, gapMs, beatMs, timers });
+    Object.assign(this, {
+      emitFrame: emit,
+      now,
+      gapMs: Number.isFinite(gapMs) && gapMs >= 0 ? gapMs : 300,
+      beatMs: Number.isFinite(beatMs) && beatMs >= 0 ? beatMs : 2000,
+      timers,
+    });
     this.seq = 0;
     this.current = null;      // what the page was last told
     this.wanted = null;       // the newest thing that is true now
@@ -85,8 +104,8 @@ export class StatusReporter {
 
   /** Say what is true now. `{phase, code, text, args?, tokens?}`. */
   set(update) {
-    if (this.closed) return;
-    const next = { ...update, args: update.args ? { ...update.args } : undefined };
+    if (this.closed || !update || typeof update !== 'object') return;
+    const next = { ...update, args: update.args && typeof update.args === 'object' ? { ...update.args } : undefined };
     const changed = !this.wanted || keyOf(next) !== keyOf(this.wanted);
     if (changed) this.phaseStartedAt = this.now();
     this.wanted = next;
@@ -108,13 +127,14 @@ export class StatusReporter {
 
   #differs() {
     const a = this.wanted, b = this.current;
-    return !b || a.text !== b.text || a.tokens !== b.tokens;
+    return !b || a.text !== b.text || a.phase !== b.phase || a.tokens !== b.tokens;
   }
 
   #arm(ms) {
     if (this.timer || this.closed) return;
-    this.timer = this.timers.set(() => { this.timer = null; if (!this.closed && this.#differs()) this.#flush(); }, Math.max(0, ms));
-    this.timer.unref?.();
+    const delay = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+    this.timer = this.timers.set(() => { this.timer = null; if (!this.closed && this.#differs()) this.#flush(); }, delay);
+    this.timer?.unref?.();
   }
 
   #flush() {
@@ -123,11 +143,12 @@ export class StatusReporter {
     if (!w || (this.current && this.current.text === w.text && this.current.phase === w.phase && this.current.tokens === w.tokens)) return;
     this.current = w;
     this.lastEmitAt = this.now();
+    const elapsed = this.lastEmitAt - this.phaseStartedAt;
     this.emitFrame({
       type: 'status', seq: ++this.seq, phase: w.phase, code: w.code, text: w.text,
       ...(w.key && w.key !== w.text ? { key: w.key, values: w.values ?? [] } : {}),
       ...(w.args ? { args: w.args } : {}), ...(w.tokens !== undefined ? { tokens: w.tokens } : {}),
-      elapsedMs: Math.max(0, this.now() - this.phaseStartedAt),
+      elapsedMs: Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0,
     });
   }
 }
@@ -135,11 +156,14 @@ export class StatusReporter {
 /** Counts streamed tokens: one per chunk, or characters / 4 when a server batches many characters into a chunk. */
 export class TokenCount {
   constructor() { this.chunks = 0; this.chars = 0; }
-  add(text) { this.chunks += 1; this.chars += String(text).length; }
+  add(text) { this.chunks += 1; this.chars += String(text ?? '').length; }
   get tokens() { return this.chars / Math.max(1, this.chunks) < 8 ? this.chunks : Math.ceil(this.chars / 4); }
 }
 
-export const fmtTokens = n => Number(n).toLocaleString('en-US');
+export const fmtTokens = n => {
+  const num = Number(n);
+  return (Number.isFinite(num) ? num : 0).toLocaleString('en-US');
+};
 
 /**
  * The same status line for a plain chat turn (no tools): the request is being read, the model is thinking (tokens), the model is writing.
@@ -150,6 +174,7 @@ export function withPlainStatus(write, options = {}) {
   const reasoning = new TokenCount();
   reporter.set({ phase: 'starting', code: 'starting', text: 'Starting…' });
   const frame = f => {
+    if (!f || typeof f !== 'object') { write(f); return; }
     switch (f.type) {
       case 'start': reporter.set({ phase: 'waiting', code: 'reading-prompt', text: 'Reading your message…' }); break;
       case 'reasoning': reasoning.add(f.text ?? ''); reporter.set({ phase: 'thinking', code: 'thinking', text: `Thinking… ${fmtTokens(reasoning.tokens)} tokens`, key: 'Thinking… {0} tokens', values: [fmtTokens(reasoning.tokens)], tokens: reasoning.tokens, args: { tokens: reasoning.tokens } }); break;

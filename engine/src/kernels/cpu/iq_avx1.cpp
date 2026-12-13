@@ -131,12 +131,9 @@ inline float hsum4(__m128 v) {
 }
 
 // E-2 prefetching, the same knob as the AVX-2/512 kernels: STRATA_IQ_PREFETCH is the distance in bytes.
-int prefetch_distance() {
-    static const int d = [] {
-        const char* v = std::getenv("STRATA_IQ_PREFETCH");
-        return v ? std::atoi(v) : 2048;
-    }();
-    return d;
+inline int prefetch_distance() {
+    const char* v = std::getenv("STRATA_IQ_PREFETCH");
+    return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 2048;
 }
 
 inline void rows_ahead(const uint8_t* blk, int pf) {
@@ -236,8 +233,7 @@ inline __m128i madd_add(__m128i acc, __m128i g, __m128i sgn, __m128i yv, __m128i
 
 // ---- the row kernels (iq_avx2_rows.inl's row_dot in 128-bit lanes)
 template <int TY, int NT>
-inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
-    const int pf = prefetch_distance();
+inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res, int pf) {
     __m128 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
@@ -268,42 +264,35 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
 
 template <int TY, int NT>
 inline void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                    float* const* ff, int r0, int r1) {
+                    float* const* ff, int r0, int r1, int pf) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT>(blob + (size_t) r * gu_row, nb, y, g);
-        row_dot<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+        row_dot<TY, NT>(blob + (size_t) r * gu_row, nb, y, g, pf);
+        row_dot<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u, pf);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
-    }
-}
-
-template <int TY, int NT>
-inline void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
-                     int r0, int r1) {
-    const block_q8_K* y[NT];
-    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    float res[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
-        for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
 
 template <int TY>
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
-    switch (nt) {
-        case 1: gu_rows<TY, 1>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 2: gu_rows<TY, 2>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 3: gu_rows<TY, 3>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 4: gu_rows<TY, 4>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 5: gu_rows<TY, 5>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 6: gu_rows<TY, 6>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 7: gu_rows<TY, 7>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+    if (nt <= 0 || r0 >= r1) return;
+    const int pf = prefetch_distance();
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        switch (k) {
+            case 1: gu_rows<TY, 1>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, pf); break;
+            case 2: gu_rows<TY, 2>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, pf); break;
+            case 3: gu_rows<TY, 3>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, pf); break;
+            case 4: gu_rows<TY, 4>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, pf); break;
+            case 5: gu_rows<TY, 5>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, pf); break;
+            case 6: gu_rows<TY, 6>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, pf); break;
+            case 7: gu_rows<TY, 7>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, pf); break;
+            default: gu_rows<TY, 8>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, pf); break;
+        }
     }
 }
 
@@ -311,12 +300,11 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
 // scalar here); decode the nibbles once, every token pays a sign, a maddubs, a madd and an fmadd-equivalent.
 template <int NT>
 void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
-                int r0, int r1) {
+                int r0, int r1, int pf) {
     const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
     const __m128i m4b = _mm_set1_epi8(0x0f);
     const __m128i ones = _mm_set1_epi16(1);
     const int nb = n / QK4_NL;
-    const int pf = prefetch_distance();
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
         __m128 accf[NT];
@@ -347,11 +335,11 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
 // activation's pair sums - all integer, so the per-block sum is EXACTLY the generic dot's sumi_block.
 template <int NT>
 void q2_0_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
-               int r0, int r1) {
+               int r0, int r1, int pf) {
     const __m128i m3 = _mm_set1_epi8(3);
+    const __m128i ones_b = _mm_set1_epi8(1);
     const __m128i ones = _mm_set1_epi16(1);
     const int nb = n / QK2_0;
-    const int pf = prefetch_distance();
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
         __m128 accf[NT];
@@ -377,8 +365,8 @@ void q2_0_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* cons
                     const __m128i y0 = _mm_loadu_si128((const __m128i*) q8);
                     const __m128i y1 = _mm_loadu_si128((const __m128i*) (q8 + 16));
                     // (c-1)*qy per pair: c*qy - qy, both at int16 level (|result| <= 508, no saturation)
-                    const __m128i d0 = _mm_sub_epi16(_mm_maddubs_epi16(k0, y0), _mm_maddubs_epi16(_mm_set1_epi8(1), y0));
-                    const __m128i d1 = _mm_sub_epi16(_mm_maddubs_epi16(k1, y1), _mm_maddubs_epi16(_mm_set1_epi8(1), y1));
+                    const __m128i d0 = _mm_sub_epi16(_mm_maddubs_epi16(k0, y0), _mm_maddubs_epi16(ones_b, y0));
+                    const __m128i d1 = _mm_sub_epi16(_mm_maddubs_epi16(k1, y1), _mm_maddubs_epi16(ones_b, y1));
                     const __m128 f = _mm_add_ps(_mm_cvtepi32_ps(_mm_madd_epi16(d0, ones)),
                                                 _mm_cvtepi32_ps(_mm_madd_epi16(d1, ones)));
                     accf[t] = _mm_add_ps(accf[t], _mm_mul_ps(_mm_set1_ps(dx * h2f(y[t][i * 2 + k].d)), f));
@@ -416,29 +404,33 @@ void iq128_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                      float* const* out, int r0, int r1) {
-    const block_q8_0* y[8];
-    for (int t = 0; t < nt && t < 8; ++t) y[t] = (const block_q8_0*) hq[t];
+    if (nt <= 0 || r0 >= r1) return;
+    if (type != 20 && type != 42) return;
+    const int pf = prefetch_distance();
     if (type == 20) {
         for (int t0 = 0; t0 < nt; t0 += 4) {
             const int k = nt - t0 < 4 ? nt - t0 : 4;
+            const block_q8_0* y[4];
+            for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
             switch (k) {
-                case 1: iq4nl_rows<1>(w, row_bytes, n, y + t0, out + t0, r0, r1); break;
-                case 2: iq4nl_rows<2>(w, row_bytes, n, y + t0, out + t0, r0, r1); break;
-                case 3: iq4nl_rows<3>(w, row_bytes, n, y + t0, out + t0, r0, r1); break;
-                default: iq4nl_rows<4>(w, row_bytes, n, y + t0, out + t0, r0, r1); break;
+                case 1: iq4nl_rows<1>(w, row_bytes, n, y, out + t0, r0, r1, pf); break;
+                case 2: iq4nl_rows<2>(w, row_bytes, n, y, out + t0, r0, r1, pf); break;
+                case 3: iq4nl_rows<3>(w, row_bytes, n, y, out + t0, r0, r1, pf); break;
+                default: iq4nl_rows<4>(w, row_bytes, n, y, out + t0, r0, r1, pf); break;
             }
         }
         return;
     }
-    // Q2_0: the same 4-at-a-time chunking (NT is capped at 8 by the pool; prefill chunks larger than 8
-    // loop here, the per-token rows identical either way).
+    // Q2_0: the same 4-at-a-time chunking (prefill chunks larger than 8 loop here, the per-token rows identical).
     for (int t0 = 0; t0 < nt; t0 += 4) {
         const int k = nt - t0 < 4 ? nt - t0 : 4;
+        const block_q8_0* y[4];
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
         switch (k) {
-            case 1: q2_0_rows<1>(w, row_bytes, n, y + t0, out + t0, r0, r1); break;
-            case 2: q2_0_rows<2>(w, row_bytes, n, y + t0, out + t0, r0, r1); break;
-            case 3: q2_0_rows<3>(w, row_bytes, n, y + t0, out + t0, r0, r1); break;
-            default: q2_0_rows<4>(w, row_bytes, n, y + t0, out + t0, r0, r1); break;
+            case 1: q2_0_rows<1>(w, row_bytes, n, y, out + t0, r0, r1, pf); break;
+            case 2: q2_0_rows<2>(w, row_bytes, n, y, out + t0, r0, r1, pf); break;
+            case 3: q2_0_rows<3>(w, row_bytes, n, y, out + t0, r0, r1, pf); break;
+            default: q2_0_rows<4>(w, row_bytes, n, y, out + t0, r0, r1, pf); break;
         }
     }
 }
@@ -451,6 +443,7 @@ void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const 
 void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
     block_q8_K* y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
+    if (nb <= 0) return;
     const __m128 absm = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
     const __m128 magic = _mm_set1_ps(12582912.f);
     const __m128i mant = _mm_set1_epi32(0x007fffff), off = _mm_set1_epi32(0x00400000);

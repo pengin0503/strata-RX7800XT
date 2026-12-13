@@ -16,6 +16,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -95,9 +96,66 @@ constexpr int8_t kHostFp4[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
 
+// Lock-free per-device hipDeviceProp_t cache (0 = empty, 1 = populating, 2 = ready)
+hipError_t cached_hip_device_properties(int ordinal, hipDeviceProp_t& out) {
+    constexpr int kMaxCachedDevices = 16;
+    static hipDeviceProp_t props[kMaxCachedDevices]{};
+    static std::atomic<int> state[kMaxCachedDevices]{};
+    if (ordinal < 0 || ordinal >= kMaxCachedDevices) {
+        return hipGetDeviceProperties(&out, ordinal);
+    }
+    int st = state[ordinal].load(std::memory_order_acquire);
+    if (st == 2) {
+        out = props[ordinal];
+        return hipSuccess;
+    }
+    int expected = 0;
+    if (state[ordinal].compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        hipDeviceProp_t tmp{};
+        const hipError_t e = hipGetDeviceProperties(&tmp, ordinal);
+        if (e == hipSuccess) {
+            props[ordinal] = tmp;
+            state[ordinal].store(2, std::memory_order_release);
+            out = tmp;
+        } else {
+            state[ordinal].store(0, std::memory_order_release);
+        }
+        return e;
+    }
+    while ((st = state[ordinal].load(std::memory_order_acquire)) == 1) {
+    }
+    if (st == 2) {
+        out = props[ordinal];
+        return hipSuccess;
+    }
+    return hipGetDeviceProperties(&out, ordinal);
+}
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_verify requires RDNA3 Wave32 (gfx1101)");
+#endif
+
+__device__ __forceinline__ int warp_reduce_sum_i32(int v) {
+#if defined(__HIP_PLATFORM_AMD__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    v += __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    v += __builtin_amdgcn_mov_dpp(v, 0x168, 0xF, 0xF, false);
+    v += __builtin_amdgcn_mov_dpp(v, 0x164, 0xF, 0xF, false);
+    v += __builtin_amdgcn_mov_dpp(v, 0x162, 0xF, 0xF, false);
+    v += __builtin_amdgcn_mov_dpp(v, 0x161, 0xF, 0xF, false);
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    return v;
+#endif
+}
+
 // Device primitive unit test kernel
-__global__ void test_primitives_kernel(int* bad_count) {
+__global__ void __launch_bounds__(256, 4) test_primitives_kernel(int* bad_count) {
     const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    int bad = 0;
     if (tid < 4096) {
         // Test hip_iq4_lut16 & hip_fp4_lut16 over 4-nibble patterns packed into a 32-bit word
         const uint32_t q4 = static_cast<uint32_t>(tid) | (static_cast<uint32_t>((tid * 2654435761u) >> 16) << 16);
@@ -109,8 +167,8 @@ __global__ void test_primitives_kernel(int* bad_count) {
         const auto* fy = reinterpret_cast<const int8_t*>(&vf.y);
         for (int b = 0; b < 4; ++b) {
             const uint32_t byte = (q4 >> (8 * b)) & 0xFFu;
-            if (ix[b] != kvalues_iq4nl[byte & 0xFu] || iy[b] != kvalues_iq4nl[byte >> 4]) atomicAdd(bad_count, 1);
-            if (fx[b] != kvalues_fp4[byte & 0xFu]   || fy[b] != kvalues_fp4[byte >> 4])   atomicAdd(bad_count, 1);
+            if (ix[b] != kvalues_iq4nl[byte & 0xFu] || iy[b] != kvalues_iq4nl[byte >> 4]) ++bad;
+            if (fx[b] != kvalues_fp4[byte & 0xFu]   || fy[b] != kvalues_fp4[byte >> 4])   ++bad;
         }
     }
     if (tid < 256 * 16) {
@@ -121,7 +179,7 @@ __global__ void test_primitives_kernel(int* bad_count) {
         const auto* nb = reinterpret_cast<const int8_t*>(&neg);
         for (int b = 0; b < 4; ++b) {
             const int expect = ((s4 >> b) & 1u) ? -static_cast<int>(gb[b]) : static_cast<int>(gb[b]);
-            if (nb[b] != expect) atomicAdd(bad_count, 1);
+            if (nb[b] != expect) ++bad;
         }
     }
     if (tid < 64 * 64) {
@@ -132,7 +190,7 @@ __global__ void test_primitives_kernel(int* bad_count) {
         const auto* rb = reinterpret_cast<const int8_t*>(&res);
         if (rb[0] != static_cast<int>(b0) - 32 || rb[1] != static_cast<int>(b1) - 32 ||
             rb[2] != static_cast<int>(b2) - 32 || rb[3] != static_cast<int>(b3) - 32) {
-            atomicAdd(bad_count, 1);
+            ++bad;
         }
     }
     if (tid < 256) {
@@ -145,12 +203,14 @@ __global__ void test_primitives_kernel(int* bad_count) {
             expect = (exp == 0) ? ldexpf(static_cast<float>(man), -10)
                                 : ldexpf(1.0f + static_cast<float>(man) * 0.125f, exp - 8);
         }
-        if (got != expect) atomicAdd(bad_count, 1);
+        if (got != expect) ++bad;
     }
+    bad = warp_reduce_sum_i32(bad);
+    if ((threadIdx.x & 31) == 0 && bad != 0) atomicAdd(bad_count, bad);
 }
 
 // Fetch iq3xxs_grid to host once for exact CPU reference
-__global__ void copy_iq3xxs_grid_kernel(uint32_t* dst) {
+__global__ void __launch_bounds__(256, 2) copy_iq3xxs_grid_kernel(uint32_t* dst) {
     const int i = threadIdx.x;
     if (i < 256) dst[i] = iq3xxs_grid[i];
 }
@@ -159,6 +219,7 @@ std::vector<uint32_t> get_host_iq3xxs_grid() {
     uint32_t* d_g = nullptr;
     HIP_CHECK(hipMalloc(&d_g, 256 * sizeof(uint32_t)));
     copy_iq3xxs_grid_kernel<<<1, 256>>>(d_g);
+    HIP_CHECK(hipGetLastError());
     std::vector<uint32_t> h_g(256);
     HIP_CHECK(hipMemcpy(h_g.data(), d_g, 256 * sizeof(uint32_t), hipMemcpyDeviceToHost));
     HIP_CHECK(hipFree(d_g));
@@ -182,7 +243,7 @@ void host_quantize_q8_1(const float* x, block_q8_1* y, int n_rows, int n_cols) {
             block_q8_1& dst = y[static_cast<std::size_t>(r) * nb + b];
             dst.ds = __halves2half2(__float2half(d), __float2half(sum));
             for (int i = 0; i < 32; ++i) {
-                if (amax == 0.0f) dst.qs[i] = 0;
+                if (d == 0.0f) dst.qs[i] = 0;
                 else {
                     float q = std::round(src[i] / d);
                     dst.qs[i] = static_cast<int8_t>(q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
@@ -411,7 +472,8 @@ float bench_ms(Fn&& fn, int warmup = 5, int iters = 30) {
     HIP_CHECK(hipEventElapsedTime(&ms, t0, t1));
     HIP_CHECK(hipEventDestroy(t0));
     HIP_CHECK(hipEventDestroy(t1));
-    return ms / static_cast<float>(iters);
+    const float avg = (iters > 0) ? (ms / static_cast<float>(iters)) : 0.0f;
+    return avg > 1e-6f ? avg : 1e-6f;
 }
 
 }  // namespace
@@ -420,7 +482,7 @@ int main() {
     int dev = 0;
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDevice(&dev));
-    HIP_CHECK(hipGetDeviceProperties(&prop, dev));
+    HIP_CHECK(cached_hip_device_properties(dev, prop));
     std::printf("=== HIP Unsloth Parity & Benchmark Harness ===\n");
     std::printf("Device %d: %s | gcnArchName: %s | CUs: %d | WMMA=%d | EXP8_AUTO=%d\n\n",
                 dev, prop.name, prop.gcnArchName, prop.multiProcessorCount,
@@ -439,6 +501,7 @@ int main() {
         HIP_CHECK(hipMalloc(&d_bad, sizeof(int)));
         HIP_CHECK(hipMemset(d_bad, 0, sizeof(int)));
         test_primitives_kernel<<<16, 256>>>(d_bad);
+        HIP_CHECK(hipGetLastError());
         HIP_CHECK(hipDeviceSynchronize());
         int bad = 0;
         HIP_CHECK(hipMemcpy(&bad, d_bad, sizeof(int), hipMemcpyDeviceToHost));

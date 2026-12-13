@@ -24,12 +24,14 @@ import ast
 import glob
 import http.server
 import json
+import math
 import os
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -122,6 +124,26 @@ def clip(text, n=300):
     return text if len(text) <= n else text[: n - 3] + "..."
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".%s." % path.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
 def tail(path, n=40):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -169,14 +191,17 @@ class Api:
 
     def models(self):
         data = self.get("/v1/models")
-        self.model = data["data"][0]["id"]
+        items = data.get("data") or []
+        if not items or not isinstance(items[0], dict) or "id" not in items[0]:
+            raise RuntimeError("server returned empty or invalid /v1/models list")
+        self.model = items[0]["id"]
         return self.model
 
     def chat(self, messages, timeout=900, **extra):
         """One non-streaming chat completion. Returns {text, finish, usage, timings, message, wall, error}."""
         body = {"model": self.model, "messages": messages, "stream": False, "reasoning_effort": "none"}
         body.update(extra)
-        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
                                      headers={"Content-Type": "application/json"})
         t0 = now()
         try:
@@ -303,9 +328,9 @@ def check_needle(api: Api, target_tokens: int, profile: dict, label: str, chars_
         return step(FAIL, "request failed: " + r["error"], wall_s=round(r.get("wall", 0), 1)), chars_per_token, None
     text = r["text"]
     pt = r.get("prompt_tokens") or 0
-    cpt = (len(prompt) / pt) if pt else chars_per_token
+    cpt = (len(prompt) / pt) if pt > 0 else chars_per_token
     rate = (r.get("timings") or {}).get("prompt_per_second")
-    if not rate and pt and r.get("wall"):
+    if (not rate or not math.isfinite(rate)) and pt > 0 and (r.get("wall") or 0) > 0:
         rate = pt / r["wall"]
     digits = code.split("-")[1]
     if not text.strip():
@@ -388,7 +413,7 @@ def measure_speed(api: Api, profile: dict, chars_per_token: float):
         t = r.get("timings") or {}
         rate = t.get("predicted_per_second")
         n = r.get("completion_tokens") or t.get("predicted_n")
-        if not rate and n and n > 4 and r.get("wall"):
+        if (not rate or not math.isfinite(rate)) and n and n > 4 and (r.get("wall") or 0) > 0:
             rate = n / r["wall"]
         if i > 0 or reps == 1:                          # the first run warms up the kernels and the expert cache
             dec.append(rate)
@@ -400,14 +425,15 @@ def measure_speed(api: Api, profile: dict, chars_per_token: float):
         if r.get("error"):
             return step(FAIL, "prefill run failed: " + r["error"]), dec, pre, texts
         rate = (r.get("timings") or {}).get("prompt_per_second")
-        if not rate and r.get("prompt_tokens") and r.get("wall"):
+        if (not rate or not math.isfinite(rate)) and (r.get("prompt_tokens") or 0) > 0 and (r.get("wall") or 0) > 0:
             rate = r["prompt_tokens"] / r["wall"]
         pre.append(rate)
-    dec_ok = [d for d in dec if d]
+    dec_ok = [d for d in dec if d and math.isfinite(d)]
+    pre_ok = [p for p in pre if p and math.isfinite(p)]
     if not dec_ok:
         return step(FAIL, "the server gave no decode speed", decode=dec, prefill=pre), dec, pre, texts
-    return step(PASS, decode=[round(d, 2) for d in dec_ok], prefill=[round(p, 1) for p in pre if p],
-                decode_spread_pct=round(gl.spread(dec_ok) * 100, 1), prefill_spread_pct=round(gl.spread(pre) * 100, 1)), dec, pre, texts
+    return step(PASS, decode=[round(d, 2) for d in dec_ok], prefill=[round(p, 1) for p in pre_ok],
+                decode_spread_pct=round(gl.spread(dec_ok) * 100, 1), prefill_spread_pct=round(gl.spread(pre_ok) * 100, 1) if pre_ok else 0.0), dec, pre, texts
 
 
 def run_checks(api: Api, profile: dict, steps: dict, deadline: float):
@@ -442,7 +468,7 @@ def run_checks(api: Api, profile: dict, steps: dict, deadline: float):
         elif s4["status"] != PASS:
             steps["prompt_32k"] = step(SKIP, "the 4K prompt did not pass")
         else:
-            proj = (big / rate4) if rate4 else None
+            proj = (big / rate4) if (rate4 and math.isfinite(rate4) and rate4 > 0) else None
             if proj and proj > budget:
                 steps["prompt_32k"] = step(SKIP, "projected %.0f s at %.0f tok/s is over the %.0f s step budget" % (proj, rate4, budget))
             elif time_left() < (proj or 600) + 60:
@@ -466,10 +492,14 @@ def run_checks(api: Api, profile: dict, steps: dict, deadline: float):
     else:
         sp, dec, pre, dtexts = measure_speed(api, profile, cpt)
         steps["speed"] = sp
-        numbers["decode"] = [round(d, 2) for d in dec if d]
-        numbers["prefill"] = [round(p, 1) for p in pre if p]
-        numbers["decode_tps"] = round(gl.median(dec), 2) if gl.median(dec) else None
-        numbers["prefill_tps"] = round(gl.median(pre), 1) if gl.median(pre) else None
+        dec_ok = [d for d in dec if d and math.isfinite(d)]
+        pre_ok = [p for p in pre if p and math.isfinite(p)]
+        med_dec = gl.median(dec_ok)
+        med_pre = gl.median(pre_ok)
+        numbers["decode"] = [round(d, 2) for d in dec_ok]
+        numbers["prefill"] = [round(p, 1) for p in pre_ok]
+        numbers["decode_tps"] = round(med_dec, 2) if med_dec else None
+        numbers["prefill_tps"] = round(med_pre, 1) if med_pre else None
         if dtexts:
             greedy_texts.append(dtexts[0])
     if greedy_texts:
@@ -502,10 +532,15 @@ class FeedServer:
 def meminfo() -> dict:
     out = {}
     try:
-        with open("/proc/meminfo") as f:
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
             for ln in f:
                 k, _, v = ln.partition(":")
-                out[k] = int(v.split()[0]) / 1048576.0       # GiB
+                parts = v.split()
+                if parts:
+                    try:
+                        out[k] = int(parts[0]) / 1048576.0       # GiB
+                    except ValueError:
+                        pass
     except OSError:
         pass
     return out
@@ -514,9 +549,9 @@ def meminfo() -> dict:
 def swap_used_gib() -> float:
     mi = meminfo()
     if mi:
-        return mi.get("SwapTotal", 0) - mi.get("SwapFree", 0)
+        return max(0.0, mi.get("SwapTotal", 0.0) - mi.get("SwapFree", 0.0))
     try:                                                      # macOS
-        out = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
         m = re.search(r"used = ([\d.]+)([MG])", out)
         if m:
             return float(m.group(1)) / (1024.0 if m.group(2) == "M" else 1.0)
@@ -534,10 +569,15 @@ def our_anon_rss_gib(home) -> float:
                 cmd = f.read().decode("utf-8", "replace")
             if str(home) not in cmd:
                 continue
-            with open(d + "/status") as f:
+            with open(d + "/status", "r", encoding="utf-8", errors="replace") as f:
                 for ln in f:
                     if ln.startswith("RssAnon:"):
-                        total += int(ln.split()[1]) / 1048576.0
+                        parts = ln.split()
+                        if len(parts) >= 2:
+                            try:
+                                total += int(parts[1]) / 1048576.0
+                            except ValueError:
+                                pass
         except OSError:
             continue
     return total
@@ -617,6 +657,7 @@ def run_cmd(cmd, env, log_path, timeout, cwd=None):
             except Exception:  # noqa: BLE001
                 try:
                     os.killpg(p.pid, 9)
+                    p.wait(timeout=10)
                 except Exception:  # noqa: BLE001
                     pass
             rc = None
@@ -642,7 +683,7 @@ def gpu_facts() -> str:
                 ["rocm-smi", "--showproductname"], ["sh", "-c", "lspci 2>/dev/null | grep -i -E 'vga|display|3d' | head -4"]):
         if shutil.which(cmd[0]):
             try:
-                o = subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.strip()
+                o = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout.strip()
                 if o:
                     out.append(clip(o, 300))
             except Exception:  # noqa: BLE001
@@ -652,7 +693,7 @@ def gpu_facts() -> str:
 
 def gpu_total_mib(dev=0):
     try:
-        out = subprocess.run(["nvidia-smi", "-i", str(dev), "--query-gpu=memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=30).stdout
+        out = subprocess.run(["nvidia-smi", "-i", str(dev), "--query-gpu=memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
         return int(out.strip().splitlines()[0])
     except Exception:  # noqa: BLE001
         return None
@@ -663,6 +704,7 @@ class Hog:
 
     def __init__(self, grid_dir: Path, here: str, vram_class_gib: float, dev: int, seconds: int, log):
         self.proc = None
+        self._log_fp = None
         total = gpu_total_mib(dev)
         if not total:
             raise RuntimeError("cannot read the card's memory size (nvidia-smi): VRAM-class cells need an NVIDIA card")
@@ -672,17 +714,22 @@ class Hog:
         src = os.path.join(here, "vram_hog.cu")
         exe = grid_dir / ("vram_hog-%s" % gl.sha256_file(src)[:8])
         if not exe.exists():
-            r = subprocess.run(["nvcc", "-O1", src, "-o", str(exe)], capture_output=True, text=True, timeout=600)
+            r = subprocess.run(["nvcc", "-O1", src, "-o", str(exe)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
             if r.returncode != 0:
                 raise RuntimeError("nvcc could not build vram_hog.cu: %s" % clip(r.stderr, 200))
-        self.proc = subprocess.Popen([str(exe), str(dev), str(hold), str(seconds)], stdout=open(log, "wb"), stderr=subprocess.STDOUT)
-        for _ in range(60):
-            if "hog holds" in tail(log, 3):
-                break
-            if self.proc.poll() is not None:
-                raise RuntimeError("the VRAM hog stopped: " + clip(tail(log, 3), 200))
-            time.sleep(1)
-        self.held_mib = hold
+        self._log_fp = open(log, "wb")
+        try:
+            self.proc = subprocess.Popen([str(exe), str(dev), str(hold), str(seconds)], stdout=self._log_fp, stderr=subprocess.STDOUT)
+            for _ in range(60):
+                if "hog holds" in tail(log, 3):
+                    break
+                if self.proc.poll() is not None:
+                    raise RuntimeError("the VRAM hog stopped: " + clip(tail(log, 3), 200))
+                time.sleep(1)
+            self.held_mib = hold
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -691,9 +738,19 @@ class Hog:
                 self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                try:
+                    self.proc.wait(timeout=10)
+                except Exception:  # noqa: BLE001
+                    pass
+        if self._log_fp is not None:
+            try:
+                self._log_fp.close()
+            except OSError:
+                pass
+            self._log_fp = None
 
 
-FACT_RE = re.compile(r"experts?.*(gpu|vram|host|ram|resident)|hit.?rate|cache.?hit|hits?=|expert cache|offload", re.I)
+FACT_RE = re.compile(r"experts?\b.*(gpu|vram|host|ram|resident)|hit.?rate|cache.?hit|hits?=|expert cache|offload", re.I)
 
 
 def engine_facts(elog: str, api: "Api"):
@@ -747,7 +804,7 @@ def run_cell(spec: dict, out_root: Path) -> dict:
             res["verdict"] = verdict
         if reason:
             res["skip_reason"] = reason
-        (out_dir / (cid + ".json")).write_text(json.dumps(res, indent=1, sort_keys=True), encoding="utf-8")
+        atomic_write_text(out_dir / (cid + ".json"), json.dumps(res, indent=1, sort_keys=True))
         return res
 
     if spec.get("skip"):
@@ -779,13 +836,13 @@ def run_cell(spec: dict, out_root: Path) -> dict:
         # ---- install (once per release label and box; later cells reuse it)
         mark = home / ".grid-install-ok"
         if mark.exists() and os.path.exists(strata):
-            steps["install"] = step(PASS, note="already installed by an earlier cell of this pass", version=mark.read_text().strip())
+            steps["install"] = step(PASS, note="already installed by an earlier cell of this pass", version=mark.read_text(encoding="utf-8", errors="replace").strip())
         else:
             t0 = now()
             inst = grid_dir / ("install-%s.sh" % label)
             try:
                 with urllib.request.urlopen(feed + "/install.sh", timeout=120) as r:
-                    inst.write_bytes(r.read())
+                    atomic_write_bytes(inst, r.read())
             except Exception as e:  # noqa: BLE001
                 steps["install"] = step(FAIL, "could not fetch install.sh from %s: %s" % (feed, e))
                 raise StopCell()
@@ -794,8 +851,8 @@ def run_cell(spec: dict, out_root: Path) -> dict:
             if rc != 0 or not os.path.exists(strata):
                 steps["install"] = step(FAIL, "install.sh exited %s: %s" % (rc, clip(tail(log_path, 6), 300)), seconds=round(secs))
                 raise StopCell()
-            ver = subprocess.run([strata, "--version"], env=env, capture_output=True, text=True, timeout=60).stdout.strip()
-            mark.write_text(ver or "installed")
+            ver = subprocess.run([strata, "--version"], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout.strip()
+            atomic_write_text(mark, ver or "installed")
             steps["install"] = step(PASS, seconds=round(secs), version=ver)
         # ---- model folder
         model = spec["model_spec"]
@@ -842,17 +899,17 @@ def run_cell(spec: dict, out_root: Path) -> dict:
             cmd += ["--drafting", "off"]
         cmd += list(spec.get("launch_extra") or [])
         res["launch_cmd"] = " ".join(cmd).replace(str(home), "$HOME")
-        subprocess.run([strata, "launch", "--stop"], env=env, capture_output=True, timeout=120)
+        subprocess.run([strata, "launch", "--stop"], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
 
         def stop_server():
             try:
-                subprocess.run([strata, "launch", "--stop"], env=env, capture_output=True, timeout=180)
+                subprocess.run([strata, "launch", "--stop"], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
             except Exception as e:  # noqa: BLE001
                 say("launch --stop: %s" % e)
 
         if spec.get("vram_class_gib"):
             try:
-                hog = Hog(grid_dir, os.path.dirname(os.path.abspath(__file__)), float(spec["vram_class_gib"]), int((spec.get("env") or {}).get("CUDA_VISIBLE_DEVICES", 0) or 0),
+                hog = Hog(grid_dir, os.path.dirname(os.path.abspath(__file__)), float(spec["vram_class_gib"]), int(str((spec.get("env") or {}).get("CUDA_VISIBLE_DEVICES", "0") or "0").split(",")[0].strip() or "0"),
                           int(float(profile.get("cell_budget_s", 7200)) + 600), str(out_dir / (cid + ".hog.txt")))
             except RuntimeError as e:
                 steps["launch"] = step(FAIL, "VRAM class %s GiB: %s" % (spec["vram_class_gib"], e))
@@ -912,7 +969,7 @@ def run_cell(spec: dict, out_root: Path) -> dict:
         if hog:
             hog.stop()
         try:
-            subprocess.run([strata, "launch", "--stop"], env=env, capture_output=True, timeout=180)
+            subprocess.run([strata, "launch", "--stop"], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
         except Exception:  # noqa: BLE001
             pass
         if feed_server:

@@ -26,6 +26,29 @@ constexpr int kLdsNt = 4;     // entries staged simultaneously in LDS
 constexpr int kLdsRb = 64;    // down rows per block
 constexpr int kMaxGridY = 65535;
 
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_dp4a requires RDNA3 Wave32 (gfx1101)");
+#endif
+
+#if defined(__gfx1101__)
+#define STRATA_DP4A_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_DP4A_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+__device__ __forceinline__ float hip_wsum8(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 8);
+    return v;
+#endif
+}
+
 // Branchless 6-bit scale/min extraction for Q4_K / Q5_K
 __device__ __forceinline__ void hip_k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
     const auto* scales = reinterpret_cast<const uint16_t*>(scales8);
@@ -88,10 +111,10 @@ struct HipSplit<12> {
             const int u0 = q8[0], u1 = q8[4];
             const int dot1 = hip_dp4a(r.v1[i], u1, hip_dp4a(r.v0[i], u0, 0));
             const int dot2 = hip_dp4a(0x01010101, u1, hip_dp4a(0x01010101, u0, 0));
-            sumf_d += d8 * static_cast<float>(dot1 * static_cast<int>(r.sc[i]));
-            sumf_m += d8 * static_cast<float>(dot2 * static_cast<int>(r.m[i]));
+            sumf_d = fmaf(d8, static_cast<float>(dot1 * static_cast<int>(r.sc[i])), sumf_d);
+            sumf_m = fmaf(d8, static_cast<float>(dot2 * static_cast<int>(r.m[i])), sumf_m);
         }
-        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+        return fmaf(r.dm.x, sumf_d, -r.dm.y * sumf_m);
     }
     __device__ static __forceinline__ float apply_dsy(const W& r, const block_q8_1* bq8, int iqs) {
         const int bq8_off = 2 * ((iqs / 2) / 4);
@@ -103,10 +126,10 @@ struct HipSplit<12> {
             const float d8 = __low2float(bi->ds);
             const int* q8 = reinterpret_cast<const int*>(bi->qs) + q8_sub;
             const int dot1 = hip_dp4a(r.v1[i], q8[4], hip_dp4a(r.v0[i], q8[0], 0));
-            sumf_d += d8 * static_cast<float>(dot1 * static_cast<int>(r.sc[i]));
-            if (q8_sub == 0) sumf_m += __high2float(bi->ds) * static_cast<float>(r.m[i]);
+            sumf_d = fmaf(d8, static_cast<float>(dot1 * static_cast<int>(r.sc[i])), sumf_d);
+            if (q8_sub == 0) sumf_m = fmaf(__high2float(bi->ds), static_cast<float>(r.m[i]), sumf_m);
         }
-        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+        return fmaf(r.dm.x, sumf_d, -r.dm.y * sumf_m);
     }
 };
 
@@ -155,10 +178,10 @@ struct HipSplit<13> {
             const int u0 = q8[0], u1 = q8[4];
             const int dot1 = hip_dp4a(r.v0[i], u0, hip_dp4a(r.v1[i], u1, 0));
             const int dot2 = hip_dp4a(0x01010101, u0, hip_dp4a(0x01010101, u1, 0));
-            sumf_d += d8 * static_cast<float>(dot1 * static_cast<int>(r.sc[i]));
-            sumf_m += d8 * static_cast<float>(dot2 * static_cast<int>(r.m[i]));
+            sumf_d = fmaf(d8, static_cast<float>(dot1 * static_cast<int>(r.sc[i])), sumf_d);
+            sumf_m = fmaf(d8, static_cast<float>(dot2 * static_cast<int>(r.m[i])), sumf_m);
         }
-        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+        return fmaf(r.dm.x, sumf_d, -r.dm.y * sumf_m);
     }
     __device__ static __forceinline__ float apply_dsy(const W& r, const block_q8_1* bq8, int iqs) {
         const int bq8_off = 2 * ((iqs / 2) / 4);
@@ -170,10 +193,10 @@ struct HipSplit<13> {
             const float d8 = __low2float(bi->ds);
             const int* q8 = reinterpret_cast<const int*>(bi->qs) + q8_sub;
             const int dot1 = hip_dp4a(r.v0[i], q8[0], hip_dp4a(r.v1[i], q8[4], 0));
-            sumf_d += d8 * static_cast<float>(dot1 * static_cast<int>(r.sc[i]));
-            if (q8_sub == 0) sumf_m += __high2float(bi->ds) * static_cast<float>(r.m[i]);
+            sumf_d = fmaf(d8, static_cast<float>(dot1 * static_cast<int>(r.sc[i])), sumf_d);
+            if (q8_sub == 0) sumf_m = fmaf(__high2float(bi->ds), static_cast<float>(r.m[i]), sumf_m);
         }
-        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+        return fmaf(r.dm.x, sumf_d, -r.dm.y * sumf_m);
     }
 };
 
@@ -212,7 +235,7 @@ struct HipSplit<14> {
         for (int i = 0; i < 2; ++i) {
             const block_q8_1* bi = bq8 + bq8_off + 2 * i;
             const int u = hip_ld_b4(bi->qs, q8_idx);
-            sumf += __low2float(bi->ds) * static_cast<float>(hip_dp4a(r.vi[i], u, 0) * r.sc[i]);
+            sumf = fmaf(__low2float(bi->ds), static_cast<float>(hip_dp4a(r.vi[i], u, 0) * r.sc[i]), sumf);
         }
         return r.d * sumf;
     }
@@ -350,7 +373,7 @@ struct HipSplit<40> {
             sumi = hip_dp4a(r.v0[i].y, hip_ld_b4(bi->qs, i8 + 2), sumi);
             sumi = hip_dp4a(r.v1[i].x, hip_ld_b4(bi->qs, i8 + 1), sumi);
             sumi = hip_dp4a(r.v1[i].y, hip_ld_b4(bi->qs, i8 + 3), sumi);
-            sum += r.sc[i] * __low2float(bi->ds) * static_cast<float>(sumi);
+            sum = fmaf(r.sc[i] * __low2float(bi->ds), static_cast<float>(sumi), sum);
         }
         return sum;
     }
@@ -360,7 +383,7 @@ struct HipSplit<40> {
 // 1. Wave32 DP4A Multi-Column Decode GEMV (8 waves/block = 8 rows/block)
 // ===========================================================================
 template <int TY, int NC>
-__global__ void __launch_bounds__(256) hip_dp4a_mmvq_kernel(
+__global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) hip_dp4a_mmvq_kernel(
     const uint8_t* __restrict__ W, std::size_t row_bytes,
     const block_q8_1* __restrict__ X, float* __restrict__ Y,
     int n_in, int n_out, float global_scale) {
@@ -404,7 +427,7 @@ __global__ void __launch_bounds__(256) hip_dp4a_mmvq_kernel(
 
 // Wave 25 opt-in (STRATA_DP4A_R2=1, default OFF): 2 rows per wave32 for NC=1 (shares X_q8_1 loads, bitwise-exact)
 template <int TY, bool USE_DSY>
-__global__ void __launch_bounds__(256) hip_dp4a_mmvq_r2_kernel(
+__global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_dp4a_mmvq_r2_kernel(
     const uint8_t* __restrict__ W, std::size_t row_bytes,
     const block_q8_1* __restrict__ X, float* __restrict__ Y,
     int n_in, int n_out, float global_scale) {
@@ -431,25 +454,30 @@ __global__ void __launch_bounds__(256) hip_dp4a_mmvq_r2_kernel(
         const int iqs = S::step * (k % S::ipb);
         const block_q8_1* bx = X + kbx * (S::qk / 32);
         const typename S::W rw0 = S::load(wr0, kbx, iqs, S::has_grid ? sgrid : nullptr);
-        const typename S::W rw1 = S::load(wr1, kbx, iqs, S::has_grid ? sgrid : nullptr);
         if constexpr (USE_DSY && (TY == 12 || TY == 13)) {
             acc0 += S::apply_dsy(rw0, bx, iqs);
-            if (has_r1) acc1 += S::apply_dsy(rw1, bx, iqs);
+            if (has_r1) {
+                const typename S::W rw1 = S::load(wr1, kbx, iqs, S::has_grid ? sgrid : nullptr);
+                acc1 += S::apply_dsy(rw1, bx, iqs);
+            }
         } else {
             acc0 += S::apply(rw0, bx, iqs);
-            if (has_r1) acc1 += S::apply(rw1, bx, iqs);
+            if (has_r1) {
+                const typename S::W rw1 = S::load(wr1, kbx, iqs, S::has_grid ? sgrid : nullptr);
+                acc1 += S::apply(rw1, bx, iqs);
+            }
         }
     }
     const float v0 = hip_wsum32(acc0) * global_scale;
-    const float v1 = hip_wsum32(acc1) * global_scale;
-    if (lane == 0) {
-        Y[row0] = v0;
-        if (has_r1) Y[row0 + 1] = v1;
+    if (lane == 0) Y[row0] = v0;
+    if (has_r1) {
+        const float v1 = hip_wsum32(acc1) * global_scale;
+        if (lane == 0) Y[row0 + 1] = v1;
     }
 }
 
 template <int TY, int NC>
-__global__ void __launch_bounds__(256) hip_dp4a_mmvq_dsy_kernel(
+__global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) hip_dp4a_mmvq_dsy_kernel(
     const uint8_t* __restrict__ W, std::size_t row_bytes,
     const block_q8_1* __restrict__ X, float* __restrict__ Y,
     int n_in, int n_out, float global_scale) {
@@ -486,19 +514,13 @@ __global__ void __launch_bounds__(256) hip_dp4a_mmvq_dsy_kernel(
 }
 
 static inline bool dp4a_r2_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_DP4A_R2");
-        return e != nullptr && e[0] == '1';
-    }();
-    return on;
+    const char* e = std::getenv("STRATA_DP4A_R2");
+    return e != nullptr && e[0] == '1';
 }
 
 static inline bool dp4a_k_dsy_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_DP4A_K_USE_DSY");
-        return e != nullptr && e[0] == '1';
-    }();
-    return on;
+    const char* e = std::getenv("STRATA_DP4A_K_USE_DSY");
+    return e != nullptr && e[0] == '1';
 }
 
 template <int TY>
@@ -550,7 +572,7 @@ void launch_dp4a_mmvq_ty(const uint8_t* W, std::size_t rb, const block_q8_1* X, 
 //    - Exact NVFP4 s_gate / s_up tail scales
 // ===========================================================================
 template <int TG, int RES_STRIDE = 64>
-__global__ void __launch_bounds__(256) hip_exp8_gu_fused_kernel(
+__global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_exp8_gu_fused_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups,
@@ -578,12 +600,14 @@ __global__ void __launch_bounds__(256) hip_exp8_gu_fused_kernel(
     const int r0 = static_cast<int>(blockIdx.x) * 32;
     const auto* sx = reinterpret_cast<const block_q8_1*>(sx_raw);
 
+    bool first_chunk = true;
     for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
         const int e0 = grp_start[g];
         const int e1 = grp_start[g + 1];
         if (e0 >= e1) continue;
 
         const auto* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        if (!blob) continue;
         const float s_gate = (TG == 40 && L.tail_off != 0u) ? reinterpret_cast<const float*>(blob + L.tail_off)[0] : 1.0f;
         const float s_up   = (TG == 40 && L.tail_off != 0u) ? reinterpret_cast<const float*>(blob + L.tail_off)[1] : 1.0f;
 
@@ -593,7 +617,8 @@ __global__ void __launch_bounds__(256) hip_exp8_gu_fused_kernel(
 
         for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
             const int cn = min(kLdsNt, e1 - c0);
-            hip_lds_barrier();
+            if (!first_chunk) hip_lds_barrier();
+            first_chunk = false;
             for (int j = 0; j < cn; ++j) {
                 const int* src = reinterpret_cast<const int*>(xq + static_cast<std::size_t>(ent_tok[c0 + j]) * xb);
                 for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
@@ -662,7 +687,7 @@ __global__ void __launch_bounds__(256) hip_exp8_gu_fused_kernel(
 //    - 65535-safe gridDim.y group striding
 // ===========================================================================
 template <int TD>
-__global__ void __launch_bounds__(256) hip_down_lds_kernel(
+__global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups,
@@ -687,19 +712,22 @@ __global__ void __launch_bounds__(256) hip_down_lds_kernel(
     const int n_items = nb * S::ipb;
     const int nrow = static_cast<int>(L.n_embd);
     const auto* sh = reinterpret_cast<const block_q8_1*>(sh_raw);
-    const bool use_sub8 = (n_items == 16 || n_items == 20 || n_items == 40);
+    const bool use_sub8 = (n_items == 8 || n_items == 16 || n_items == 20 || n_items == 24 || n_items == 40);
 
+    bool first_chunk = true;
     for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
         const int e0 = grp_start[g];
         const int e1 = grp_start[g + 1];
         if (e0 >= e1) continue;
 
         const auto* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        if (!blob) continue;
         const float sd = (TD == 40 && L.tail_off != 0u) ? reinterpret_cast<const float*>(blob + L.tail_off)[2] : 1.0f;
 
         for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
             const int cn = min(kLdsNt, e1 - c0);
-            hip_lds_barrier();
+            if (!first_chunk) hip_lds_barrier();
+            first_chunk = false;
             {
                 const int* src = reinterpret_cast<const int*>(hq + static_cast<std::size_t>(c0) * hb);
                 for (int i = tid; i < cn * hb * 9; i += 256) sh_raw[i] = src[i];
@@ -730,9 +758,7 @@ __global__ void __launch_bounds__(256) hip_down_lds_kernel(
                         }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            float v = s[j];
-#pragma unroll
-                            for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 8);
+                            const float v = hip_wsum8(s[j]);
                             if (slane == 0) {
                                 out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r] = v * sd;
                             }
@@ -762,21 +788,27 @@ __global__ void __launch_bounds__(256) hip_down_lds_kernel(
                             const int kbx = k / S::ipb;
                             const int iqs = S::step * (k % S::ipb);
                             const typename S::W rw0 = S::load(w0, kbx, iqs, S::has_grid ? sgrid : nullptr);
-                            const typename S::W rw1 = S::load(w1, kbx, iqs, S::has_grid ? sgrid : nullptr);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
                                 const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx * (S::qk / 32);
                                 s0[j] += S::apply(rw0, xk, iqs);
-                                s1[j] += S::apply(rw1, xk, iqs);
+                            }
+                            if (two) {
+                                const typename S::W rw1 = S::load(w1, kbx, iqs, S::has_grid ? sgrid : nullptr);
+#pragma unroll
+                                for (int j = 0; j < NTC; ++j) {
+                                    const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx * (S::qk / 32);
+                                    s1[j] += S::apply(rw1, xk, iqs);
+                                }
                             }
                         }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
                             const float a = hip_wsum32(s0[j]) * sd;
-                            const float b = hip_wsum32(s1[j]) * sd;
-                            if (lane == 0) {
-                                out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r0] = a;
-                                if (two) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r1] = b;
+                            if (lane == 0) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r0] = a;
+                            if (two) {
+                                const float b = hip_wsum32(s1[j]) * sd;
+                                if (lane == 0) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r1] = b;
                             }
                         }
                     };
@@ -827,7 +859,7 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
                                const void* x_q8_1, void* h_q8_1, void* stream) {
     // CRITICAL GUARD: Hadamard-folded down weights MUST NOT fuse SwiGLU+q8_1 directly without rotation!
     if (L.had_block != 0) return false;
-    if (cap_groups <= 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
+    if (cap_groups <= 0 || L.n_embd <= 0 || (L.n_embd % 32) != 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
     if (hip_quant_row_bytes(L.gu_type, L.n_embd) == 0u) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_tok || !x_q8_1 || !h_q8_1) return false;
 
@@ -836,10 +868,8 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
     const std::size_t sh = static_cast<std::size_t>(kLdsNt) * static_cast<std::size_t>(L.n_embd / 32) * sizeof(block_q8_1);
     // Keep total LDS (dynamic + static res + optional sgrid) within 64 KiB RDNA limit.
     // STRATA_DP4A_LDS_PAD=1 (Wave 10 opt-in, default OFF): pad res[kLdsNt][64] -> [68] to eliminate RDNA3 LDS bank conflicts.
-    static const bool lds_pad = [] {
-        const char* v = std::getenv("STRATA_DP4A_LDS_PAD");
-        return v != nullptr && v[0] == '1';
-    }();
+    const char* lds_pad_env = std::getenv("STRATA_DP4A_LDS_PAD");
+    const bool lds_pad = lds_pad_env != nullptr && lds_pad_env[0] == '1';
     const std::size_t res_stride = lds_pad ? 68u : 64u;
     if (sh + kLdsNt * res_stride * sizeof(float) + 1024u > 65536u) return false;
 
@@ -877,7 +907,7 @@ bool hip_unsloth_down_lds(const HipExpertLayout& L, const unsigned long long* gr
                           const int32_t* grp_start, const int32_t* n_groups,
                           const int32_t* ent_dst, int64_t cap_groups,
                           const void* h_q8_1, float* out, void* stream) {
-    if (cap_groups <= 0 || L.n_embd <= 0 || L.n_ff <= 0) return false;
+    if (cap_groups <= 0 || L.n_embd <= 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
     if (hip_quant_row_bytes(L.d_type, L.n_ff) == 0u) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !h_q8_1 || !out) return false;
 

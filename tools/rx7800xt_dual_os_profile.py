@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from typing import Any, Mapping, Sequence
@@ -348,9 +349,16 @@ def parse_kfd_sysfs_gpus(
     def _node_sort_key(p: Path) -> int:
         return int(p.name) if p.name.isdigit() else 10**9
 
+    try:
+        entries = list(kfd_nodes_root.iterdir())
+    except OSError:
+        return []
+
     gpus: list[dict[str, Any]] = []
     gpu_idx = 0
-    for node_dir in sorted(kfd_nodes_root.iterdir(), key=_node_sort_key):
+    for node_dir in sorted(entries, key=_node_sort_key):
+        if not node_dir.is_dir():
+            continue
         props_file = node_dir / "properties"
         if not props_file.is_file():
             continue
@@ -371,7 +379,7 @@ def parse_kfd_sysfs_gpus(
         major = gfx_ver // 10000
         minor = (gfx_ver % 10000) // 100
         stepping = gfx_ver % 100
-        arch = f"gfx{major}{minor}{stepping}" if gfx_ver > 0 else "unknown"
+        arch = f"gfx{major}{minor:x}{stepping:x}" if gfx_ver > 0 else "unknown"
         gpus.append(
             {
                 "gpu_index": gpu_idx,
@@ -388,13 +396,28 @@ def parse_kfd_sysfs_gpus(
 
 def _run_rocminfo() -> str | None:
     """Invoke `rocminfo` if present on the system."""
+    exe = shutil.which("rocminfo")
+    if exe is None:
+        rocm_bin = Path("/opt/rocm/bin/rocminfo")
+        if rocm_bin.is_file():
+            exe = str(rocm_bin)
+        else:
+            exe = "rocminfo"
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+    }
     try:
         proc = subprocess.run(
-            ["rocminfo"],
+            [exe],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
+            env=clean_env,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -528,10 +551,20 @@ def inspect_drm_dgpu_connectors(
     target_vendor = HARDWARE_SPEC["gpu"]["pci_vendor_id"].lower()
     target_devices = {d.lower() for d in HARDWARE_SPEC["gpu"]["pci_device_ids"]}
 
+    try:
+        drm_entries = list(drm_root.iterdir())
+    except OSError:
+        return None, {}
+
     card_re = re.compile(r"^card(\d+)$")
+
+    def _card_sort_key(p: Path) -> tuple[int, str]:
+        m = card_re.match(p.name)
+        return (int(m.group(1)), p.name) if m else (10**9, p.name)
+
     dgpu_card: str | None = None
 
-    for entry in sorted(drm_root.iterdir(), key=lambda p: p.name):
+    for entry in sorted(drm_entries, key=_card_sort_key):
         if not card_re.match(entry.name):
             continue
         vendor_file = entry / "device" / "vendor"
@@ -539,8 +572,8 @@ def inspect_drm_dgpu_connectors(
         if not (vendor_file.is_file() and device_file.is_file()):
             continue
         try:
-            vendor = vendor_file.read_text(encoding="utf-8").strip().lower()
-            dev_id = device_file.read_text(encoding="utf-8").strip().lower()
+            vendor = vendor_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+            dev_id = device_file.read_text(encoding="utf-8", errors="replace").strip().lower()
         except OSError:
             continue
         if vendor == target_vendor and dev_id in target_devices:
@@ -552,14 +585,14 @@ def inspect_drm_dgpu_connectors(
 
     connectors: dict[str, str] = {}
     prefix = f"{dgpu_card}-"
-    for entry in sorted(drm_root.iterdir(), key=lambda p: p.name):
+    for entry in sorted(drm_entries, key=lambda p: p.name):
         if not entry.name.startswith(prefix):
             continue
         status_file = entry / "status"
         if not status_file.is_file():
             continue
         try:
-            status = status_file.read_text(encoding="utf-8").strip().lower()
+            status = status_file.read_text(encoding="utf-8", errors="replace").strip().lower()
         except OSError:
             continue
         connectors[entry.name] = status
@@ -652,7 +685,7 @@ def parse_proc_mounts(mounts_text: str) -> list[tuple[str, str, str]]:
         if len(parts) < 3:
             continue
         device = parts[0]
-        mountpoint = parts[1].replace(r"\040", " ")
+        mountpoint = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])
         fstype = parts[2].lower()
         entries.append((device, mountpoint, fstype))
     return entries
@@ -673,7 +706,7 @@ def detect_filesystem_type(
     mounts: Sequence[tuple[str, str, str]],
 ) -> tuple[str | None, str | None]:
     """Return (fstype, mountpoint) for the longest matching mount prefix."""
-    normalized = os.path.normpath(target_path)
+    normalized = os.path.normpath(target_path) if target_path.startswith("/") else os.path.abspath(target_path)
     best_mp: str | None = None
     best_fs: str | None = None
     best_len = -1
@@ -1004,8 +1037,8 @@ def _parse_kv_pairs(pairs: Sequence[str]) -> dict[str, str]:
             raise ProfileError(f"Invalid --env argument '{item}'. Expected KEY=VALUE.")
         k, v = item.split("=", 1)
         k = k.strip()
-        if not k:
-            raise ProfileError(f"Invalid --env argument '{item}'. Empty key.")
+        if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            raise ProfileError(f"Invalid --env argument '{item}'. Invalid environment variable name '{k}'.")
         parsed[k] = v
     return parsed
 

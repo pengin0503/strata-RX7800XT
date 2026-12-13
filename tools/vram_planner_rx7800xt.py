@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 import json
+import math
+import sys
 from typing import Dict, List, Optional
 
 WDDM_BUDGET_MIB = 15408
@@ -108,6 +110,10 @@ MODELS: Dict[str, ModelSpec] = {
 
 
 def compute_kv_gib(spec: ModelSpec, ctx_tokens: int, kv_fmt: str) -> float:
+    if isinstance(ctx_tokens, bool) or ctx_tokens < 0:
+        raise ValueError(f"ctx_tokens must be >= 0, got {ctx_tokens!r}")
+    if kv_fmt not in KV_BYTES_PER_TOK_HEAD_D256:
+        raise ValueError(f"Unknown kv_fmt '{kv_fmt}'. Available: {list(KV_BYTES_PER_TOK_HEAD_D256)}")
     b_d256 = KV_BYTES_PER_TOK_HEAD_D256[kv_fmt]
     g_bytes_per_tok = b_d256 * (spec.global_head_dim / 256.0) * spec.global_kv_heads * (0.5 if spec.global_k_eq_v else 1.0)
     global_bytes = spec.global_kv_layers * ctx_tokens * g_bytes_per_tok
@@ -116,11 +122,47 @@ def compute_kv_gib(spec: ModelSpec, ctx_tokens: int, kv_fmt: str) -> float:
     return (global_bytes + swa_bytes) / (1024.0 ** 3)
 
 
+def _sanitize_ple_bits(spec: ModelSpec, ple_bits: float) -> float:
+    if isinstance(ple_bits, bool) or not isinstance(ple_bits, (int, float)) or not math.isfinite(float(ple_bits)):
+        return spec.ple_min_bits
+    return max(float(ple_bits), spec.ple_min_bits)
+
+
 def compute_ple_gib(spec: ModelSpec, ple_bits: float) -> float:
     if spec.ple_params_b <= 0.0:
         return 0.0
-    eff_bits = max(ple_bits, spec.ple_min_bits)
+    eff_bits = _sanitize_ple_bits(spec, ple_bits)
     return (spec.ple_params_b * 1e9 * (eff_bits / 8.0)) / (1024.0 ** 3)
+
+
+def _estimate_bpw(quant: str) -> float:
+    q = quant.strip().upper()
+    import re as _re
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*BPW", q)
+    if m:
+        return max(1.0, min(32.0, float(m.group(1))))
+    for token, bpw in (
+        ("BF16", 16.0), ("F16", 16.0), ("FP16", 16.0), ("FP8", 8.5),
+        ("Q8_0", 8.5), ("Q8_K", 8.5), ("Q6_K", 6.56),
+        ("Q5_K_M", 5.68), ("Q5_K_S", 5.54), ("Q5_K", 5.60), ("Q5_0", 5.50),
+        ("MXFP4", 4.25), ("Q4_K_M", 4.85), ("Q4_K_S", 4.58), ("Q4_K", 4.70), ("Q4_0", 4.50),
+        ("IQ4_NL", 4.50), ("IQ4_XS", 4.25),
+        ("Q3_K_L", 4.27), ("Q3_K_M", 3.91), ("Q3_K_S", 3.50), ("Q3_K", 3.80),
+        ("IQ3_M", 3.66), ("IQ3_S", 3.44), ("IQ3_XS", 3.30), ("IQ3_XXS", 3.06),
+        ("Q2_K", 3.00), ("IQ2_M", 2.70), ("IQ2_S", 2.50), ("IQ2_XS", 2.31), ("IQ2_XXS", 2.06),
+        ("TQ2_0", 2.06), ("TQ1_0", 1.69),
+    ):
+        if token in q:
+            return bpw
+    return 4.75
+
+
+def _resolve_weights_gib(spec: ModelSpec, quant: str) -> float:
+    if quant in spec.quant_weights_gib:
+        return spec.quant_weights_gib[quant]
+    ref_q, ref_gib = next(iter(spec.quant_weights_gib.items()))
+    ref_bpw = _estimate_bpw(ref_q)
+    return round(ref_gib * (_estimate_bpw(quant) / max(ref_bpw, 0.5)), 2)
 
 
 def plan_deployment(
@@ -130,14 +172,30 @@ def plan_deployment(
     kv_fmt: str,
     ple_bits: float = 4.0,
     co_resident_4b: bool = False,
+    *,
+    vram_cap_mib: int = SAFE_HIP_CAP_MIB,
+    secondary_gpu_vram_gib: float = 0.0,
 ) -> Dict[str, object]:
+    if model_key not in MODELS:
+        raise ValueError(f"Unknown model '{model_key}'. Available: {list(MODELS)}")
+    if isinstance(ctx_tokens, bool) or ctx_tokens < 0:
+        raise ValueError(f"ctx_tokens must be >= 0, got {ctx_tokens!r}")
+    if isinstance(vram_cap_mib, bool) or vram_cap_mib <= 0:
+        raise ValueError(f"vram_cap_mib must be > 0, got {vram_cap_mib!r}")
+    if isinstance(secondary_gpu_vram_gib, bool) or not math.isfinite(secondary_gpu_vram_gib) or secondary_gpu_vram_gib < 0.0:
+        raise ValueError(f"secondary_gpu_vram_gib must be finite and >= 0, got {secondary_gpu_vram_gib!r}")
+
     spec = MODELS[model_key]
-    if quant not in spec.quant_weights_gib:
+    if not isinstance(quant, str) or not quant.strip():
         raise ValueError(f"Unknown quant '{quant}' for {model_key}. Available: {list(spec.quant_weights_gib)}")
 
-    weights_gib = spec.quant_weights_gib[quant]
+    cap_gib = (vram_cap_mib / 1024.0) + float(secondary_gpu_vram_gib)
+    partial_pin_gib = PARTIAL_PIN_CAP_GIB if (vram_cap_mib == SAFE_HIP_CAP_MIB and secondary_gpu_vram_gib == 0.0) else round(max(0.0, cap_gib - 1.08), 2)
+
+    weights_gib = _resolve_weights_gib(spec, quant)
     kv_gib = compute_kv_gib(spec, ctx_tokens, kv_fmt)
-    ple_gib = compute_ple_gib(spec, ple_bits)
+    eff_ple_bits = _sanitize_ple_bits(spec, ple_bits)
+    ple_gib = compute_ple_gib(spec, eff_ple_bits)
     fixed_vram = spec.gdn_state_gib + spec.runtime_scratch_gib + (3.04 if co_resident_4b else 0.0)
 
     warnings: List[str] = []
@@ -146,24 +204,29 @@ def plan_deployment(
         warnings.append("REJECTED_ON_GFX1101: RDNA 3 lacks native FP8 WMMA; use Q8_0 instead.")
     if iq2_blocked:
         warnings.append("BLOCKED_IQ2_QUANT: IQ2 quants are blocked by Fixed-Baseline KLD policy (>0.005 Reject); use IQ3_S+.")
+    if secondary_gpu_vram_gib > 0.0:
+        warnings.append(
+            f"HETEROGENEOUS_MULTI_GPU: Combined VRAM cap {cap_gib:.2f} GiB (primary {vram_cap_mib / 1024.0:.2f} GiB ROCm + "
+            f"secondary {secondary_gpu_vram_gib:.2f} GiB CUDA sm_86); use host-staged PCIe transfers (no direct P2P)."
+        )
 
     total_gib = weights_gib + kv_gib + fixed_vram + ple_gib
     if not spec.is_moe:
-        if weights_gib + kv_gib + fixed_vram <= SAFE_HIP_CAP_GIB:
+        if weights_gib + kv_gib + fixed_vram <= cap_gib:
             vram_used, ram_used, mode = weights_gib + kv_gib + fixed_vram, ple_gib, "100%_VRAM_ALL_RESIDENT"
-        elif weights_gib + fixed_vram <= SAFE_HIP_CAP_GIB and (kv_gib + ple_gib) <= USABLE_RAM_GIB:
+        elif weights_gib + fixed_vram <= cap_gib and (kv_gib + ple_gib) <= USABLE_RAM_GIB:
             vram_used, ram_used, mode = weights_gib + fixed_vram, kv_gib + ple_gib, "WEIGHTS_IN_VRAM_PINNED_DDR5_KV"
-        elif total_gib <= (SAFE_HIP_CAP_GIB + USABLE_RAM_GIB):
-            vram_used, ram_used, mode = PARTIAL_PIN_CAP_GIB, total_gib - PARTIAL_PIN_CAP_GIB, "PARTIAL_LAYER_SPLIT_DDR5_ZERO_SSD"
+        elif total_gib <= (cap_gib + USABLE_RAM_GIB):
+            vram_used, ram_used, mode = partial_pin_gib, total_gib - partial_pin_gib, "PARTIAL_LAYER_SPLIT_DDR5_ZERO_SSD"
             warnings.append("Dense layer spill to DDR5 reduces decode speed; prefer IQ3_S/NariQ-3.0bpw.")
         else:
-            vram_used, ram_used, mode = SAFE_HIP_CAP_GIB, total_gib - SAFE_HIP_CAP_GIB, "EXCEEDS_ZERO_SSD_BUDGET"
-            warnings.append("Exceeds 16 GB VRAM + 32 GB RAM zero-SSD envelope!")
+            vram_used, ram_used, mode = cap_gib, total_gib - cap_gib, "EXCEEDS_ZERO_SSD_BUDGET"
+            warnings.append("Exceeds VRAM + 32 GB RAM zero-SSD envelope!")
     else:
         min_vram = spec.non_expert_core_gib + kv_gib + fixed_vram
         routed_experts_gib = max(0.0, weights_gib - spec.non_expert_core_gib)
-        if min_vram <= SAFE_HIP_CAP_GIB:
-            hot_expert_vram = min(routed_experts_gib, max(0.0, SAFE_HIP_CAP_GIB - min_vram))
+        if min_vram <= cap_gib:
+            hot_expert_vram = min(routed_experts_gib, max(0.0, cap_gib - min_vram))
             vram_used = min_vram + hot_expert_vram
             ram_used = max(0.0, routed_experts_gib - hot_expert_vram) + ple_gib
             if ram_used <= USABLE_RAM_GIB:
@@ -172,25 +235,35 @@ def plan_deployment(
                 mode = "MOE_RAM_OVERFLOW_ENABLE_NGQ2_PLE"
                 warnings.append("Host RAM > 25.5 GiB; enable NGQ2 2.10-bpp PLE or smaller quant to keep 0 B SSD I/O.")
         else:
-            vram_used = SAFE_HIP_CAP_GIB
-            ram_used = (min_vram - SAFE_HIP_CAP_GIB) + routed_experts_gib + ple_gib
+            vram_used = cap_gib
+            ram_used = (min_vram - cap_gib) + routed_experts_gib + ple_gib
             mode = "VRAM_EXCEEDED_REDUCE_KV_OR_SIDECAR"
-            warnings.append("Non-expert core + KV exceeds 14848 MiB (14.50 GiB) cap; shrink KV quant or disable sidecar.")
+            warnings.append(f"Non-expert core + KV exceeds {int(round(cap_gib * 1024))} MiB ({cap_gib:.2f} GiB) cap; shrink KV quant or disable sidecar.")
 
-    zero_ssd_ok = (vram_used <= SAFE_HIP_CAP_GIB + 1e-6) and (ram_used <= USABLE_RAM_GIB + 1e-6)
+    zero_ssd_ok = (vram_used <= cap_gib + 1e-6) and (ram_used <= USABLE_RAM_GIB + 1e-6)
     est_decode_tps: Optional[float] = None
     if mode == "100%_VRAM_ALL_RESIDENT":
         active_gb = (weights_gib + min(kv_gib, 0.5 if spec.family == "qwen4exp" else kv_gib)) * 1.073741824
         est_decode_tps = round(EFFECTIVE_BW_GBS / max(active_gb, 0.1), 1)
 
-    return {
+    rec_env: Dict[str, str] = {
+        "HIP_VISIBLE_DEVICES": "0",
+        "STRATA_HIP_GRAPH": "0",
+        "STRATA_PARTIAL_PIN_GIB": str(partial_pin_gib),
+        "STRATA_PLE_RAM_NOPIN": "1" if spec.ple_params_b > 0 else "0",
+        "STRATA_V8_MULTIMODEL": "1",
+    }
+    if secondary_gpu_vram_gib > 0.0:
+        rec_env["CUDA_VISIBLE_DEVICES"] = "0"
+
+    result: Dict[str, object] = {
         "model": spec.name,
         "quant": quant,
         "context_tokens": ctx_tokens,
         "kv_format": kv_fmt,
-        "ple_bits": ple_bits if spec.ple_params_b > 0 else None,
+        "ple_bits": eff_ple_bits if spec.ple_params_b > 0 else None,
         "co_resident_4b_sidecar": co_resident_4b,
-        "safe_hip_cap_mib": SAFE_HIP_CAP_MIB,
+        "safe_hip_cap_mib": vram_cap_mib,
         "weights_gib": round(weights_gib, 3),
         "kv_gib": round(kv_gib, 3),
         "ple_ram_gib": round(ple_gib, 3),
@@ -201,21 +274,19 @@ def plan_deployment(
         "iq2_blocked": iq2_blocked,
         "est_base_decode_tps": est_decode_tps,
         "warnings": warnings,
-        "recommended_env": {
-            "HIP_VISIBLE_DEVICES": "0",
-            "STRATA_HIP_GRAPH": "0",
-            "STRATA_PARTIAL_PIN_GIB": str(PARTIAL_PIN_CAP_GIB),
-            "STRATA_PLE_RAM_NOPIN": "1" if spec.ple_params_b > 0 else "0",
-            "STRATA_V8_MULTIMODEL": "1",
-        },
+        "recommended_env": rec_env,
     }
+    if secondary_gpu_vram_gib > 0.0:
+        result["secondary_gpu_vram_gib"] = round(float(secondary_gpu_vram_gib), 3)
+        result["combined_vram_cap_gib"] = round(cap_gib, 3)
+    return result
 
 
 def _emit(payload: Dict[str, object], json_only: bool) -> None:
     if json_only:
-        print(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+        print(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
     else:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 def run_self_test(json_only: bool = False) -> None:
@@ -257,15 +328,34 @@ def main() -> None:
     parser.add_argument("--kv", choices=sorted(KV_BYTES_PER_TOK_HEAD_D256.keys()), default="octave_k3v3_compact")
     parser.add_argument("--ple-bits", type=float, default=4.0)
     parser.add_argument("--co-resident-4b", action="store_true")
+    parser.add_argument("--vram-cap-mib", type=int, default=SAFE_HIP_CAP_MIB, help="Primary RX 7800 XT VRAM cap in MiB (14848 Win11, 15360 Linux display, 15872 Linux headless)")
+    parser.add_argument("--secondary-gpu-vram-gib", type=float, default=0.0, help="Optional secondary CUDA GPU safe VRAM in GiB (e.g. 11.0 for RTX 3060 12 GiB sm_86)")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--json-only", action="store_true", help="Emit single-line compact JSON only")
     args = parser.parse_args()
+
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
     if args.self_test:
         run_self_test(json_only=args.json_only)
         return
 
-    result = plan_deployment(args.model, args.quant, args.ctx, args.kv, args.ple_bits, args.co_resident_4b)
+    result = plan_deployment(
+        args.model,
+        args.quant,
+        args.ctx,
+        args.kv,
+        args.ple_bits,
+        args.co_resident_4b,
+        vram_cap_mib=args.vram_cap_mib,
+        secondary_gpu_vram_gib=args.secondary_gpu_vram_gib,
+    )
     _emit(result, json_only=args.json_only)
 
 

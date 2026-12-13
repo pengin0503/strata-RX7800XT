@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { Bar, Btn, Dialog } from './ui';
 import { nativeAction, useNative, type NativeJob } from '../lib/native';
@@ -19,10 +19,18 @@ const listOf = (names: string[]) => {
  */
 export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const native = useNative();
+  const mountedRef = useRef(true);
   const [jobId, setJobId] = useState('');
   const [restartId, setRestartId] = useState('');
   const [error, setError] = useState('');
   const [hidden, setHidden] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   const loaded = native?.instances ?? [];
   const offer = native?.stoppedForUpdate ?? null;
   const job: NativeJob | undefined = native?.jobs.find(j => j.id === jobId);
@@ -40,27 +48,38 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   if (!visible) return null;
 
   async function start() {
+    if (busy) return;
+    setBusy(true);
     setError('');
     try {
       const started = await nativeAction<NativeJob>('operations', { kind: 'update-engine', args: { stopModel: true } });
+      if (!mountedRef.current) return;
       setJobId(started.id);
       onClose();                                  // the dialog now follows the job; the caller's "open" is spent
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   }
   async function startAgain() {
+    if (busy) return;
+    setBusy(true);
     setError('');
     try {
       const started = await nativeAction<NativeJob>('operations', { kind: 'restart-models' });
+      if (!mountedRef.current) return;
       setRestartId(started.id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   }
   async function notNow() {
     setHidden(true);
     try { await nativeAction('engine-restart/dismiss'); } catch { /* the offer stays hidden here either way */ }
+    if (!mountedRef.current) return;
     setJobId('');
     onClose();
   }
@@ -70,14 +89,17 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
     onClose();
   }
 
-  const percent = Number(job?.result?.install?.download?.percent);
+  const rawPercent = job?.result?.install?.download?.percent;
+  const percent = rawPercent !== null && rawPercent !== undefined && rawPercent !== '' && Number.isFinite(Number(rawPercent))
+    ? Math.min(100, Math.max(0, Number(rawPercent)))
+    : null;
   const details = (j: NativeJob) => j.details ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{j.details}</p></details> : null;
 
   // 3 and 4: the model was stopped for the update.
   if (showOffer && offer) {
     const done = offer.updated;
     return <Dialog open compact title={tr(done ? 'The engine is updated' : "The engine was not updated")} onClose={close}
-      actions={<><Btn onClick={() => void notNow()}>{tr("Not now")}</Btn><Btn variant="primary" onClick={() => void startAgain()}>{tr("Start again")}</Btn></>}>
+      actions={<><Btn disabled={busy} onClick={() => void notNow()}>{tr("Not now")}</Btn><Btn variant="primary" disabled={busy} onClick={() => void startAgain()}>{tr("Start again")}</Btn></>}>
       <p>{done ? tr("The engine is updated. Start {0} again with the same settings?", [names]) : tr("The update didn't finish. Your old engine is unchanged and still works. Start {0} again on it?", [names])}</p>
       {!done && job ? details(job) : null}
       {error ? <p className="small inline-error" role="alert">{tr(error)}</p> : null}
@@ -104,7 +126,7 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
         : step === 'stopped' ? tr("{0} is stopped. Updating the engine…", [label])
         : step === 'getting-ready' ? tr("Getting the new engine ready. {0} keeps working until it is ready.", [label])
         : tr(job.summary || 'Starting…')}</p>
-      <div className="engine-update-progress">{step === 'getting-ready' && Number.isFinite(percent) ? <Bar value={percent} label={tr("Downloading…")}/> : <Bar value={0} indeterminate label={tr("Updating the engine")}/>}</div>
+      <div className="engine-update-progress">{step === 'getting-ready' && percent !== null ? <Bar value={percent} label={tr("Downloading…")}/> : <Bar value={0} indeterminate label={tr("Updating the engine")}/>}</div>
     </Dialog>;
   }
   // The update ended without stopping anything (declined, refused, or failed before the model was touched).
@@ -121,7 +143,7 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   }
   // 1: warn and ask.
   return <Dialog open compact title={tr("Update engine?")} onClose={close}
-    actions={<><Btn onClick={close}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!loaded.length} onClick={() => void start()}>{tr("Stop and update")}</Btn></>}>
+    actions={<><Btn disabled={busy} onClick={close}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={busy || !loaded.length} onClick={() => void start()}>{tr("Stop and update")}</Btn></>}>
     <p>{tr("To update the engine, Strata has to stop the model that is loaded: {0}.", [names])}</p>
     <p className="small muted">{tr("The new engine downloads first while the model keeps answering. Then the model stops (answers in progress finish first), the engine is updated, and you can start the model again with the same settings. Your models and settings are kept.")}</p>
     {error ? <p className="small inline-error" role="alert">{tr(error)}</p> : null}

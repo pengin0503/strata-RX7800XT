@@ -5,17 +5,55 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
 namespace strata::kernels {
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "bf16_gemv.cu requires gfx1101 Wave32");
+#endif
+
 constexpr int THREADS = 256;
+
+__device__ __forceinline__ bool is_aligned_16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return v;
+#endif
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ float dot_bf16_u4(uint4 xv, uint4 wv, float acc) {
+    acc += __uint_as_float(xv.x << 16) * __uint_as_float(wv.x << 16);
+    acc += __uint_as_float(xv.x & 0xFFFF0000u) * __uint_as_float(wv.x & 0xFFFF0000u);
+    acc += __uint_as_float(xv.y << 16) * __uint_as_float(wv.y << 16);
+    acc += __uint_as_float(xv.y & 0xFFFF0000u) * __uint_as_float(wv.y & 0xFFFF0000u);
+    acc += __uint_as_float(xv.z << 16) * __uint_as_float(wv.z << 16);
+    acc += __uint_as_float(xv.z & 0xFFFF0000u) * __uint_as_float(wv.z & 0xFFFF0000u);
+    acc += __uint_as_float(xv.w << 16) * __uint_as_float(wv.w << 16);
+    acc += __uint_as_float(xv.w & 0xFFFF0000u) * __uint_as_float(wv.w & 0xFFFF0000u);
+    return acc;
+}
+#endif
 
 /// One thread per output row, walking it contiguously.  Kept as the naive reference the split version is
 /// checked against, and used directly for the shapes where the output width is already large.
-__global__ void bf16_gemv_naive_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(THREADS, 4) bf16_gemv_naive_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                        float* __restrict__ y, long long n_in, long long n_out) {
     const long long o = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
@@ -26,10 +64,8 @@ __global__ void bf16_gemv_naive_kernel(const uint16_t* __restrict__ x, const uin
     y[o] = acc;
 }
 
-/// One WARP per output row, lanes striding the reduction axis.  For a fixed `i` consecutive lanes touch
-/// consecutive addresses in this layout, so the load is coalesced - the property that took `gr_read` from
-/// 262 ms/token to 8.9.
-__global__ void bf16_gemv_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+/// One WARP per output row, lanes striding the reduction axis.
+__global__ void __launch_bounds__(THREADS, 4) bf16_gemv_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                       float* __restrict__ y, long long n_in, long long n_out) {
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long o = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
@@ -37,15 +73,26 @@ __global__ void bf16_gemv_warp_kernel(const uint16_t* __restrict__ x, const uint
     const int lane = threadIdx.x & 31;
     const uint16_t* row = w + o * n_in;
     float acc = 0.0f;
-    for (long long i = lane; i < n_in; i += 32)
-        acc += f32_from_bf16(x[i]) * f32_from_bf16(row[i]);
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((n_in & 7) == 0 && is_aligned_16(x) && is_aligned_16(row)) {
+        const long long n8 = n_in >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(x);
+        const uint4* r4 = reinterpret_cast<const uint4*>(row);
+        for (long long i = lane; i < n8; i += 32) {
+            acc = dot_bf16_u4(x4[i], r4[i], acc);
+        }
+    } else
+#endif
+    {
+        for (long long i = lane; i < n_in; i += 32)
+            acc += f32_from_bf16(x[i]) * f32_from_bf16(row[i]);
+    }
+    acc = warp_sum_f32(acc);
     if (lane == 0) y[o] = acc;
 }
 
-/// TPR lanes cooperate on ONE row's reduction: `threads_per_row` threads each take a strided slice and the
-/// block reduces through shared memory.  Used when the output width is too small to fill the machine.
-__global__ void bf16_gemv_split_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+/// TPR lanes cooperate on ONE row's reduction.
+__global__ void __launch_bounds__(1024, 1) bf16_gemv_split_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                        float* __restrict__ y, long long n_in, long long n_out, int tpr) {
     extern __shared__ float scratch[];
     const long long o = blockIdx.x;
@@ -53,8 +100,38 @@ __global__ void bf16_gemv_split_kernel(const uint16_t* __restrict__ x, const uin
     const int t = threadIdx.x;                 // 0 .. tpr-1
     const uint16_t* row = w + o * n_in;
     float acc = 0.0f;
-    for (long long i = t; i < n_in; i += tpr)
-        acc += f32_from_bf16(x[i]) * f32_from_bf16(row[i]);
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((n_in & 7) == 0 && is_aligned_16(x) && is_aligned_16(row)) {
+        const long long n8 = n_in >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(x);
+        const uint4* r4 = reinterpret_cast<const uint4*>(row);
+        for (long long i = t; i < n8; i += tpr) {
+            acc = dot_bf16_u4(x4[i], r4[i], acc);
+        }
+    } else
+#endif
+    {
+        for (long long i = t; i < n_in; i += tpr)
+            acc += f32_from_bf16(x[i]) * f32_from_bf16(row[i]);
+    }
+#if defined(__HIP_PLATFORM_AMD__)
+    const int lane = t & 31;
+    const int wid = t >> 5;
+    const int nwarps = tpr >> 5;
+    if (nwarps <= 1) {
+        acc = warp_sum_f32(acc);
+        if (t == 0) y[o] = acc;
+        return;
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0) scratch[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < nwarps) ? scratch[lane] : 0.0f;
+        v = warp_sum_f32(v);
+        if (lane == 0) y[o] = v;
+    }
+#else
     // block reduction; `tpr` is at most a few hundred, so a tree in shared is enough
     scratch[t] = acc;
     __syncthreads();
@@ -63,13 +140,11 @@ __global__ void bf16_gemv_split_kernel(const uint16_t* __restrict__ x, const uin
         __syncthreads();
     }
     if (t == 0) y[o] = scratch[0];
+#endif
 }
 
-/// TWO weight matrices from one read of x - llama.cpp's `*_mul_mat_multi` shape.  One warp computes row `o`
-/// of `w1` and row `o` of `w2` with two independent accumulators over the SAME lane-strided loop, so each
-/// accumulator sees the addend sequence its standalone `bf16_gemv_warp_kernel` run gave it: bitwise equal
-/// (checked by `bf16_gemv_pair_parity`).  Rows past a matrix's `n_out` skip that accumulator only.
-__global__ void bf16_gemv_pair_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w1,
+/// TWO weight matrices from one read of x - llama.cpp's `*_mul_mat_multi` shape.
+__global__ void __launch_bounds__(THREADS, 4) bf16_gemv_pair_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w1,
                                            float* __restrict__ y1, long long n_out1,
                                            const uint16_t* __restrict__ w2, float* __restrict__ y2,
                                            long long n_out2, long long n_in) {
@@ -82,19 +157,32 @@ __global__ void bf16_gemv_pair_warp_kernel(const uint16_t* __restrict__ x, const
     const uint16_t* r1 = w1 + o * n_in;
     const uint16_t* r2 = w2 + o * n_in;
     float acc1 = 0.0f, acc2 = 0.0f;
-    for (long long i = lane; i < n_in; i += 32) {
-        const float xv = f32_from_bf16(x[i]);
-        if (run1) acc1 += xv * f32_from_bf16(r1[i]);
-        if (run2) acc2 += xv * f32_from_bf16(r2[i]);
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((n_in & 7) == 0 && is_aligned_16(x) && (!run1 || is_aligned_16(r1)) && (!run2 || is_aligned_16(r2))) {
+        const long long n8 = n_in >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(x);
+        const uint4* r1_4 = reinterpret_cast<const uint4*>(r1);
+        const uint4* r2_4 = reinterpret_cast<const uint4*>(r2);
+        for (long long i = lane; i < n8; i += 32) {
+            const uint4 xv = x4[i];
+            if (run1) acc1 = dot_bf16_u4(xv, r1_4[i], acc1);
+            if (run2) acc2 = dot_bf16_u4(xv, r2_4[i], acc2);
+        }
+    } else
+#endif
+    {
+        for (long long i = lane; i < n_in; i += 32) {
+            const float xv = f32_from_bf16(x[i]);
+            if (run1) acc1 += xv * f32_from_bf16(r1[i]);
+            if (run2) acc2 += xv * f32_from_bf16(r2[i]);
+        }
     }
     if (run1) {
-        float a = acc1;
-        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        const float a = warp_sum_f32(acc1);
         if (lane == 0) y1[o] = a;
     }
     if (run2) {
-        float a = acc2;
-        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        const float a = warp_sum_f32(acc2);
         if (lane == 0) y2[o] = a;
     }
 }
@@ -105,34 +193,29 @@ inline void finish(void* stream, const char* what) {
         std::fprintf(stderr, "%s launch: %s\n", what, cudaGetErrorString(e));
         std::exit(1);
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) stream;
+    return;
+#else
     if (stream != nullptr) return;
     const cudaError_t s = cudaDeviceSynchronize();
     if (s != cudaSuccess) {
         std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(s));
         std::exit(1);
     }
+#endif
 }
 
 }  // namespace
 
 void bf16_gemv(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, void* stream) {
     if (n_in <= 0 || n_out <= 0) return;
-    // **THIS USED TO ALWAYS USE THE NAIVE KERNEL, AND THE NAIVE KERNEL IS UNCOALESCED.**
-    //
-    // `bf16_gemv_naive_kernel` gives one THREAD per output row and walks the row contiguously, so at a fixed
-    // `i` the 32 threads of a warp read `w[(o+k)*n_in + i]` - addresses `n_in * 2` bytes apart.  Every load in
-    // the kernel's inner loop costs 32 transactions instead of 1.  The comment above that kernel claims it is
-    // "used directly for the shapes where the output width is already large", but nothing ever made that
-    // choice: this function called it unconditionally, at every shape.
-    //
-    // What that costs, from the nsys per-kernel table: **4.66 ms/token across 24 calls, 194 us each** - the
-    // third largest kernel in the engine at the time, moving 1.19 GiB/token at ~210 GB/s where a plain read at
-    // this geometry measures 641 GB/s (`bench/micro/p32_floor.cu`).
-    //
-    // `bf16_gemv_warp_kernel` exists, is checked against this one by `bf16_gemv_parity`, and is coalesced -
-    // consecutive lanes touch consecutive addresses - which is the property `gr_read`'s comment records as
-    // having taken it from 262 ms/token to 8.9.  The threshold below is where warp-per-row has enough rows to
-    // fill the machine: 8 warps per block, so 64 rows is 8 blocks and 128 is 16, against 48 SMs.
+#if defined(__HIP_PLATFORM_AMD__)
+    const int warps = THREADS / 32;
+    const unsigned grid = (unsigned) ((n_out + warps - 1) / warps);
+    bf16_gemv_warp_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(x, w, y, n_in, n_out);
+    finish(stream, "bf16_gemv(warp)");
+#else
     if (n_out >= 64) {
         const int warps = THREADS / 32;
         const unsigned grid = (unsigned) ((n_out + warps - 1) / warps);
@@ -140,20 +223,15 @@ void bf16_gemv(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int
         finish(stream, "bf16_gemv(warp)");
         return;
     }
-    // Below the threshold the warp kernel would leave most of the machine idle, and the naive one is at least
-    // not wasting warps.  It is still uncoalesced, so this is the branch to revisit if a small-output caller
-    // ever shows up hot in the profile.
     const unsigned grid = (unsigned) ((n_out + THREADS - 1) / THREADS);
     bf16_gemv_naive_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(x, w, y, n_in, n_out);
     finish(stream, "bf16_gemv");
+#endif
 }
 
 void bf16_gemv_pair(const uint16_t* x, const uint16_t* w1, float* y1, int64_t n_out1, const uint16_t* w2,
                     float* y2, int64_t n_out2, int64_t n_in, void* stream) {
     if (n_in <= 0 || (n_out1 <= 0 && n_out2 <= 0)) return;
-    // THE PAIR KERNEL IS THE WARP-PER-ROW ACCUMULATION on both sides, so it is bitwise what
-    // `bf16_gemv` (n_out >= 64) and `bf16_gemv_split` at tpr 32 produced.  Callers whose standalone path
-    // was the NAIVE kernel (a small `n_out` with the plain entry) must not use this.
     const int warps = THREADS / 32;
     const long long n_out = n_out1 > n_out2 ? n_out1 : n_out2;
     const unsigned grid = (unsigned) ((n_out + warps - 1) / warps);
@@ -165,9 +243,6 @@ void bf16_gemv_pair(const uint16_t* x, const uint16_t* w1, float* y1, int64_t n_
 void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
                      int threads_per_row, void* stream) {
     if (n_in <= 0 || n_out <= 0) return;
-    // WARP-PER-ROW when the caller asks for 32, because that path needs no shared memory and no barrier - and
-    // with 48 output rows it is the configuration that fills the machine.  A `tpr` that is not 32 and not a
-    // power of two is refused rather than quietly rounded, because the tree reduction below needs one.
     if (threads_per_row == 32) {
         const int warps = THREADS / 32;
         const unsigned grid = (unsigned) ((n_out + warps - 1) / warps);
@@ -181,7 +256,12 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
         std::exit(1);
     }
     const unsigned grid = (unsigned) n_out;
-    bf16_gemv_split_kernel<<<grid, threads_per_row, (size_t) threads_per_row * sizeof(float),
+#if defined(__HIP_PLATFORM_AMD__)
+    const size_t smem = (threads_per_row > 32) ? (size_t) (threads_per_row >> 5) * sizeof(float) : 0u;
+#else
+    const size_t smem = (size_t) threads_per_row * sizeof(float);
+#endif
+    bf16_gemv_split_kernel<<<grid, threads_per_row, smem,
                              (cudaStream_t) stream>>>(x, w, y, n_in, n_out, threads_per_row);
     finish(stream, "bf16_gemv_split");
 }

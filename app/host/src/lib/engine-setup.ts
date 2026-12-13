@@ -10,10 +10,16 @@ export function useEngineUnpacking(active: boolean): boolean {
   useEffect(() => {
     if (!active) return undefined;
     let live = true;
-    const ask = () => api.get<{ engineSetup?: boolean }>('/api/control/status').then(s => { if (live) setUnpacking(s.engineSetup === true); }, () => {});
+    let controller: AbortController | undefined;
+    const ask = () => {
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      return api.get<{ engineSetup?: boolean }>('/api/control/status', current.signal).then(s => { if (live && !current.signal.aborted) setUnpacking(s?.engineSetup === true); }, () => {});
+    };
     void ask();
     const timer = setInterval(() => void ask(), 2000);
-    return () => { live = false; clearInterval(timer); };
+    return () => { live = false; controller?.abort(); clearInterval(timer); };
   }, [active]);
   return unpacking;
 }

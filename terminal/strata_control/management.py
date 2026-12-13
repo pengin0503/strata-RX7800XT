@@ -17,7 +17,6 @@ import hashlib
 import json
 import math
 import re
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -90,11 +89,14 @@ def _profile_change_plan(profile: str, overrides: object, source_config: object)
     profiles.validate_profile(proposed, expected_name=profile)
     path = Path(source)
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as fh:
+            raw = fh.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:
             raise ProfileError("run config is larger than 1 MiB", 5)
         cfg = profiles.read_run_config(path)
-        if path.read_bytes() != raw:
+        with path.open("rb") as fh:
+            raw_after = fh.read(1024 * 1024 + 1)
+        if raw_after != raw:
             raise ProfileError("run config changed during profile preview; retry", 6)
     except OSError as exc:
         raise ProfileError(f"cannot read run config ({type(exc).__name__})", 5) from None
@@ -165,7 +167,8 @@ def _calibration_source(profile: str) -> tuple[str, str]:
     if saved is None or revision is None:
         raise ProfileError("calibration requires a saved profile", 2)
     try:
-        raw = source.read_bytes()
+        with source.open("rb") as fh:
+            raw = fh.read(1024 * 1024 + 1)
     except OSError:
         raise ProfileError("calibration source config is unavailable", 5) from None
     if len(raw) > 1024 * 1024:
@@ -591,6 +594,18 @@ def _reject_constant(_: str) -> None:
     raise ProfileError("management request has a nonfinite number")
 
 
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def main() -> int:
     """Handle one owner-local JSON request on stdin and one JSON response on stdout."""
     try:
@@ -601,11 +616,13 @@ def main() -> int:
                              parse_constant=_reject_constant)
         with contextlib.redirect_stdout(sys.stderr):
             response = dispatch(request)
-        code = 0 if response.get("ok") else response.get("exit_code", 6)
+        raw_code = response.get("exit_code")
+        code = 0 if response.get("ok") else (raw_code if isinstance(raw_code, int) and not isinstance(raw_code, bool) else 6)
         if code != 0 and "exit_code" not in response:
             response = {**response, "exit_code": code}
     except (ProfileError, ValueError, UnicodeError) as exc:
-        code = getattr(exc, "exit_code", 2)
+        exc_code = getattr(exc, "exit_code", 2)
+        code = exc_code if isinstance(exc_code, int) and not isinstance(exc_code, bool) else 2
         response = {"schema_version": 1, "ok": False, "error": str(exc), "exit_code": code}
     except OSError as exc:
         code = 6
@@ -616,7 +633,7 @@ def main() -> int:
         response = {"schema_version": 1, "ok": False,
                     "error": "operation interrupted; completion must be checked in the journal",
                     "exit_code": code}
-    print(json.dumps(response, ensure_ascii=False, allow_nan=False))
+    print(json.dumps(_sanitize_json(response), ensure_ascii=False, allow_nan=False))
     return code
 
 

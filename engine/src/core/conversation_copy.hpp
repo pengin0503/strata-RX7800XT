@@ -12,8 +12,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(__linux__)
@@ -88,10 +90,7 @@ inline ThreadCopyHandles& thread_copy_handles() {
 /// unchanged: the device was synchronized before the copy (the copy itself is complete on return).
 /// private_stream: this thread's stream on the current device: one a finished thread handed back, else a new one on
 /// first use.
-inline cudaError_t private_stream(cudaStream_t& s) {
-    int dev = 0;
-    cudaError_t e = cudaGetDevice(&dev);
-    if (e != cudaSuccess) return e;
+inline cudaError_t private_stream_for_dev(int dev, cudaStream_t& s) {
     std::vector<cudaStream_t>& streams = thread_copy_handles().streams;
     if (dev < 0) dev = 0;
     if ((size_t) dev >= streams.size()) streams.resize((size_t) dev + 1, nullptr);
@@ -102,13 +101,20 @@ inline cudaError_t private_stream(cudaStream_t& s) {
             streams[(size_t) dev] = p.streams[(size_t) dev].back();
             p.streams[(size_t) dev].pop_back();
         } else {
-            e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
+            cudaError_t e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
             if (e != cudaSuccess) { streams[(size_t) dev] = nullptr; return e; }
             ++p.streams_created;
         }
     }
     s = streams[(size_t) dev];
     return cudaSuccess;
+}
+
+inline cudaError_t private_stream(cudaStream_t& s) {
+    int dev = 0;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    return private_stream_for_dev(dev, s);
 }
 
 /// #2409: true when a copy on `dev` from this thread needs no new stream: the thread has one, or a thread that ended left
@@ -125,7 +131,8 @@ inline bool copy_stream_ready(int dev) {
 /// STRATA_TEST_COPY_FAIL_AT=N (tests only, #3350): the N-th snapshot / checkpoint copy of the process fails with
 /// cudaErrorMemoryAllocation, as when a card has no memory left for the copy.  Unset: nothing.
 inline long test_copy_fail_at() {
-    static const long v = [] { const char* e = std::getenv("STRATA_TEST_COPY_FAIL_AT"); return e ? std::atol(e) : 0L; }();
+    const char* e = std::getenv("STRATA_TEST_COPY_FAIL_AT");
+    const long v = e ? std::atol(e) : 0L;
     return v;
 }
 
@@ -167,21 +174,46 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
 /// STRATA_TEST_SLOW_COPY_US=N (tests only): every 1 MiB slice of a checkpoint copy takes N microseconds more, as when
 /// the OS has paged the checkpoints out and each slice is read back from the drive.  Unset: no delay.
 inline long test_slow_copy_us() {
-    static const long v = [] { const char* e = std::getenv("STRATA_TEST_SLOW_COPY_US"); return e ? std::atol(e) : 0L; }();
+    const char* e = std::getenv("STRATA_TEST_SLOW_COPY_US");
+    const long v = e ? std::atol(e) : 0L;
     return v;
+}
+
+/// copy_beating into `out`'s storage (its capacity kept: a vector whose pages are in takes the copy without faults)
+template<class V>
+inline void assign_beating(V& out, const V& src) {
+    using T = typename V::value_type;
+    if (&out == &src) return;
+    if (src.empty()) { out.clear(); return; }
+    const size_t step = std::max<size_t>(1, ((size_t) 1 << 20) / sizeof(T));
+    const long slow_us = test_slow_copy_us();
+    // The large byte and token vectors can be constructed directly by range
+    // insert. resize would zero-touch the entire new extent before the first
+    // watchdog beat. Preserve padding for trivially copyable record types.
+    if constexpr (std::is_trivially_copyable_v<T> && !std::is_integral_v<T>) {
+        out.resize(src.size());
+        for (size_t at = 0; at < src.size(); at += step) {
+            const size_t cnt = std::min(src.size() - at, step);
+            std::memcpy(out.data() + at, src.data() + at, cnt * sizeof(T));
+            if (slow_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(slow_us));
+            core::progress_beat();
+        }
+    } else {
+        out.clear();
+        out.reserve(src.size());
+        for (size_t at = 0; at < src.size(); at += step) {
+            out.insert(out.end(), src.begin() + (std::ptrdiff_t) at,
+                       src.begin() + (std::ptrdiff_t) std::min(src.size(), at + step));
+            if (slow_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(slow_us));
+            core::progress_beat();
+        }
+    }
 }
 
 template<class T>
 inline std::vector<T> copy_beating(const std::vector<T>& src) {
     std::vector<T> out;
-    out.reserve(src.size());
-    const size_t step = std::max<size_t>(1, ((size_t) 1 << 20) / sizeof(T));
-    for (size_t at = 0; at < src.size(); at += step) {
-        out.insert(out.end(), src.begin() + (std::ptrdiff_t) at,
-                   src.begin() + (std::ptrdiff_t) std::min(src.size(), at + step));
-        if (const long us = test_slow_copy_us(); us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
-        core::progress_beat();
-    }
+    assign_beating(out, src);
     return out;
 }
 
@@ -203,20 +235,6 @@ inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoi
     return o;
 }
 
-/// copy_beating into `out`'s storage (its capacity kept: a vector whose pages are in takes the copy without faults)
-template<class V>
-inline void assign_beating(V& out, const V& src) {
-    out.clear();
-    out.reserve(src.size());
-    const size_t step = std::max<size_t>(1, ((size_t) 1 << 20) / sizeof(typename V::value_type));
-    for (size_t at = 0; at < src.size(); at += step) {
-        out.insert(out.end(), src.begin() + (std::ptrdiff_t) at,
-                   src.begin() + (std::ptrdiff_t) std::min(src.size(), at + step));
-        if (const long us = test_slow_copy_us(); us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
-        core::progress_beat();
-    }
-}
-
 /// copy_checkpoint_beating into `o`, a dropped checkpoint's storage (STRATA_CKPT_POOL): the same bytes
 inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCheckpoint& c) {
     assign_beating(o.ids, c.ids);
@@ -230,8 +248,8 @@ inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCh
     o.used = c.used;
     o.pinned = c.pinned;
     o.plan = c.plan;
-    o.stage_parts.clear();
-    for (const auto& part : c.stage_parts) o.stage_parts.push_back(copy_checkpoint_beating(part));
+    o.stage_parts.resize(c.stage_parts.size());
+    for (size_t i = 0; i < c.stage_parts.size(); ++i) copy_checkpoint_into(o.stage_parts[i], c.stage_parts[i]);
 }
 
 /// `storage` (optional): dropped checkpoints whose vectors the copies go into, taken from its back while it lasts
@@ -255,11 +273,11 @@ inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::v
 /// Work queued on the legacy stream after this call starts after every copy this thread queued on the current
 /// device's private stream (an event the legacy stream waits for; no host wait).
 inline cudaError_t order_after_queued() {
-    cudaStream_t s = nullptr;
-    cudaError_t e = private_stream(s);
-    if (e != cudaSuccess) return e;
     int dev = 0;
-    e = cudaGetDevice(&dev);
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    cudaStream_t s = nullptr;
+    e = private_stream_for_dev(dev, s);
     if (e != cudaSuccess) return e;
     std::vector<cudaEvent_t>& events = thread_copy_handles().events;
     if (dev < 0) dev = 0;

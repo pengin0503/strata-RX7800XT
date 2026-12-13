@@ -29,9 +29,12 @@ measurement, and neither is a run whose `produced` is zero.
 
 from __future__ import annotations
 
+import math
 import os
+import queue
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,11 +90,13 @@ class EngineMeasurement:
         Only finite numbers are emitted, so a missing measurement stays missing rather than becoming
         a zero that a comparison might treat as a very slow result.
         """
-        out: dict[str, float] = {"tokens_per_s": self.tokens_per_s}
+        out: dict[str, float] = {}
+        if isinstance(self.tokens_per_s, (int, float)) and not isinstance(self.tokens_per_s, bool) and math.isfinite(float(self.tokens_per_s)):
+            out["tokens_per_s"] = float(self.tokens_per_s)
         for key in ("prompt_tokens_per_s", "decode_tokens_per_s", "ttft_ms", "client_ttft_ms",
                     "memory_mib", "peak_memory_mib"):
             value = getattr(self, key)
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
                 out[key] = float(value)
         return out
 
@@ -123,6 +128,8 @@ def parse_done(line: str) -> dict[str, Any]:
         decode_ms = float(parts[3])
     except ValueError as e:
         raise MeasurementError(f"a DONE line with an unreadable number: {line[:120]!r}") from e
+    if not (math.isfinite(prompt_ms) and math.isfinite(decode_ms)):
+        raise MeasurementError(f"a DONE line with a non-finite timing: {line[:120]!r}")
     return {
         "produced": produced,
         "prompt_tokens": prompt_tokens,
@@ -156,6 +163,8 @@ def parse_pp(line: str) -> dict[str, float]:
     out = {"processed": float(m.group(1)), "total": float(m.group(2)), "ms": float(m.group(3))}
     if m.group(4):
         out["tok_s"] = float(m.group(4))
+    if any(not math.isfinite(v) for v in out.values()):
+        raise MeasurementError(f"a PP line with a non-finite number: {line[:120]!r}")
     return out
 
 
@@ -180,6 +189,8 @@ def measurement_from_protocol(done: dict[str, Any], *, tokens_seen: int,
 
     decode_ms = float(done.get("decode_ms") or 0.0)
     prompt_ms = float(done.get("prompt_ms") or 0.0)
+    if not (math.isfinite(decode_ms) and math.isfinite(prompt_ms)) or decode_ms < 0.0 or prompt_ms < 0.0:
+        raise MeasurementError("the engine reported non-finite or negative timings")
     prompt_tokens = int(done.get("prompt_tokens") or 0)
 
     decode_per_s = (produced * 1000.0 / decode_ms) if decode_ms > 0 else None
@@ -204,7 +215,7 @@ def measurement_from_protocol(done: dict[str, Any], *, tokens_seen: int,
         produced=produced,
         prompt_tokens=prompt_tokens,
         finish=finish,
-        raw=dict(done),
+        raw={**dict(done), **({"ready_ms": float(ready_ms)} if isinstance(ready_ms, (int, float)) and not isinstance(ready_ms, bool) and math.isfinite(ready_ms) else {})},
     )
 
 
@@ -223,8 +234,6 @@ class LineReader:
     """
 
     def __init__(self, stream, name: str = "engine") -> None:
-        import queue
-        import threading
         self._queue: "queue.Queue[str | None]" = queue.Queue()
         self._stream = stream
         self.name = name
@@ -248,7 +257,6 @@ class LineReader:
         Raises `EOFError` when the stream has ended, so a caller can distinguish "nothing yet" from
         "the engine is gone".
         """
-        import queue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -262,7 +270,6 @@ class LineReader:
 
     def drain_available(self) -> list[str]:
         """Everything already buffered, without waiting."""
-        import queue
         out: list[str] = []
         while True:
             try:
@@ -360,8 +367,17 @@ def process_tree_peak_mib(pid: int) -> float | None:
     if os.name == "nt":
         return _windows_tree_peak_mib(pid)
     try:
-        out = subprocess.run(["ps", "-o", "rss=,pid=,ppid=", "-ax"], capture_output=True, text=True,
-                             timeout=5).stdout
+        res = subprocess.run(
+            ["ps", "-o", "rss=,pid=,ppid=", "-ax"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return None
+        out = res.stdout
     except (OSError, subprocess.SubprocessError):
         return None
     rows: list[tuple[int, int, int]] = []
@@ -385,6 +401,40 @@ def process_tree_peak_mib(pid: int) -> float | None:
     return round(total / 1024.0, 1) if total else None
 
 
+def device_visibility_env(
+    backend: str | None = None,
+    *,
+    amd_devices: Sequence[int] | None = None,
+    nvidia_devices: Sequence[int] | None = None,
+) -> dict[str, str]:
+    """Build GPU visibility overrides for heterogeneous ROCm + CUDA tuning runs.
+
+    Returns an empty dict when no explicit device filter is requested so single-GPU defaults stay unchanged.
+    """
+    def _fmt_indices(devs: Sequence[int]) -> str:
+        vals: list[str] = []
+        for i in devs:
+            if isinstance(i, bool):
+                raise TypeError(f"GPU device index must be int, not bool ({i!r})")
+            vals.append(str(int(i)))
+        return ",".join(vals)
+
+    out: dict[str, str] = {}
+    if amd_devices is not None:
+        val = _fmt_indices(amd_devices)
+        out["ROCR_VISIBLE_DEVICES"] = val
+        out["HIP_VISIBLE_DEVICES"] = val
+    if nvidia_devices is not None:
+        out["CUDA_VISIBLE_DEVICES"] = _fmt_indices(nvidia_devices)
+    norm_backend = (backend or "").strip().lower()
+    if norm_backend in ("hip", "rocm") and nvidia_devices is None:
+        out.setdefault("CUDA_VISIBLE_DEVICES", "")
+    elif norm_backend == "cuda" and amd_devices is None:
+        out.setdefault("ROCR_VISIBLE_DEVICES", "")
+        out.setdefault("HIP_VISIBLE_DEVICES", "")
+    return out
+
+
 class EngineHarness:
     """Boot the engine once per candidate and measure the declared workload.
 
@@ -404,8 +454,16 @@ class EngineHarness:
             from strata_control.tuning import engine_env
             env = engine_env(self.engine)       # an engine package's own folder first on the library path
         self.env = env
-        self.boot_timeout_s = boot_timeout_s
-        self.request_timeout_s = request_timeout_s
+        self.boot_timeout_s = (
+            max(0.1, float(boot_timeout_s))
+            if isinstance(boot_timeout_s, (int, float)) and not isinstance(boot_timeout_s, bool) and math.isfinite(boot_timeout_s)
+            else 600.0
+        )
+        self.request_timeout_s = (
+            max(0.1, float(request_timeout_s))
+            if isinstance(request_timeout_s, (int, float)) and not isinstance(request_timeout_s, bool) and math.isfinite(request_timeout_s)
+            else 600.0
+        )
         self._proc: subprocess.Popen | None = None
         self._reader: LineReader | None = None
         self.last_measurement: EngineMeasurement | None = None
@@ -441,40 +499,44 @@ class EngineHarness:
             self._proc = lifeline.popen(
                 self._argv(), "engine", cwd=str(self.cwd), env=self._start_env(),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, errors="replace", bufsize=1)
+                text=True, encoding="utf-8", errors="replace", bufsize=1)
         except OSError as e:
             raise MeasurementError(f"the engine could not be started: {e}") from e
 
         self._reader = LineReader(self._proc.stdout, "engine")
         deadline = time.monotonic() + self.boot_timeout_s
-        while True:
-            if time.monotonic() >= deadline:
-                if self._proc.poll() is not None:
+        try:
+            while True:
+                if time.monotonic() >= deadline:
+                    if self._proc.poll() is not None:
+                        raise MeasurementError(
+                            f"the engine exited with code {self._exit_code()} before it was ready"
+                            + self._stderr_tail())
+                    raise MeasurementError(
+                        f"the engine did not report READY within {self.boot_timeout_s:.0f}s")
+                try:
+                    line = self._reader.read_line(deadline)
+                except EOFError:
                     raise MeasurementError(
                         f"the engine exited with code {self._exit_code()} before it was ready"
-                        + self._stderr_tail())
-                raise MeasurementError(
-                    f"the engine did not report READY within {self.boot_timeout_s:.0f}s")
-            try:
-                line = self._reader.read_line(deadline)
-            except EOFError:
-                raise MeasurementError(
-                    f"the engine exited with code {self._exit_code()} before it was ready"
-                    + self._stderr_tail()) from None
-            if line is None:
-                # Nothing yet. Only a *finished* process means failure; a slow boot does not.
-                if self._proc.poll() is not None:
-                    raise MeasurementError(
-                        f"the engine exited with code {self._exit_code()} before it was ready"
-                        + self._stderr_tail())
-                continue
-            line = line.strip()
-            if line.startswith("READY"):
-                self._context = parse_ready(line)
-                self._ready_ms = (time.monotonic() - started) * 1000.0
-                return
-            if line.startswith("ERR"):
-                raise MeasurementError(f"the engine refused to start: {line}")
+                        + self._stderr_tail()) from None
+                if line is None:
+                    # Nothing yet. Only a *finished* process means failure; a slow boot does not.
+                    if self._proc.poll() is not None:
+                        raise MeasurementError(
+                            f"the engine exited with code {self._exit_code()} before it was ready"
+                            + self._stderr_tail())
+                    continue
+                line = line.strip()
+                if line.startswith("READY"):
+                    self._context = parse_ready(line)
+                    self._ready_ms = (time.monotonic() - started) * 1000.0
+                    return
+                if line.startswith("ERR"):
+                    raise MeasurementError(f"the engine refused to start: {line}")
+        except BaseException:
+            self.close()
+            raise
 
     def _exit_code(self) -> int | None:
         """The engine's exit code, reaped if necessary.
@@ -508,12 +570,16 @@ class EngineHarness:
         """Send the workload and read one result. Raises `MeasurementError` on anything unusable."""
         if self._proc is None or self._proc.poll() is not None:
             raise MeasurementError("the engine is not running")
-        if self._proc.stdin is None or self._proc.stdout is None:
+        if self._proc.stdin is None or self._proc.stdout is None or self._reader is None:
             raise MeasurementError("the engine has no input/output pipe")
 
+        max_new = max(1, int(self.workload["max_new"]))
+        temp = float(self.workload["temperature"])
+        if not math.isfinite(temp) or temp < 0.0:
+            raise MeasurementError(f"invalid workload temperature: {temp!r}")
         tokens = self._prompt_tokens()
-        flags = (f" temperature={self.workload['temperature']} seed={self.workload['seed']}")
-        request = f"GEN {int(self.workload['max_new'])}{flags} {','.join(str(t) for t in tokens)}\n"
+        flags = f" temperature={temp} seed={int(self.workload['seed'])}"
+        request = f"GEN {max_new}{flags} {','.join(str(t) for t in tokens)}\n"
 
         client_start = time.monotonic()
         try:
@@ -577,18 +643,26 @@ class EngineHarness:
         if self._proc is None:
             return
         try:
-            if self._proc.poll() is None and self._proc.stdin is not None:
-                self._proc.stdin.write("QUIT\n")
-                self._proc.stdin.flush()
-                try:
-                    self._proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self._proc.kill()
-        except (OSError, ValueError):
-            try:
-                self._proc.kill()
-            except OSError:
-                pass
+            if self._proc.poll() is None:
+                if self._proc.stdin is not None:
+                    try:
+                        self._proc.stdin.write("QUIT\n")
+                        self._proc.stdin.flush()
+                        self._proc.wait(timeout=10)
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        pass
+                if self._proc.poll() is None:
+                    try:
+                        self._proc.terminate()
+                        self._proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            self._proc.kill()
+                            self._proc.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    except OSError:
+                        pass
         finally:
             for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                 try:
@@ -597,6 +671,7 @@ class EngineHarness:
                 except OSError:
                     pass
             self._proc = None
+            self._reader = None
 
 
 def make_measure(engine: Path, workload: dict[str, Any] | None = None,

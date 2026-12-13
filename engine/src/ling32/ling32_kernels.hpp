@@ -1,4 +1,4 @@
-// src/ling32/ling32_kernels.hpp - host-callable launchers of the Ling-3.2-Air CUDA kernels (ling32_kernels.cu).
+// src/ling32/ling32_kernels.hpp - host-callable launchers of the Ling-3.2-Air CUDA / HIP kernels (ling32_kernels.cu).
 // Activations are float32 [tokens, features], row major.  A "Q8 activation" is the Q8_1 / 64-wide form the S_K dot products use.
 #pragma once
 
@@ -20,6 +20,14 @@ struct ExpertDesc {
 #include <cstdio>
 #include <cstdlib>
 namespace strata::ling32::gpu {
+
+#if defined(STRATA_USE_HIP)
+// RX 7800 XT (gfx1101, RDNA 3) hardware geometry constants.
+inline constexpr int kRx7800XtCus = 60;
+inline constexpr int kRx7800XtWave = 32;
+inline constexpr int kRx7800XtLdsBytes = 64 * 1024;
+inline constexpr size_t kRx7800XtInfinityCacheBytes = 64ull * 1024 * 1024;
+#endif
 
 // ---- device limits and loud failures (a sticky error from a failed attribute call used to surface much later as silently wrong results)
 // ---- programmatic dependent launch (sm_90+): a kernel launched through launch_pdl may start while the previous kernel of the stream is still running; it must call dev::pdl_wait() before it reads
@@ -43,38 +51,47 @@ template <typename... KA, typename... A>
 inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) { hipLaunchKernelGGL(k, g, b, smem, s, static_cast<KA>(a)...); }
 #endif
 
-inline int device_smem_optin() {   // the largest dynamic shared memory a block may request on the current device (opt-in); 64 KiB where the query is not available
+inline int device_smem_optin() {   // the largest dynamic shared memory a block may request on the current device (opt-in); 64 KiB on HIP/gfx1101 & SYCL
 #if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL)
     return 64 * 1024;
 #else
     static std::atomic<int> cache[64];
     int dev = 0;
-    cudaGetDevice(&dev);
-    int v = cache[dev & 63].load();
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { cudaGetLastError(); return 48 * 1024; }
+    int v = cache[dev & 63].load(std::memory_order_relaxed);
     if (v > 0) return v;
     int x = 0;
     if (cudaDeviceGetAttribute(&x, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || x <= 0) { cudaGetLastError(); x = 48 * 1024; }
-    cache[dev & 63].store(x);
+    cache[dev & 63].store(x, std::memory_order_relaxed);
     return x;
 #endif
 }
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_L32_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define STRATA_L32_UNLIKELY(x) (x)
+#endif
 inline void check_cuda(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
+    if (STRATA_L32_UNLIKELY(e != cudaSuccess)) {
         std::fprintf(stderr, "ling32: %s failed: %s\n", what, cudaGetErrorString(e));
         std::abort();
     }
 }
-// dynamic shared memory above 48 KiB needs an opt-in per kernel; total = dynamic + the kernel's static shared bytes
+// dynamic shared memory above 48 KiB needs an opt-in per kernel on CUDA; on HIP/gfx1101 64 KiB LDS is available natively without runtime attribute calls.
 template <class F>
 inline void set_dyn_smem(F kern, size_t dyn_bytes, size_t static_bytes, const char* what) {
-    if (dyn_bytes + static_bytes > static_cast<size_t>(device_smem_optin())) {
+    if (STRATA_L32_UNLIKELY(dyn_bytes + static_bytes > static_cast<size_t>(device_smem_optin()))) {
         std::fprintf(stderr, "ling32: %s needs %zu bytes of shared memory per block, this device allows %d\n", what, dyn_bytes + static_bytes, device_smem_optin());
         std::abort();
     }
+#if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL)
+    (void) kern;
+#else
     check_cuda(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_bytes)), what);
+#endif
 }
-// One weight stage or two (the tensor-core prefill GEMMs, L32-SPARK): true when the single-stage variant keeps MORE blocks resident per SM than the double-buffered one (measured with the occupancy API),
-// i.e. on an SM with ~100 KB of shared memory (sm_86 / sm_89 / sm_120 / sm_121) for the S6 / S8 trunk blocks, never on an SM that already fits two double-buffered blocks (sm_80 / sm_90: 164 / 228 KB).
+// One weight stage or two (the tensor-core prefill GEMMs, L32-SPARK): true when the single-stage variant keeps MORE blocks resident per SM/CU than the double-buffered one (measured with the occupancy API),
+// i.e. on an SM with ~100 KB of shared memory (sm_86 / sm_89 / sm_120 / sm_121) or gfx1101 (64 KiB LDS) for the S6 / S8 trunk blocks, never on an SM that already fits two double-buffered blocks (sm_80 / sm_90: 164 / 228 KB).
 // STRATA_L32_TC_STAGES=1 / 2 forces one / two stages (A/B).  A variant whose shared memory exceeds the device's per-block limit is never chosen.
 template <class F2, class F1>
 inline bool prefer_one_stage(F2 kern2, size_t smem2, F1 kern1, size_t smem1, int threads) {
@@ -85,24 +102,36 @@ inline bool prefer_one_stage(F2 kern2, size_t smem2, F1 kern1, size_t smem1, int
     const size_t lim = static_cast<size_t>(device_smem_optin());
     if (smem2 > lim) return true;
     if (smem1 > lim) return false;
-    cudaFuncSetAttribute(kern2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
-    cudaFuncSetAttribute(kern1, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem1));
+#if defined(STRATA_USE_SYCL)
+    (void) kern2; (void) kern1; (void) threads;
+    return false;
+#else
+#if !defined(STRATA_USE_HIP)
+    if (cudaFuncSetAttribute(kern2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2)) != cudaSuccess) cudaGetLastError();
+    if (cudaFuncSetAttribute(kern1, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem1)) != cudaSuccess) cudaGetLastError();
+#endif
     int o2 = 0, o1 = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, kern2, threads, smem2);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, kern1, threads, smem1);
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, kern2, threads, smem2) != cudaSuccess) { cudaGetLastError(); o2 = 0; }
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, kern1, threads, smem1) != cudaSuccess) { cudaGetLastError(); o1 = 0; }
     return o1 > o2;
+#endif
 }
 extern int g_w2_nt;    // AMD WMMA GEMMs: tokens per block of the trunk GEMM = 16 x this (2 or 4; 0 = by the device: 4 on gfx12); STRATA_L32_W2_NT
 extern int g_w2_pack;   // AMD trunk GEMM from a coalesced repack of the S8 weights (bit-identical to the unpacked one): 1 on, 0 off, -1 = by the device (on for gfx12); STRATA_L32_W2_PACK
 extern int g_w2_etn;   // AMD WMMA routed experts: pairs per tile = 16 x this (1 or 2; 0 = by the device: 2 on gfx12); STRATA_L32_W2_ETN
 extern int g_kda_chunk_force;   // tests: 0 = by the device (32 where the 91 KiB of the 32-token chunk fit, else 16), 16 or 32 = that chunk length
 
-// Makes `d` the current CUDA device for a scope (stage contexts and stores run on their own device).
+// Makes `d` the current CUDA/HIP device for a scope (stage contexts and stores run on their own device).
 struct DeviceGuard {
     int prev = -1;
     explicit DeviceGuard(int d) {
-        cudaGetDevice(&prev);
-        if (prev != d) cudaSetDevice(d); else prev = -1;
+        if (d < 0) return;
+        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; return; }
+        if (prev != d) {
+            if (cudaSetDevice(d) != cudaSuccess) prev = -1;
+        } else {
+            prev = -1;
+        }
     }
     ~DeviceGuard() {
         if (prev >= 0) cudaSetDevice(prev);
@@ -164,7 +193,7 @@ size_t kda_chunk_scratch_floats(int N, int H, int hd);
 // chunked: N > 1 tokens go through the chunk-parallel float32 form (32-token chunks), more accurate than the sequential recurrence on long prompts; N == 1 is always the exact one-step recurrence
 
 // ---- absorbed MLA.  cache: fp16 (or fp32 with cache_f32) [max_ctx, kv_lora + rope] latent rows [RMSNorm(c) | rope(k_pe)]; rope_f32: float32 angles like a float32 framework.
-// d_pos0: DEVICE scalar, the position of the first token of the call (so that a captured CUDA graph can be replayed at the next position)
+// d_pos0: DEVICE scalar, the position of the first token of the call (so that a captured CUDA/HIP graph can be replayed at the next position)
 // Rope positions (pictures, M-RoPE): the cache row of token t is still d_pos0 + t; the angle of rotary pair j uses
 //   d_mpos != null: d_mpos[t * 3 + axis(j)]   (device int [N, 3] = T, H, W; axis(j) = j < 24 ? (j even ? H : W) : T)
 //   else:           d_pos0 + t + *d_rdelta    (d_rdelta may be null = 0; text after a prompt that carried pictures)
@@ -186,7 +215,7 @@ void mla_prep_old(const float* ckv, int ckv_stride, const float* kva_ln, void* c
                   bool rope_f32, cudaStream_t s, const int* d_mpos = nullptr, const int* d_rdelta = nullptr);
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
 #if defined(STRATA_USE_HIP)
-// ---- expanded-form MLA prefill on AMD (WMMA), ling32_mla_exp_hip.cu: per-head K / V projected per key slab, 192-deep scores.  q [N][H][192] (nope, rope; as mla_prep leaves it), cache cfmt 0: fp32 [kv][lat_stride = 576],
+// ---- expanded-form MLA prefill on AMD (WMMA, gfx1101 Wave32), ling32_mla_exp_hip.cu: per-head K / V projected per key slab, 192-deep scores.  q [N][H][192] (nope, rope; as mla_prep leaves it), cache cfmt 0: fp32 [kv][lat_stride = 576],
 // cfmt 3: the f16x2 planes (row = [hi[576] | lo[576]] halves, lat_stride = 1152 halves),
 // wk16 / wv16 = the BF16 wk_b / wv_b as fp16 x 256 (mla_exph_convert_weights), gate [N][H] logits, out [N][H][128] (times sigmoid(gate)); pos0 = cache position of token 0 (host).
 bool mla_exph_ok(int nope, int rope, int vhead, int kv_lora);

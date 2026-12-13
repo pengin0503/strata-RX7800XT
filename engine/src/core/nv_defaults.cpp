@@ -225,7 +225,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     std::vector<std::string> set;
     bool fetch_set = false, split_set = false;
     for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
+        if (kv.first.empty() || std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
         _putenv_s(kv.first.c_str(), kv.second.c_str());
 #else
@@ -251,7 +251,12 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
                      sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF",
                      sm89 || sm121 || sm120 || sm70 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
-        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+        for (size_t i = 0; i < set.size(); ++i) {
+            const char* label = (set[i].size() > 7 && set[i].compare(0, 7, "STRATA_") == 0)
+                                    ? set[i].c_str() + 7
+                                    : set[i].c_str();
+            std::fprintf(stderr, "%s%s", i ? " " : "", label);
+        }
         std::fprintf(stderr, "\n");
     }
     return set;
@@ -312,7 +317,7 @@ bool nv_kq_line_wanted(const std::vector<std::pair<int, int>>& layer_gate_up_dow
 std::vector<std::string> apply_nv_kq_default(int min_major, int min_minor, bool fused_here, bool say) {
     std::vector<std::string> set;
     for (const auto& kv : nv_kq_default_env(min_major, min_minor)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
+        if (kv.first.empty() || std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
         _putenv_s(kv.first.c_str(), kv.second.c_str());
 #else

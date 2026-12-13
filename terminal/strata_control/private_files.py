@@ -7,6 +7,7 @@ allow entry, for the current user. This uses ``advapi32`` through ``ctypes``; th
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
 from pathlib import Path
@@ -113,6 +114,8 @@ def restrict_to_current_user(path: str | os.PathLike, *, directory: bool | None 
     directory) and drop every inherited entry.
     """
     path = os.fspath(path)
+    if os.path.islink(path):
+        raise OSError(errno.ELOOP, "Refusing to change permissions on symlink", path)
     if directory is None:
         directory = os.path.isdir(path)
     if not WINDOWS:
@@ -228,7 +231,7 @@ _ACCOUNT_NAMES = {"WD": "Everyone", "BU": "Users", "AU": "Authenticated Users", 
 def _string_sid(trustee: str) -> str:
     """An SDDL trustee (a string SID or a two-letter alias such as LA, BA, SY, WD) as an upper-case string SID; the text itself
     when Windows does not know it."""
-    if trustee.upper().startswith("S-1-"):
+    if not WINDOWS or trustee.upper().startswith("S-1-"):
         return trustee.upper()
     pointer = ctypes.c_void_p()
     if not _advapi.ConvertStringSidToSidW(trustee, ctypes.byref(pointer)):
@@ -325,18 +328,34 @@ def private_mkdir(path: str | os.PathLike, *, parents: bool = False, exist_ok: b
     creates the missing folders plainly and gives each one the explicit entry for the user's own SID (and the user as owner).
     """
     target = Path(path)
-    if not WINDOWS:
-        target.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
-        return target
     missing = []
     probe = target
-    while not probe.exists() and probe != probe.parent:
+    while not probe.exists() and not probe.is_symlink() and probe != probe.parent:
         missing.append(probe)
         if not parents:
             break
         probe = probe.parent
-    if not missing and not exist_ok:
-        raise FileExistsError(str(target))
+    if not WINDOWS:
+        target.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
+        for folder in reversed(missing):
+            try:
+                if not folder.is_symlink():
+                    os.chmod(folder, 0o700)
+            except OSError as e:
+                if e.errno != errno.EROFS:
+                    raise
+        if not missing and not target.is_symlink():
+            try:
+                os.chmod(target, 0o700)
+            except OSError as e:
+                if e.errno != errno.EROFS:
+                    raise
+        return target
+    if not missing:
+        if target.is_symlink() and not target.exists():
+            raise FileExistsError(str(target))
+        if not exist_ok:
+            raise FileExistsError(str(target))
     for folder in reversed(missing):
         folder.mkdir(exist_ok=exist_ok)
         try:
@@ -381,10 +400,14 @@ def adopt_user_defaults() -> bool:
             present, defaulted, dacl = wintypes.BOOL(), wintypes.BOOL(), ctypes.c_void_p()
             if not _advapi.GetSecurityDescriptorDacl(descriptor, ctypes.byref(present), ctypes.byref(dacl),
                                                      ctypes.byref(defaulted)) or not present.value:
+                _kernel.LocalFree(descriptor)
                 return False
-            _keep.append(descriptor)           # the token keeps pointing into it
             ok_dacl = bool(_advapi.SetTokenInformation(token, _TOKEN_DEFAULT_DACL, ctypes.byref(_DefaultDacl(dacl.value)),
                                                        ctypes.sizeof(_DefaultDacl)))
+            if ok_dacl:
+                _keep.append(descriptor)       # the token keeps pointing into it
+            else:
+                _kernel.LocalFree(descriptor)
             return ok_owner and ok_dacl
         finally:
             _kernel.CloseHandle(token)
@@ -456,6 +479,8 @@ def repair_access(path: str | os.PathLike, *, tree: bool = True) -> bool:
     _enable_privilege("SeRestorePrivilege")
     fixed = True
     target = Path(path)
+    if target.is_symlink():
+        return False
     try:
         restrict_to_current_user(target, directory=target.is_dir())
     except OSError:
@@ -463,6 +488,7 @@ def repair_access(path: str | os.PathLike, *, tree: bool = True) -> bool:
     if tree and fixed and target.is_dir():
         try:
             for dirpath, dirnames, filenames in os.walk(target):
+                dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
                 for name in dirnames + filenames:
                     child = os.path.join(dirpath, name)
                     if os.path.islink(child):
@@ -520,7 +546,7 @@ def known_roots() -> list[Path]:
             roots.append(Path(value))
     seen, result = set(), []
     for root in roots:
-        key = str(root).lower()
+        key = os.path.normcase(str(root))
         if key not in seen and root.exists():
             seen.add(key)
             result.append(root)
@@ -542,13 +568,15 @@ def repair_known_roots(*, limit: int = 20000) -> dict:
         while stack and report["checked"] < limit:
             folder = stack.pop()
             try:
-                entries = list(os.scandir(folder))
+                with os.scandir(folder) as it:
+                    entries = list(it)
             except PermissionError:
                 report["checked"] += 1
                 if repair_access(folder, tree=False):
                     report["repaired"] += 1
                     try:
-                        entries = list(os.scandir(folder))
+                        with os.scandir(folder) as it:
+                            entries = list(it)
                     except OSError:
                         continue
                 else:

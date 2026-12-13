@@ -44,16 +44,21 @@ export function engineGroupTitle(group: EngineGroup, catalogFamilies: readonly {
 }
 export interface EngineList { available: boolean; families: EngineGroup[]; total_bytes: number }
 
+const ENGINE_MAKES: Record<string, string> = { cuda: 'NVIDIA', hip: 'AMD', rocm: 'AMD', sycl: 'Intel', metal: 'Apple', vulkan: 'Vulkan', cpu: 'CPU' };
 /** The make of graphics card an engine is built for, in the words a person knows. */
-export const engineMake = (backend: string): string => ({ cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel', metal: 'Apple', cpu: 'CPU' } as Record<string, string>)[backend] ?? backend;
+export const engineMake = (backend: string): string => {
+  const key = String(backend ?? '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(ENGINE_MAKES, key) ? ENGINE_MAKES[key] : String(backend ?? '');
+};
 
 /** "1.0 GB", or "640 MB" below a gigabyte: decimal units, like the Terminal and the release page. */
 export function engineSize(bytes: number, locale?: string): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
   if (bytes >= 1e9) return `${(bytes / 1e9).toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} GB`;
   return `${Math.max(1, Math.round(bytes / 1e6)).toLocaleString(locale)} MB`;
 }
 
-const parts = (v: string) => v.split(/[.\-+]/).map(p => (/^\d+$/.test(p) ? Number(p) : 0));
+const parts = (v: string) => String(v ?? '').split(/[.\-+]/).map(p => (/^\d+$/.test(p) ? Number(p) : 0));
 /** Is version a older than version b? ("0.1.9" < "0.1.10", "0.1.49" < "0.1.49.1"). */
 export function versionLess(a: string, b: string): boolean {
   const x = parts(a), y = parts(b);
@@ -66,13 +71,16 @@ export function versionLess(a: string, b: string): boolean {
  * Strata recommends, it does not force. Only the Qwen family has catalog minimums.
  */
 export function modelsNeedingNewer(native: NativeState | null | undefined, engine: InstalledEngine): string[] {
-  if (!native?.installed?.models.length || !native.catalog || engine.family !== 'qwen') return [];
+  if (!Array.isArray(native?.installed?.models) || !native.installed.models.length || !Array.isArray(native?.catalog?.families) || engine.family !== 'qwen') return [];
   const sizes = nativeCatalogModels(native.catalog.families).flatMap(f => f.sizes) as unknown as { id: string; model: string; engine_min?: string | null }[];
+  const sizeById = new Map(sizes.map(s => [s.id, s]));
   const names: string[] = [];
   for (const installed of native.installed.models) {
-    const size = sizes.find(s => s.id === installed.model);
-    if (size?.engine_min && versionLess(engine.version, size.engine_min)) names.push(installed.model_name || size.model || installed.model);
+    const size = sizeById.get(installed.model);
+    if (size?.engine_min && versionLess(engine.version, size.engine_min)) {
+      const label = installed.model_name || size.model || installed.model;
+      if (!names.includes(label)) names.push(label);
+    }
   }
   return names;
 }
-

@@ -15,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,11 +89,10 @@ def lan_ips() -> list[str]:
     """This computer's private IPv4 addresses, the one used for the default route first."""
     found: list[str] = []
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.2)
-        s.connect(("10.255.255.255", 1))          # no packet is sent; it picks the interface of the default route
-        found.append(s.getsockname()[0])
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.2)
+            s.connect(("10.255.255.255", 1))          # no packet is sent; it picks the interface of the default route
+            found.append(s.getsockname()[0])
     except OSError:
         pass
     try:
@@ -155,7 +155,7 @@ def cloudflared_version(path: str) -> str | None:
     if key in _cf_seen:
         return _cf_seen[key]
     try:
-        r = subprocess.run([path, "--version"], capture_output=True, text=True, errors="replace", timeout=10,
+        r = subprocess.run([path, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if WINDOWS else 0)
         text = (r.stdout or "") + (r.stderr or "")
     except (OSError, subprocess.SubprocessError):
@@ -170,7 +170,10 @@ def cloudflared_version(path: str) -> str | None:
 def _cf_new_enough(version: str) -> bool:
     if not version:
         return True                      # a custom build with no readable version is not refused
-    return tuple(int(x) for x in version.split(".")) >= CLOUDFLARED_MIN
+    try:
+        return tuple(int(x) for x in version.split(".")) >= CLOUDFLARED_MIN
+    except ValueError:
+        return True
 
 
 def cloudflared_info() -> dict | None:
@@ -197,13 +200,14 @@ def cloudflared_procs(exclude: tuple[int, ...] = ()) -> list[tuple[int, str]]:
         if WINDOWS:
             text = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                                    "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
-                                  capture_output=True, text=True, errors="replace", timeout=15, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
             for line in text.splitlines():
                 m = re.match(r"(\d+)\t(.*)$", line)
                 if m:
                     out.append((int(m.group(1)), m.group(2)))
         else:
-            text = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, errors="replace", timeout=5).stdout
+            text = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5).stdout
             for line in text.splitlines():
                 m = re.match(r"\s*(\d+)\s+(\S+)\s*(.*)$", line)
                 if m and re.search(r"(^|/)cloudflared$", m.group(2)):
@@ -237,7 +241,8 @@ def find_tailscale() -> str | None:
 
 def _run(argv: list[str], timeout: float = 8.0) -> str:
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout)
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if WINDOWS else 0)
         return r.stdout or ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -453,27 +458,62 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
                       "second one. Stop it first (or use it as it is), then connect again here.")
     note = other_tunnel_note([pid for pid, _ in running]) if running else ""
     stop_tunnel(name)
-    log = _state_dir() / f"{Path(name).name}.tunnel.log"
+    from strata_cli.launch.settings import slug
+    state_dir = _state_dir()
+    log = state_dir / f"{slug(name)}.tunnel.log"
     argv = [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
     with open(log, "wb") as out:
         kw = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS
               else {"start_new_session": True})
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **kw)
-    from strata_control import procs
-    token = procs.start_token(proc.pid)
-    url = None
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline and url is None and proc.poll() is None:
+    try:
+        from strata_control import procs
+        token = procs.start_token(proc.pid)
+        url = None
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and url is None and proc.poll() is None:
+            try:
+                m = TUNNEL_URL.search(log.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                m = None
+            if m:
+                url = m.group(0)
+                break
+            time.sleep(0.4)
+        state = {"pid": proc.pid, "token": token, "cmd": list(procs.command_line(proc.pid) or argv), "url": url, "port": port}
+        state_path = _tunnel_state(name)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}.", suffix=".tmp", dir=state_path.parent)
+        tmp = Path(tmp_name)
+        fd_owned = True
         try:
-            m = TUNNEL_URL.search(log.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            m = None
-        if m:
-            url = m.group(0)
-            break
-        time.sleep(0.4)
-    state = {"pid": proc.pid, "token": token, "cmd": list(procs.command_line(proc.pid) or argv), "url": url, "port": port}
-    _tunnel_state(name).write_text(json.dumps(state), encoding="utf-8")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd_owned = False
+                f.write(json.dumps(state))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, state_path)
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    except BaseException:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:                                  # noqa: BLE001
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        raise
     try:
         log.write_bytes(b"")                       # keep no log text: the address is all anyone needs from it
     except OSError:
@@ -488,10 +528,13 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
 def tunnel_info(name: str) -> dict | None:
     try:
         state = json.loads(_tunnel_state(name).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if not isinstance(state, dict):
+            return None
+        pid = int(state.get("pid", 0))
+    except (OSError, ValueError, TypeError):
         return None
     from strata_control import procs
-    if isinstance(state, dict) and procs.is_same(int(state.get("pid", 0)), state.get("token") or "", state.get("cmd")):
+    if procs.is_same(pid, state.get("token") or "", state.get("cmd")):
         return state
     return None
 

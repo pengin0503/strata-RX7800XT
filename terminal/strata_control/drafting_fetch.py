@@ -75,29 +75,53 @@ def plan(data_dir: str | Path, engine: str | os.PathLike[str] | None = None, *, 
     pin = drafting.tuned_pack(variant)
     ready = drafting.tuned_ok(data_dir, variant) if tuned else drafting.pack_ready(data_dir)
     gb = 0.0 if ready else (pin.gb if tuned else drafting.DOWNLOAD_GB)
+    vram = drafting.vram_gb(data_dir, engine)
     if ready:
         text = "The DFlash2 drafter is already on this computer."
     elif tuned:
         text = (f"The DFlash2 drafter is {pin.gb:.2f} GB to download, from Strata's signed update feed, Apache-2.0 (a copy of {drafting.REPO} that Strata tuned). "
-                f"It needs about {drafting.vram_gb(data_dir, engine):.1f} GB of graphics memory, less than the MTP's layer, which is not loaded beside it.")
+                f"It needs about {vram:.1f} GB of graphics memory, less than the MTP's layer, which is not loaded beside it.")
     else:
         text = (f"The DFlash2 drafter is {drafting.DOWNLOAD_GB:.1f} GB to download (it is packed to {drafting.PACK_GB:.2f} GB for the engine and the "
-                f"download is removed), from {drafting.REPO}, {drafting.LICENSE}. It needs about {drafting.vram_gb(data_dir, engine):.1f} GB of graphics memory, "
+                f"download is removed), from {drafting.REPO}, {drafting.LICENSE}. It needs about {vram:.1f} GB of graphics memory, "
                 "less than the MTP's layer, which is not loaded beside it.")
     return {"ready": ready, "gb": gb, "drafter_gb": pin.gb if tuned else drafting.DOWNLOAD_GB, "tuned": tuned, "file": pin.name if tuned else drafting.PACK_NAME,
-            "vram_gb": drafting.vram_gb(data_dir, engine), "selq4": drafting.uses_selector_q4(data_dir, engine), "pack": str(drafting.pack_path(data_dir, model_name=model_name, backend=backend)), "repo": drafting.REPO, "revision": drafting.REVISION, "text": text}
+            "vram_gb": vram, "selq4": drafting.uses_selector_q4(data_dir, engine), "pack": str(drafting.pack_path(data_dir, model_name=model_name, backend=backend)), "repo": drafting.REPO, "revision": drafting.REVISION, "text": text}
 
 
 def _packer():
     """tools/dflash2_pack.py as a module: beside strata_control in a source checkout and in the packaged Control (TOOLS_SUBSET)."""
+    cached = sys.modules.get("strata_dflash2_pack")
+    if cached is not None:
+        return cached
     path = Path(__file__).resolve().parents[1] / "tools" / "dflash2_pack.py"
     if not path.is_file():
         raise DraftingError("The packing tool is missing from this installation. Update Strata, then try again.")
     spec = importlib.util.spec_from_file_location("strata_dflash2_pack", path)
+    if spec is None or spec.loader is None:
+        raise DraftingError("The packing tool could not be loaded from this installation. Update Strata, then try again.")
     module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("strata_dflash2_pack", module)
-    spec.loader.exec_module(module)
+    sys.modules["strata_dflash2_pack"] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop("strata_dflash2_pack", None)
+        raise
     return module
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 REACH_SECONDS = 6.0
@@ -168,7 +192,7 @@ def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, 
             except OSError:
                 pass
         return out
-    tmp = out.with_suffix(".tmp")
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         if not src.is_file():
             return None
@@ -198,6 +222,12 @@ def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, 
         except OSError:
             pass
         return None
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 FEED_TIMEOUT = 8.0
@@ -210,8 +240,7 @@ def _note_miss(data_dir: str | Path, missed: bool) -> None:
     mark = Path(data_dir) / drafting.FOLDER / MISS_MARK
     try:
         if missed:
-            mark.parent.mkdir(parents=True, exist_ok=True)
-            mark.write_text(time.strftime("%Y-%m-%d %H:%M"), encoding="utf-8")
+            _atomic_write_bytes(mark, time.strftime("%Y-%m-%d %H:%M").encode("utf-8"))
         else:
             mark.unlink(missing_ok=True)
     except OSError:
@@ -297,9 +326,9 @@ def provide_licence(data_dir: str | Path) -> bool:
     try:
         for name, out in (("LICENSE", "LICENSE-dflash2-tuned"), ("NOTICE.md", "NOTICE-dflash2-tuned.md")):
             text = (source / name).read_bytes()
-            target.mkdir(parents=True, exist_ok=True)
-            if not (target / out).is_file() or (target / out).read_bytes() != text:
-                (target / out).write_bytes(text)
+            dst = target / out
+            if not dst.is_file() or dst.read_bytes() != text:
+                _atomic_write_bytes(dst, text)
         return True
     except OSError:
         return False
@@ -423,13 +452,15 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
             except transfer.ChecksumMismatch:
                 raise DraftingError("The downloaded DFlash2 file did not pass the safety check, so it was deleted. Try again; if it keeps "
                                     "happening, use MTP for now.") from None
+            except transfer.Cancelled:
+                raise
             except transfer.TransferError as exc:
                 raise DraftingError(f"The DFlash2 download did not finish: {exc}. Try again; it continues where it stopped.") from None
             os.replace(partial, src / name)
             have[name] = src / name
         done_before += size
     report("Packing the DFlash2 drafter for the engine…", total, total)
-    tmp = out.with_suffix(".tmp")
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         _packer().pack(str(have["model.safetensors"]), str(have["config.json"]), str(tmp), say=lambda *_: None, q4=True)
         if files is None:                                # the real pinned files: the pack must be the exact bytes we measured (tests pack a small synthetic file)
@@ -439,10 +470,23 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
                                     "Try again; if it keeps happening, update Strata.")
         os.replace(tmp, out)
     except DraftingError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     except Exception as exc:                         # noqa: BLE001 - a plain sentence for any packing failure; the cause stays in the chain
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise DraftingError("The DFlash2 drafter could not be prepared on this computer. The model keeps using the MTP.") from exc
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     for name, _size, _sha in spec:                   # the source files are 1.2 GB of nothing the engine reads (a copy kept by the Hugging Face tools is theirs: left alone)
         if have[name].parent == src:
             have[name].unlink(missing_ok=True)

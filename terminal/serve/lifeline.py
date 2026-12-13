@@ -31,7 +31,9 @@ from serve import winjob
 from strata_control import procs
 
 _REAL_POPEN = subprocess.Popen                  # tests replace subprocess.Popen; isinstance needs the class
+WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
+NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
 MODE = (os.environ.get("STRATA_LIFELINE") or "").strip().lower()        # "watcher" forces the portable path (tests)
 
 _libc = None
@@ -200,21 +202,28 @@ def release(child: subprocess.Popen | None) -> None:
     if watcher is None:
         return
     try:
-        watcher.stdin.write(b"x")
-        watcher.stdin.close()
+        if watcher.stdin is not None:
+            try:
+                watcher.stdin.write(b"x")
+            finally:
+                watcher.stdin.close()
     except (OSError, ValueError):
         pass
     try:
         watcher.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        watcher.kill()
+        try:
+            watcher.kill()
+            watcher.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 # ---------------------------------------------------------------------------------------------------- popen
 
 def mechanism() -> str:
     """Which guarantee a start gets on this platform: job, pdeathsig, watcher."""
-    if os.name == "nt":
+    if WINDOWS:
         return "job"
     if LINUX and _libc is not None and MODE != "watcher":
         return "pdeathsig"
@@ -225,12 +234,14 @@ _children: set = set()
 _children_lock = threading.Lock()
 
 
-def end_children(grace: float = 3.0) -> None:
-    """Whatever this process started and has not ended yet: terminate, then kill. Runs at interpreter exit, so an
-    exception or a signal that unwinds main() before its own cleanup still leaves nothing behind (the engine and
-    the others have already been closed on every normal path, so this finds nothing then)."""
+def reap(grace: float = 5.0) -> int:
+    """Terminate and, after ``grace`` seconds, kill any remembered child still running.
+
+    Returns the number of running children that were signaled.
+    """
     with _children_lock:
         alive = [c for c in _children if c.poll() is None]
+        _children.intersection_update(alive)
     for child in alive:
         try:
             child.terminate()
@@ -243,8 +254,21 @@ def end_children(grace: float = 3.0) -> None:
         except (subprocess.TimeoutExpired, OSError):
             try:
                 child.kill()
-            except OSError:
+                child.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
+    with _children_lock:
+        for child in alive:
+            if child.poll() is not None:
+                _children.discard(child)
+    return len(alive)
+
+
+def end_children(grace: float = 3.0) -> None:
+    """Whatever this process started and has not ended yet: terminate, then kill. Runs at interpreter exit, so an
+    exception or a signal that unwinds main() before its own cleanup still leaves nothing behind (the engine and
+    the others have already been closed on every normal path, so this finds nothing then)."""
+    reap(grace=grace)
 
 
 atexit.register(end_children)
@@ -282,9 +306,9 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
     find this process by PID, start time and command line and end it."""
     how = mechanism()
     isolate = role in ISOLATED_ROLES
-    if isolate and os.name == "nt":
-        kw["creationflags"] = kw.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
-    if isolate and os.name != "nt" and "start_new_session" not in kw:
+    if isolate and WINDOWS:
+        kw["creationflags"] = kw.get("creationflags", 0) | NEW_PROCESS_GROUP
+    if isolate and not WINDOWS and not bool(kw.get("start_new_session")) and kw.get("process_group") is None:
         kw["preexec_fn"] = _own_group(kw.pop("preexec_fn", None))
     if how == "pdeathsig":
         parent, then = os.getpid(), kw.pop("preexec_fn", None)
@@ -297,6 +321,9 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
         _watch(child)
     if isinstance(child, _REAL_POPEN):
         with _children_lock:
+            dead = [c for c in _children if c.poll() is not None]
+            for c in dead:
+                _children.discard(c)
             _children.add(child)
     try:
         token = procs.write_record(child.pid, role, profile=os.environ.get("STRATA_RUNTIME_PROFILE") or None)
@@ -336,22 +363,21 @@ def install_stop_handlers(request_stop, finished: threading.Event | None = None)
             signal.signal(sig, in_main(reason))
         except (ValueError, OSError):                       # not the main thread
             pass
-    if os.name != "nt":
-        return
-    import ctypes
-    from ctypes import wintypes
-    events = {2: "console-close", 5: "logoff", 6: "shutdown"}
-    prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    if WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+        events = {2: "console-close", 5: "logoff", 6: "shutdown"}
+        prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
-    def on_console_event(event: int) -> bool:
-        reason = events.get(event)
-        if reason is None:
-            return False                                    # Ctrl+C and Ctrl+Break: Python's own handling
-        request_stop(reason)
-        if finished is not None:
-            finished.wait(4.5)
-        return True
+        def on_console_event(event: int) -> bool:
+            reason = events.get(event)
+            if reason is None:
+                return False                                    # Ctrl+C and Ctrl+Break: Python's own handling
+            request_stop(reason)
+            if finished is not None:
+                finished.wait(4.5)
+            return True
 
-    global _console_handler
-    _console_handler = prototype(on_console_event)
-    ctypes.windll.kernel32.SetConsoleCtrlHandler(_console_handler, True)
+        global _console_handler
+        _console_handler = prototype(on_console_event)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(_console_handler, True)

@@ -119,17 +119,19 @@ class MonitorApp(App):
                                  "connected" if self.has_snapshot else "connecting")
         self.metrics_model = None            # the Overview's numbers, from /metrics (None: an older server; the earlier Overview is drawn)
         self.connect_enabled = False         # launch's monitor adds a Connect view (key 7)
-        self.interval = interval
+        self.interval = max(0.1, float(interval)) if isinstance(interval, (int, float)) and not isinstance(interval, bool) and math.isfinite(interval) else 1.0
         self.requests = requests
         self.view = 0
         self.serving_pane = "devices"
         self.selected = 0
         self.selected_identity: tuple[str, str] | None = None
+        self.selected_device_key: tuple[str, str] | None = None
         self.detail = False
         self.selection_notice: str | None = None
         self.frozen = False
         self.filter_text = ""
         self.polling = False
+        self._poll_task: asyncio.Task | None = None
         self.closing = False
         self.error: str | None = None
         self.help_until = 0.0                # the key list from `?` stays up to HELP_SECONDS (a poll no longer wipes it on any view)
@@ -170,7 +172,7 @@ class MonitorApp(App):
             "dark": ("#0e1113", "#161a1d", "#eef1f3", "#8e979f"),
             "light": ("#f9fafb", "#ffffff", "#221e1f", "#6f6f6f"),
             "terminal": ("transparent", "transparent", "ansi_default", "ansi_default"),
-        }[self.theme_choice]
+        }.get(self.theme_choice, ("transparent", "transparent", "ansi_default", "ansi_default"))
         if self.color_choice == "never":
             bg, panel, fg, mute = "transparent", "transparent", "ansi_default", "ansi_default"
         self.set_class(self.theme_choice == "light" and self.color_choice != "never", "theme-light")   # pop-ups and the Connect view follow it
@@ -198,7 +200,7 @@ class MonitorApp(App):
         snapshot["activity_continuity"] = self.displayed_activity_continuity
         snapshot["work"] = {**(self.displayed.get("work") or {}),
                             "requests": ((self.displayed.get("work") or {}).get("requests") or [])[:self.requests]}
-        if self.view == 0 and size.width >= 78 and size.height >= 23 and self.metrics_model is not None and                 self.connection_state in ("connected", "stale", "telemetry_unavailable"):
+        if self.view == 0 and size.width >= 78 and size.height >= 23 and self.metrics_model is not None and self.connection_state in ("connected", "stale", "telemetry_unavailable"):
             from strata_cli import overview
             display = overview.render(
                 self.metrics_model, width=max(30, min(size.width - self.margin, 100 if self.margin > 2 else 1000)), height=max(8, size.height - 2 - extra),
@@ -266,7 +268,9 @@ class MonitorApp(App):
         now = time.monotonic()
         if not self.closing and not self.polling and (force or now >= self.next_poll_at):
             self.polling = True  # claim the cycle before create_task can be called again
-            asyncio.create_task(self._poll())
+            task = asyncio.create_task(self._poll())
+            self._poll_task = task
+            task.add_done_callback(lambda t: setattr(self, "_poll_task", None) if self._poll_task is t else None)
         elif not self.closing and self.is_mounted and self.connection_state != "connected" and now >= self.next_age_repaint:
             self.next_age_repaint = now + 1.0
             self._paint()
@@ -341,6 +345,8 @@ class MonitorApp(App):
 
     def action_quit(self) -> None:
         self.closing = True
+        if self._poll_task is not None and not self._poll_task.done():
+            self._poll_task.cancel()
         self.exit()
 
     def action_freeze(self) -> None:
@@ -370,39 +376,38 @@ class MonitorApp(App):
         was_displayed = self.displayed_has_snapshot
         self.displayed_has_snapshot = True
         if was_displayed and prior != current and (prior is not None or current is not None):
-            self.selected = 0
-            self.selected_identity = None
-            self.detail = False
-            self.selection_notice = "Server instance changed; selection cleared"
+            self._reset_selection("Server instance changed; selection cleared")
         else:
             self._restore_selection()
+
+    def _reset_selection(self, notice: str | None = None) -> None:
+        self.selected = 0
+        self.selected_identity = None
+        self.selected_device_key = None
+        self.detail = False
+        self.selection_notice = notice
 
     def action_refresh(self) -> None:
         self._schedule_poll(force=True)
 
-    def action_cycle_serving_pane(self) -> None:
+    def _step_serving_pane(self, delta: int) -> None:
         if self.view == 1:
             panes = ("devices", "requests", "groups")
-            self.serving_pane = panes[(panes.index(self.serving_pane) + 1) % len(panes)]
-            self.selected = 0
-            self.selected_identity = None
-            self.detail = False
-            self.selection_notice = None
+            cur = panes.index(self.serving_pane) if self.serving_pane in panes else 0
+            self.serving_pane = panes[(cur + delta) % len(panes)]
+            self._reset_selection()
             self._paint()
 
+    def action_cycle_serving_pane(self) -> None:
+        self._step_serving_pane(1)
+
     def action_previous_serving_pane(self) -> None:
-        if self.view == 1:
-            panes = ("devices", "requests", "groups")
-            self.serving_pane = panes[(panes.index(self.serving_pane) - 1) % len(panes)]
-            self.selected = 0
-            self.selected_identity = None
-            self.detail = False
-            self.selection_notice = None
-            self._paint()
+        self._step_serving_pane(-1)
 
     def action_theme_cycle(self) -> None:
         choices = ("terminal", "dark", "light")
-        self.theme_choice = choices[(choices.index(self.theme_choice) + 1) % len(choices)]
+        cur = choices.index(self.theme_choice) if self.theme_choice in choices else 0
+        self.theme_choice = choices[(cur + 1) % len(choices)]
         self._apply_theme()
         self._paint()
 
@@ -423,19 +428,13 @@ class MonitorApp(App):
         event.input.styles.display = "none"
         event.input.disabled = True
         self.set_focus(None)
-        self.selected = 0
-        self.selected_identity = None
-        self.detail = False
-        self.selection_notice = None
+        self._reset_selection()
         self._paint()
 
     def action_filter_clear(self) -> None:
         self.help_until = 0.0
         self.filter_text = ""
-        self.selected = 0
-        self.selected_identity = None
-        self.detail = False
-        self.selection_notice = None
+        self._reset_selection()
         field = self.query_one("#filter", Input)
         field.styles.display = "none"
         field.disabled = True
@@ -530,9 +529,17 @@ class MonitorApp(App):
             return (kind, str(value)) if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
         return (kind, value) if isinstance(value, str) and value else None
 
+    @staticmethod
+    def _device_qualifier(row: dict) -> tuple[str, str] | None:
+        """Secondary key (vendor/backend, bus/name) to disambiguate heterogeneous multi-GPU rows sharing index 0."""
+        vendor = str(row.get("vendor") or row.get("backend") or "").strip().lower()
+        loc = str(row.get("bus") or row.get("pci_bus_id") or row.get("name") or "").strip()
+        return (vendor, loc) if (vendor or loc) else None
+
     def _remember_selection(self) -> None:
         selected = self._selected_entry()
         self.selected_identity = self._identity(*selected) if selected is not None else None
+        self.selected_device_key = self._device_qualifier(selected[1]) if selected is not None and selected[0] == "device" else None
         self.selection_notice = None
 
     def _restore_selection(self) -> None:
@@ -544,26 +551,30 @@ class MonitorApp(App):
             return
         matches = [i for i, (kind, row) in enumerate(rows)
                    if self._identity(kind, row) == self.selected_identity]
+        if matches and self.selected_identity[0] == "device" and self.selected_device_key is not None:
+            narrowed = [i for i in matches if self._device_qualifier(rows[i][1]) == self.selected_device_key]
+            if narrowed or len(matches) > 1 or any(self._device_qualifier(rows[i][1]) is not None for i in matches):
+                matches = narrowed
         if not matches and self.view == 2 and self.selected_identity[0] in ("live", "recent"):
             # A live request can finish between polls. Follow its unique ID into recent history.
             matches = [i for i, (_, row) in enumerate(rows)
                        if row.get("id") == self.selected_identity[1]]
         if len(matches) == 1:
             self.selected = matches[0]
-            self.selected_identity = self._identity(*rows[self.selected])
+            kind, row = rows[self.selected]
+            self.selected_identity = self._identity(kind, row)
+            self.selected_device_key = self._device_qualifier(row) if kind == "device" else None
             self.selection_notice = None
         else:
             self.selected_identity = None
+            self.selected_device_key = None
             self.detail = False
             self.selection_notice = "No longer retained; select another row"
             self.selected = min(self.selected, max(0, len(rows) - 1))
 
     def _set_view(self, index: int) -> None:
         self.view = index
-        self.selected = 0
-        self.selected_identity = None
-        self.detail = False
-        self.selection_notice = None
+        self._reset_selection()
         self.help_until = 0.0
         self._paint()
 

@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -255,6 +256,7 @@ struct State {
     static bool grow_buf(uint8_t*& p, size_t& cap, size_t need) {
         if (need <= cap && p != nullptr) return true;
         if (p != nullptr) { cudaFree(p); p = nullptr; cap = 0; }
+        if (need > ~(size_t) 65535u) return false;
         const size_t alloc = (need + 65535u) & ~(size_t) 65535u;
         if (cudaMalloc((void**) &p, alloc) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -285,21 +287,26 @@ struct State {
         }
         if (!slab_tried) {
             slab_tried = true;
-            int64_t budget = 3072ll << 20;   // 3 GiB default slab if card has >= 7 GiB free VRAM
+            size_t budget = 3072ull << 20;   // 3 GiB default slab if card has >= 7 GiB free VRAM
             if (const char* v = std::getenv("STRATA_PF_MXFP8_CACHE_MIB"); v != nullptr && v[0] != '\0') {
-                budget = (int64_t) std::atoll(v) * (1ll << 20);
+                const int64_t mib = std::atoll(v);
+                budget = (mib > 0) ? ((mib > (1ll << 30)) ? (size_t) (1ull << 50) : ((size_t) mib << 20)) : 0u;
             }
             if (budget > 0) {
                 size_t fb = 0, tb = 0;
                 const size_t reserve = 4ull << 30;
-                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > reserve + (256ull << 20)) {
-                    const size_t want = std::min<size_t>((size_t) budget, fb - reserve);
-                    if (cudaMalloc((void**) &slab, want) == cudaSuccess) {
-                        slab_cap = want;
-                        slab_used = 0;
-                    } else {
-                        (void) cudaGetLastError();
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    if (fb > reserve + (256ull << 20)) {
+                        const size_t want = std::min<size_t>(budget, fb - reserve);
+                        if (cudaMalloc((void**) &slab, want) == cudaSuccess) {
+                            slab_cap = want;
+                            slab_used = 0;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
                     }
+                } else {
+                    (void) cudaGetLastError();
                 }
             }
         }
@@ -315,11 +322,14 @@ struct State {
 
     bool quantize_16(const uint16_t* src, bool is_bf16, int rows, int K, uint8_t* dst_fp8, uint8_t* dst_sf,
                      cudaStream_t s) {
+        if (rows <= 0 || K < 32) return false;
         const int nb = K >> 5;
         const int kb_pad = (nb + 3) & ~3;
         const int rows_pad = (rows + 127) & ~127;
         const int64_t total_blocks = (int64_t) rows_pad * kb_pad;
-        const unsigned grid = (unsigned) ((total_blocks + 7) / 8);
+        const int64_t grid_blocks = (total_blocks + 7) / 8;
+        if (grid_blocks <= 0 || grid_blocks > 0x7fffffffLL) return false;
+        const unsigned grid = (unsigned) grid_blocks;
         if (is_bf16) {
             quant_16_to_mxfp8_kernel<true><<<grid, 256, 0, s>>>(src, rows, rows_pad, K, nb, kb_pad, dst_fp8, dst_sf);
         } else {
@@ -331,12 +341,15 @@ struct State {
     bool direct_dequant_to_mxfp8(int ggml_type, const void* w_blocks, int rows, int K, uint8_t* dst_fp8,
                                  uint8_t* dst_sf, cudaStream_t s) {
         if (ggml_type != 8 && ggml_type != 14) return false;
+        if (rows <= 0 || K < 32) return false;
         if (ggml_type == 14 && (K & 255) != 0) return false;
         const int nb = K >> 5;
         const int kb_pad = (nb + 3) & ~3;
         const int rows_pad = (rows + 127) & ~127;
         const int64_t total_blocks = (int64_t) rows_pad * kb_pad;
-        const unsigned grid = (unsigned) ((total_blocks + 7) / 8);
+        const int64_t grid_blocks = (total_blocks + 7) / 8;
+        if (grid_blocks <= 0 || grid_blocks > 0x7fffffffLL) return false;
+        const unsigned grid = (unsigned) grid_blocks;
         if (ggml_type == 8) {
             dequant_q8_0_to_mxfp8_kernel<<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(w_blocks), rows, rows_pad, K,
                                                               nb, kb_pad, dst_fp8, dst_sf);
@@ -359,10 +372,11 @@ struct State {
     }
 
     bool alloc_from_slab(size_t fp8_bytes, size_t sf_bytes, uint8_t*& p_fp8, uint8_t*& p_sf) {
-        if (slab == nullptr) return false;
+        if (slab == nullptr || fp8_bytes > slab_cap || sf_bytes > slab_cap) return false;
         const size_t a_fp8 = (fp8_bytes + 255u) & ~(size_t) 255u;
         const size_t a_sf = (sf_bytes + 255u) & ~(size_t) 255u;
-        if (slab_used + a_fp8 + a_sf > slab_cap) return false;
+        const size_t avail = slab_cap - slab_used;
+        if (a_fp8 > avail || a_sf > avail - a_fp8) return false;
         p_fp8 = slab + slab_used;
         p_sf = slab + slab_used + a_fp8;
         slab_used += a_fp8 + a_sf;
@@ -437,18 +451,17 @@ struct State {
                 bool w_is_bf16, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s,
                 bool (*dequant_fn)(void*, uint16_t*), void* dequant_ctx, uint16_t* dequant_buf) {
         // Gate N >= 1024 and T >= min_t (default 4096 where MXFP8 compute beats FP16+side-dequant; warm cache hits run at T >= 512).
-        static const int64_t min_t = [] {
-            const char* v = std::getenv("STRATA_PF_MXFP8_MIN_T");
-            return (v != nullptr && v[0] != '\0') ? (int64_t) std::atoll(v) : (int64_t) 4096;
-        }();
+        const char* min_t_v = std::getenv("STRATA_PF_MXFP8_MIN_T");
+        const int64_t min_t = (min_t_v != nullptr && min_t_v[0] != '\0') ? (int64_t) std::atoll(min_t_v) : (int64_t) 4096;
         uint8_t* p_wfp8 = nullptr;
         uint8_t* p_wsf = nullptr;
         const bool hit = find_cached(w_key, w_type, N, K, p_wfp8, p_wsf);
         if (failed || T < (hit ? 512 : min_t) || N < 1024 || K < 256 || (N & 15) != 0 || (K & 31) != 0) return false;
         const int64_t T_al = T & ~15ll;
-        if (T_al < 256) return false;
-        const int ldc = (int) (ldy > 0 ? ldy : N);
-        if ((ldc & 3) != 0) return false;
+        if (T_al < 256 || T_al > (0x7fffffffLL - 127) || N > (0x7fffffffLL - 127) || K > 0x7fffffffLL) return false;
+        const int64_t ldc64 = ldy > 0 ? ldy : N;
+        if (ldc64 < N || (ldc64 & 3) != 0 || ldc64 > 0x7fffffffLL) return false;
+        const int ldc = (int) ldc64;
 
         const int nb = (int) (K >> 5);
         const int kb_pad = (nb + 3) & ~3;
@@ -464,6 +477,7 @@ struct State {
         if (!hit) {
             const size_t fp8_bytes = (size_t) N * (size_t) K;
             const size_t sf_bytes = (size_t) n_pad * (size_t) kb_pad;
+            const size_t prev_slab_used = slab_used;
             const bool cached = (w_key != nullptr) && alloc_from_slab(fp8_bytes, sf_bytes, p_wfp8, p_wsf);
             if (!cached) {
                 if (!grow_buf(w_fp8, w_fp8_cap, fp8_bytes) || !grow_buf(w_sf, w_sf_cap, sf_bytes)) return false;
@@ -478,7 +492,10 @@ struct State {
             } else if (dequant_fn != nullptr && dequant_buf != nullptr && dequant_fn(dequant_ctx, dequant_buf)) {
                 ok_w = quantize_16(dequant_buf, false, (int) N, (int) K, p_wfp8, p_wsf, s);
             }
-            if (!ok_w) return false;
+            if (!ok_w) {
+                if (cached) slab_used = prev_slab_used;
+                return false;
+            }
             if (cached) wcache.push_back({w_key, w_type, N, K, p_wfp8, p_wsf});
         }
 
@@ -496,27 +513,30 @@ struct State {
 };
 
 inline bool enabled() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_MXFP8");
-        if (v == nullptr || v[0] == '\0') return 0;   // opt-in: E4M3 3-bit mantissa can perturb greedy logits on Q8_0/BF16 dense layers
-        return std::atoi(v) != 0 ? 1 : 0;
-    }();
-    if (env == 0) return false;
-    static int dev_ok[64] = {};
+    const char* v = std::getenv("STRATA_PF_MXFP8");
+    // opt-in: E4M3 3-bit mantissa can perturb greedy logits on Q8_0/BF16 dense layers
+    if (v == nullptr || v[0] == '\0' || std::atoi(v) == 0) return false;
+    static std::atomic<int> dev_ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
-    if (dev_ok[dev] == 0) {
+    int cur = dev_ok[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
         int ma = 0;
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 12;
         if (!ok) (void) cudaGetLastError();
-        dev_ok[dev] = ok ? 1 : -1;
+        cur = ok ? 1 : -1;
+        dev_ok[dev].store(cur, std::memory_order_release);
     }
-    return dev_ok[dev] > 0;
+    return cur > 0;
 }
 
 }  // namespace strata::prefill::mxfp8
 
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+namespace strata::prefill::mxfp8 {
+inline constexpr bool enabled() noexcept { return false; }
+}  // namespace strata::prefill::mxfp8
 #endif

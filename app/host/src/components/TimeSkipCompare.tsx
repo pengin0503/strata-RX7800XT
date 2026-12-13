@@ -39,7 +39,7 @@ function stripLead(line: Segment[], count: number): Segment[] {
 
 function DiffView({ original, updated }: { original: string; updated: string }) {
   const rows = useMemo(() => lineDiff(original, updated), [original, updated]);
-  const stats = diffStats(rows);
+  const stats = useMemo(() => diffStats(rows), [rows]);
   return <div className="tsc-diff" role="table" aria-label={tr("Changes")}>
     <div className="tsc-diff__stats"><span className="tsc-add">+{stats.added}</span><span className="tsc-del">−{stats.removed}</span></div>
     {rows.map((r, i) => r.t === 'gap'
@@ -99,14 +99,15 @@ function FileView({ jobId, file }: { jobId: string; file: TimeSkipFile }) {
 export function TimeSkipCompare({ jobId, files, more = 0 }: { jobId: string; files: TimeSkipFile[]; more?: number }) {
   const [at, setAt] = useState(0);
   useEffect(() => { setAt(0); }, [jobId]);
-  const file = files[Math.min(at, files.length - 1)];
+  const activeIndex = files.length > 0 ? Math.max(0, Math.min(at, files.length - 1)) : 0;
+  const file = files[activeIndex];
   if (!file) return null;
   return <section className="tsc" aria-label={tr("Original and updated, side by side")}>
     {files.length > 1 ? <div className="tsc-files" role="tablist" aria-label={tr("Changed files")}>
-      {files.map((f, i) => <button key={f.path} type="button" role="tab" aria-selected={i === at} tabIndex={i === at ? 0 : -1} title={f.path} onClick={() => setAt(i)}
-        onKeyDown={e => { if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); setAt((i + (e.key === 'ArrowRight' ? 1 : files.length - 1)) % files.length); } }}>
+      {files.map((f, i) => <button key={f.path} type="button" role="tab" aria-selected={i === activeIndex} tabIndex={i === activeIndex ? 0 : -1} title={f.path} onClick={() => setAt(i)}
+        onKeyDown={e => { if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') return; if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); const next = (i + (e.key === 'ArrowRight' ? 1 : files.length - 1)) % files.length; setAt(next); e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus(); } }}>
         <Icon name={fileKind(f.path, f) === 'image' ? 'image' : 'file'} size={13}/><span>{baseName(f.path)}</span><small>{statusText(f.status)}</small></button>)}
-      {more > 0 ? <span className="tsc-more">{tr('+{0} more', [more])}</span> : null}
+      {Number.isFinite(more) && more > 0 ? <span className="tsc-more">{tr('+{0} more', [more])}</span> : null}
     </div> : <div className="tsc-one"><Icon name={fileKind(file.path, file) === 'image' ? 'image' : 'file'} size={14}/><strong title={file.path}>{baseName(file.path)}</strong><small>{statusText(file.status)}</small></div>}
     <div className="tsc-stage"><FileView jobId={jobId} file={file}/></div>
   </section>;

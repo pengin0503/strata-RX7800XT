@@ -29,7 +29,8 @@
 // powers are taken out of the per-token scalars and of the accumulator before and after the mma (one FMUL an
 // element, exact).  (D^T = Y^T T^T on tf32x3 with T split at use, the form before this one, cost 30 mma, 32 shuffles
 // and 48 tf32 conversions a warp a chunk against 18 mma now; measured in the commit that changed it.)
-#if !defined(__HIPCC__)
+// GDN Linear-Only guard for RX 7800 XT (gfx1101 / ROCm HIP): never compile SM80 PTX tensor-core scan on HIP.
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #define STRATA_GDN_TC_SM80 1
 #else
@@ -441,7 +442,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
 // NORM (step 5: the output norm fused, the FP16 output written here) is not implemented yet; oc_out takes the FP32
 // output as gdn_chunk_scan_kernel writes it.
 template <bool NORM, bool SPLIT = false, int NP = 3, int NTL = 1>
-__global__ void __launch_bounds__(GTC_CW * 32, 1)
+__global__ void __launch_bounds__((GTC_CW / NTL) * 32, 1)
 gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                    const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                    const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
@@ -682,4 +683,4 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         p[0] = s[j][0]; p[rs] = s[j][1]; p[8] = s[j][2]; p[rs + 8] = s[j][3];
     }
 }
-#endif   // !__HIPCC__
+#endif   // !__HIPCC__ && !STRATA_USE_HIP && !__HIP_PLATFORM_AMD__

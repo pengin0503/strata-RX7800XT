@@ -17,8 +17,10 @@ bool fail(std::string& err, const char* what, cudaError_t e) {
 
 // Strict Win11 ROCm 10 HIP Graph OFF guard (STRATA_HIP_GRAPH=0) to prevent
 // 0xC0000374 heap corruption during capture, instantiation, or teardown.
+// Guarded to HIP builds only so CUDA (e.g. RTX 3060 sm_86) graphs are never blocked.
 bool hip_graph_blocked(std::string& err) {
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if defined(_WIN32)
     err = "HIP graphs are strictly disabled on Windows 11 ROCm 10 (STRATA_HIP_GRAPH=0)";
     return true;
 #else
@@ -27,6 +29,10 @@ bool hip_graph_blocked(std::string& err) {
         err = "HIP graph capture/launch is disabled by STRATA_HIP_GRAPH=0";
         return true;
     }
+    return false;
+#endif
+#else
+    (void) err;
     return false;
 #endif
 }
@@ -133,14 +139,23 @@ bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<voi
 
     CapturedGraph g;
     if (!g.begin(stream_, err)) return false;
+    struct CaptureAbortGuard {
+        cudaStream_t s;
+        bool active = true;
+        ~CaptureAbortGuard() {
+            if (active) {
+                cudaGraph_t junk = nullptr;
+                (void) cudaStreamEndCapture(s, &junk);
+                if (junk != nullptr) (void) cudaGraphDestroy(junk);
+            }
+        }
+    } abort_guard{(cudaStream_t) stream_, true};
     body();
     const cudaError_t body_err = cudaGetLastError();
     if (body_err != cudaSuccess) {
-        cudaGraph_t junk = nullptr;
-        cudaStreamEndCapture((cudaStream_t) stream_, &junk);
-        if (junk != nullptr) cudaGraphDestroy(junk);
         return fail(err, "the capture body left a CUDA error", body_err);
     }
+    abort_guard.active = false;
     if (!g.end(stream_, err)) return false;
 
     graphs_.emplace(k, std::move(g));

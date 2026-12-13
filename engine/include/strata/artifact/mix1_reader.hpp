@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -99,10 +100,13 @@ struct Mix1Entry {
     std::vector<Mix1PlaneSpan> planes;
 
     int64_t rows() const {
-        if (rank == 0) return 0;
+        if (rank == 0 || rank > kMix1MaxRank) return 0;
         if (rank == 1) return 1;
         int64_t r = 1;
-        for (uint32_t i = 0; i + 1 < rank; ++i) r *= shape[i];
+        for (uint32_t i = 0; i + 1 < rank; ++i) {
+            if (shape[i] <= 0 || r > (std::numeric_limits<int64_t>::max)() / shape[i]) return 0;
+            r *= shape[i];
+        }
         return r;
     }
     int64_t cols() const { return rank > 0 ? shape[rank - 1] : 0; }
@@ -155,9 +159,9 @@ public:
         int fd = ::open(path_.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("Mix1Reader: cannot open " + path_);
         struct stat st{};
-        if (fstat(fd, &st) != 0) {
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) {
             ::close(fd);
-            throw std::runtime_error("Mix1Reader: fstat failed");
+            throw std::runtime_error("Mix1Reader: fstat failed or empty file");
         }
         size_ = (uint64_t)st.st_size;
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -278,7 +282,7 @@ private:
         }
         str_off_ = sec_off[0];
         str_bytes_ = sec_cnt[0];
-        if (str_bytes_ == 0 || str_off_ + str_bytes_ > size_) {
+        if (str_bytes_ == 0 || str_off_ > size_ || str_bytes_ > size_ - str_off_) {
             throw std::runtime_error("Mix1Reader: invalid string section");
         }
 
@@ -291,7 +295,7 @@ private:
         // Parse encodings (section 4)
         const uint64_t enc_off = sec_off[4];
         const uint64_t enc_cnt = sec_cnt[4];
-        if (enc_cnt > 0 && (enc_off > size_ || enc_cnt * kMix1EncSize > size_ - enc_off)) {
+        if (enc_cnt > 0 && (enc_off > size_ || enc_cnt > (size_ - enc_off) / kMix1EncSize)) {
             throw std::runtime_error("Mix1Reader: encoding section out of bounds");
         }
         encodings_.resize((size_t)enc_cnt);
@@ -324,10 +328,10 @@ private:
         const uint64_t dir_cnt = sec_cnt[2];
         const uint64_t pl_off = sec_off[3];
         const uint64_t pl_cnt = sec_cnt[3];
-        if (dir_cnt > 0 && (dir_off > size_ || dir_cnt * kMix1EntrySize > size_ - dir_off)) {
+        if (dir_cnt > 0 && (dir_off > size_ || dir_cnt > (size_ - dir_off) / kMix1EntrySize)) {
             throw std::runtime_error("Mix1Reader: directory section out of bounds");
         }
-        if (pl_cnt > 0 && (pl_off > size_ || pl_cnt * kMix1PlaneSize > size_ - pl_off)) {
+        if (pl_cnt > 0 && (pl_off > size_ || pl_cnt > (size_ - pl_off) / kMix1PlaneSize)) {
             throw std::runtime_error("Mix1Reader: plane section out of bounds");
         }
         entries_.resize((size_t)dir_cnt);
@@ -346,6 +350,9 @@ private:
             }
             for (uint32_t d = 0; d < kMix1MaxRank; ++d) {
                 e.shape[d] = read_at<int64_t>(b + 32 + (uint64_t)d * 8);
+                if (d < e.rank && e.shape[d] <= 0) {
+                    throw std::runtime_error("Mix1Reader: non-positive shape dim for " + e.name);
+                }
             }
             e.layer = read_at<int32_t>(b + 80);
             e.expert = read_at<int32_t>(b + 84);
@@ -354,7 +361,10 @@ private:
             const uint64_t pfirst = read_at<uint64_t>(b + 96);
             e.offset = read_at<uint64_t>(b + 104);
             e.nbytes = read_at<uint64_t>(b + 112);
-            if (pfirst + n_pl > pl_cnt) {
+            if (e.offset > size_ || e.nbytes > size_ - e.offset) {
+                throw std::runtime_error("Mix1Reader: tensor byte span out of file range for " + e.name);
+            }
+            if (pfirst > pl_cnt || n_pl > pl_cnt - pfirst) {
                 throw std::runtime_error("Mix1Reader: plane span out of range for " + e.name);
             }
             e.planes.resize(n_pl);
@@ -394,7 +404,7 @@ private:
         // Parse profile (section 6)
         const uint64_t prof_off = sec_off[6];
         const uint64_t prof_cnt = sec_cnt[6];
-        if (prof_cnt > 0 && (prof_off > size_ || prof_cnt * kMix1ProfSize > size_ - prof_off)) {
+        if (prof_cnt > 0 && (prof_off > size_ || prof_cnt > (size_ - prof_off) / kMix1ProfSize)) {
             throw std::runtime_error("Mix1Reader: profile section out of bounds");
         }
         profile_.resize((size_t)prof_cnt);

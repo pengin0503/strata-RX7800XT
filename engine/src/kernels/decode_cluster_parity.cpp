@@ -55,7 +55,9 @@ template <typename T> struct Dev {
     T* p = nullptr;
     size_t n = 0;
     explicit Dev(size_t count) : n(count) { ck(cudaMalloc(&p, count * sizeof(T) + 64), "cudaMalloc"); }
-    ~Dev() { cudaFree(p); }
+    Dev(const Dev&) = delete;
+    Dev& operator=(const Dev&) = delete;
+    ~Dev() { if (p) cudaFree(p); }
     void put(const std::vector<T>& h) {
         ck(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "up");
         // #548 #536: a pageable cudaMemcpy can return before its DMA lands, and the graph replays and the timing
@@ -145,6 +147,7 @@ int run_topk_case(const TopkCase& c, std::mt19937& rng, bool verbose) {
     }
     k::qsa_block_topk(d_sc.p, d_st.p, c.nq, max_blocks, cap, s, d_old.p, nullptr);
     k::qsa_block_topk_ref(d_sc.p, d_st.p, c.nq, max_blocks, cap, s, d_ref.p, nullptr);
+    ck(cudaGetLastError(), "topk launch");
     ck(cudaDeviceSynchronize(), "topk sync");
     const std::vector<int32_t> a = d_new.get(), b = d_old.get(), r = d_ref.get();
     int64_t diff_old = 0, diff_ref = 0, first = -1;
@@ -217,6 +220,7 @@ int run_argmax_case(int nv, int T, int pattern, std::mt19937& rng, bool verbose)
         return 1;
     }
     k::sample_tokens(d_l.p, T, nv, nullptr, 0, sp, d_old.p, nullptr);
+    ck(cudaGetLastError(), "argmax launch");
     ck(cudaDeviceSynchronize(), "argmax sync");
     const std::vector<int> a = d_new.get(), b = d_old.get();
     // and an independent host answer: the lowest index of the largest non-NaN value above -inf, else 0
@@ -246,7 +250,7 @@ int run_graph_case(std::mt19937& rng) {
     Dev<int> a_new((size_t) nq), a_old((size_t) nq);
     ck(cudaMemset(d_new.p, 0, d_new.n * 4), "memset");   // the entries past a row's width: written by neither
     ck(cudaMemset(d_old.p, 0, d_old.n * 4), "memset");
-    cudaStream_t cs;
+    cudaStream_t cs = nullptr;
     ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream");
     cudaGraph_t g = nullptr;
     cudaGraphExec_t ge = nullptr;
@@ -255,11 +259,16 @@ int run_graph_case(std::mt19937& rng) {
     const bool l2 = k::sample_greedy_cluster(d_l.p, nq, nv, a_new.p, cs);
     ck(cudaStreamEndCapture(cs, &g), "end capture");
     if (!l1 && !l2) {   // no cluster code here (a card or a build below sm_90): nothing to compare
-        if (g) cudaGraphDestroy(g);
-        cudaStreamDestroy(cs);
+        if (g) ck(cudaGraphDestroy(g), "graph destroy");
+        ck(cudaStreamDestroy(cs), "stream destroy");
         return -1;
     }
-    if (!l1 || !l2) { std::printf("FAIL graph: one cluster kernel did not run\n"); return 1; }
+    if (!l1 || !l2) {
+        std::printf("FAIL graph: one cluster kernel did not run\n");
+        if (g) cudaGraphDestroy(g);
+        cudaStreamDestroy(cs);
+        return 1;
+    }
     ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");
     int fails = 0;
     for (int rep = 0; rep < 6; ++rep) {
@@ -284,6 +293,7 @@ int run_graph_case(std::mt19937& rng) {
         k::SamplerParams sp;
         sp.greedy = true;
         k::sample_tokens(d_l.p, nq, nv, nullptr, 0, sp, a_old.p, cs);
+        ck(cudaGetLastError(), "graph ref launch");
         ck(cudaStreamSynchronize(cs), "graph sync");
         const auto x = d_new.get(), y = d_old.get();
         const auto u = a_new.get(), v = a_old.get();
@@ -294,26 +304,29 @@ int run_graph_case(std::mt19937& rng) {
         std::printf("%s graph replay %d (ctx %lld): %lld ids, %lld tokens differ\n", d1 || d2 ? "FAIL" : "ok  ", rep,
                     (long long) ctx, (long long) d1, (long long) d2);
     }
-    cudaGraphExecDestroy(ge);
-    cudaGraphDestroy(g);
-    cudaStreamDestroy(cs);
+    ck(cudaGraphExecDestroy(ge), "graph exec destroy");
+    ck(cudaGraphDestroy(g), "graph destroy");
+    ck(cudaStreamDestroy(cs), "stream destroy");
     return fails;
 }
 
 // back-to-back launches on `cs` (the engine's are too: one stream, inside a graph)
 template <typename F> float time_us(cudaStream_t cs, F&& f, int reps = 300) {
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
+    if (reps <= 0) return 0.f;
+    cudaEvent_t a = nullptr, b = nullptr;
+    ck(cudaEventCreate(&a), "event create a");
+    ck(cudaEventCreate(&b), "event create b");
     for (int i = 0; i < 5; ++i) f();
-    cudaEventRecord(a, cs);
+    ck(cudaGetLastError(), "time warmup");
+    ck(cudaEventRecord(a, cs), "event record a");
     for (int i = 0; i < reps; ++i) f();
-    cudaEventRecord(b, cs);
+    ck(cudaGetLastError(), "time launch");
+    ck(cudaEventRecord(b, cs), "event record b");
     ck(cudaEventSynchronize(b), "time");
     float ms = 0.f;
-    cudaEventElapsedTime(&ms, a, b);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
+    ck(cudaEventElapsedTime(&ms, a, b), "event elapsed");
+    ck(cudaEventDestroy(a), "event destroy a");
+    ck(cudaEventDestroy(b), "event destroy b");
     return ms * 1000.f / (float) reps;
 }
 
@@ -321,7 +334,7 @@ int bench() {
     std::mt19937 rng(11);
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
-    cudaStream_t cs;
+    cudaStream_t cs = nullptr;
     ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream");
     std::printf("QSA top-k, per call (us); capacity = context + 272 as the speed runs set --max-context\n");
     for (const int64_t ctx : {32768LL, 131072LL, 262144LL - 272}) {
@@ -349,7 +362,7 @@ int bench() {
             const float t_ref = time_us(cs, [&] { k::qsa_block_topk_ref(sp, st, nq, max_blocks, cap, s, ids, cs); });
             const float t_new = time_us(cs, [&] { k::qsa_block_topk_cluster(sp, st, nq, max_blocks, cap, s, ids, cs); });
             std::printf("  ctx %6lld nq %d: one-CTA dispatch %7.1f  (ref %7.1f)  cluster %6.1f  -> %.1fx\n",
-                        (long long) ctx, nq, t_old, t_ref, t_new, t_old / t_new);
+                        (long long) ctx, nq, t_old, t_ref, t_new, t_new > 0.f ? t_old / t_new : 0.f);
         }
     }
     std::printf("argmax, per call (us)\n");
@@ -365,16 +378,21 @@ int bench() {
             const float t_old = time_us(cs, [&] { k::sample_tokens(d_l.p, T, nv, nullptr, 0, sp, d_o.p, cs); });
             const float t_new = time_us(cs, [&] { k::sample_greedy_cluster(d_l.p, T, nv, d_o.p, cs); });
             std::printf("  n_vocab %6d T %d: one block %6.1f  cluster %5.1f  -> %.1fx\n", nv, T, t_old, t_new,
-                        t_old / t_new);
+                        t_new > 0.f ? t_old / t_new : 0.f);
         }
     }
-    cudaStreamDestroy(cs);
+    ck(cudaStreamDestroy(cs), "bench stream destroy");
     return 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("SKIP: no CUDA/HIP device available\n");
+        return 77;
+    }
     set_env("STRATA_QSA_CLUSTER", "0");     // the dispatchers: the one-CTA kernels (the cluster ones called directly)
     set_env("STRATA_ARGMAX_MULTI", "0");
     const bool do_bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;

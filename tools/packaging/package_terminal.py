@@ -143,6 +143,21 @@ INSTALLER_METAL_TOOLS = ("metal_repack", "stream_experts")
 PROBE = "import jinja2, yaml, regex, psutil, requests, numpy, PIL, tqdm; print('deps ok')"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def run_probe(py: Path, root: Path, code: str = PROBE) -> "subprocess.CompletedProcess[str]":
     """Run the import probe with the bundled interpreter, from the bundle folder, without leaving anything in it.
 
@@ -153,7 +168,8 @@ def run_probe(py: Path, root: Path, code: str = PROBE) -> "subprocess.CompletedP
     env = {**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     for k in ("PYTHONHOME", "PYTHONPATH"):
         env.pop(k, None)
-    return subprocess.run([str(py), "-B", "-c", code], capture_output=True, text=True, cwd=str(root), env=env)
+    return subprocess.run([str(py), "-B", "-c", code], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=120, cwd=str(root), env=env)
 
 
 def host_target() -> str:
@@ -184,8 +200,15 @@ def fetch_python(target: str, cache: Path) -> Path:
     if not archive.exists():
         print(f"fetching the pinned CPython from {pin['url']}")
         part = archive.with_suffix(archive.suffix + ".part")
-        urllib.request.urlretrieve(pin["url"], part)
-        part.replace(archive)
+        try:
+            with urllib.request.urlopen(pin["url"], timeout=120) as resp, part.open("wb") as fh:
+                shutil.copyfileobj(resp, fh, length=1 << 20)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(part, archive)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
     got = sha256(archive)
     if got != pin["sha256"]:
         archive.unlink(missing_ok=True)
@@ -281,10 +304,11 @@ def install_locked(py: Path, lock: Path, root: Path, wheelhouse: Path | None = N
     source = ["--no-index", "--find-links", str(wheelhouse)] if wheelhouse else []
     subprocess.run([str(py), "-m", "pip", "install", "--isolated", "--no-cache-dir", "--no-warn-script-location",
                     "--require-hashes", "--no-deps", "--only-binary=:all:", *source, "-r", str(lock)],
-                   check=True, cwd=str(root), env=env)
-    subprocess.run([str(py), "-m", "pip", "check"], check=True, cwd=str(root), env=env)
+                   check=True, timeout=600, cwd=str(root), env=env)
+    subprocess.run([str(py), "-m", "pip", "check"], check=True, timeout=120, cwd=str(root), env=env)
     listed = subprocess.run([str(py), "-m", "pip", "list", "--format=json", "--isolated"], check=True,
-                            cwd=str(root), env=env, capture_output=True, text=True).stdout
+                            timeout=60, cwd=str(root), env=env, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace").stdout
     have = {re.sub(r"[-_.]+", "-", d["name"]).lower(): d["version"] for d in json.loads(listed)}
     want = lock_names(lock)
     extra = {k: v for k, v in have.items() if k not in want and k not in ("pip", "setuptools", "wheel")}
@@ -376,8 +400,7 @@ def add_sitecustomize(root: Path, target: str) -> str:
     path = lib / "site-packages" / "sitecustomize.py"
     if path.exists() and path.read_text(encoding="utf-8") != SITECUSTOMIZE:
         raise SystemExit(f"{path} already exists and is not Strata's: refusing to replace it")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(SITECUSTOMIZE, encoding="utf-8", newline="\n")
+    _atomic_write_text(path, SITECUSTOMIZE)
     return path.relative_to(root).as_posix()
 
 
@@ -464,17 +487,26 @@ def add_installer(folder: Path, source: Path = ROOT) -> dict:
 
 
 def write_archive(root: Path, name: str, out_dir: Path, kind: str) -> Path:
-    if kind == "zip":
-        path = out_dir / f"{name}.zip"
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            for p in sorted(root.rglob("*")):
-                if p.is_dir():
-                    continue
-                zf.write(p, Path(name, p.relative_to(root)).as_posix())
-        return path
-    path = out_dir / f"{name}.tar.gz"
-    with tarfile.open(path, "w:gz") as tf:
-        tf.add(root, arcname=name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ext = ".zip" if kind == "zip" else ".tar.gz"
+    path = out_dir / f"{name}{ext}"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=str(out_dir))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if kind == "zip":
+            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                for p in sorted(root.rglob("*")):
+                    if p.is_dir():
+                        continue
+                    zf.write(p, Path(name, p.relative_to(root)).as_posix())
+        else:
+            with tarfile.open(tmp_path, "w:gz") as tf:
+                tf.add(root, arcname=name)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -486,8 +518,9 @@ def build_commit(explicit: str | None = None) -> str | None:
         if candidate and re.fullmatch(r"[0-9a-fA-F]{40}", candidate.strip()):
             return candidate.strip().lower()
     try:
-        out = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip().lower()
-    except OSError:                     # no git installed
+        out = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=20).stdout.strip().lower()
+    except (OSError, subprocess.SubprocessError):   # no git installed or timeout
         return None
     return out if re.fullmatch(r"[0-9a-f]{40}", out) else None
 
@@ -545,7 +578,10 @@ def main() -> int:
     try:
         print("unpacking the interpreter")
         with tarfile.open(archive) as tf:
-            tf.extractall(root)
+            if hasattr(tarfile, "tar_filter"):
+                tf.extractall(root, filter="tar")
+            else:
+                tf.extractall(root)
         py = root / pin["python"]
         if not py.exists():
             raise SystemExit(f"the archive did not produce {py}")
@@ -569,10 +605,10 @@ def main() -> int:
                 raise SystemExit(f"missing tools module: {item}")
             shutil.copy2(src, tools_dir / item)
         installer = None if args.no_installer else add_installer(root)
-        (root / "VERSION").write_text(version + "\n", encoding="utf-8")
+        _atomic_write_text(root / "VERSION", version + "\n")
         # the commit the archive was built from: `strata bench run` records it (an archive has no .git to ask)
         if commit:
-            (root / "COMMIT").write_text(commit + "\n", encoding="utf-8")
+            _atomic_write_text(root / "COMMIT", commit + "\n")
 
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
@@ -605,7 +641,7 @@ def main() -> int:
         if not args.skip_deps and probe.returncode != 0:
             raise SystemExit("the bundled interpreter cannot import the runtime packages")
 
-        (root / "README.txt").write_text(_readme(version, target), encoding="utf-8")
+        _atomic_write_text(root / "README.txt", _readme(version, target))
 
         archive_path = write_archive(root, name, out_dir, pin["archive"])
         digest = sha256(archive_path)
@@ -615,7 +651,7 @@ def main() -> int:
         print(f"  sha256 {digest}")
 
         manifest = out_dir / f"{name}.manifest.json"
-        manifest.write_text(json.dumps({
+        _atomic_write_text(manifest, json.dumps({
             "name": name,
             "version": version,
             "target": target,
@@ -634,7 +670,7 @@ def main() -> int:
             "installer": installer,
             "excludes": ["engine binary", "model weights", "prepared data", "UI", "node_modules"],
             "deps_installed": not args.skip_deps,
-        }, indent=2) + "\n", encoding="utf-8")
+        }, indent=2) + "\n")
         print(f"  manifest {manifest}")
         return 0
     finally:

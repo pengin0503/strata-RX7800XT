@@ -21,6 +21,7 @@
 //       * Q4Lite S_K formats: S8_K packed/file (q4_gemv.cu) and codes 1..8 (q4_moe.cu)
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -38,32 +39,70 @@ namespace strata::kernels::gfx1101 {
 // 0. Runtime Gate (Opt-In, Default OFF, gfx11* Architecture Guard)
 // ===========================================================================
 inline bool fused_gemv_env_enabled() noexcept {
-    static const bool on = []() {
-        const char* v = std::getenv("STRATA_GFX1101_FUSED_GEMV");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_GFX1101_FUSED_GEMV");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline bool is_gfx11_wmma_arch(const char* gcn) noexcept {
+    if (gcn == nullptr) return false;
+    auto eq = [&](const char* target) noexcept {
+        const std::size_t n = std::strlen(target);
+        return std::strncmp(gcn, target, n) == 0 && (gcn[n] == '\0' || gcn[n] == ':');
+    };
+    return eq("gfx1100") || eq("gfx1101") || eq("gfx1102") || eq("gfx1103") || eq("gfx1150") || eq("gfx1151");
 }
 
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
 inline bool is_gfx11_device() noexcept {
-    static const bool ok = []() {
-        int dev = 0;
-        if (hipGetDevice(&dev) != hipSuccess) return false;
+    static std::atomic<int> cache[64]{};  // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
+        return false;
+    }
+    int c = cache[dev].load(std::memory_order_acquire);
+    if (c == 0) {
         hipDeviceProp_t dp{};
-        if (hipGetDeviceProperties(&dp, dev) != hipSuccess) return false;
-        return std::strncmp(dp.gcnArchName, "gfx11", 5) == 0;
-    }();
-    return ok;
+        bool ok = false;
+        if (hipGetDeviceProperties(&dp, dev) == hipSuccess) {
+#if defined(__HIP_PLATFORM_AMD__)
+            ok = (dp.warpSize == 32) && is_gfx11_wmma_arch(dp.gcnArchName);
+#else
+            ok = false;
+#endif
+        } else {
+            (void) hipGetLastError();
+        }
+        c = ok ? 2 : 1;
+        cache[dev].store(c, std::memory_order_release);
+    }
+    return c == 2;
 }
 
 inline bool fused_gemv_enabled() noexcept {
     return fused_gemv_env_enabled() && is_gfx11_device();
 }
 
+#if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 // ===========================================================================
 // 1. RDNA3 (gfx1101) Non-Temporal (MALL-Bypass / dlc) & Wave32 Primitives
 // ===========================================================================
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gfx1101_fused_dequant_gemv.cuh requires Wave32");
+#endif
+
+// WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier; leaves global VMEM prefetches in flight).
+__device__ __forceinline__ void gfx1101_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 template <typename T>
 __device__ __forceinline__ T nt_ld(const T* p) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -99,7 +138,7 @@ __device__ __forceinline__ float nt_ld_half_f32(const void* p) {
 }
 
 __device__ __forceinline__ float2 nt_ld_half2_f32(const void* p) {
-    const uint32_t raw = nt_ld(static_cast<const uint32_t*>(p));
+    const uint32_t raw = nt_ld_b2_u32(p, 0);
     __half2 h2;
     __builtin_memcpy(&h2, &raw, sizeof(h2));
     return __half22float2(h2);
@@ -132,9 +171,7 @@ __device__ __forceinline__ int gfx11_iq_sign_negate(uint32_t grid, uint32_t s4) 
 template <int SUBWARP>
 __device__ __forceinline__ float dpp_subwarp_sum(float v) {
     static_assert(SUBWARP == 8 || SUBWARP == 16 || SUBWARP == 32, "SUBWARP must be 8, 16, or 32");
-#if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_DEVICE_COMPILE__)
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
@@ -144,14 +181,12 @@ __device__ __forceinline__ float dpp_subwarp_sum(float v) {
     if constexpr (SUBWARP == 32) {
         v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
     }
-    return v;
 #else
-#pragma unroll
-    for (int off = SUBWARP >> 1; off >= 1; off >>= 1) {
+    for (int off = 1; off < SUBWARP; off <<= 1) {
         v += __shfl_xor(v, off, SUBWARP);
     }
-    return v;
 #endif
+    return v;
 }
 
 // ===========================================================================
@@ -190,7 +225,7 @@ struct GgmlFusedTrait<22> {
         for (int i = 0; i < 4; ++i) {
             sgrid[tid + i * 256] = iq2s_grid[tid + i * 256];
         }
-        __syncthreads();
+        gfx1101_lds_barrier();
     }
 
     template <int NC>
@@ -252,7 +287,7 @@ struct GgmlFusedTrait<18> {
     __device__ static __forceinline__ void init_lds(uint64_t* sgrid64, int tid) {
         auto* sgrid = reinterpret_cast<uint32_t*>(sgrid64);
         sgrid[tid] = iq3xxs_grid[tid];
-        __syncthreads();
+        gfx1101_lds_barrier();
     }
 
     template <int NC>
@@ -412,7 +447,7 @@ inline void launch_ggml_gemv_sw(
 inline bool launch_ggml_gemv(
     int ggml_type, const uint8_t* W, std::size_t rb, const block_q8_1* X, float* Y,
     int n_in, int n_out, int ncols, float gscale, hipStream_t s) {
-    if (!W || !X || !Y || n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || ncols < 1) return false;
+    if (!W || !X || !Y || rb == 0 || n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || ncols < 1) return false;
     auto dispatch_ty = [&](auto ty_tag) {
         constexpr int TY = decltype(ty_tag)::value;
         const int n_items = (n_in / GgmlFusedTrait<TY>::qk) * GgmlFusedTrait<TY>::ipb;
@@ -506,6 +541,9 @@ template <int NT, bool FILE_FORM>
 inline void launch_s8_gemv_nt(
     const void* qv, const float* ep, int rows, int K,
     const float* x, float* out, int out_stride, int nv, hipStream_t s) {
+    if (!qv || (!FILE_FORM && !ep) || !x || !out || rows <= 0 || K <= 0 || (K & 255) != 0 || nv <= 0 || out_stride < rows) {
+        return;
+    }
     const unsigned blocks = static_cast<unsigned>((rows + 7) / 8);
     gfx1101_s8_gemv_nt_kernel<NT, FILE_FORM><<<blocks, 256, 0, s>>>(qv, ep, rows, K, x, out, out_stride, nv);
 }
@@ -617,8 +655,9 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
 
     const int code = DN ? d.dn_code : d.gu_code;
     if (code == 7) {
+        if (!e8p) return;
         for (int i = threadIdx.x; i < 512; i += 256) s_tab[i] = e8p[i];
-        __syncthreads();
+        gfx1101_lds_barrier();
     } else if (code == 1) {
         const int b = threadIdx.x;
         uint32_t lo = 0, hi = 0;
@@ -633,7 +672,7 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
         }
         s_tab[2 * b]     = lo;
         s_tab[2 * b + 1] = hi;
-        __syncthreads();
+        gfx1101_lds_barrier();
     }
 
     constexpr int kRPB = 256 / SUBWARP;
@@ -716,6 +755,9 @@ inline void launch_moe_sk_gemv(
     int layer_base, const int* idx, int N, int top_k, int rows, int K, int I,
     const void* act, float* out, const uint8_t* const* slab_ptrs,
     const uint32_t* e8p, hipStream_t s) {
+    if ((!slab_ptrs && !sec4) || !desc || !idx || !act || !out || N <= 0 || top_k <= 0 || rows <= 0 || K <= 0 || (K & 255) != 0) {
+        return;
+    }
     const int P = N * top_k;
     if (K <= 512) {
         // 8-lane subwarps -> 32 rows/WG (eliminates latency starvation on K=512 down projection)
@@ -736,6 +778,7 @@ inline void launch_moe_sk_gemv(
 }
 
 #endif  // defined(Q4_HD)
+#endif  // defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 #endif  // defined(__HIPCC__) || defined(STRATA_USE_HIP)
 
 }  // namespace strata::kernels::gfx1101

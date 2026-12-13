@@ -47,12 +47,15 @@ serving untouched.
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 from strata_control import sysinfo
 from strata_control.childenv import quiet_crash_env
 import statistics
 import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -214,10 +217,24 @@ def engine_env(engine: Path | str) -> dict[str, str] | None:
     folder = Path(engine).resolve().parent
     if not (folder / "engine-component.json").is_file():
         return None
-    var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+    var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
     env = quiet_crash_env(dict(os.environ))
     from strata_control import engine_component
-    env[var] = os.pathsep.join(engine_component.package_lib_dirs(folder) + ([env[var]] if env.get(var) else []))
+    dirs = list(engine_component.package_lib_dirs(folder))
+    if sys.platform.startswith("linux"):
+        rocm_root = env.get("ROCM_PATH") or "/opt/rocm"
+        for sub in ("lib", "lib64"):
+            cand = str(Path(rocm_root) / sub)
+            if Path(cand).is_dir() and cand not in dirs:
+                dirs.append(cand)
+        for cuda_root in (env.get("CUDA_HOME"), env.get("CUDA_PATH"), "/usr/local/cuda"):
+            if not cuda_root:
+                continue
+            cand = str(Path(cuda_root) / "lib64")
+            if Path(cand).is_dir() and cand not in dirs:
+                dirs.append(cand)
+    existing = [p for p in env.get(var, "").split(os.pathsep) if p]
+    env[var] = os.pathsep.join(dirs + [p for p in existing if p not in dirs])
     return env
 
 
@@ -236,7 +253,7 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
     probe costs one short process per flag, so only the wanted ones are probed.
     """
     try:
-        proc = subprocess.run([*engine_command(engine), "--help"], capture_output=True, text=True, errors="replace", timeout=20,
+        proc = subprocess.run([*engine_command(engine), "--help"], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=20,
                               env=engine_env(engine))
     except (OSError, subprocess.SubprocessError):
         return None
@@ -263,8 +280,8 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
     value into an unknown *positional* argument and produce the same "unknown argument" line.
     """
     try:
-        proc = subprocess.run([*engine_command(engine), flag], capture_output=True, text=True,
-                              timeout=timeout, env=engine_env(engine))
+        proc = subprocess.run([*engine_command(engine), flag], capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout, env=engine_env(engine))
     except (OSError, subprocess.SubprocessError):
         return False
     answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -296,11 +313,13 @@ class Candidate:
         return self.status == "PASS" and bool(self.metrics)
 
     def median(self, metric: str) -> float | None:
-        vals = [m[metric] for m in self.metrics if isinstance(m.get(metric), (int, float))]
+        vals = [float(m[metric]) for m in self.metrics
+                if isinstance(m.get(metric), (int, float)) and not isinstance(m.get(metric), bool) and math.isfinite(float(m[metric]))]
         return statistics.median(vals) if vals else None
 
     def worst(self, metric: str) -> float | None:
-        vals = [m[metric] for m in self.metrics if isinstance(m.get(metric), (int, float))]
+        vals = [float(m[metric]) for m in self.metrics
+                if isinstance(m.get(metric), (int, float)) and not isinstance(m.get(metric), bool) and math.isfinite(float(m[metric]))]
         return min(vals) if vals else None
 
     def to_dict(self) -> dict[str, Any]:
@@ -404,9 +423,25 @@ class Tuner:
         }
 
     def save(self) -> None:
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
-        atomic.replace(tmp, self.state_file)
+        payload = json.dumps(self.to_dict(), indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=".job-", suffix=".tmp", dir=self.state_file.parent)
+        tmp = Path(tmp_name)
+        try:
+            try:
+                stream = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            atomic.replace(tmp, self.state_file)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _report_or_none(self) -> dict[str, Any] | None:
         if self.state not in ("completed", "cancelled", "failed"):
@@ -447,14 +482,32 @@ class Tuner:
         try:
             fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            other = json.loads(lease.read_text(encoding="utf-8")) if lease.exists() else {}
+            other: dict[str, Any] = {}
+            if lease.exists():
+                try:
+                    loaded = json.loads(lease.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        other = loaded
+                except (OSError, ValueError):
+                    pass
             raise RuntimeError(
                 "another tuning job holds the exclusive device lease "
                 f"({other.get('id', 'unknown')}, pid {other.get('pid', '?')}); "
                 "finish or cancel it, or remove the lease if that job is gone") from None
-        with os.fdopen(fd, "w") as fh:
-            json.dump({"id": self.id, "pid": os.getpid(), "at": self.clock(),
-                       "devices": self.plan.devices}, fh)
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            lease.unlink(missing_ok=True)
+            raise
+        try:
+            with fh:
+                json.dump({"id": self.id, "pid": os.getpid(), "at": self.clock(),
+                           "devices": self.plan.devices}, fh)
+                fh.flush()
+        except BaseException:
+            lease.unlink(missing_ok=True)
+            raise
         self._lease = lease
 
     def _release_lease(self) -> None:
@@ -557,7 +610,8 @@ class Tuner:
             # Order matters: these two rejections must happen *before* the measurement is recorded,
             # otherwise a fast but incorrect configuration accumulates passing metrics and its
             # reason gets overwritten with PASS.
-            if not isinstance(m.get("tokens_per_s"), (int, float)) or not m["tokens_per_s"]:
+            tps = m.get("tokens_per_s") if isinstance(m, dict) else None
+            if not isinstance(tps, (int, float)) or isinstance(tps, bool) or not math.isfinite(float(tps)) or tps <= 0:
                 # A configuration that produced no tokens is not a slow configuration; it failed.
                 candidate.status = "NO_TOKENS"
                 candidate.reason = "the engine produced no tokens"
@@ -566,7 +620,8 @@ class Tuner:
                 candidate.status = "INVALID"
                 candidate.reason = "a correctness check failed for this configuration"
                 return
-            candidate.metrics.append({k: v for k, v in m.items() if isinstance(v, (int, float))})
+            candidate.metrics.append({k: float(v) for k, v in m.items()
+                                      if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))})
         candidate.status = "PASS"
 
     def _grid(self) -> list[dict[str, Any]]:
@@ -677,7 +732,7 @@ class Tuner:
         drift = None
         if baselines and rechecks:
             first, last = baselines[0].median(metric), rechecks[-1].median(metric)
-            if first is not None and last is not None and first:
+            if first is not None and last is not None and math.isfinite(first) and math.isfinite(last) and first != 0:
                 drift = {"metric": metric, "first": first, "last": last,
                          "relative": (last - first) / first,
                          "note": ("the baseline was measured again after the sweep; a large "
@@ -720,11 +775,15 @@ class Tuner:
         """How many combinations the offered dimensions describe, before any bound."""
         offered = {x.get("id") for x in self.plan.dimensions}
         total = 1
+        matched = False
         for dim in DIMENSIONS:
             if dim.id in offered:
                 spec = next(x for x in self.plan.dimensions if x.get("id") == dim.id)
-                total *= len(spec.get("values") or dim.values)
-        return total if offered else 0
+                vals = spec.get("values") or dim.values
+                if vals:
+                    total *= len(vals)
+                    matched = True
+        return total if matched else 0
 
     def _record_history(self) -> None:
         """Store this sweep and report what it is comparable to.
@@ -831,7 +890,8 @@ def verify_exported(engine: Path, args: dict[str, str], measure: Callable[[dict[
         except Exception as e:  # noqa: BLE001
             return {"verified": False, "reason": f"the exported configuration failed to run: {e}",
                     "measurements": results}
-        if not isinstance(m.get("tokens_per_s"), (int, float)) or not m["tokens_per_s"]:
+        tps = m.get("tokens_per_s") if isinstance(m, dict) else None
+        if not isinstance(tps, (int, float)) or isinstance(tps, bool) or not math.isfinite(float(tps)) or tps <= 0:
             return {"verified": False, "reason": "the exported configuration produced no tokens",
                     "measurements": results}
         if m.get("correct") is False:

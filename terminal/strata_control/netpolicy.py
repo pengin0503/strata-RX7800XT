@@ -36,6 +36,7 @@ from __future__ import annotations
 import errno
 import http.client
 import json
+import math
 import re
 import socket
 import ssl
@@ -127,7 +128,7 @@ def kind(exc: BaseException | None) -> str:
         return "offline"
     if isinstance(exc, OSError) and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
         return "offline"
-    if isinstance(exc, (TimeoutError, socket.timeout)):
+    if isinstance(exc, TimeoutError):
         return "no_answer"
     if isinstance(exc, ssl.SSLError) and "timed out" in str(exc).lower():
         return "no_answer"
@@ -224,7 +225,7 @@ class RefusalNote:
             return {}
         if not isinstance(data, dict):
             return {}
-        return {str(k): float(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+        return {str(k): float(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
 
     def _save(self, data: dict[str, float]) -> None:
         try:
@@ -331,7 +332,7 @@ def _bounded_getaddrinfo(host: str, port: int, limit: float) -> list:
 
 
 def _numeric(timeout) -> float | None:
-    return float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0 else None
+    return float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0 else None
 
 
 def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):  # type: ignore[attr-defined]
@@ -348,13 +349,20 @@ def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_ad
         left = deadline - time.monotonic()
         if left <= 0:
             break
-        try:                                                     # through socket.create_connection (a numeric address: no second lookup)
-            sock = socket.create_connection(sa[:2], left, source_address)
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(left)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
             sock.settimeout(max(0.05, deadline - time.monotonic()))
             return sock
         except OSError as exc:
             last = exc
-    if last is not None and not isinstance(last, (TimeoutError, socket.timeout)):
+            if sock is not None:
+                sock.close()
+    if last is not None and not isinstance(last, TimeoutError):
         raise last
     raise TimeoutError(f"{host} did not accept a connection within {limit:.0f} s")
 
@@ -524,5 +532,5 @@ class StallClock:
         return self.idle() >= self.give_up
 
     def words(self, what: str, have: int, total: int) -> tuple[str, str]:
-        pct = int(100 * have // total) if total else 0
+        pct = max(0, min(100, int(100 * have // total))) if total > 0 and have > 0 else 0
         return (WORDS["stalled"].format(minutes=max(1, int(self.give_up // 60)), what=what, percent=pct), WORDS["stalled_next"])

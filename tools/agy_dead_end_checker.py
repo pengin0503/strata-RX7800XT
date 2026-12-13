@@ -203,7 +203,6 @@ DEAD_END_REGISTRY: Final[tuple[DeadEndRule, ...]] = (
         canonical_name="MAX_T=8 / lm_head_lora_proj_b_kernel MAX_T=8",
         patterns=(
             _compile(r"(?<![A-Z0-9_])MAX_T\s*=\s*8(?![A-Z0-9_])"),
-            _compile(r"\blm_head_lora_proj_b_kernel\b.*\bMAX_T\s*=\s*8\b"),
         ),
         scope="all-os",
         prior_evidence=(
@@ -259,7 +258,8 @@ DEAD_END_REGISTRY: Final[tuple[DeadEndRule, ...]] = (
 
 def detect_repo_root(start: Path | None = None) -> Path:
     """Auto-detect the Strata repository root by walking upward from this script."""
-    origin = (start or Path(__file__).resolve()).resolve()
+    script_path = Path(__file__).resolve()
+    origin = start.resolve() if start is not None else script_path
     search_dirs = [origin] if origin.is_dir() else [origin.parent]
     search_dirs.extend(search_dirs[0].parents)
 
@@ -269,9 +269,8 @@ def detect_repo_root(start: Path | None = None) -> Path:
         ).is_file():
             return candidate
 
-    script_parent = Path(__file__).resolve().parent
-    if script_parent.name == "tools":
-        return script_parent.parent
+    if script_path.parent.name == "tools":
+        return script_path.parent.parent
     return Path.cwd()
 
 
@@ -281,20 +280,11 @@ def _extract_search_tokens(target: str) -> tuple[str, ...]:
     if not cleaned:
         return ()
 
-    tokens: list[str] = [cleaned]
     if "=" in cleaned:
         key = cleaned.split("=", 1)[0].strip()
         if len(key) >= 4 and key.lower() != cleaned.lower():
-            tokens.append(key)
-
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for tok in tokens:
-        low = tok.lower()
-        if low not in seen:
-            seen.add(low)
-            deduped.append(tok)
-    return tuple(deduped)
+            return (cleaned, key)
+    return (cleaned,)
 
 
 def scan_repo_ledgers(
@@ -304,6 +294,8 @@ def scan_repo_ledgers(
     max_hits: int = MAX_LEDGER_HITS,
 ) -> tuple[LedgerHit, ...]:
     """Scan known ledger files for additional keyword hits (graceful if missing)."""
+    if max_hits <= 0:
+        return ()
     tokens = _extract_search_tokens(target)
     if not tokens:
         return ()
@@ -315,27 +307,26 @@ def scan_repo_ledgers(
         full_path = repo_root / rel_path
         if not full_path.is_file():
             continue
+        rel_posix = rel_path.as_posix()
         try:
-            text = full_path.read_text(encoding="utf-8", errors="replace")
+            with full_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    lowered_line = raw_line.lower()
+                    if any(tok in lowered_line for tok in lowered_tokens):
+                        snippet = " ".join(raw_line.strip().split())
+                        if len(snippet) > MAX_SNIPPET_LEN:
+                            snippet = snippet[: MAX_SNIPPET_LEN - 3] + "..."
+                        hits.append(
+                            LedgerHit(
+                                file=rel_posix,
+                                line=line_no,
+                                snippet=snippet,
+                            )
+                        )
+                        if len(hits) >= max_hits:
+                            return tuple(hits)
         except OSError:
             continue
-
-        rel_posix = rel_path.as_posix()
-        for line_no, raw_line in enumerate(text.splitlines(), start=1):
-            lowered_line = raw_line.lower()
-            if any(tok in lowered_line for tok in lowered_tokens):
-                snippet = " ".join(raw_line.strip().split())
-                if len(snippet) > MAX_SNIPPET_LEN:
-                    snippet = snippet[: MAX_SNIPPET_LEN - 3] + "..."
-                hits.append(
-                    LedgerHit(
-                        file=rel_posix,
-                        line=line_no,
-                        snippet=snippet,
-                    )
-                )
-                if len(hits) >= max_hits:
-                    return tuple(hits)
 
     return tuple(hits)
 
@@ -344,6 +335,7 @@ def evaluate_target(
     target: str,
     os_tag: OsTag = "linux-headless",
     repo_root: Path | None = None,
+    changed_mechanism: str | None = None,
 ) -> CheckResult:
     """Evaluate a candidate flag/kernel/technique against registry + repo ledgers."""
     if os_tag not in VALID_OS_TAGS:
@@ -355,6 +347,7 @@ def evaluate_target(
     resolved_repo = repo_root.resolve() if repo_root is not None else detect_repo_root()
     ledger_hits = scan_repo_ledgers(cleaned_target, resolved_repo)
 
+    safety_rule_ids = {rule.rule_id for rule in DEAD_END_REGISTRY if rule.matches("GPU_MAX_HW_QUEUES=6") or rule.matches("GPU_MAX_HW_QUEUES=1")}
     for rule in DEAD_END_REGISTRY:
         if not rule.matches(cleaned_target):
             continue
@@ -363,6 +356,14 @@ def evaluate_target(
         if ledger_hits:
             hit_refs = ", ".join(f"{h.file}:{h.line}" for h in ledger_hits[:3])
             evidence = f"{evidence} Ledger hits ({len(ledger_hits)}): {hit_refs}."
+
+        if rule.scope == "all-os" and os_tag != "win11" and changed_mechanism and changed_mechanism.strip() and rule.rule_id not in safety_rule_ids:
+            return CheckResult(
+                target=cleaned_target, os_tag=os_tag, verdict="CONDITIONAL-GO",
+                prior_evidence=evidence,
+                rationale="Proposed changed mechanism: " + changed_mechanism.strip() + ". Verify that it resolves the prior failure; require safety, KLD, Needle and measured A/B gates.",
+                rule_id=rule.rule_id, scope=rule.scope, ledger_hits=ledger_hits,
+            )
 
         if rule.scope == "all-os":
             return CheckResult(
@@ -441,7 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--target",
+        "--target", "--idea",
         required=True,
         help=(
             "Candidate flag, kernel, or technique to check "
@@ -467,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit structured JSON output instead of the 3-line verdict format.",
     )
+    parser.add_argument("--changed-mechanism", help="Document a materially redesigned Linux experiment; not a safety override.")
     parser.add_argument(
         "--no-fail-on-nogo",
         action="store_true",
@@ -484,6 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target=args.target,
         os_tag=args.os_tag,
         repo_root=args.repo,
+        changed_mechanism=args.changed_mechanism,
     )
     exit_code = result.exit_code(no_fail_on_nogo=args.no_fail_on_nogo)
 

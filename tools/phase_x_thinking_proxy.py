@@ -23,11 +23,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+MAX_BODY_BYTES = 32 * 1024 * 1024
+_WINNER_B_RE = re.compile(r'"winner"\s*:\s*"B"')
 
 CODE_OR_STEM_RE = re.compile(
     r"(```|def |class |struct |#include|__global__|hipcc|CMake|pytest|SELECT |theorem|proof|"
@@ -48,7 +52,7 @@ def post_json(url: str, payload: dict[str, Any], timeout: int = 600) -> dict[str
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
 def choose_cot_route(messages: list[dict[str, Any]]) -> str:
@@ -93,9 +97,29 @@ def mean_top_logprob_confidence(choice: dict[str, Any]) -> float:
     vals: list[float] = []
     for tok in lp:
         top = tok.get("top_logprobs") or []
-        if top:
-            vals.append(-sum(float(t.get("logprob", -10.0)) for t in top) / len(top))
+        finite_lps: list[float] = []
+        for t in top:
+            raw_lp = t.get("logprob", -10.0)
+            if raw_lp is None:
+                continue
+            try:
+                fval = float(raw_lp)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fval):
+                finite_lps.append(fval)
+        if finite_lps:
+            vals.append(-sum(finite_lps) / len(finite_lps))
     return sum(vals) / len(vals) if vals else 0.0
+
+
+def _first_choice(resp: Any) -> dict[str, Any]:
+    if not isinstance(resp, dict):
+        return {}
+    choices = resp.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        return choices[0]
+    return {}
 
 
 def run_factored_cove(upstream: str, model: str, draft: str, question: str) -> dict[str, Any]:
@@ -116,10 +140,12 @@ def run_factored_cove(upstream: str, model: str, draft: str, question: str) -> d
             ],
         },
     )
-    raw_plan = plan_resp["choices"][0]["message"].get("content", "[]")
+    plan_ch = _first_choice(plan_resp)
+    raw_plan = ((plan_ch.get("message") or {}).get("content", "[]") if plan_ch else "[]") or "[]"
     try:
         m = re.search(r"\[[\s\S]*\]", raw_plan)
-        questions = json.loads(m.group(0)) if m else []
+        parsed = json.loads(m.group(0)) if m else []
+        questions = parsed if isinstance(parsed, list) else []
     except Exception:
         questions = []
 
@@ -141,9 +167,9 @@ def run_factored_cove(upstream: str, model: str, draft: str, question: str) -> d
                 ],
             },
         )
-        verifications.append(
-            {"question": q, "answer": v_resp["choices"][0]["message"].get("content", "")}
-        )
+        v_ch = _first_choice(v_resp)
+        v_ans = (v_ch.get("message") or {}).get("content", "") if v_ch else ""
+        verifications.append({"question": q, "answer": v_ans})
 
     slate = "\n".join(f"- Q: {v['question']}\n  A: {v['answer']}" for v in verifications)
     final_resp = post_json(
@@ -165,8 +191,10 @@ def run_factored_cove(upstream: str, model: str, draft: str, question: str) -> d
             ],
         },
     )
+    final_ch = _first_choice(final_resp)
+    final_content = (final_ch.get("message") or {}).get("content", "") if final_ch else ""
     return {
-        "verified_content": final_resp["choices"][0]["message"].get("content", ""),
+        "verified_content": final_content,
         "checks": verifications,
     }
 
@@ -194,10 +222,10 @@ def run_deepconf_v1(
                 "top_logprobs": 10,
             },
         )
-        ch = resp["choices"][0]
+        ch = _first_choice(resp)
         candidates.append(
             {
-                "content": ch["message"].get("content", ""),
+                "content": (ch.get("message") or {}).get("content", ""),
                 "confidence": mean_top_logprob_confidence(ch),
             }
         )
@@ -223,8 +251,16 @@ def run_deepconf_v1(
             ],
         },
     )
-    verdict_raw = judge_resp["choices"][0]["message"].get("content", "")
-    winner = b if '"winner": "B"' in verdict_raw or '"winner":"B"' in verdict_raw else a
+    judge_ch = _first_choice(judge_resp)
+    verdict_raw = ((judge_ch.get("message") or {}).get("content", "") if judge_ch else "") or ""
+    winner = a
+    try:
+        jm = re.search(r"\{[\s\S]*\}", verdict_raw)
+        if jm and json.loads(jm.group(0)).get("winner") == "B":
+            winner = b
+    except Exception:
+        if _WINNER_B_RE.search(verdict_raw):
+            winner = b
     return {"winner": winner, "candidates": candidates, "judge_raw": verdict_raw}
 
 
@@ -242,28 +278,79 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _handle_upstream_error(self, exc: Exception) -> None:
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                err_text = exc.read().decode("utf-8", errors="replace")
+            finally:
+                exc.close()
+            self._send_json(exc.code, {"error": err_text})
+        elif isinstance(exc, TimeoutError):
+            self._send_json(504, {"error": f"Upstream timeout: {exc}"})
+        else:
+            self._send_json(502, {"error": f"Upstream request failed: {exc}"})
+
     def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length header"})
+            return
+        if length < 0:
+            self._send_json(400, {"error": "Negative Content-Length header"})
+            return
+        if length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": f"Request body exceeds {MAX_BODY_BYTES} bytes"})
+            return
+
+        try:
+            raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+            body = json.loads(raw_body) if raw_body.strip() else {}
+        except json.JSONDecodeError as exc:
+            self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "Request body must be a JSON object"})
+            return
 
         if self.path == "/v1/verify/factored_cove":
-            res = run_factored_cove(
-                self.upstream,
-                body.get("model", "qwen4"),
-                body.get("draft", ""),
-                body.get("question", ""),
-            )
+            try:
+                res = run_factored_cove(
+                    self.upstream,
+                    body.get("model", "qwen4"),
+                    body.get("draft", ""),
+                    body.get("question", ""),
+                )
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                self._handle_upstream_error(exc)
+                return
             self._send_json(200, res)
             return
 
         if self.path == "/v1/reasoning/deepconf_v1":
-            res = run_deepconf_v1(
-                self.upstream,
-                body.get("model", "qwen4"),
-                body.get("messages", []),
-                int(body.get("n_samples", 4)),
-                int(body.get("max_tokens", 2048)),
-            )
+            try:
+                raw_n = body.get("n_samples")
+                n_samples = int(raw_n) if raw_n is not None else 4
+                raw_mt = body.get("max_tokens")
+                max_tokens = int(raw_mt) if raw_mt is not None else 2048
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "Invalid n_samples or max_tokens"})
+                return
+            raw_msgs = body.get("messages", [])
+            if not isinstance(raw_msgs, list):
+                self._send_json(400, {"error": "messages must be a JSON array"})
+                return
+            try:
+                res = run_deepconf_v1(
+                    self.upstream,
+                    body.get("model", "qwen4"),
+                    raw_msgs,
+                    n_samples,
+                    max_tokens,
+                )
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                self._handle_upstream_error(exc)
+                return
             self._send_json(200, res)
             return
 
@@ -275,30 +362,46 @@ class ProxyHandler(BaseHTTPRequestHandler):
             body.setdefault("top_k", 20)
 
             if self.hesitation_bias:
-                lb = dict(body.get("logit_bias") or {})
+                raw_lb = body.get("logit_bias")
+                if raw_lb is not None and not isinstance(raw_lb, dict):
+                    self._send_json(400, {"error": "logit_bias must be a JSON object"})
+                    return
+                lb = dict(raw_lb or {})
                 for k, v in self.hesitation_bias.items():
                     lb.setdefault(k, v)
                 body["logit_bias"] = lb
 
             try:
                 resp = post_json(f"{self.upstream}{self.path}", body)
-            except urllib.error.HTTPError as exc:
-                self._send_json(exc.code, {"error": exc.read().decode("utf-8", errors="replace")})
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                self._handle_upstream_error(exc)
                 return
 
-            choices = resp.get("choices") or []
-            if choices and not (choices[0].get("message") or {}).get("content"):
-                reasoning = (choices[0].get("message") or {}).get("reasoning_content") or ""
-                if reasoning:
+            first_ch = _first_choice(resp)
+            first_msg = first_ch.get("message") if isinstance(first_ch.get("message"), dict) else {}
+            if first_ch and not first_msg.get("content"):
+                reasoning = first_msg.get("reasoning_content") or ""
+                if reasoning and isinstance(body.get("messages"), list):
                     followup = dict(body)
-                    followup["max_tokens"] = min(int(body.get("max_tokens", 2048)), 1024)
+                    raw_mt = body.get("max_tokens")
+                    try:
+                        req_mt = int(raw_mt) if raw_mt is not None else 2048
+                    except (TypeError, ValueError):
+                        req_mt = 2048
+                    followup["max_tokens"] = min(max(1, req_mt), 1024)
                     followup["chat_template_kwargs"] = {"reasoning_effort": "off"}
-                    followup["messages"] = list(body.get("messages") or []) + [
-                        {"role": "assistant", "content": f"<think>\n{reasoning[:self.hard_think_cap * 4]}\n</think>\n"},
+                    think_chars = max(0, self.hard_think_cap) * 4
+                    followup["messages"] = list(body["messages"]) + [
+                        {"role": "assistant", "content": f"<think>\n{reasoning[:think_chars]}\n</think>\n"},
                         {"role": "user", "content": "思考を終了し、結論と最終回答のみ簡潔に出力してください。"},
                     ]
                     try:
                         resp = post_json(f"{self.upstream}{self.path}", followup)
+                    except urllib.error.HTTPError as exc:
+                        try:
+                            exc.close()
+                        except Exception:
+                            pass
                     except Exception:
                         pass
 
@@ -323,11 +426,22 @@ def main() -> None:
     ProxyHandler.enable_routing = not args.no_routing
     if args.hesitation_bias_json:
         with open(args.hesitation_bias_json, encoding="utf-8") as f:
-            ProxyHandler.hesitation_bias = {str(k): float(v) for k, v in json.load(f).items()}
+            raw_bias = json.load(f)
+        bias_map: dict[str, float] = {}
+        for k, v in raw_bias.items():
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"Non-finite hesitation bias for token {k!r}: {v!r}")
+            bias_map[str(k)] = fv
+        ProxyHandler.hesitation_bias = bias_map
 
-    srv = ThreadingHTTPServer((args.host, args.port), ProxyHandler)
-    print(f"[phase_x_proxy] Listening on http://{args.host}:{args.port} -> {ProxyHandler.upstream}")
-    srv.serve_forever()
+    with ThreadingHTTPServer((args.host, args.port), ProxyHandler) as srv:
+        srv.daemon_threads = True
+        print(f"[phase_x_proxy] Listening on http://{args.host}:{args.port} -> {ProxyHandler.upstream}")
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

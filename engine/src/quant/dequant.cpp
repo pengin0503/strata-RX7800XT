@@ -38,12 +38,15 @@ void dequant_q2_0(const block_q2_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(x[i].d);
-        for (int j = 0; j < qk; ++j) {
-            const int byte_index = j / 4;
-            const int bit_offset = (j % 4) * 2;
-            const uint8_t q = (x[i].qs[byte_index] >> bit_offset) & 0x03;
+        const uint8_t* STRATA_RESTRICT qs = x[i].qs;
+        float* STRATA_RESTRICT yb = y + i * qk;
+        for (int b = 0; b < qk / 4; ++b) {
+            const uint8_t byte = qs[b];
             // 00=-1, 01=0, 10=+1, 11=+2
-            y[i * qk + j] = (static_cast<int>(q) - 1) * d;
+            yb[b * 4 + 0] = (static_cast<int>((byte >> 0) & 0x03) - 1) * d;
+            yb[b * 4 + 1] = (static_cast<int>((byte >> 2) & 0x03) - 1) * d;
+            yb[b * 4 + 2] = (static_cast<int>((byte >> 4) & 0x03) - 1) * d;
+            yb[b * 4 + 3] = (static_cast<int>((byte >> 6) & 0x03) - 1) * d;
         }
     }
 }
@@ -55,11 +58,14 @@ void dequant_q4_0(const block_q4_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(x[i].d);
+        const uint8_t* STRATA_RESTRICT qs = x[i].qs;
+        float* STRATA_RESTRICT yb = y + i * qk;
         for (int j = 0; j < qk / 2; ++j) {
-            const int x0 = (x[i].qs[j] & 0x0F) - 8;
-            const int x1 = (x[i].qs[j] >>   4) - 8;
-            y[i * qk + j + 0     ] = x0 * d;
-            y[i * qk + j + qk / 2] = x1 * d;
+            const uint8_t q = qs[j];
+            const int x0 = (q & 0x0F) - 8;
+            const int x1 = (q >>   4) - 8;
+            yb[j + 0     ] = x0 * d;
+            yb[j + qk / 2] = x1 * d;
         }
     }
 }
@@ -131,8 +137,10 @@ void dequant_q8_0(const block_q8_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(x[i].d);
+        const int8_t* STRATA_RESTRICT qs = x[i].qs;
+        float* STRATA_RESTRICT yb = y + i * qk;
         for (int j = 0; j < qk; ++j) {
-            y[i * qk + j] = x[i].qs[j] * d;
+            yb[j] = qs[j] * d;
         }
     }
 }
@@ -351,7 +359,8 @@ void dequant_iq2_xxs(const block_iq2_xxs* STRATA_RESTRICT x, float* STRATA_RESTR
                 const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xxs_grid + aux8[l]);
                 const uint8_t  signs = ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
                 for (int j = 0; j < 8; ++j) {
-                    y[j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                    const float v = db * grid[j];
+                    y[j] = (signs & kmask_iq2xs[j]) ? -v : v;
                 }
                 y += 8;
             }
@@ -372,8 +381,10 @@ void dequant_iq2_xs(const block_iq2_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
             for (int l = 0; l < 4; ++l) {
                 const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xs_grid + (x[i].qs[4 * ib32 + l] & 511));
                 const uint8_t  signs = ksigns_iq2xs[x[i].qs[4 * ib32 + l] >> 9];
+                const float dl = db[l / 2];
                 for (int j = 0; j < 8; ++j) {
-                    y[j] = db[l / 2] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                    const float v = dl * grid[j];
+                    y[j] = (signs & kmask_iq2xs[j]) ? -v : v;
                 }
                 y += 8;
             }
@@ -399,7 +410,8 @@ void dequant_iq2_s(const block_iq2_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
                 const float dl = db[l / 2];
                 const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2s_grid + (qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)));
                 for (int j = 0; j < 8; ++j) {
-                    y[j] = dl * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
+                    const float v = dl * grid[j];
+                    y[j] = (signs[l] & kmask_iq2xs[j]) ? -v : v;
                 }
                 y += 8;
             }
@@ -427,8 +439,10 @@ void dequant_iq3_xxs(const block_iq3_xxs* STRATA_RESTRICT x, float* STRATA_RESTR
                 const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + qs[2 * l + 0]);
                 const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + qs[2 * l + 1]);
                 for (int j = 0; j < 4; ++j) {
-                    y[j + 0] = db * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
-                    y[j + 4] = db * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+                    const float v0 = db * grid1[j];
+                    const float v1 = db * grid2[j];
+                    y[j + 0] = (signs & kmask_iq2xs[j + 0]) ? -v0 : v0;
+                    y[j + 4] = (signs & kmask_iq2xs[j + 4]) ? -v1 : v1;
                 }
                 y += 8;
             }
@@ -437,13 +451,17 @@ void dequant_iq3_xxs(const block_iq3_xxs* STRATA_RESTRICT x, float* STRATA_RESTR
     }
 }
 
-inline void decode_iq3_s_sub32(float db, uint8_t qh_byte, const uint8_t* qs, const uint8_t* signs, float* y) {
+inline void decode_iq3_s_sub32(float db, uint8_t qh_byte, const uint8_t* STRATA_RESTRICT qs,
+                               const uint8_t* STRATA_RESTRICT signs, float* STRATA_RESTRICT y) {
     for (int l = 0; l < 4; ++l) {
         const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2 * l + 0] | ((qh_byte << (8 - 2 * l)) & 256)));
         const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2 * l + 1] | ((qh_byte << (7 - 2 * l)) & 256)));
+        const uint8_t sgn = signs[l];
         for (int j = 0; j < 4; ++j) {
-            y[j + 0] = db * grid1[j] * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
-            y[j + 4] = db * grid2[j] * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+            const float v0 = db * grid1[j];
+            const float v1 = db * grid2[j];
+            y[j + 0] = (sgn & kmask_iq2xs[j + 0]) ? -v0 : v0;
+            y[j + 4] = (sgn & kmask_iq2xs[j + 4]) ? -v1 : v1;
         }
         y += 8;
     }
@@ -508,7 +526,8 @@ void dequant_iq1_m(const block_iq1_m* STRATA_RESTRICT x, float* STRATA_RESTRICT 
     iq1m_scale_t scale;
 
     for (int64_t i = 0; i < nb; ++i) {
-        const uint16_t* sc = reinterpret_cast<const uint16_t*>(x[i].scales);
+        uint16_t sc[4];
+        std::memcpy(sc, x[i].scales, sizeof(sc));
         scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
         const float d = fp16_to_fp32(scale.f16);
 

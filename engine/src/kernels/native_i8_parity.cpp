@@ -15,13 +15,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -95,13 +95,13 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
 
 struct Setup {
     k::NativeExpertLayout L;
-    int T, cap, n_blobs;
-    size_t slot;
-    uint8_t *blobs, *xq, *xq8, *scr;   // xq: the q8_1 image of native_expert_grouped; xq8: native_expert_i8's own image (FP32 scales)
-    size_t scr_bytes, out_floats;
-    float* out;
-    unsigned long long* ptr;
-    int32_t *start, *n, *dst, *tok;
+    int T = 0, cap = 0, n_blobs = 0;
+    size_t slot = 0;
+    uint8_t *blobs = nullptr, *xq = nullptr, *xq8 = nullptr, *scr = nullptr;   // xq: the q8_1 image of native_expert_grouped; xq8: native_expert_i8's own image (FP32 scales)
+    size_t scr_bytes = 0, out_floats = 0;
+    float* out = nullptr;
+    unsigned long long* ptr = nullptr;
+    int32_t *start = nullptr, *n = nullptr, *dst = nullptr, *tok = nullptr;
     int active_lo = 0, active_hi = 0;
     std::vector<int32_t> dst_h;
 
@@ -126,8 +126,10 @@ struct Setup {
         ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
         xq = dalloc<uint8_t>((size_t) T * (H / 32) * 36);
         k::quantize_q8_1_rows(dx, T, H, xq, s);
+        ck(cudaGetLastError(), "quantize_q8_1_rows");
         xq8 = dalloc<uint8_t>((size_t) T * (H / 32) * 36);
         k::native_expert_i8_quantize(dx, T, H, xq8, s);
+        ck(cudaGetLastError(), "native_expert_i8_quantize");
         ck(cudaStreamSynchronize(s), "quantize");
         cudaFree(dx);
         scr_bytes = k::native_expert_scratch_bytes(cap, FF);
@@ -140,6 +142,8 @@ struct Setup {
         dst = dalloc<int32_t>(cap);
         tok = dalloc<int32_t>(cap);
     }
+    Setup(const Setup&) = delete;
+    Setup& operator=(const Setup&) = delete;
     ~Setup() {
         cudaFree(blobs); cudaFree(xq); cudaFree(xq8); cudaFree(scr); cudaFree(out);
         cudaFree(ptr); cudaFree(start); cudaFree(n); cudaFree(dst); cudaFree(tok);
@@ -173,6 +177,7 @@ struct Setup {
         ck(cudaMemsetAsync(scr, junk, scr_bytes, s), "memset");
         if (i8) k::native_expert_i8(L, ptr, start, n, dst, tok, cap, cap, xq8, scr, out, s);
         else k::native_expert_grouped(L, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s, 0);
+        ck(cudaGetLastError(), i8 ? "native_expert_i8 launch" : "native_expert_grouped launch");
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<float> o(out_floats);
         ck(cudaMemcpy(o.data(), out, o.size() * 4, cudaMemcpyDeviceToHost), "out");
@@ -253,6 +258,7 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
             ck(cudaMemcpy(S.n, &ne, 4, cudaMemcpyHostToDevice), "n");
             if (i8) k::native_expert_i8(S.L, S.ptr, S.start, S.n, d_ident, d_tok + r0, ne, nr, S.xq8, scr_i8 + (size_t) r0 * gu_row * 4, out + (size_t) r0 * (size_t) H, s);
             else k::native_expert_grouped(S.L, S.ptr, S.start, S.n, d_ident, d_tok + r0, ne, nr, S.xq, scr_ref, out + (size_t) r0 * (size_t) H, s, 0);
+            ck(cudaGetLastError(), i8 ? "carved i8 launch" : "carved grouped launch");
             ck(cudaStreamSynchronize(s), "carved sync");
         }
         std::vector<float> o((size_t) S.cap * (size_t) H);
@@ -273,15 +279,19 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
                 if (ua != 0xFFFFFFFFu || ur != 0xFFFFFFFFu) { std::printf("  carved tm %d: row %d of the CPU's block was written  FAIL\n", tm, r); fail = true; break; }
                 continue;
             }
-            if (!std::isfinite(got[0][i])) { std::printf("  carved tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
+            if (!std::isfinite(got[0][i]) || !std::isfinite(ref_h[i])) {
+                std::printf("  carved tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col);
+                fail = true;
+                break;
+            }
             const double d = (double) got[0][i] - (double) ref_h[i];
             e2 += d * d;
             r2 += (double) ref_h[i] * (double) ref_h[i];
         }
     const double rel = r2 > 0 ? std::sqrt(e2 / r2) : 0;
-    worst = std::max(worst, rel);
+    if (!(rel <= worst)) worst = rel;
     if (!fail && r2 == 0) { std::printf("  carved tm %d: nothing was written  FAIL\n", tm); fail = true; }
-    if (!fail && rel > 5e-3) { std::printf("  carved tm %d: relative RMS against grouped %.3e > 5e-3  FAIL\n", tm, rel); fail = true; }
+    if (!fail && !(rel <= 5e-3)) { std::printf("  carved tm %d: relative RMS against grouped %.3e > 5e-3  FAIL\n", tm, rel); fail = true; }
     bad += fail;
     cudaFree(scr_i8); cudaFree(scr_ref); cudaFree(out_i8); cudaFree(out_ref); cudaFree(d_ident); cudaFree(d_tok);
 }
@@ -290,11 +300,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     const int tokens = 40, kpt = 8;   // cap 320 entries
     // A pair the device does not cover (its smallest tile does not fit the shared memory per block, or the layout is out of range) is skipped, not an error;
     // the earlier pass of another pair may have left a pretended limit in the environment, so ask with the device's own.
-#ifdef _WIN32
-    _putenv_s("STRATA_I8_SMEM_LIMIT", "0");
-#else
-    setenv("STRATA_I8_SMEM_LIMIT", "0", 1);
-#endif
+    set_env("STRATA_I8_SMEM_LIMIT", "0");
     if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, H, FF))) {
         std::printf("%-8s/%-7s %5lld x %4lld  skipped: not covered on this device\n", name_of(gu), name_of(dt), (long long) H, (long long) FF);
         ++g_skipped;
@@ -317,13 +323,8 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     // call must fall to a tile that fits, or the format is unsupported there (then the pass is skipped).
     for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}}) {
         const int tm = tl.first;
-#ifdef _WIN32
-        _putenv_s("STRATA_I8_TM", std::to_string(tm).c_str());
-        _putenv_s("STRATA_I8_SMEM_LIMIT", std::to_string(tl.second).c_str());
-#else
-        setenv("STRATA_I8_TM", std::to_string(tm).c_str(), 1);
-        setenv("STRATA_I8_SMEM_LIMIT", std::to_string(tl.second).c_str(), 1);
-#endif
+        set_env("STRATA_I8_TM", std::to_string(tm).c_str());
+        set_env("STRATA_I8_SMEM_LIMIT", std::to_string(tl.second).c_str());
         if (tl.second && !k::native_expert_i8_supported(S.L)) continue;
         for (const int base : {0, 9}) {
             for (const auto& sizes : plans) {
@@ -357,14 +358,18 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                             if (ua != 0xFFFFFFFFu) { std::printf("  tm %d: row %d (no entry) was written  FAIL\n", tm, r); fail = true; break; }
                             continue;
                         }
-                        if (!std::isfinite(a[i])) { std::printf("  tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
+                        if (!std::isfinite(a[i]) || !std::isfinite(ref[i])) {
+                            std::printf("  tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col);
+                            fail = true;
+                            break;
+                        }
                         const double d = (double) a[i] - (double) ref[i];
                         e2 += d * d;
                         r2 += (double) ref[i] * (double) ref[i];
                     }
                 }
                 const double rel = r2 > 0 ? std::sqrt(e2 / r2) : 0;
-                worst = std::max(worst, rel);
+                if (!(rel <= worst)) worst = rel;
                 if (!fail && (r2 == 0 && total > 0)) {
                     double mr = 0, ma = 0;
                     size_t nzr = 0;
@@ -377,7 +382,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                                 total, (int) std::count(active.begin(), active.end(), (char) 1), mr, ma, nzr);
                     fail = true;
                 }
-                if (!fail && rel > 5e-3) { std::printf("  tm %d base %d: relative RMS against grouped %.3e > 5e-3  FAIL\n", tm, base, rel); fail = true; }
+                if (!fail && !(rel <= 5e-3)) { std::printf("  tm %d base %d: relative RMS against grouped %.3e > 5e-3  FAIL\n", tm, base, rel); fail = true; }
                 bad += fail;
             }
         }
@@ -408,17 +413,20 @@ int main() {
         cudaDeviceGetAttribute(&b, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
         cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev);
+        (void) cudaGetLastError();
         cudaFree(nullptr);
         std::printf("device: sm_%d%d, shared memory per block %d bytes, opt-in %d bytes\n", mj, mn, a, b);
         // to stderr (the result lines on stdout stay the same on every card): the limit the call uses, and which sizes an empty kernel really launches with (1 yes, 0 refused,
         // -1 not available): 49152 = 48 KB, then the sizes the iteration-3 and later tiles of IQ2_S ask for (TM 2 / 3 / 4: 41,088 / 46,272 / 51,456 bytes; later sources 51,328 / 56,512 / 61,696)
         std::fprintf(stderr, "i8 shared-memory limit used by the call: %zu bytes\n", k::native_expert_i8_smem_limit());
         std::fprintf(stderr, "empty-kernel launch with dynamic shared memory:");
-        for (const size_t sz : {(size_t) 41088, (size_t) 46272, (size_t) 49152, (size_t) 49408, (size_t) 51328, (size_t) 51456, (size_t) 56512, (size_t) 61696, (size_t) 65536})
-            std::fprintf(stderr, " %zu %s", sz, k::native_expert_i8_probe_launch(sz) == 1 ? "ok" : k::native_expert_i8_probe_launch(sz) == 0 ? "REFUSED" : "n/a");
+        for (const size_t sz : {(size_t) 41088, (size_t) 46272, (size_t) 49152, (size_t) 49408, (size_t) 51328, (size_t) 51456, (size_t) 56512, (size_t) 61696, (size_t) 65536}) {
+            const int pr = k::native_expert_i8_probe_launch(sz);
+            std::fprintf(stderr, " %zu %s", sz, pr == 1 ? "ok" : pr == 0 ? "REFUSED" : "n/a");
+        }
         std::fprintf(stderr, "\n");
     }
-    cudaStream_t s;
+    cudaStream_t s = nullptr;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     std::mt19937 rng(20261112);
     for (const int gu : {16, 17, 18, 21, 22})
@@ -442,6 +450,7 @@ int main() {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
+    ck(cudaStreamDestroy(s), "stream destroy");
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");

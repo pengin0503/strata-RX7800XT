@@ -41,7 +41,8 @@ export const CUSTOM_FILE_TYPES: Record<CustomGroup, readonly ('gguf' | 'strata')
 
 /** A name for the person to read: printable characters only, no path separators, one line, at most `max` characters. */
 export function cleanDisplayName(value: unknown, max = 80): string {
-  return String(value ?? '').replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max).trim();
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : 80;
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, limit).trim();
 }
 
 /** The name the Display name box starts with: what the checker suggested, else the file name without its folder, extension and shard numbers. */
@@ -54,13 +55,14 @@ export function suggestedDisplayName(suggested: unknown, path: string): string {
 
 /** The file to hand to the installer for a custom build: the picked file itself (a folder can hold the official files too), else the checked folder. */
 export function customTarget(picked: string, modelDir: string | undefined, isCustom: boolean): string {
-  return isCustom && /\.(gguf|strata)$/i.test(picked) ? picked : (modelDir ?? picked);
+  const p = typeof picked === 'string' ? picked : '';
+  return isCustom && /\.(gguf|strata)$/i.test(p) ? p : (modelDir ?? p);
 }
 
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
 
 /** The size (in bytes) of a custom build: the figure Control recorded, else what the disk row reports. */
-export const customBytesOf = (row: CustomRow): number => finite(row.custom_bytes) ? row.custom_bytes : finite(row.diskBytes) ? row.diskBytes : 0;
+export const customBytesOf = (row: CustomRow): number => !row ? 0 : finite(row.custom_bytes) ? row.custom_bytes : finite(row.diskBytes) ? row.diskBytes : 0;
 
 /**
  * A custom row as a version of its parent model. The closest official build (`base_model`) gives the profile the fit figures start from; the
@@ -68,7 +70,7 @@ export const customBytesOf = (row: CustomRow): number => finite(row.custom_bytes
  * Its id is the run config id, so Load, Context, Vision, Drafting, GPU roles and Remove all act on this build and never on the official one.
  */
 export function customVersion<T extends NativeSize & { sourceFamily?: string }>(row: CustomRow, base: T | undefined, group: CustomGroup): T & { custom: true; displayName: string; customBytes: number; sourceFamily: string; edition: string; images: boolean } {
-  const name = cleanDisplayName(row.display_name) || cleanDisplayName(row.model_name) || row.model;
+  const name = cleanDisplayName(row.display_name) || cleanDisplayName(row.model_name) || String(row.model ?? '');
   const bytes = customBytesOf(row), gb = bytes / 1024 ** 3;
   const baseGb = base && finite(base.download_gb) ? base.download_gb : 0;
   const delta = base && gb > 0 ? gb - baseGb : 0;
@@ -93,9 +95,10 @@ export function customVersion<T extends NativeSize & { sourceFamily?: string }>(
  * A custom build whose family is not one Strata runs is left out; a group that has no entry yet (Ornith with nothing offered) is made.
  */
 export function withCustomBuilds<S extends NativeSize & { sourceFamily?: string }, G extends { family: string; title: string; sizes: S[]; images?: boolean; about?: string; experimental?: boolean }>(groups: G[], rows: readonly CustomRow[] | null | undefined): G[] {
-  const custom = (rows ?? []).filter(r => r?.custom === true && typeof r.model === 'string' && r.model);
+  if (!Array.isArray(groups)) return [];
+  const custom = (Array.isArray(rows) ? rows : []).filter(r => r?.custom === true && typeof r.model === 'string' && r.model);
   if (!custom.length) return groups;
-  const out = groups.map(g => ({ ...g, sizes: [...g.sizes] }));
+  const out = groups.map(g => ({ ...g, sizes: Array.isArray(g.sizes) ? [...g.sizes] : [] }));
   const TITLES: Record<CustomGroup, string> = { 'qwen3.8': 'Qwen3.8-Flash-Next', 'qwen3.6': 'Qwen3.6-35B-A3B', ornith: 'Ornith-1.5-35B-A3B', 'hy4-flash': 'HY-4 Flash', 'inkling-2-mini': 'Inkling-2-Mini' };
   for (const row of custom) {
     const group = customGroupOf(row.base_family);

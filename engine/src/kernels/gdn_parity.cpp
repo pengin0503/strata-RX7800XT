@@ -87,6 +87,7 @@ void ref_conv(std::vector<float>& cs, const std::vector<float>& x, const std::ve
 }
 
 double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return 1.0;
     double d = 0, m = 0;
     for (size_t i = 0; i < a.size(); ++i) {
         d += std::fabs((double) a[i] - (double) b[i]);
@@ -245,13 +246,6 @@ int main(int argc, char** argv) {
                 for (int c = 0; c < C; ++c) d[(size_t) (c * (dc - 1) + i)] = r[(size_t) (i * C + c)];
             return d;
         };
-        auto to_ref_layout = [&](const std::vector<float>& d) {
-            std::vector<float> r(d.size());
-            for (int i = 0; i < dc - 1; ++i)
-                for (int c = 0; c < C; ++c) r[(size_t) (i * C + c)] = d[(size_t) (c * (dc - 1) + i)];
-            return r;
-        };
-
         std::vector<float> cs = to_dev_layout(cs_ref);
         std::vector<float> want;
         std::vector<float> cs_want_ref = cs_ref;
@@ -435,6 +429,7 @@ int main(int argc, char** argv) {
         auto d_sa = (float*) up(ssm_a.data(), ssm_a.size() * 4);
         auto d_gm = (float*) up(gamma.data(), gamma.size() * 4);
         int ab_bad = 0, sn_bad = 0, ab_n = 0, sn_n = 0;
+        cudaStream_t qstream = nullptr;   // (native_quantize_q8_1 refuses the null stream; a blocking stream orders with the legacy one)
         for (int T = 1; T <= strata::kernels::kVerifyMaxT; ++T) {
             // --- alpha/beta
             std::vector<float> x((size_t) T * n_embd);
@@ -519,7 +514,6 @@ int main(int argc, char** argv) {
                     check(cudaMemset(d_y, 0, (size_t) T * vd * 4), "y1");
                     strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_gate, d_beta, d_z, d_gm, eps, d_y, h_k, h_v, T,
                                                          c.n_keep >= 0 ? d_nk : nullptr, nullptr, c.tb, d_q);
-                    static cudaStream_t qstream = nullptr;   // (native_quantize_q8_1 refuses the null stream; a blocking stream orders with the legacy one)
                     if (qstream == nullptr) check(cudaStreamCreate(&qstream), "qstream");
                     strata::kernels::native_quantize_q8_1(d_y + (size_t) c.tb * vd, d_qr, vd, (int) rows, qstream);
                     check(cudaDeviceSynchronize(), "q sync");
@@ -549,6 +543,7 @@ int main(int argc, char** argv) {
             cudaFree(d_h); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_z); cudaFree(d_y); cudaFree(d_yr); cudaFree(d_st);
             cudaFree(d_sr); cudaFree(d_nk);
         }
+        if (qstream != nullptr) check(cudaStreamDestroy(qstream), "qstream destroy");
         cudaFree(d_wa); cudaFree(d_wb); cudaFree(d_dt); cudaFree(d_sa); cudaFree(d_gm);
         std::printf("\n  %-42s %s (%d cases)\n", "gdn_ab_multi T=1..8 == fused_gdn_ab", ab_bad ? "*** NO ***" : "bitwise", ab_n);
         std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi T=1..8 == single-token", sn_bad ? "*** NO ***" : "bitwise", sn_n);

@@ -140,7 +140,13 @@ int check_matrix(int type, int rows, int n, uint32_t seed, bool hadamard) {
     const auto* tc = ggml_get_type_traits_cpu((ggml_type) type);
     const auto* tt = ggml_get_type_traits((ggml_type) type);
     const auto* q8t = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    if (tc == nullptr || tc->vec_dot == nullptr || tt == nullptr || tt->to_float == nullptr ||
+        q8t == nullptr || q8t->to_float == nullptr) {
+        std::printf("    missing ggml type traits for type %d: FAILED\n", type);
+        return fails + 1;
+    }
     double num3 = 0, num4 = 0, den = 0, max3 = 0;
+    bool any_nonfinite = false;
     std::vector<float> wf(n), af(n);
     for (int t = 0; t < 2; ++t) {
         q8t->to_float(act[t].data(), af.data(), n);
@@ -151,14 +157,20 @@ int check_matrix(int type, int rows, int n, uint32_t seed, bool hadamard) {
             double d = 0, mag = 0;
             for (int i = 0; i < n; ++i) { d += (double) wf[i] * af[i]; mag += std::fabs((double) wf[i] * af[i]); }
             const double ours = ref[(size_t) t * rows + r];
+            if (!std::isfinite(ours) || !std::isfinite(g) || !std::isfinite(d)) {
+                any_nonfinite = true;
+                continue;
+            }
             num3 += (ours - g) * (ours - g);
             num4 += (ours - d) * (ours - d);
             den += d * d;
             max3 = std::max(max3, std::fabs(ours - g) / (mag + 1e-30));
         }
     }
-    const double r3 = std::sqrt(num3 / den), r4 = std::sqrt(num4 / den);
-    const bool ok3 = r3 < 1e-5 && max3 < 1e-5, ok4 = r4 < 1e-4;
+    const double safe_den = den > 1e-30 ? den : 1e-30;
+    const double r3 = std::sqrt(num3 / safe_den), r4 = std::sqrt(num4 / safe_den);
+    const bool ok3 = !any_nonfinite && std::isfinite(r3) && r3 < 1e-5 && max3 < 1e-5;
+    const bool ok4 = !any_nonfinite && std::isfinite(r4) && r4 < 1e-4;
     std::printf("    vs ggml-cpu vec_dot: rel %.2e (worst row %.2e of sum|w a|) %s | vs to_float in double: rel %.2e %s\n",
                 r3, max3, ok3 ? "ok" : "FAILED", r4, ok4 ? "ok" : "FAILED");
     return fails + !ok3 + !ok4;
@@ -207,6 +219,11 @@ int check_expert(int gu, int dn, bool hadamard) {
     native_down_rows(f, blob.data(), hp, NT, op, 0, H);
     const auto* tg = ggml_get_type_traits_cpu((ggml_type) gu);
     const auto* td = ggml_get_type_traits_cpu((ggml_type) dn);
+    if (tg == nullptr || tg->vec_dot == nullptr || td == nullptr || td->vec_dot == nullptr) {
+        std::printf("  missing ggml-cpu traits for %d/%d: FAILED\n", gu, dn);
+        return 1;
+    }
+    bool any_nonfinite = false;
     for (int t = 0; t < NT; ++t) {
         std::vector<float> ff(FF), out(H);
         for (int r = 0; r < FF; ++r) {
@@ -220,8 +237,15 @@ int check_expert(int gu, int dn, bool hadamard) {
         for (int r = 0; r < H; ++r)
             td->vec_dot(FF, &out[r], 0, blob.data() + f.down_off + (size_t) r * f.d_row, 0, hq.data(), 0, 1);
         double num = 0, den = 0;
-        for (int r = 0; r < H; ++r) { num += std::pow((double) outs[t][r] - out[r], 2); den += (double) out[r] * out[r]; }
-        worst = std::max(worst, std::sqrt(num / den));
+        for (int r = 0; r < H; ++r) {
+            if (!std::isfinite(outs[t][r]) || !std::isfinite(out[r])) { any_nonfinite = true; continue; }
+            const double diff = (double) outs[t][r] - (double) out[r];
+            num += diff * diff;
+            den += (double) out[r] * (double) out[r];
+        }
+        const double rel_err = std::sqrt(num / (den > 1e-30 ? den : 1e-30));
+        if (!std::isfinite(rel_err)) any_nonfinite = true;
+        else worst = std::max(worst, rel_err);
         // the same token alone through the engine path: the same bits as in the group of three
         std::vector<float> ff1(FF), o1(H);
         float* f1[1] = {ff1.data()};
@@ -234,7 +258,7 @@ int check_expert(int gu, int dn, bool hadamard) {
         native_down_rows(f, blob.data(), h1p, 1, o1p, 0, H);
         bitwise_group = bitwise_group && same_bits(o1.data(), outs[t].data(), H);
     }
-    const bool ok = worst < 2e-3 && bitwise_group;
+    const bool ok = !any_nonfinite && worst < 2e-3 && bitwise_group;
     std::printf("  expert %s/%s%s through native_gu_rows/native_down_rows (%s, %s): vs ggml-cpu vec_dot rel %.2e, "
                 "alone vs in a group of %d: %s  %s\n",
                 ggml_type_name((ggml_type) gu), ggml_type_name((ggml_type) dn), hadamard ? " +hadamard" : "",
@@ -277,7 +301,8 @@ double core_ghz() {
     const long n = 1000000;
     const double t0 = now_us();
     for (long i = 0; i < n; ++i) __asm__ volatile("add $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\tadd $1, %0" : "+r"(x));
-    return 4.0 * n / ((now_us() - t0) * 1e3);
+    const double dt = now_us() - t0;
+    return dt > 0.0 ? 4.0 * n / (dt * 1e3) : 0.0;
 #else
     return 0.0;
 #endif
@@ -311,6 +336,7 @@ double median(std::vector<double> v) {
 
 // `threads` threads, each cycling over its own experts: aggregate weight GB/s
 double time_parallel(const std::vector<BenchExpert>& ex, const ExpertFn& fn, int threads, double ms) {
+    if (ex.empty() || threads <= 0) return 0.0;
     std::atomic<long> done{0};
     std::atomic<bool> stop{false};
     std::vector<std::thread> th;
@@ -327,7 +353,7 @@ double time_parallel(const std::vector<BenchExpert>& ex, const ExpertFn& fn, int
     for (auto& t : th) t.join();
     const double us = now_us() - t0;
     const double bytes = (double) (ex[0].gu_row * 2 * FF + ex[0].dn.size()) * (double) done.load();
-    return bytes / (us * 1e3);
+    return us > 0.0 ? bytes / (us * 1e3) : 0.0;
 }
 
 int bench(bool quick, const std::string& only) {
@@ -338,23 +364,23 @@ int bench(bool quick, const std::string& only) {
                 "from DRAM, as a cache miss's do)\n\n", FF, H, H, FF, ncold);
     struct Variant { std::string name; int type; ExpertFn fn; bool ok; };
     std::vector<Variant> vars;
+    const size_t q8_h_row = ggml_row_size(GGML_TYPE_Q8_0, H);
+    const size_t q8_ff_row = ggml_row_size(GGML_TYPE_Q8_0, FF);
     auto add_tq = [&](int type) {
         for (TqIsa isa : {TqIsa::scalar, TqIsa::avx2, TqIsa::avx512}) {
             vars.push_back({std::string("strata ") + tq_isa_name(isa), type,
-                            [type, isa](const BenchExpert& e, int nt) {
-                                thread_local std::vector<uint8_t> a, h;
-                                thread_local std::vector<float> ff, out;
-                                a.resize(ggml_row_size(GGML_TYPE_Q8_0, H) * kTqMaxTokens);
-                                h.resize(ggml_row_size(GGML_TYPE_Q8_0, FF) * kTqMaxTokens);
-                                ff.resize((size_t) FF * kTqMaxTokens);
-                                out.resize((size_t) H * kTqMaxTokens);
+                            [type, isa, q8_h_row, q8_ff_row](const BenchExpert& e, int nt) {
+                                thread_local std::vector<uint8_t> a(q8_h_row * kTqMaxTokens);
+                                thread_local std::vector<uint8_t> h(q8_ff_row * kTqMaxTokens);
+                                thread_local std::vector<float> ff((size_t) FF * kTqMaxTokens);
+                                thread_local std::vector<float> out((size_t) H * kTqMaxTokens);
                                 const void* ap[kTqMaxTokens];
                                 const void* hp[kTqMaxTokens];
                                 float* fp[kTqMaxTokens];
                                 float* op[kTqMaxTokens];
                                 for (int t = 0; t < nt; ++t) {
-                                    ap[t] = a.data() + t * ggml_row_size(GGML_TYPE_Q8_0, H);
-                                    hp[t] = h.data() + t * ggml_row_size(GGML_TYPE_Q8_0, FF);
+                                    ap[t] = a.data() + (size_t) t * q8_h_row;
+                                    hp[t] = h.data() + (size_t) t * q8_ff_row;
                                     fp[t] = ff.data() + (size_t) t * FF;
                                     op[t] = out.data() + (size_t) t * H;
                                 }
@@ -462,14 +488,15 @@ int bench(bool quick, const std::string& only) {
     std::printf("%-6s %-24s %9s %8s %8s %8s | %10s %8s\n", "type", "kernel", "us/expert", "ns/blk", "cyc/blk", "GB/s",
                 "x3: us/tok", "cyc/blk");
     for (int type : {145, 146, 144, 42}) {
-        const auto cold = make_experts(type, ncold);
-        const double eb = (double) (cold[0].gu_row * 2 * FF + cold[0].dn.size());   // weight bytes per expert
         std::vector<const Variant*> vs;
         for (const auto& v : vars)
             if (v.type == type && v.name.find(only) != std::string::npos) {
                 if (v.ok) vs.push_back(&v);
                 else std::printf("%-6s %-24s (not on this CPU)\n", ggml_type_name((ggml_type) type), v.name.c_str());
             }
+        if (vs.empty()) continue;
+        const auto cold = make_experts(type, ncold);
+        const double eb = (double) (cold[0].gu_row * 2 * FF + cold[0].dn.size());   // weight bytes per expert
         std::vector<std::vector<double>> ns1(vs.size()), cy1(vs.size()), ns3(vs.size()), cy3(vs.size());
         std::vector<std::vector<double>> ns1m(vs.size()), cy1m(vs.size()), ns3m(vs.size()), cy3m(vs.size());
         size_t next = 0;
@@ -494,7 +521,7 @@ int bench(bool quick, const std::string& only) {
             const double n1 = median(ns1[k]), c1 = median(cy1[k]), n3 = median(ns3[k]), c3 = median(cy3[k]);
             std::printf("%-6s %-24s %9.1f %8.1f %8.1f %8.2f | %10.1f %8.1f   (%zu/%d steady)\n",
                         ggml_type_name((ggml_type) type), vs[k]->name.c_str(), n1 / 1e3, n1 / kBlocksPerExpert,
-                        c1 / kBlocksPerExpert, eb / n1, n3 / 3e3, c3 / kBlocksPerExpert, steady[k], rounds);
+                        c1 / kBlocksPerExpert, n1 > 0.0 ? eb / n1 : 0.0, n3 / 3e3, c3 / kBlocksPerExpert, steady[k], rounds);
         }
         std::fflush(stdout);
     }
@@ -502,19 +529,20 @@ int bench(bool quick, const std::string& only) {
     const int nthr = (int) std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
     std::printf("\n%d threads at once, cold experts, one token: aggregate weight GB/s (us per expert per thread)\n", nthr);
     for (int type : {145, 146, 144, 42}) {
-        const auto cold = make_experts(type, ncold);
-        const double eb = (double) (cold[0].gu_row * 2 * FF + cold[0].dn.size());
         std::vector<const Variant*> vs;
         for (const auto& v : vars)
             if (v.type == type && v.ok && v.name.find("scalar") == std::string::npos && v.name.find(only) != std::string::npos)
                 vs.push_back(&v);
+        if (vs.empty()) continue;
+        const auto cold = make_experts(type, ncold);
+        const double eb = (double) (cold[0].gu_row * 2 * FF + cold[0].dn.size());
         std::vector<std::vector<double>> g(vs.size());
         for (int r = 0; r < (quick ? 2 : 4); ++r)
             for (size_t k = 0; k < vs.size(); ++k) g[k].push_back(time_parallel(cold, vs[k]->fn, nthr, quick ? 150 : 250));
         for (size_t k = 0; k < vs.size(); ++k) {
             const double gbs = median(g[k]);
             std::printf("%-6s %-24s %8.2f GB/s (%7.1f us per expert per thread)\n", ggml_type_name((ggml_type) type),
-                        vs[k]->name.c_str(), gbs, eb / (gbs * 1e3) * nthr);
+                        vs[k]->name.c_str(), gbs, gbs > 0.0 ? eb / (gbs * 1e3) * nthr : 0.0);
         }
         std::fflush(stdout);
     }

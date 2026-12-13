@@ -34,9 +34,11 @@ if sys.platform == "win32":
 
 import argparse
 import json
+import math
+import os
 import pathlib
 import struct
-import sys
+import tempfile
 import time
 
 import numpy as np
@@ -64,6 +66,36 @@ def require_packages() -> None:
 CSF_FIXED = ".nvfp4_csf_fixed"
 CSF_EXC = ".nvfp4_csf_exceptions"
 PLE_ROW_BYTES = 90          # 80 B of E2M1 codes + 10 E4M3 block scales, per 160-value row
+
+
+def _atomic_write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 # --------------------------------------------------------------------------------------------- safetensors access
@@ -100,7 +132,7 @@ class Checkpoint:
                 continue                                  # a subset of the shards (the MTP head is in two)
             with open(path, "rb") as f:
                 n = struct.unpack("<Q", f.read(8))[0]
-                hdr = json.loads(f.read(n))
+                hdr = json.loads(f.read(n).decode("utf-8"))
             for k, v in hdr.items():
                 if k != "__metadata__":
                     a, b = v["data_offsets"]
@@ -128,6 +160,26 @@ class Checkpoint:
 
     def array(self, name, np_dtype) -> np.ndarray:
         return self.raw(name).view(np_dtype).reshape(self.shape(name))
+
+    def close(self) -> None:
+        for f in list(self._fh.values()):
+            try:
+                f.close()
+            except Exception:
+                pass
+        self._fh.clear()
+
+    def __enter__(self) -> "Checkpoint":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # ----------------------------------------------------------------------------------------------------- CSF decoding
@@ -292,25 +344,25 @@ def install(ck: Checkpoint, stats: dict, dense_only: bool = False):
 def cmd_convert(a) -> int:
     require_packages()
     model = pathlib.Path(a.model)
-    ck = Checkpoint(model)
-    stats: dict = {}
-    base = install(ck, stats, a.dense_only)
-    import convert_hf_to_gguf as C
-    out = pathlib.Path(a.outfile)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    argv = [str(model), "--outtype", "q8_0", "--outfile", str(out)] + (["--dry-run"] if a.dry_run else [])
-    sys.argv = ["convert_hf_to_gguf.py"] + argv
-    t0 = time.time()
-    rc = C.main()
-    took = time.time() - t0
-    print("nvfp4_local_pack: done in %.0f s; CSF scale tensors decoded %d, MXFP8 weights dequantized %d, PLE shards dropped %d"
-          % (took, stats.get("csf", 0), stats.get("mxfp8", 0), len(base.dropped_ple)))
-    if not a.dry_run:
-        out.with_suffix(".manifest.json").write_text(json.dumps({
-            "source": str(model), "csf_decoded": stats.get("csf", 0), "mxfp8_dequantized": stats.get("mxfp8", 0),
-            "ple_table": "written separately: nvfp4_local_pack.py ple", "mtp": "not written", "seconds": round(took, 1)},
-            indent=2) + "\n", encoding="utf-8")
-    return rc or 0
+    with Checkpoint(model) as ck:
+        stats: dict = {}
+        base = install(ck, stats, a.dense_only)
+        import convert_hf_to_gguf as C
+        out = pathlib.Path(a.outfile)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        argv = [str(model), "--outtype", "q8_0", "--outfile", str(out)] + (["--dry-run"] if a.dry_run else [])
+        sys.argv = ["convert_hf_to_gguf.py"] + argv
+        t0 = time.time()
+        rc = C.main()
+        took = time.time() - t0
+        print("nvfp4_local_pack: done in %.0f s; CSF scale tensors decoded %d, MXFP8 weights dequantized %d, PLE shards dropped %d"
+              % (took, stats.get("csf", 0), stats.get("mxfp8", 0), len(base.dropped_ple)))
+        if not a.dry_run:
+            _atomic_write_text(out.with_suffix(".manifest.json"), json.dumps({
+                "source": str(model), "csf_decoded": stats.get("csf", 0), "mxfp8_dequantized": stats.get("mxfp8", 0),
+                "ple_table": "written separately: nvfp4_local_pack.py ple", "mtp": "not written", "seconds": round(took, 1)},
+                indent=2) + "\n")
+        return rc or 0
 
 
 # ------------------------------------------------------------------------------------------------- the PLE table
@@ -331,51 +383,61 @@ def interleave_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
 
 def cmd_ple(a) -> int:
     model, out = pathlib.Path(a.model), pathlib.Path(a.out)
-    ck = Checkpoint(model, partial_ok=True)           # the table is in six of the shards; a folder with only those works
-    shards = {}
-    for name in ck.meta:
-        if ".ngram_embedding.shard_" in name and name.endswith(".weight"):
-            shards[int(name.rsplit(".shard_", 1)[1].split(".")[0])] = name
-    if not shards or sorted(shards) != list(range(len(shards))):
-        sys.exit("the n-gram shards are missing or not numbered 0..N-1")
-    g = [k for k in ck.meta if k.endswith(".ngram_embedding.weight_scale_2")]
-    if len(g) != 1:
-        sys.exit("expected one ngram_embedding.weight_scale_2")
-    scale2 = float(ck.array(g[0], np.float32).reshape(-1)[0])
-    rows, dim = 0, None
-    for k in range(len(shards)):
-        n = shards[k]
-        r, c = ck.shape(n)
-        if ck.dtype(n) != "U8" or c != 80 or ck.shape(n[:-6] + "weight_scale") != [r, 10]:
-            sys.exit("%s: not an NVFP4 160-value row table" % n)
-        rows += r
-    print("%d shards, %d rows x 160, global scale %.9g, %.2f GB" % (len(shards), rows, scale2, rows * PLE_ROW_BYTES / 1e9), flush=True)
-    kvs = (_gs("general.architecture") + struct.pack("<I", GGUF_TYPE_STRING) + _gs("strata-ple")
-           + _gs("general.name") + struct.pack("<I", GGUF_TYPE_STRING) + _gs("PLE n-gram table, NVFP4 as shipped")
-           + _gs("strata.ple.format") + struct.pack("<I", GGUF_TYPE_STRING) + _gs("nvfp4x16")
-           + _gs("strata.ple.scale") + struct.pack("<I", GGUF_TYPE_F32) + struct.pack("<f", scale2)
-           + _gs("strata.ple.source") + struct.pack("<I", GGUF_TYPE_STRING) + _gs(model.name))
-    # the tensor is [90, rows] I8 so one row is 90 contiguous bytes; the engine reads it by the format key
-    head = b"GGUF" + struct.pack("<IQQ", 3, 1, 5) + kvs
-    head += _gs("per_layer_token_embd.weight") + struct.pack("<I", 2) + struct.pack("<QQ", PLE_ROW_BYTES, rows)
-    head += struct.pack("<I", GGML_TYPE_I8) + struct.pack("<Q", 0)
-    head += b"\0" * ((-len(head)) % ALIGN)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(out.suffix + ".part")
-    CH = 1 << 20
-    with open(tmp, "wb") as w:
-        w.write(head)
+    with Checkpoint(model, partial_ok=True) as ck:    # the table is in six of the shards; a folder with only those works
+        shards = {}
+        for name in ck.meta:
+            if ".ngram_embedding.shard_" in name and name.endswith(".weight"):
+                shards[int(name.rsplit(".shard_", 1)[1].split(".")[0])] = name
+        if not shards or sorted(shards) != list(range(len(shards))):
+            sys.exit("the n-gram shards are missing or not numbered 0..N-1")
+        g = [k for k in ck.meta if k.endswith(".ngram_embedding.weight_scale_2")]
+        if len(g) != 1:
+            sys.exit("expected one ngram_embedding.weight_scale_2")
+        scale2 = float(ck.array(g[0], np.float32).reshape(-1)[0])
+        if not math.isfinite(scale2):
+            sys.exit("non-finite ngram_embedding.weight_scale_2: %r" % scale2)
+        rows = 0
         for k in range(len(shards)):
             n = shards[k]
-            codes = ck.array(n, np.uint8)
-            sc = ck.array(n[:-6] + "weight_scale", np.uint8)
-            for i in range(0, codes.shape[0], CH):
-                w.write(np.ascontiguousarray(interleave_rows(codes[i:i + CH], sc[i:i + CH])).tobytes())
-            if k % 16 == 15 or k == len(shards) - 1:
-                print("  %3d/%d shards" % (k + 1, len(shards)), flush=True)
-    if tmp.stat().st_size != len(head) + rows * PLE_ROW_BYTES:
-        sys.exit("size check failed")
-    tmp.replace(out)
+            r, c = ck.shape(n)
+            if ck.dtype(n) != "U8" or c != 80 or ck.shape(n[:-6] + "weight_scale") != [r, 10]:
+                sys.exit("%s: not an NVFP4 160-value row table" % n)
+            rows += r
+        print("%d shards, %d rows x 160, global scale %.9g, %.2f GB" % (len(shards), rows, scale2, rows * PLE_ROW_BYTES / 1e9), flush=True)
+        kvs = (_gs("general.architecture") + struct.pack("<I", GGUF_TYPE_STRING) + _gs("strata-ple")
+               + _gs("general.name") + struct.pack("<I", GGUF_TYPE_STRING) + _gs("PLE n-gram table, NVFP4 as shipped")
+               + _gs("strata.ple.format") + struct.pack("<I", GGUF_TYPE_STRING) + _gs("nvfp4x16")
+               + _gs("strata.ple.scale") + struct.pack("<I", GGUF_TYPE_F32) + struct.pack("<f", scale2)
+               + _gs("strata.ple.source") + struct.pack("<I", GGUF_TYPE_STRING) + _gs(model.name))
+        # the tensor is [90, rows] I8 so one row is 90 contiguous bytes; the engine reads it by the format key
+        head = b"GGUF" + struct.pack("<IQQ", 3, 1, 5) + kvs
+        head += _gs("per_layer_token_embd.weight") + struct.pack("<I", 2) + struct.pack("<QQ", PLE_ROW_BYTES, rows)
+        head += struct.pack("<I", GGML_TYPE_I8) + struct.pack("<Q", 0)
+        head += b"\0" * ((-len(head)) % ALIGN)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".part")
+        CH = 1 << 20
+        try:
+            with open(tmp, "wb") as w:
+                w.write(head)
+                for k in range(len(shards)):
+                    n = shards[k]
+                    codes = ck.array(n, np.uint8)
+                    sc = ck.array(n[:-6] + "weight_scale", np.uint8)
+                    for i in range(0, codes.shape[0], CH):
+                        w.write(np.ascontiguousarray(interleave_rows(codes[i:i + CH], sc[i:i + CH])).tobytes())
+                    if k % 16 == 15 or k == len(shards) - 1:
+                        print("  %3d/%d shards" % (k + 1, len(shards)), flush=True)
+            if tmp.stat().st_size != len(head) + rows * PLE_ROW_BYTES:
+                sys.exit("size check failed")
+            os.replace(tmp, out)
+        except BaseException:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
     print("wrote %s (%d rows x %d B)" % (out, rows, PLE_ROW_BYTES))
     return 0
 
@@ -392,12 +454,15 @@ def e4m3_table() -> np.ndarray:
     return np.where(s == 1, -f, f).astype(np.float32)
 
 
+_E4M3_TABLE = e4m3_table()
+
+
 def nvfp4_dequant(codes: np.ndarray, scales_u8: np.ndarray, scale2: float) -> np.ndarray:
     """ModelOpt NVFP4 -> float32: codes [R, K/2] (low nibble first), E4M3 scale bytes [R, K/16], one F32."""
     R = codes.shape[0]
     lo, hi = codes & 15, codes >> 4
     v = E2M1[np.stack([lo, hi], axis=-1).reshape(R, -1)]
-    sc = e4m3_table()[scales_u8]
+    sc = _E4M3_TABLE[scales_u8]
     return (v.reshape(R, -1, 16) * sc[:, :, None] * np.float32(scale2)).reshape(R, -1)
 
 
@@ -411,44 +476,55 @@ def cmd_mtp(a) -> int:
     """The MTP head in tools/mtp_fetch.py's folder form (raw BF16 files + mtp-manifest.json), so tools/mtp_pack.py and
     tools/mtp_rt.py take it as they take Qwen's own: the 31 tensors, experts fused as gate_up_proj / down_proj."""
     import hashlib
-    ck = Checkpoint(a.model, partial_ok=True)
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     manifest = []
 
     def put(name, bits, shape):
         fn = name.replace("/", "_") + ".bin"
-        data = np.ascontiguousarray(bits, np.uint16)
-        (out / fn).write_bytes(data.tobytes())
+        raw_bytes = np.ascontiguousarray(bits, np.uint16).tobytes()
+        _atomic_write_bytes(out / fn, raw_bytes)
         manifest.append({"name": name, "dtype": "BF16", "shape": list(shape), "file": fn,
-                         "sha256": hashlib.sha256(data.tobytes()).hexdigest()})
+                         "sha256": hashlib.sha256(raw_bytes).hexdigest()})
 
-    for name in sorted(k for k in ck.meta if k.startswith("mtp.") and ".experts." not in k):
-        if ck.dtype(name) != "BF16":
-            sys.exit("%s is %s, expected BF16" % (name, ck.dtype(name)))
-        put(name, ck.array(name, np.uint16), ck.shape(name))
-    n_exp = 512
-    for fused, parts in (("mtp.layers.0.mlp.experts.gate_up_proj", ("gate_proj", "up_proj")),
-                         ("mtp.layers.0.mlp.experts.down_proj", ("down_proj",))):
-        rows = [ck.shape("mtp.layers.0.mlp.experts.0.%s.weight" % p)[0] for p in parts]
-        cols = ck.shape("mtp.layers.0.mlp.experts.0.%s.weight" % parts[0])[1] * 2
-        shape = [n_exp, sum(rows), cols]
-        fn = fused + ".bin"
-        with open(out / fn, "wb") as f:
-            h = hashlib.sha256()
-            for e in range(n_exp):
-                mats = []
-                for p in parts:
-                    b = "mtp.layers.0.mlp.experts.%d.%s." % (e, p)
-                    mats.append(nvfp4_dequant(np.asarray(ck.array(b + "weight", np.uint8)),
-                                              np.asarray(ck.array(b + "weight_scale", np.uint8)),
-                                              float(ck.array(b + "weight_scale_2", np.float32).reshape(-1)[0])))
-                blob = f32_to_bf16_bits(np.concatenate(mats, axis=0)).tobytes()
-                f.write(blob)
-                h.update(blob)
-        manifest.append({"name": fused, "dtype": "BF16", "shape": shape, "file": fn, "sha256": h.hexdigest()})
-        print("  %s %s" % (fused, shape), flush=True)
-    (out / "mtp-manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+    with Checkpoint(a.model, partial_ok=True) as ck:
+        for name in sorted(k for k in ck.meta if k.startswith("mtp.") and ".experts." not in k):
+            if ck.dtype(name) != "BF16":
+                sys.exit("%s is %s, expected BF16" % (name, ck.dtype(name)))
+            put(name, ck.array(name, np.uint16), ck.shape(name))
+        n_exp = 512
+        for fused, parts in (("mtp.layers.0.mlp.experts.gate_up_proj", ("gate_proj", "up_proj")),
+                             ("mtp.layers.0.mlp.experts.down_proj", ("down_proj",))):
+            rows = [ck.shape("mtp.layers.0.mlp.experts.0.%s.weight" % p)[0] for p in parts]
+            cols = ck.shape("mtp.layers.0.mlp.experts.0.%s.weight" % parts[0])[1] * 2
+            shape = [n_exp, sum(rows), cols]
+            fn = fused + ".bin"
+            dst = out / fn
+            tmp = out / (fn + ".part")
+            try:
+                with open(tmp, "wb") as f:
+                    h = hashlib.sha256()
+                    for e in range(n_exp):
+                        mats = []
+                        for p in parts:
+                            b = "mtp.layers.0.mlp.experts.%d.%s." % (e, p)
+                            mats.append(nvfp4_dequant(np.asarray(ck.array(b + "weight", np.uint8)),
+                                                      np.asarray(ck.array(b + "weight_scale", np.uint8)),
+                                                      float(ck.array(b + "weight_scale_2", np.float32).reshape(-1)[0])))
+                        blob = f32_to_bf16_bits(np.concatenate(mats, axis=0)).tobytes()
+                        f.write(blob)
+                        h.update(blob)
+                os.replace(tmp, dst)
+            except BaseException:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            manifest.append({"name": fused, "dtype": "BF16", "shape": shape, "file": fn, "sha256": h.hexdigest()})
+            print("  %s %s" % (fused, shape), flush=True)
+    _atomic_write_text(out / "mtp-manifest.json", json.dumps(manifest, indent=1))
     print("wrote %d MTP tensors to %s" % (len(manifest), out))
     return 0
 
@@ -463,28 +539,30 @@ def cmd_slim(a) -> int:
     rd = GGUFReader(a.gguf)
     arch = rd.fields["general.architecture"].contents()
     w = GGUFWriter(a.out, arch)
-    for key, f in rd.fields.items():
-        if key.startswith("GGUF.") or key == "general.architecture":
-            continue
-        vt = f.types[0]
-        w.add_key_value(key, f.contents(), vt, sub_type=f.types[-1] if vt == VT.ARRAY else None)
-    kept = skipped = 0
-    for t in rd.tensors:
-        if "_exps." in t.name:
-            skipped += 1
-            continue
-        data = np.asarray(t.data)
-        qt = t.tensor_type
-        if qt in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16):
-            w.add_tensor(t.name, data)
-        else:                                   # raw bytes with the type: the quantized blocks (BF16 rides as uint16)
-            raw = np.ascontiguousarray(data).view(np.uint8)
-            w.add_tensor(t.name, raw, raw_dtype=qt, raw_shape=[int(x) for x in raw.shape])
-        kept += 1
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    try:
+        for key, f in rd.fields.items():
+            if key.startswith("GGUF.") or key == "general.architecture":
+                continue
+            vt = f.types[0]
+            w.add_key_value(key, f.contents(), vt, sub_type=f.types[-1] if vt == VT.ARRAY else None)
+        kept = skipped = 0
+        for t in rd.tensors:
+            if "_exps." in t.name:
+                skipped += 1
+                continue
+            data = np.asarray(t.data)
+            qt = t.tensor_type
+            if qt in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16):
+                w.add_tensor(t.name, data)
+            else:                               # raw bytes with the type: the quantized blocks (BF16 rides as uint16)
+                raw = np.ascontiguousarray(data).view(np.uint8)
+                w.add_tensor(t.name, raw, raw_dtype=qt, raw_shape=[int(x) for x in raw.shape])
+            kept += 1
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+    finally:
+        w.close()
     print("slim: %d tensors kept, %d expert tensors left out -> %s" % (kept, skipped, a.out))
     return 0
 
@@ -573,16 +651,16 @@ def cmd_pack(a) -> int:
     """tools/iq_pack.py on the dense-only GGUF, with the experts read from the checkpoint: experts.bin, native_experts.txt,
     dense.bin, index.txt and the tokenizer, with no 74 GB GGUF in between."""
     import iq_pack
-    ck = Checkpoint(a.model)
-    orig_model = iq_pack.Model
+    with Checkpoint(a.model) as ck:
+        orig_model = iq_pack.Model
 
-    class M(orig_model):
-        def __init__(self, first):
-            super().__init__(first)
-            experts_from_checkpoint(self, ck)
-    iq_pack.Model = M
-    sys.argv = ["iq_pack.py", "--gguf", a.dense_gguf, "--out", a.out, "--experts-bin"]
-    return iq_pack.main()
+        class M(orig_model):
+            def __init__(self, first):
+                super().__init__(first)
+                experts_from_checkpoint(self, ck)
+        iq_pack.Model = M
+        sys.argv = ["iq_pack.py", "--gguf", a.dense_gguf, "--out", a.out, "--experts-bin"]
+        return iq_pack.main()
 
 
 # ------------------------------------------------------------------------------------------------------- prepare (setup)
@@ -600,8 +678,13 @@ def cmd_prepare(a) -> int:
     me = [sys.executable, str(pathlib.Path(__file__).resolve())]
     tools = pathlib.Path(__file__).resolve().parent
 
+    step_timeout = int(os.environ.get("STRATA_PREPARE_TIMEOUT", "14400"))
+
     def run(cmd):
-        r = subprocess.run(cmd)
+        try:
+            r = subprocess.run(cmd, timeout=step_timeout)
+        except subprocess.TimeoutExpired:
+            sys.exit("prepare: %s timed out after %ds" % (cmd[1] if len(cmd) > 1 else cmd[0], step_timeout))
         if r.returncode:
             sys.exit("prepare: %s failed (exit %d)" % (cmd[1] if len(cmd) > 1 else cmd[0], r.returncode))
 
@@ -612,7 +695,7 @@ def cmd_prepare(a) -> int:
         print("prepare: %s ..." % name, flush=True)
         t0 = time.time()
         fn()
-        mark.write_text("done %.0f s\n" % (time.time() - t0))
+        _atomic_write_text(mark, "done %.0f s\n" % (time.time() - t0))
 
     step("the n-gram table", out / "ple-nvfp4.gguf.done",
          lambda: run(me + ["ple", "--model", str(model), "--out", str(out / "ple-nvfp4.gguf")]))
@@ -644,29 +727,31 @@ def cmd_verify(a) -> int:
     from _paths import gguf_lib
     gguf = gguf_lib()
     GGUFReader, Q, quants = gguf.GGUFReader, gguf.GGMLQuantizationType, gguf.quants
-    ck = Checkpoint(a.model)
-    rd = GGUFReader(a.gguf)
-    T = {t.name: t for t in rd.tensors}
-    bad = 0
-    rng = np.random.default_rng(1)
-    layers = sorted({int(k.split(".layers.")[1].split(".")[0]) for k in ck.meta if ".mlp.experts." in k and k.startswith("model.language_model")})
-    for _ in range(a.experts):
-        L = int(rng.choice(layers)); e = int(rng.integers(0, 512))
-        for proj, gname in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
-            b = "model.language_model.layers.%d.mlp.experts.%d.%s." % (L, e, proj)
-            w = torch.from_numpy(np.array(ck.array(b + "weight", np.uint8)))
-            sc = csf_decode(ck.array(b + "weight_scale" + CSF_FIXED, np.uint8), ck.array(b + "weight_scale" + CSF_EXC, np.uint32))
-            s = torch.from_numpy(sc).view(torch.float8_e4m3fn)
-            s2 = torch.from_numpy(np.array(ck.array(b + "weight_scale_2", np.float32))).reshape(())
-            ref = V.modelopt_dequant(w, s, s2)
-            t = T["blk.%d.%s.weight" % (L, gname)]
-            blob = np.asarray(t.data)                              # [512, rows, bytes] of NVFP4 blocks
-            got = quants.dequantize(np.ascontiguousarray(blob[e]), Q.NVFP4).astype(np.float32)
-            sct = T["blk.%d.%s.scale" % (L, gname)]
-            got = got * np.float32(np.asarray(sct.data)[e])
-            same = np.array_equal((ref + np.float32(0)).view(np.uint32), (got.reshape(ref.shape) + np.float32(0)).view(np.uint32))
-            print("  layer %2d expert %3d %-9s bitwise %s" % (L, e, proj, "OK" if same else "NO"), flush=True)
-            bad += not same
+    with Checkpoint(a.model) as ck:
+        rd = GGUFReader(a.gguf)
+        T = {t.name: t for t in rd.tensors}
+        bad = 0
+        rng = np.random.default_rng(1)
+        layers = sorted({int(k.split(".layers.")[1].split(".")[0]) for k in ck.meta if ".mlp.experts." in k and k.startswith("model.language_model")})
+        if not layers:
+            sys.exit("verify: no routed expert layers found in checkpoint")
+        for _ in range(a.experts):
+            L = int(rng.choice(layers)); e = int(rng.integers(0, 512))
+            for proj, gname in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
+                b = "model.language_model.layers.%d.mlp.experts.%d.%s." % (L, e, proj)
+                w = torch.from_numpy(np.array(ck.array(b + "weight", np.uint8)))
+                sc = csf_decode(ck.array(b + "weight_scale" + CSF_FIXED, np.uint8), ck.array(b + "weight_scale" + CSF_EXC, np.uint32))
+                s = torch.from_numpy(sc).view(torch.float8_e4m3fn)
+                s2 = torch.from_numpy(np.array(ck.array(b + "weight_scale_2", np.float32))).reshape(())
+                ref = V.modelopt_dequant(w, s, s2)
+                t = T["blk.%d.%s.weight" % (L, gname)]
+                blob = np.asarray(t.data)                          # [512, rows, bytes] of NVFP4 blocks
+                got = quants.dequantize(np.ascontiguousarray(blob[e]), Q.NVFP4).astype(np.float32)
+                sct = T["blk.%d.%s.scale" % (L, gname)]
+                got = got * np.float32(np.asarray(sct.data)[e])
+                same = np.array_equal((ref + np.float32(0)).view(np.uint32), (got.reshape(ref.shape) + np.float32(0)).view(np.uint32))
+                print("  layer %2d expert %3d %-9s bitwise %s" % (L, e, proj, "OK" if same else "NO"), flush=True)
+                bad += not same
     print("RESULT:", "lossless" if not bad else "MISMATCH")
     return 1 if bad else 0
 

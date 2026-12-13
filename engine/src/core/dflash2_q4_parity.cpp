@@ -73,9 +73,16 @@ void quant_q4_0(const float* x, int n, uint8_t* out) {
         out[b * 18] = (uint8_t) (dh & 0xff);
         out[b * 18 + 1] = (uint8_t) (dh >> 8);
         for (int i = 0; i < 16; ++i) {
-            const int q0 = std::min(15, (int) (x[b * 32 + i] * id + 8.5f)), q1 = std::min(15, (int) (x[b * 32 + 16 + i] * id + 8.5f));
+            const int q0 = std::clamp((int) (x[b * 32 + i] * id + 8.5f), 0, 15), q1 = std::clamp((int) (x[b * 32 + 16 + i] * id + 8.5f), 0, 15);
             out[b * 18 + 2 + i] = (uint8_t) (q0 | (q1 << 4));
         }
+    }
+}
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "dflash2_q4_parity: %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
     }
 }
 
@@ -84,55 +91,67 @@ struct Case { int n_in; std::vector<int> n_out; };
 }  // namespace
 
 int main() {
+    int dev_count = 0;
+    const cudaError_t dev_err = cudaGetDeviceCount(&dev_count);
+    if (dev_err != cudaSuccess || dev_count <= 0) {
+        std::fprintf(stderr, "dflash2_q4_parity: no usable GPU device: %s\n",
+                     dev_err != cudaSuccess ? cudaGetErrorString(dev_err) : "device count is 0");
+        return 1;
+    }
     std::mt19937 rng(20261031);
     std::normal_distribution<float> nd(0.0f, 0.1f);
     const Case cases[] = {{2560, {64}}, {2560, {64, 32}}, {2560, {4096, 1024, 1024}}, {4096, {2560}}, {7680, {2560}}, {12800, {2560}}, {2560, {7680, 7680}}, {2560, {16}}};
     int bad = 0, total = 0;
     for (const Case& cs : cases) {
         const int n_in = cs.n_in, nb = n_in / 32, nm = (int) cs.n_out.size();
+        if (nm < 1 || nm > 3) { std::fprintf(stderr, "dflash2_q4_parity: invalid matrix count %d\n", nm); return 1; }
         std::vector<std::vector<uint8_t>> blocks(nm);
-        std::vector<uint8_t*> dev_w(nm);
-        std::vector<float*> dev_y(nm);
+        std::vector<uint8_t*> dev_w(nm, nullptr);
+        std::vector<float*> dev_y(nm, nullptr);
         for (int m = 0; m < nm; ++m) {
             const int n_out = cs.n_out[m];
             std::vector<float> w((size_t) n_out * n_in);
             for (float& v : w) v = nd(rng);
             blocks[m].resize((size_t) n_out * nb * 18);
             for (int r = 0; r < n_out; ++r) quant_q4_0(&w[(size_t) r * n_in], n_in, &blocks[m][(size_t) r * nb * 18]);
-            uint8_t* tmp;
-            cudaMalloc((void**) &tmp, blocks[m].size());
-            cudaMemcpy(tmp, blocks[m].data(), blocks[m].size(), cudaMemcpyHostToDevice);
-            cudaMalloc((void**) &dev_w[m], blocks[m].size());
+            uint8_t* tmp = nullptr;
+            ck(cudaMalloc((void**) &tmp, blocks[m].size()), "cudaMalloc tmp");
+            ck(cudaMemcpy(tmp, blocks[m].data(), blocks[m].size(), cudaMemcpyHostToDevice), "cudaMemcpy tmp");
+            ck(cudaMalloc((void**) &dev_w[m], blocks[m].size()), "cudaMalloc dev_w");
             strata::kernels::df2_q4_tile(tmp, dev_w[m], dev_w[m] + (size_t) n_out * n_in / 2, n_in, (int64_t) n_out * nb, nullptr);
-            cudaDeviceSynchronize();
+            ck(cudaGetLastError(), "df2_q4_tile launch");
+            ck(cudaDeviceSynchronize(), "df2_q4_tile sync");
             cudaFree(tmp);
-            cudaMalloc((void**) &dev_y[m], (size_t) 8 * n_out * 4);
+            ck(cudaMalloc((void**) &dev_y[m], (size_t) 8 * n_out * 4), "cudaMalloc dev_y");
         }
         std::vector<float> x((size_t) 8 * n_in);
         for (float& v : x) v = nd(rng) * 4.0f;
-        float* dx;
-        int8_t* dxq;
-        float* dxd;
-        cudaMalloc((void**) &dx, x.size() * 4);
-        cudaMalloc((void**) &dxq, (size_t) 8 * n_in + 4096);
-        cudaMalloc((void**) &dxd, (size_t) 8 * nb * 4 + 64);
-        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        float* dx = nullptr;
+        int8_t* dxq = nullptr;
+        float* dxd = nullptr;
+        ck(cudaMalloc((void**) &dx, x.size() * 4), "cudaMalloc dx");
+        ck(cudaMalloc((void**) &dxq, (size_t) 8 * n_in + 4096), "cudaMalloc dxq");
+        ck(cudaMalloc((void**) &dxd, (size_t) 8 * nb * 4 + 64), "cudaMalloc dxd");
+        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "cudaMemcpy dx");
         strata::kernels::df2_quant_rows(dx, n_in, 8, dxq, dxd, nullptr);
-        cudaDeviceSynchronize();
+        ck(cudaGetLastError(), "df2_quant_rows launch");
+        ck(cudaDeviceSynchronize(), "df2_quant_rows sync");
         std::vector<int8_t> xq((size_t) 8 * n_in);
         std::vector<float> xd((size_t) 8 * nb);
-        cudaMemcpy(xq.data(), dxq, xq.size(), cudaMemcpyDeviceToHost);
-        cudaMemcpy(xd.data(), dxd, xd.size() * 4, cudaMemcpyDeviceToHost);
+        ck(cudaMemcpy(xq.data(), dxq, xq.size(), cudaMemcpyDeviceToHost), "cudaMemcpy xq");
+        ck(cudaMemcpy(xd.data(), dxd, xd.size() * 4, cudaMemcpyDeviceToHost), "cudaMemcpy xd");
         for (int ncols : {1, 2, 3, 5, 8}) {
             strata::kernels::Df2Mat mats[3];
             for (int m = 0; m < nm; ++m) mats[m] = strata::kernels::Df2Mat{dev_w[m], dev_y[m], cs.n_out[m], true};
             strata::kernels::df2_gemm(mats, nm, dxq, dxd, n_in, ncols, nullptr);
-            cudaDeviceSynchronize();
+            ck(cudaGetLastError(), "df2_gemm launch");
+            ck(cudaDeviceSynchronize(), "df2_gemm sync");
             double worst = 0, big = 0;
+            bool nonfinite = false;
             for (int m = 0; m < nm; ++m) {
                 const int n_out = cs.n_out[m];
                 std::vector<float> y((size_t) 8 * n_out);
-                cudaMemcpy(y.data(), dev_y[m], y.size() * 4, cudaMemcpyDeviceToHost);
+                ck(cudaMemcpy(y.data(), dev_y[m], y.size() * 4, cudaMemcpyDeviceToHost), "cudaMemcpy y");
                 for (int c = 0; c < ncols; ++c)
                     for (int r = 0; r < n_out; ++r) {
                         double ref = 0;
@@ -147,11 +166,12 @@ int main() {
                             ref += (double) h2f(dh) * (double) xd[(size_t) c * nb + b] * (double) isum;
                         }
                         const double got = y[(size_t) c * n_out + r];
-                        worst = std::max(worst, std::fabs(got - ref));
+                        if (!std::isfinite(got) || !std::isfinite(ref)) nonfinite = true;
+                        else worst = std::max(worst, std::fabs(got - ref));
                         big = std::max(big, std::fabs(ref));
                     }
             }
-            const bool ok = worst <= 2e-5 * std::max(big, 1e-9);
+            const bool ok = !nonfinite && worst <= 2e-5 * std::max(big, 1e-9);
             ++total;
             if (!ok) ++bad;
             std::printf("n_in %5d mats %d rows %5d cols %d: max |kernel - cpu| %.3g of %.3g (%.2g)  %s\n", n_in, nm, cs.n_out[0], ncols, worst, big, worst / std::max(big, 1e-9), ok ? "ok" : "MISMATCH");

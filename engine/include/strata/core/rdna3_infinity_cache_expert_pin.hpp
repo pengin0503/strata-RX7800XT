@@ -8,8 +8,10 @@
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -17,8 +19,15 @@ namespace strata::core {
 
 inline constexpr const char* kEnvRdna3MallPin = "STRATA_RDNA3_MALL_PIN";
 
+#ifndef STRATA_CORE_KMIB_DEFINED
+#define STRATA_CORE_KMIB_DEFINED
 inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+#endif
+#ifndef STRATA_CORE_KRX7800XT_MALL_TOTAL_BYTES_DEFINED
+#define STRATA_CORE_KRX7800XT_MALL_TOTAL_BYTES_DEFINED
 inline constexpr uint64_t kRx7800XtMallTotalBytes = kRdna3MallBytes;
+#endif
+inline constexpr uint64_t kRx7800XtSafeMallPinCapBytes = 52ULL * kMiB;
 inline constexpr uint64_t kRx7800XtDefaultMallPinBudgetBytes = 48ULL * kMiB;
 inline constexpr uint64_t kRx7800XtSafeHipVramCapMiB = static_cast<uint64_t>(opt::kRx7800XtSafeHipCapMiB);
 inline constexpr double kRx7800XtGddr6BandwidthGBs = 624.0;
@@ -110,8 +119,11 @@ class Rdna3InfinityCacheExpertPinPlanner {
 public:
     explicit Rdna3InfinityCacheExpertPinPlanner(Rdna3MallConfig config = Rdna3MallConfig{}) noexcept
         : config_(config) {
-        if (config_.safe_pin_budget_bytes > config_.total_mall_bytes) {
-            config_.safe_pin_budget_bytes = config_.total_mall_bytes;
+        const uint64_t hard_cap = (config_.total_mall_bytes == kRx7800XtMallTotalBytes)
+                                      ? std::min(config_.total_mall_bytes, kRx7800XtSafeMallPinCapBytes)
+                                      : config_.total_mall_bytes;
+        if (config_.safe_pin_budget_bytes > hard_cap) {
+            config_.safe_pin_budget_bytes = hard_cap;
         }
     }
 
@@ -138,11 +150,15 @@ public:
                 policy, cache_flags_for(policy), pinned};
         };
 
+        auto sanitize_prob = [](double p) noexcept {
+            return std::isfinite(p) ? std::clamp(p, 0.0, 1.0) : 0.0;
+        };
+
         if (!enabled) {
             for (std::size_t i = 0; i < tensors.size(); ++i) {
                 const auto& t = tensors[i];
                 summary.expected_bytes_read_per_token +=
-                    static_cast<double>(t.size_bytes) * std::clamp(t.access_probability, 0.0, 1.0);
+                    static_cast<double>(t.size_bytes) * sanitize_prob(t.access_probability);
                 summary.assignments[i] = make_assignment(t, MallCachePolicy::DefaultUnhinted, false);
             }
             return summary;
@@ -156,7 +172,9 @@ public:
             const uint8_t pa = role_priority(ta.role);
             const uint8_t pb = role_priority(tb.role);
             if (pa != pb) return pa < pb;
-            if (ta.access_probability != tb.access_probability) return ta.access_probability > tb.access_probability;
+            const double proba = sanitize_prob(ta.access_probability);
+            const double probb = sanitize_prob(tb.access_probability);
+            if (proba != probb) return proba > probb;
             if (ta.size_bytes != tb.size_bytes) return ta.size_bytes < tb.size_bytes;
             return ta.tensor_id < tb.tensor_id;
         });
@@ -168,13 +186,13 @@ public:
         for (std::size_t idx : order) {
             const auto& t = tensors[idx];
             const double expected_read =
-                static_cast<double>(t.size_bytes) * std::clamp(t.access_probability, 0.0, 1.0);
+                static_cast<double>(t.size_bytes) * sanitize_prob(t.access_probability);
             total_read_bytes += expected_read;
 
             const bool eligible_for_pin =
                 (t.role != TensorRole::ColdInfrequentWeight) &&
                 (t.size_bytes > 0) &&
-                (used_mall_bytes + t.size_bytes <= config_.safe_pin_budget_bytes);
+                (t.size_bytes <= config_.safe_pin_budget_bytes - used_mall_bytes);
 
             if (eligible_for_pin) {
                 used_mall_bytes += t.size_bytes;
@@ -182,7 +200,10 @@ public:
                 summary.pinned_tensor_count += 1;
                 summary.assignments[idx] = make_assignment(t, MallCachePolicy::TemporalMallPin, true);
             } else {
-                summary.bypassed_bytes += t.size_bytes;
+                const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+                summary.bypassed_bytes = (t.size_bytes > max_u64 - summary.bypassed_bytes)
+                                             ? max_u64
+                                             : (summary.bypassed_bytes + t.size_bytes);
                 summary.bypassed_tensor_count += 1;
                 summary.assignments[idx] = make_assignment(t, MallCachePolicy::NonTemporalBypass, false);
             }
@@ -192,18 +213,26 @@ public:
         summary.expected_bytes_read_per_token = total_read_bytes;
         summary.mall_hit_bytes_per_token = mall_hit_bytes;
 
-        if (total_read_bytes > 0.0) {
+        if (total_read_bytes > 0.0 && std::isfinite(total_read_bytes) &&
+            std::isfinite(config_.mall_bandwidth_gbs) && config_.mall_bandwidth_gbs > 0.0 &&
+            std::isfinite(config_.gddr6_bandwidth_gbs) && config_.gddr6_bandwidth_gbs > 0.0) {
             summary.mall_traffic_fraction = std::clamp(mall_hit_bytes / total_read_bytes, 0.0, 1.0);
             const double inv_eff_bw =
                 (summary.mall_traffic_fraction / config_.mall_bandwidth_gbs) +
                 ((1.0 - summary.mall_traffic_fraction) / config_.gddr6_bandwidth_gbs);
-            if (inv_eff_bw > 0.0) {
+            if (std::isfinite(inv_eff_bw) && inv_eff_bw > 0.0) {
                 summary.effective_aggregate_bw_gbs = 1.0 / inv_eff_bw;
                 summary.bandwidth_uplift_ratio =
                     summary.effective_aggregate_bw_gbs / config_.gddr6_bandwidth_gbs;
-                const double mem_frac = std::clamp(config_.decode_memory_bound_fraction, 0.0, 1.0);
-                summary.mtp_off_decode_speedup =
-                    1.0 / ((1.0 - mem_frac) + (mem_frac / summary.bandwidth_uplift_ratio));
+                if (std::isfinite(summary.bandwidth_uplift_ratio) && summary.bandwidth_uplift_ratio > 0.0) {
+                    const double mem_frac = std::isfinite(config_.decode_memory_bound_fraction)
+                                                ? std::clamp(config_.decode_memory_bound_fraction, 0.0, 1.0)
+                                                : 0.0;
+                    const double denom = (1.0 - mem_frac) + (mem_frac / summary.bandwidth_uplift_ratio);
+                    if (std::isfinite(denom) && denom > 0.0) {
+                        summary.mtp_off_decode_speedup = 1.0 / denom;
+                    }
+                }
             }
         }
         return summary;

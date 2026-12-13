@@ -12,23 +12,16 @@
 // their existing default kernels unchanged (Delta-KLD = 0.0).
 #pragma once
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
-#include <type_traits>
 
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
-#elif defined(__CUDACC__)
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#endif
-
-#if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRATA_HYB_HD __host__ __device__
 #define STRATA_HYB_D  __device__ __forceinline__
 #else
@@ -62,8 +55,7 @@ inline bool hybrid_attn_traits_env_enabled(const char* env_val) noexcept {
 }
 
 inline bool hybrid_attn_traits_enabled() noexcept {
-    static const bool on = hybrid_attn_traits_env_enabled(std::getenv("STRATA_GFX1101_HYBRID_TRAITS"));
-    return on;
+    return hybrid_attn_traits_env_enabled(std::getenv("STRATA_GFX1101_HYBRID_TRAITS"));
 }
 
 /// Exact match on `hipDeviceProp_t::gcnArchName` (handles ":sramecc-:xnack-" suffixes).
@@ -101,6 +93,30 @@ inline bool should_dispatch_gfx1101_traits(const HybridAttnGateConfig& cfg,
     return cfg.enabled && warp_size == 32 && arch_supports_gfx11_wmma(gcn_arch_name);
 }
 
+#if defined(__HIPCC__)
+inline bool hybrid_attn_device_supported(int dev) noexcept {
+    static std::atomic<int> cache[64]{};  // 0 unknown, 1 no, 2 yes
+    if (dev < 0 || dev >= 64) return false;
+    int c = cache[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        hipDeviceProp_t prop{};
+        bool ok = false;
+        if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+#if defined(__HIP_PLATFORM_AMD__)
+            ok = (prop.warpSize == 32) && arch_supports_gfx11_wmma(prop.gcnArchName);
+#else
+            ok = false;
+#endif
+        } else {
+            (void) hipGetLastError();
+        }
+        c = ok ? 2 : 1;
+        cache[dev].store(c, std::memory_order_release);
+    }
+    return c == 2;
+}
+#endif
+
 // ============================================================================
 // Hardware Constants & Wave32 Primitives for gfx1101 (RDNA3, RX 7800 XT)
 // ============================================================================
@@ -115,22 +131,20 @@ inline constexpr int         kWmmaTileN      = 16;
 inline constexpr int         kWmmaTileK      = 16;
 inline constexpr int         kLdsPadHalfs    = 8;       // 16 B padding avoids LDS bank conflicts
 
-#if defined(__HIPCC__) || defined(__CUDACC__)
+#if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32,
               "gfx1101_hybrid_attn_traits.cuh requires Wave32 compilation");
 #endif
 
 // Vector types matching LLVM AMDGCN WMMA ABI (avoids hip float4 scratch staging)
-#if defined(__HIPCC__)
 using f16_t = _Float16;
 using h16_v = _Float16 __attribute__((ext_vector_type(16)));
 using h8_v  = _Float16 __attribute__((ext_vector_type(8)));
 using h2_v  = _Float16 __attribute__((ext_vector_type(2)));
 using f8_v  = float __attribute__((ext_vector_type(8)));
 using f4_v  = float __attribute__((ext_vector_type(4)));
-#endif
 
 STRATA_HYB_D float pos_inf_f32() noexcept {
     const uint32_t bits = 0x7f800000u;
@@ -158,13 +172,16 @@ STRATA_HYB_D float neg_inf_f32() noexcept {
 
 STRATA_HYB_D void lds_wait() noexcept {
 #if STRATA_GFX11_WMMA_PASS
-    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
 #endif
 }
 
 STRATA_HYB_D void lds_barrier() noexcept {
 #if STRATA_GFX11_WMMA_PASS
-    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
     __syncthreads();
 #endif
@@ -188,8 +205,6 @@ STRATA_HYB_D void force_sgpr_recompute(T*& ptr) noexcept {
 }
 
 // ---- Wave32 WMMA 16x16x16 FP16->FP32 & Zero-LDS Accumulator Repacking ----
-
-#if defined(__HIPCC__)
 
 STRATA_HYB_D f8_v wmma_f32_16x16x16_f16(h16_v a, h16_v b, f8_v c) noexcept {
 #if STRATA_GFX11_WMMA_PASS
@@ -221,11 +236,13 @@ STRATA_HYB_D h16_v wmma_acc_to_b(f8_v x, WmmaPermSel sel) noexcept {
 #if STRATA_GFX11_WMMA_PASS
         const unsigned other = __builtin_amdgcn_permlanex16(
             own, own, 0x76543210u, 0xfedcba98u, false, false);
-#else
-        const unsigned other = own;
-#endif
         wd[2 * m]     = __builtin_amdgcn_perm(other, own, sel.even);
         wd[2 * m + 1] = __builtin_amdgcn_perm(other, own, sel.odd);
+#else
+        (void) sel;
+        wd[2 * m]     = own;
+        wd[2 * m + 1] = own;
+#endif
     }
     return __builtin_bit_cast(h16_v, wd);
 }
@@ -238,33 +255,14 @@ STRATA_HYB_D h16_v lds_load_h16(const f16_t* p) noexcept {
     return __builtin_bit_cast(h16_v, ab);
 }
 
-#endif  // defined(__HIPCC__)
-
 // ---- Wave32 Signed 4xINT8 Dot Product (v_dot4_i32_iu8 on gfx1101) ----
 
 /// Signed 4-byte dot product: `c + sum_{i=0..3} int8(a[i]) * int8(b[i])`.
 /// IMPORTANT (gfx1101 / RDNA3): Always lowers through `__builtin_amdgcn_sudot4(true, a, true, b, c, false)`
 /// -> `v_dot4_i32_iu8 ... neg_lo:[1,1,0]`. Never uses raw inline asm `v_dot4_i32_i8` (ROCm#6126).
 STRATA_HYB_D int32_t dot4_i32_i8(int32_t a, int32_t b, int32_t c) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__)
-#if STRATA_GFX11_12_DOT4_PASS && __has_builtin(__builtin_amdgcn_sudot4)
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sudot4)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif __has_builtin(__builtin_amdgcn_sdot4)
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
-    const uint32_t ua = static_cast<uint32_t>(a);
-    const uint32_t ub = static_cast<uint32_t>(b);
-    int32_t sum = c;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int32_t sa = static_cast<int32_t>(static_cast<int8_t>((ua >> (i * 8)) & 0xffu));
-        const int32_t sb = static_cast<int32_t>(static_cast<int8_t>((ub >> (i * 8)) & 0xffu));
-        sum += sa * sb;
-    }
-    return sum;
-#endif
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
-    return __dp4a(a, b, c);
 #else
     const uint32_t ua = static_cast<uint32_t>(a);
     const uint32_t ub = static_cast<uint32_t>(b);
@@ -281,6 +279,12 @@ STRATA_HYB_D int32_t dot4_i32_i8(int32_t a, int32_t b, int32_t c) noexcept {
 
 STRATA_HYB_D int32_t abs_sum_i8x4(int32_t packed) noexcept {
     const uint32_t u = static_cast<uint32_t>(packed);
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Branchless SWAR abs (exact for all int8_t in [-128, 127]) + 1-cycle v_sad_u8
+    const uint32_t sign_bit = (u & 0x80808080u) >> 7;
+    const uint32_t abs_u8   = (u ^ (sign_bit * 0xFFu)) + sign_bit;
+    return static_cast<int32_t>(__builtin_amdgcn_sad_u8(abs_u8, 0u, 0u));
+#else
     int32_t s = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -288,6 +292,7 @@ STRATA_HYB_D int32_t abs_sum_i8x4(int32_t packed) noexcept {
         s += (v < 0) ? -v : v;
     }
     return s;
+#endif
 }
 
 STRATA_HYB_D int32_t load_i8x4_safe(const int8_t* ptr) noexcept {
@@ -300,59 +305,88 @@ STRATA_HYB_D int32_t load_i8x4_safe(const int8_t* ptr) noexcept {
     return v;
 }
 
-// ---- Wave32 Collective Reductions & Prefix Scans ----
+// ---- Pure Wave32 DPP Collective Reductions & Prefix Scans (gfx1101) ----
+
+template <int Off>
+STRATA_HYB_D int32_t wave32_dpp_xor_i32(int32_t v) noexcept {
+    static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8 || Off == 16,
+                  "wave32_dpp_xor_i32 requires power-of-two offset in {1,2,4,8,16}");
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (Off == 16) {
+        return static_cast<int32_t>(
+            __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false));
+    } else {
+        return __builtin_amdgcn_mov_dpp(v, 0x160 | Off, 0xF, 0xF, false);
+    }
+#else
+    return __shfl_xor(v, Off, kWaveSize);
+#endif
+}
+
+template <int Off>
+STRATA_HYB_D float wave32_dpp_xor_f32(float v) noexcept {
+    return __builtin_bit_cast(float, wave32_dpp_xor_i32<Off>(__builtin_bit_cast(int32_t, v)));
+}
 
 template <int Width = kWaveSize>
 STRATA_HYB_D int32_t wave_sum_i32(int32_t v) noexcept {
-#pragma unroll
-    for (int off = Width >> 1; off > 0; off >>= 1) {
-#if defined(__CUDACC__) || defined(__shfl_xor_sync)
-        v += __shfl_xor_sync(kWaveMask, v, off);
-#else
-        v += __shfl_xor(v, off, Width);
-#endif
-    }
+    if constexpr (Width >= 32) v += wave32_dpp_xor_i32<16>(v);
+    if constexpr (Width >= 16) v += wave32_dpp_xor_i32<8>(v);
+    if constexpr (Width >= 8)  v += wave32_dpp_xor_i32<4>(v);
+    if constexpr (Width >= 4)  v += wave32_dpp_xor_i32<2>(v);
+    if constexpr (Width >= 2)  v += wave32_dpp_xor_i32<1>(v);
     return v;
 }
 
 template <int Width = kWaveSize>
 STRATA_HYB_D float wave_sum_f32(float v) noexcept {
-#pragma unroll
-    for (int off = Width >> 1; off > 0; off >>= 1) {
-#if defined(__CUDACC__) || defined(__shfl_xor_sync)
-        v += __shfl_xor_sync(kWaveMask, v, off);
-#else
-        v += __shfl_xor(v, off, Width);
-#endif
-    }
+    if constexpr (Width >= 32) v += wave32_dpp_xor_f32<16>(v);
+    if constexpr (Width >= 16) v += wave32_dpp_xor_f32<8>(v);
+    if constexpr (Width >= 8)  v += wave32_dpp_xor_f32<4>(v);
+    if constexpr (Width >= 4)  v += wave32_dpp_xor_f32<2>(v);
+    if constexpr (Width >= 2)  v += wave32_dpp_xor_f32<1>(v);
     return v;
 }
 
 template <int Width = kWaveSize>
 STRATA_HYB_D float wave_max_f32(float v) noexcept {
-#pragma unroll
-    for (int off = Width >> 1; off > 0; off >>= 1) {
-#if defined(__CUDACC__) || defined(__shfl_xor_sync)
-        const float o = __shfl_xor_sync(kWaveMask, v, off);
-#else
-        const float o = __shfl_xor(v, off, Width);
-#endif
-        v = (o > v) ? o : v;
-    }
+    if constexpr (Width >= 32) v = fmaxf(v, wave32_dpp_xor_f32<16>(v));
+    if constexpr (Width >= 16) v = fmaxf(v, wave32_dpp_xor_f32<8>(v));
+    if constexpr (Width >= 8)  v = fmaxf(v, wave32_dpp_xor_f32<4>(v));
+    if constexpr (Width >= 4)  v = fmaxf(v, wave32_dpp_xor_f32<2>(v));
+    if constexpr (Width >= 2)  v = fmaxf(v, wave32_dpp_xor_f32<1>(v));
     return v;
 }
 
 template <int Width = kWaveSize>
 STRATA_HYB_D float wave_inclusive_prefix_sum_f32(float v, int lane) noexcept {
-#pragma unroll
-    for (int off = 1; off < Width; off <<= 1) {
-#if defined(__CUDACC__) || defined(__shfl_up_sync)
-        const float u = __shfl_up_sync(kWaveMask, v, off);
-#else
-        const float u = __shfl_up(v, off, Width);
-#endif
-        if (lane >= off) v += u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (Width >= 2) {
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x111, 0xF, 0xF, true));
     }
+    if constexpr (Width >= 4) {
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x112, 0xF, 0xF, true));
+    }
+    if constexpr (Width >= 8) {
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x114, 0xF, 0xF, true));
+    }
+    if constexpr (Width >= 16) {
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x118, 0xF, 0xF, true));
+    }
+    if constexpr (Width > 16) {
+        const int32_t vb = __builtin_bit_cast(int32_t, v);
+        const float carry = __builtin_bit_cast(
+            float, __builtin_amdgcn_permlanex16(vb, vb, 0xffffffffu, 0xffffffffu, false, false));
+        if (lane >= 16) v += carry;
+    } else {
+        (void) lane;
+    }
+#else
+    for (int off = 1; off < Width; off <<= 1) {
+        const float t = __shfl_up(v, off, Width);
+        if ((lane & (Width - 1)) >= off) v += t;
+    }
+#endif
     return v;
 }
 
@@ -378,7 +412,7 @@ STRATA_HYB_D uint32_t order_key_f32(float s) noexcept {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
-#endif  // defined(__HIPCC__) || defined(__CUDACC__)
+#endif  // defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 
 }  // namespace hw
 
@@ -490,7 +524,7 @@ struct Gfx1101LinearStateTraits {
         return HeadMapPolicy::val_head_of(qh, j);
     }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 
     /// Computes K*S0 and Q*S0 for one Wave32's 16 value columns using gfx1101 FP16 WMMA.
     STRATA_HYB_D static void project_state(const hw::f8_v (&s)[kTilesPerState],
@@ -588,7 +622,7 @@ struct Gfx1101LinearStateTraits {
         return ss;
     }
 
-#endif  // defined(__HIPCC__)
+#endif  // defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 };
 
 // ============================================================================
@@ -686,11 +720,11 @@ struct Gfx1101BlockIndexerTraits {
     static_assert(sizeof(BlockIndexerQueryInt8<IdxHeads, IdxDim>) <= hw::kMaxLdsBytes / 2,
                   "Query LDS staging exceeds half of gfx1101 64 KiB/CU budget");
 
-#if defined(__HIPCC__) || defined(__CUDACC__)
+#if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 
     /// Decode IEEE-754 binary16 scale bits to FP32 on device (preserves +Inf sentinel 0x7C00u).
     STRATA_HYB_D static float decode_fp16_scale(uint16_t hbits) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#if defined(__HIP_DEVICE_COMPILE__)
         return __half2float(__ushort_as_half(hbits));
 #else
         const uint32_t sign = (static_cast<uint32_t>(hbits) & 0x8000u) << 16;
@@ -780,13 +814,14 @@ struct Gfx1101BlockIndexerTraits {
 #pragma unroll
             for (int it = 0; it < kDot4Iters; ++it) {
                 const int base = (it * kActiveLanes + lane) * 4;
+                const float4 kv = *reinterpret_cast<const float4*>(k_fp32_row + base);
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const float kv = k_fp32_row[base + e];
-#pragma unroll
-                    for (int h = 0; h < IdxHeads; ++h) {
-                        acc[h] = fmaf(q_fp32_lds[h * IdxDim + base + e], kv, acc[h]);
-                    }
+                for (int h = 0; h < IdxHeads; ++h) {
+                    const float4 qv = *reinterpret_cast<const float4*>(q_fp32_lds + h * IdxDim + base);
+                    acc[h] = fmaf(qv.x, kv.x, acc[h]);
+                    acc[h] = fmaf(qv.y, kv.y, acc[h]);
+                    acc[h] = fmaf(qv.z, kv.z, acc[h]);
+                    acc[h] = fmaf(qv.w, kv.w, acc[h]);
                 }
             }
         }
@@ -801,7 +836,7 @@ struct Gfx1101BlockIndexerTraits {
         return sc;
     }
 
-#endif  // defined(__HIPCC__) || defined(__CUDACC__)
+#endif  // defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 };
 
 }  // namespace strata::kernels::hip::hybrid_attn

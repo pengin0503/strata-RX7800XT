@@ -38,11 +38,15 @@
 #include "strata/quant/types.hpp"   // the type ids (GGUF's numbers, the same as ggml's): Strata's own table, no ggml.h
 
 #include <algorithm>
-#include <cstdio>
+#include <atomic>
 #include <cstdlib>
 
 namespace strata::prefill::fused::p1a {
 namespace {
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_p1a.cu requires RDNA3 Wave32");
+#endif
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define P1A_DEVICE 1
@@ -59,6 +63,12 @@ constexpr int kQ4K = (int) strata::quant::Type::Q4_K, kQ5K = (int) strata::quant
 
 
 #if P1A_DEVICE
+__device__ __forceinline__ void p1a_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
 __device__ __forceinline__ v8f wmma(v16h a, v16h b, v8f c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
 __device__ __forceinline__ uint32_t gather_bit(uint32_t w, int s) { return (((w >> s) & 0x01010101U) * 0x01020408U) >> 24U; }
 __device__ __forceinline__ uint32_t spread_high_bits(uint32_t bits) { return (__umul24(bits, 0x00204081U) & 0x01010101U) << 4U; }
@@ -268,11 +278,11 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     };
     const auto run_stage = [&]<int G>(int sb) {
         commit_stage.template operator()<G>();
-        __syncthreads();
+        p1a_lds_barrier();
         if constexpr (G < 3) fetch_stage.template operator()<G + 1>(sb);
         else if (sb + 1 < num_sb) fetch_stage.template operator()<0>(sb + 1);
         compute_stage.template operator()<G>();
-        if constexpr (!DB) __syncthreads();
+        if constexpr (!DB) p1a_lds_barrier();
     };
     fetch_stage.template operator()<0>(0);
     for (int sb = 0; sb < num_sb; ++sb) {
@@ -281,7 +291,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
         run_stage.template operator()<2>(sb);
         run_stage.template operator()<3>(sb);
     }
-    if constexpr (DB) __syncthreads();   // the epilogue's scratch overlays the stage buffers
+    if constexpr (DB) p1a_lds_barrier();   // the epilogue's scratch overlays the stage buffers
     // lane (token n, rows 2l + half) holds gate rows in acc[j][l] and the matching up rows in acc[j][l + 4]
     __half* scratch = reinterpret_cast<__half*>(lds);
 #pragma unroll
@@ -296,7 +306,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
             scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + 2 * l + half_id] = __float2half(value);
         }
     }
-    __syncthreads();
+    p1a_lds_barrier();
 #pragma unroll
     for (int unit = 0; unit < BN * kRows / (2 * 256); ++unit) {
         const int flat = (unit * 256 + tid) * 2, t = t_local + flat / kRows, r = r_block + flat % kRows;
@@ -462,22 +472,22 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
         uint4* wbuf = s_act + (DB ? S * kActBuf : 0);
 #pragma unroll
         for (int i = 0; i < kActFetch; ++i) wbuf[a_slot[i]] = a_data[i];
-        __syncthreads();
+        p1a_lds_barrier();
         if (kb0 + BK < num_kb) fetch_stage.template operator()<1 - S>(kb0 + BK);
         compute_stage.template operator()<S>();
-        if constexpr (!DB) __syncthreads();
+        if constexpr (!DB) p1a_lds_barrier();
     };
     fetch_stage.template operator()<0>(0);
     for (int kb0 = 0; kb0 < num_kb; kb0 += 2 * BK) {
         run_stage.template operator()<0>(kb0);
         if (kb0 + BK < num_kb) run_stage.template operator()<1>(kb0 + BK);
     }
-    if constexpr (DB) __syncthreads();   // the epilogue's scratch overlays the stage buffers
+    if constexpr (DB) p1a_lds_barrier();   // the epilogue's scratch overlays the stage buffers
     __half* scratch = reinterpret_cast<__half*>(lds);
 #pragma unroll
     for (int part = 0; part < BN / kEpiTokens; ++part) {
         if (part * (kEpiTokens / 16) >= live_tok_tiles) break;
-        if (part > 0) __syncthreads();
+        if (part > 0) p1a_lds_barrier();
 #pragma unroll
         for (int jj = 0; jj < kEpiTokens / 16; ++jj) {
             const int j = part * (kEpiTokens / 16) + jj;
@@ -486,7 +496,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
                 scratch[(jj * 16 + sub_lane) * kOutStride + wave_id * 16 + 2 * i + half_id] =
                     __float2half(fminf(fmaxf(acc[j][i], -65504.0f), 65504.0f));
         }
-        __syncthreads();
+        p1a_lds_barrier();
 #pragma unroll
         for (int unit = 0; unit < kEpiTokens * 16 / 256; ++unit) {
             const int flat = unit * 256 + tid, tr = flat / 16, chunk = flat % 16;
@@ -512,28 +522,27 @@ bool takes(int gu_type, int d_type, bool l2) {
 }
 
 inline bool p1a_fast_flags() {
-    static const int env = [] {
-        if (const char* p = std::getenv("STRATA_PF_P1A_PLAIN"); p != nullptr && p[0] == '1') return 0;
-        if (const char* f = std::getenv("STRATA_PF_P1A_FL3"); f != nullptr && f[0] != '\0') return f[0] == '1' ? 1 : 0;
-        return -1;
-    }();
-    if (env >= 0) return env == 1;
+    if (const char* p = std::getenv("STRATA_PF_P1A_PLAIN"); p != nullptr && p[0] == '1') return false;
+    if (const char* f = std::getenv("STRATA_PF_P1A_FL3"); f != nullptr && f[0] != '\0') return f[0] == '1';
     // FL=3 (IL+DB, 32 KB LDS) wins on discrete gfx1100/1101/1102 (54..96 CUs), whereas 40-CU Strix Halo (gfx1151)
     // measured ~2.5% faster with FL=0 (16 KB LDS, 2x wave occupancy) at 0.000000e+00 KL.
-    static int arch_fl3[64] = {};
+    static std::atomic<int> arch_fl3[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch_fl3[dev] == 0) {
+    int c = arch_fl3[dev].load(std::memory_order_acquire);
+    if (c == 0) {
         cudaDeviceProp prop{};
-        arch_fl3[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-                         !prop.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName)) ? 2 : 1;
+        c = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             !prop.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName)) ? 2 : 1;
+        arch_fl3[dev].store(c, std::memory_order_release);
     }
-    return arch_fl3[dev] == 2;
+    return c == 2;
 }
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,
              const void* x16, const int32_t* src, void* h16, cudaStream_t s) {
-    const dim3 grid((unsigned) (kMoeFF / 64), (unsigned) std::max<int64_t>(1, work_bound));
+    if (work_bound <= 0 || !ts || !tiles || !off || !x16 || !src || !h16) return;
+    const dim3 grid((unsigned) (kMoeFF / 64), (unsigned) work_bound);
     const bool fast = p1a_fast_flags();   // FL = 3: IL (interleaved dual-tile accumulators) + DB (XOR-swizzled double-buffered 32 KB LDS)
     if (g.gu_type == kQ5K) {
         if (fast) pair_kernel<kQ5K, 0, 0, 3><<<grid, 256, 0, s>>>(b, g, ts, tiles, (const __half*) x16, off, src, (__half*) h16, kMoeFF, kMoeEmbd);
@@ -546,7 +555,8 @@ void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2*
 
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,
           const void* h16, void* d16, cudaStream_t s) {
-    const dim3 grid((unsigned) ((kMoeEmbd + 127) / 128), (unsigned) std::max<int64_t>(1, work_bound));
+    if (work_bound <= 0 || !ts || !tiles || !off || !h16 || !d16) return;
+    const dim3 grid((unsigned) ((kMoeEmbd + 127) / 128), (unsigned) work_bound);
     const bool fast = p1a_fast_flags();
     if (g.d_type == kQ80) {
         if (fast) down_kernel<kQ80, 0, 0, 2, 3><<<grid, 256, 0, s>>>(b, g, ts, tiles, (const __half*) h16, off, (__half*) d16, kMoeEmbd, kMoeFF);

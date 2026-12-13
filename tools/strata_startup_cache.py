@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -172,9 +173,10 @@ def parse_gguf_header(path: os.PathLike[str] | str) -> Dict[str, Any]:
 
 
 def compute_sha256(path: os.PathLike[str] | str, chunk_size: int = 4 * 1024 * 1024) -> str:
+    eff_chunk = chunk_size if isinstance(chunk_size, int) and not isinstance(chunk_size, bool) and chunk_size > 0 else 4 * 1024 * 1024
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(chunk_size), b""):
+        for chunk in iter(lambda: f.read(eff_chunk), b""):
             h.update(chunk)
     return h.hexdigest()
 
@@ -184,10 +186,15 @@ def probe_gpu_live(timeout_s: float = 10.0) -> Dict[str, Any]:
     tool = shutil.which("rocminfo") or shutil.which("hipInfo")
     if tool is None:
         return {"tool": None, "gpus": [], "raw_ok": False}
+    eff_timeout = (
+        float(timeout_s)
+        if isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) and math.isfinite(timeout_s) and timeout_s > 0
+        else 10.0
+    )
     try:
         proc = subprocess.run(
             [tool], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=timeout_s, check=False,
+            text=True, encoding="utf-8", errors="replace", timeout=eff_timeout, check=False,
         )
         arches = sorted(set(re.findall(r"\bgfx[0-9a-fA-F]{3,4}\b", proc.stdout or "")))
         return {"tool": os.path.basename(tool), "gpus": arches, "raw_ok": proc.returncode == 0}
@@ -214,8 +221,10 @@ class StartupCache:
                 obj = json.load(f)
             if not isinstance(obj, dict) or obj.get("schema_version") != CACHE_SCHEMA_VERSION:
                 return self._empty()
-            for key, default in (("gguf", {}), ("sha256", {}), ("gpu_probe", None)):
-                obj.setdefault(key, default)
+            for key in ("gguf", "sha256"):
+                if not isinstance(obj.get(key), dict):
+                    obj[key] = {}
+            obj.setdefault("gpu_probe", None)
             return obj
         except Exception:
             return self._empty()
@@ -272,16 +281,24 @@ class StartupCache:
         now_fn: Callable[[], float] = time.time,
     ) -> Tuple[Dict[str, Any], bool]:
         now = float(now_fn())
+        eff_ttl = (
+            float(ttl_s)
+            if isinstance(ttl_s, (int, float)) and not isinstance(ttl_s, bool) and math.isfinite(ttl_s) and ttl_s >= 0.0
+            else DEFAULT_GPU_PROBE_TTL_S
+        )
         entry = self.data.get("gpu_probe")
-        if (
-            isinstance(entry, dict)
-            and isinstance(entry.get("timestamp"), (int, float))
-            and (now - float(entry["timestamp"])) < ttl_s
-            and isinstance(entry.get("result"), dict)
-        ):
-            return dict(entry["result"]), True
+        if isinstance(entry, dict) and isinstance(entry.get("result"), dict):
+            ts = entry.get("timestamp")
+            if (
+                isinstance(ts, (int, float))
+                and not isinstance(ts, bool)
+                and math.isfinite(ts)
+                and math.isfinite(now)
+                and 0.0 <= (now - float(ts)) < eff_ttl
+            ):
+                return dict(entry["result"]), True
         res = probe_fn()
-        self.data["gpu_probe"] = {"timestamp": now, "ttl_s": float(ttl_s), "result": res}
+        self.data["gpu_probe"] = {"timestamp": now, "ttl_s": eff_ttl, "result": res}
         self.save()
         return res, False
 

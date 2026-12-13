@@ -4,8 +4,8 @@
 Both engines are driven through their OpenAI-compatible HTTP servers (/v1/chat/completions), with the same prompt
 text, same sampler settings and the same GGUF.  Server-side timings (llama.cpp's names, which Strata's server also
 emits) give prompt tok/s and decode tok/s; time to first token is the server's prompt_ms (non-streaming request,
-so TTFT = prompt processing time).  Peak VRAM comes from nvidia-smi polling (minus the idle baseline), RAM from the
-engine process tree (psutil RSS, which counts mmap'd file pages) and the system's used-memory delta.
+so TTFT = prompt processing time).  Peak VRAM comes from ROCm/sysfs or nvidia-smi polling (minus the idle baseline),
+RAM from the engine process tree (psutil RSS, which counts mmap'd file pages) and the system's used-memory delta.
 
     python bench_vs_llama.py prompts  --out DIR --tokenizer DIR --corpus FILE...     # build 4K / 32K prompt files
     python bench_vs_llama.py run      --machine CFG.json --out DIR --rounds N [--configs a,b] [--cells ...]
@@ -17,7 +17,7 @@ Interleaving: engines cannot be loaded together (12 GB card, 64 GB RAM), so one 
 (start, warm-up, cells, stop), and rounds alternate the config order.  Medians are taken over rounds.
 The caller holds the machine's GPU lock.  Processes are stopped by PID only.
 """
-import argparse, json, os, statistics, subprocess, sys, threading, time, urllib.request
+import argparse, json, os, re, statistics, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 
 import psutil
@@ -27,21 +27,113 @@ TEMPS = [0.0, 0.7]
 GEN = 256
 PORT = 8190
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def http(url, body=None, timeout=3600):
-    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8") if body is not None else None,
+        headers={"Content-Type": "application/json"},
+    )
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _rocm_vram_used_mib():
+    """Read AMD ROCm VRAM usage in MiB via Linux sysfs (fast, no subprocess) or rocm-smi."""
+    vis = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("ROCR_VISIBLE_DEVICES")
+    idx = 0
+    if vis:
+        try:
+            idx = int(vis.split(",")[0].strip())
+        except ValueError:
+            idx = 0
+    drm = Path("/sys/class/drm")
+    if drm.is_dir():
+        amd_vram_files = []
+        for p in drm.glob("card*/device/mem_info_vram_used"):
+            m = re.fullmatch(r"card([0-9]+)", p.parent.parent.name)
+            if not m:
+                continue
+            try:
+                vendor = (p.parent / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
+            except OSError:
+                continue
+            if vendor == "0x1002":
+                amd_vram_files.append((int(m.group(1)), p))
+        amd_vram_files.sort(key=lambda item: item[0])
+        if amd_vram_files:
+            target = amd_vram_files[idx][1] if 0 <= idx < len(amd_vram_files) else amd_vram_files[0][1]
+            try:
+                return int(target.read_text(encoding="utf-8").strip()) // (1024 * 1024)
+            except (OSError, ValueError):
+                pass
+    try:
+        r = subprocess.run(
+            ["rocm-smi", "--showmeminfo", "vram", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            data = json.loads(r.stdout)
+            if isinstance(data, dict):
+                cards = []
+                for key, card in data.items():
+                    if isinstance(card, dict) and "VRAM Total Used Memory (B)" in card:
+                        m = re.fullmatch(r"card([0-9]+)", str(key).strip().lower())
+                        cards.append((int(m.group(1)) if m else 10**9, card))
+                cards.sort(key=lambda item: item[0])
+                if cards:
+                    chosen = cards[idx][1] if 0 <= idx < len(cards) else cards[0][1]
+                    return int(chosen["VRAM Total Used Memory (B)"]) // (1024 * 1024)
+    except Exception:
+        pass
+    return -1
+
+
+def _cuda_vram_used_mib():
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        if r.returncode == 0:
+            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            if lines:
+                vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+                idx = 0
+                if vis:
+                    try:
+                        idx = int(vis.split(",")[0].strip())
+                    except ValueError:
+                        idx = 0
+                val = lines[idx] if 0 <= idx < len(lines) else lines[0]
+                return int(val.split()[0])
+    except Exception:
+        pass
+    return -1
 
 
 def vram_used_mib():
-    try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=20).stdout.split()
-        return int(out[0])
-    except Exception:
-        return -1
+    """Poll active GPU VRAM used in MiB (supports ROCm/AMD RX 7800 XT and CUDA/NVIDIA coexistence)."""
+    prefer_rocm = bool(os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("ROCR_VISIBLE_DEVICES"))
+    if prefer_rocm:
+        val = _rocm_vram_used_mib()
+        if val >= 0:
+            return val
+        return _cuda_vram_used_mib()
+    val = _cuda_vram_used_mib()
+    if val >= 0:
+        return val
+    return _rocm_vram_used_mib()
 
 
 class Sampler(threading.Thread):
@@ -63,39 +155,44 @@ class Sampler(threading.Thread):
 
 class Engine:
     def __init__(self, machine, cfg):
-        self.m, self.cfg, self.proc, self.log = machine, cfg, None, None
+        self.m, self.cfg, self.proc, self.log, self.sampler = machine, cfg, None, None, None
 
     def command(self):
         c = self.cfg
         if c["kind"] == "llama":
             return [self.m["llama_server"], "-m", self.m["gguf"], "--port", str(PORT), "--host", "127.0.0.1",
                     "-np", "1", "--no-webui", "--jinja"] + c["args"]
-        scfg = json.load(open(self.m["strata_cfg"], encoding="utf-8-sig"))
+        with open(self.m["strata_cfg"], encoding="utf-8-sig") as f:
+            scfg = json.load(f)
         scfg["port"] = PORT
         scfg.pop("vision", None)
         args = [a for a in scfg["args"]]
         for k, v in c.get("override", {}).items():          # replace "--flag value" pairs
             if k in args:
-                args[args.index(k) + 1] = v
+                idx = args.index(k)
+                if idx + 1 < len(args):
+                    args[idx + 1] = v
+                else:
+                    args.append(v)
             else:
                 args += [k, v]
         scfg["args"] = args + c["args"]
         if self.m.get("strata_exe"):
             scfg["exe"] = self.m["strata_exe"]
         p = Path(self.out) / ("strata-cfg-%s.json" % c["name"])
-        p.write_text(json.dumps(scfg, indent=1))
+        p.write_text(json.dumps(scfg, indent=1), encoding="utf-8")
         return [sys.executable, str(Path(self.m["serve"]) / "server.py"), "--engine", "strata", "--config", str(p),
                 "--port", str(PORT)]
 
     def start(self, out):
         self.out = out = str(Path(out).resolve())
-        self.base_vram, self.base_used = vram_used_mib(), psutil.virtual_memory().used
+        self.base_vram, self.base_used = max(0, vram_used_mib()), psutil.virtual_memory().used
         cmd = self.command()
         self.cmdline = " ".join(cmd)
         self.log = open(Path(out) / ("server-%s-%d.log" % (self.cfg["name"], int(time.time()))), "w", encoding="utf-8")
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env=env,
-                                     cwd=self.m.get("cwd"))
+        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                     env=env, cwd=self.m.get("cwd"))
         self.t0 = time.time()
         self.sampler = Sampler(self.proc.pid)
         self.sampler.start()
@@ -115,8 +212,9 @@ class Engine:
         self.load_s = time.time() - self.t0
 
     def stop(self):
-        if self.proc:
+        if self.sampler is not None:
             self.sampler.stop = True
+        if self.proc is not None:
             try:
                 p = psutil.Process(self.proc.pid)
                 kids = p.children(recursive=True)
@@ -134,16 +232,32 @@ class Engine:
                         pass
             except psutil.Error:
                 pass
-            self.log.close()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             self.proc = None
             time.sleep(5)
+        if self.sampler is not None:
+            self.sampler.join(timeout=5)
+            self.sampler = None
+        if self.log is not None:
+            try:
+                self.log.close()
+            finally:
+                self.log = None
 
     def chat(self, prompt, temp, max_tokens=GEN, seed=1):
         body = {"model": "x", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
                 "temperature": temp, "top_k": 20, "top_p": 0.95, "seed": seed, "stream": False,
                 "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}}
         if temp == 0:
-            body.pop("top_p"), body.pop("top_k")
+            body.pop("top_p", None)
+            body.pop("top_k", None)
         t = time.time()
         r = http("http://127.0.0.1:%d/v1/chat/completions" % PORT, body)
         wall = time.time() - t
@@ -165,7 +279,7 @@ def cmd_prompts(a):
     for t, i in vocab.items():
         toks[i] = t
     tok = ST.Tokenizer(toks, (tp / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((tp / "token_type.json").read_text()))
+                       json.loads((tp / "token_type.json").read_text(encoding="utf-8")))
     corpus = "\n\n".join(Path(f).read_text(encoding="utf-8", errors="replace") for f in a.corpus)
     print("corpus chars", len(corpus))
     out = Path(a.out)
@@ -184,7 +298,8 @@ def load_prompt(out, name):
 
 
 def cmd_run(a):
-    m = json.load(open(a.machine))
+    with open(a.machine, encoding="utf-8") as mf:
+        m = json.load(mf)
     out = Path(a.out)
     (out / "raw").mkdir(parents=True, exist_ok=True)
     cfgs = [c for c in m["configs"] if not a.configs or c["name"] in a.configs.split(",")]
@@ -216,7 +331,7 @@ def cmd_run(a):
                                 r["prompt_tps"], r["pred_tps"], r["draft_acc"], r["draft_n"], r["prompt_ms"]), flush=True)
             except Exception as e:
                 print("ERROR", cfg["name"], rnd, repr(e), flush=True)
-                with open(out / "raw" / "errors.log", "a") as f:
+                with open(out / "raw" / "errors.log", "a", encoding="utf-8") as f:
                     f.write("%s r%d %r\n" % (cfg["name"], rnd, e))
             finally:
                 eng.stop()
@@ -226,7 +341,8 @@ QPROMPT = "Write a short story about a lighthouse keeper."
 
 
 def cmd_quality(a):
-    m = json.load(open(a.machine))
+    with open(a.machine, encoding="utf-8") as mf:
+        m = json.load(mf)
     out = Path(a.out)
     (out / "raw").mkdir(parents=True, exist_ok=True)
     cfgs = [c for c in m["configs"] if not a.configs or c["name"] in a.configs.split(",")]
@@ -248,21 +364,26 @@ def cmd_summary(a):
     out = Path(a.out)
     rows = {}
     for f in sorted((out / "raw").glob("*.jsonl")):
-        for line in open(f, encoding="utf-8"):
-            r = json.loads(line)
-            rows.setdefault((r["config"], r["cell"], r["temp"]), []).append(r)
+        with open(f, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                r = json.loads(line)
+                rows.setdefault((r["config"], r["cell"], r["temp"]), []).append(r)
     med = lambda xs: statistics.median(xs) if xs else float("nan")
     print("| config | ctx | temp | n | prompt tok/s | decode tok/s | TTFT s | draft acc | VRAM peak MiB (delta) | RSS GiB |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for (c, cell, t), rs in sorted(rows.items()):
-        pp = [r["prompt_tps"] for r in rs if r["prompt_tps"]]
-        tg = [r["pred_tps"] for r in rs if r["pred_tps"]]
-        tt = [r["prompt_ms"] / 1000 for r in rs if r["prompt_ms"]]
-        da = [r["draft_acc"] / r["draft_n"] for r in rs if r.get("draft_n")]
+        pp = [r["prompt_tps"] for r in rs if r.get("prompt_tps")]
+        tg = [r["pred_tps"] for r in rs if r.get("pred_tps")]
+        tt = [r["prompt_ms"] / 1000 for r in rs if r.get("prompt_ms")]
+        da = [r["draft_acc"] / r["draft_n"] for r in rs if r.get("draft_n") and r.get("draft_acc") is not None]
         print("| %s | %s | %.1f | %d | %.1f | %.2f | %.2f | %s | %d (+%d) | %.1f |" % (
             c, cell, t, len(rs), med(pp), med(tg), med(tt), ("%.2f" % med(da)) if da else "-",
-            max(r["vram_peak_mib"] for r in rs), max(r["vram_peak_mib"] - r["vram_base_mib"] for r in rs),
-            max(r["rss_peak_gib"] for r in rs)))
+            max(r.get("vram_peak_mib", 0) for r in rs),
+            max(0, max(r.get("vram_peak_mib", 0) - max(0, r.get("vram_base_mib", 0)) for r in rs)),
+            max(r.get("rss_peak_gib", 0.0) for r in rs)))
 
 
 if __name__ == "__main__":

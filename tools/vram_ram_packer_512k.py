@@ -34,6 +34,17 @@ DEFAULT_TOTAL_RAM_GIB: float = 32.00
 DEFAULT_TOTAL_RAM_MIB: float = 32768.0
 DEFAULT_OS_BASELINE_RAM_GIB: float = 2.45  # Win11 25H2 + Adrenalin + Strata host base
 
+# Optional heterogeneous secondary GPU presets (e.g. RTX 3060 12 GiB CUDA sm_86 alongside RX 7800 XT 16 GiB)
+SECONDARY_GPU_PRESETS: dict[str, dict[str, Any]] = {
+    "none": {"name": "None", "arch": "", "physical_vram_mib": 0.0, "safe_vram_cap_mib": 0.0},
+    "rtx3060_12g": {
+        "name": "NVIDIA GeForce RTX 3060 12GB",
+        "arch": "sm_86",
+        "physical_vram_mib": 12288.0,
+        "safe_vram_cap_mib": 11264.0,
+    },
+}
+
 NUM_MOE_LAYERS: int = 40
 NUM_EXPERTS_PER_LAYER: int = 256
 TOTAL_ROUTED_EXPERTS: int = NUM_MOE_LAYERS * NUM_EXPERTS_PER_LAYER  # 10,240
@@ -341,16 +352,31 @@ def normalize_kv_format(name: str) -> str:
     raise ValueError(f"Unsupported kv_format: {name!r}. Choose from {list(KV_FORMATS)}")
 
 
+def _require_finite(name: str, value: float, *, min_value: float | None = None, strictly_positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    fval = float(value)
+    if strictly_positive and fval <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if min_value is not None and fval < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    return fval
+
+
 def parse_ctx_k(raw: str | int) -> int:
     """Parse context length into K tokens (accepts 512, '512K', or 524288)."""
+    if isinstance(raw, bool):
+        raise ValueError(f"Context size must be > 0, got {raw!r}")
     if isinstance(raw, int):
         val = raw
     else:
         s = str(raw).strip().lower()
         if s.endswith("k"):
-            val = int(round(float(s[:-1])))
+            f = _require_finite("ctx", float(s[:-1]), strictly_positive=True)
+            val = int(round(f))
         elif s.endswith("m"):
-            val = int(round(float(s[:-1]) * 1024))
+            f = _require_finite("ctx", float(s[:-1]), strictly_positive=True)
+            val = int(round(f * 1024.0))
         else:
             val = int(s)
     if val >= 65536 and val % 1024 == 0:
@@ -415,6 +441,8 @@ def allocate_nonuniform_moe_slots(
     min_per_layer: int = 8,
 ) -> MoePinPlan:
     """Exact concave-knapsack 40-layer nonuniform MoE pin slot allocator."""
+    if num_layers <= 0 or experts_per_layer <= 0:
+        raise ValueError(f"num_layers and experts_per_layer must be > 0, got ({num_layers}, {experts_per_layer})")
     total_experts = num_layers * experts_per_layer
     clamped = max(0, min(int(total_slots), total_experts))
 
@@ -582,6 +610,7 @@ def evaluate_packing_config(
     total_ram_gib: float = DEFAULT_TOTAL_RAM_GIB,
     min_free_ram_gib_override: float | None = None,
     os_baseline_ram_gib: float = DEFAULT_OS_BASELINE_RAM_GIB,
+    secondary_gpu_vram_mib: float = 0.0,
 ) -> PackingEvaluation:
     """Evaluate exact VRAM/RAM accounting, 40-layer MoE pin allocation, and feasibility."""
     if cfg.model_quant not in MODEL_QUANTS:
@@ -591,6 +620,17 @@ def evaluate_packing_config(
     kv_key = normalize_kv_format(cfg.kv_format)
     if profile_name not in MULTITASK_PROFILES:
         raise ValueError(f"Unsupported profile: {profile_name!r}")
+    if cfg.ctx_k <= 0:
+        raise ValueError(f"cfg.ctx_k must be > 0, got {cfg.ctx_k!r}")
+    if cfg.checkpoints < 0:
+        raise ValueError(f"cfg.checkpoints must be >= 0, got {cfg.checkpoints!r}")
+    vram_cap_mib = _require_finite("vram_cap_mib", vram_cap_mib, strictly_positive=True)
+    total_ram_gib = _require_finite("total_ram_gib", total_ram_gib, strictly_positive=True)
+    os_baseline_ram_gib = _require_finite("os_baseline_ram_gib", os_baseline_ram_gib, min_value=0.0)
+    secondary_gpu_vram_mib = _require_finite("secondary_gpu_vram_mib", secondary_gpu_vram_mib, min_value=0.0)
+    if min_free_ram_gib_override is not None:
+        min_free_ram_gib_override = _require_finite("min_free_ram_gib_override", min_free_ram_gib_override, min_value=0.0)
+    effective_vram_cap_mib = vram_cap_mib + secondary_gpu_vram_mib
 
     model_spec = MODEL_QUANTS[cfg.model_quant]
     ple_spec = PLE_QUANTS[cfg.ple_quant]
@@ -649,14 +689,14 @@ def evaluate_packing_config(
     )
 
     # --- 2. 40-layer nonuniform MoE pin allocation within VRAM cap ---
-    avail_expert_vram_mib = max(0.0, float(vram_cap_mib) - non_expert_vram_mib)
+    avail_expert_vram_mib = max(0.0, effective_vram_cap_mib - non_expert_vram_mib)
     max_fit_slots = min(TOTAL_ROUTED_EXPERTS, int(math.floor(avail_expert_vram_mib / model_spec.expert_mib)))
     moe_pin = allocate_nonuniform_moe_slots(max_fit_slots)
 
     pinned_experts_mib = moe_pin.pinned_slots * model_spec.expert_mib
     total_vram_mib = non_expert_vram_mib + pinned_experts_mib
     total_vram_gib = total_vram_mib / MIB_PER_GIB
-    vram_headroom_mib = float(vram_cap_mib) - total_vram_mib
+    vram_headroom_mib = effective_vram_cap_mib - total_vram_mib
 
     vram_bd = VramBreakdown(
         trunk_mib=round(trunk_mib, 2),
@@ -673,7 +713,7 @@ def evaluate_packing_config(
         pinned_experts_mib=round(pinned_experts_mib, 2),
         total_vram_mib=round(total_vram_mib, 2),
         total_vram_gib=round(total_vram_gib, 4),
-        vram_cap_mib=round(float(vram_cap_mib), 2),
+        vram_cap_mib=round(effective_vram_cap_mib, 2),
         vram_headroom_mib=round(vram_headroom_mib, 2),
     )
 
@@ -715,10 +755,10 @@ def evaluate_packing_config(
 
     # --- 4. Feasibility & Invariant Checks ---
     violations: list[str] = []
-    vram_ok = total_vram_mib <= float(vram_cap_mib) + 1e-6 and non_expert_vram_mib <= float(vram_cap_mib) + 1e-6
+    vram_ok = total_vram_mib <= effective_vram_cap_mib + 1e-6 and non_expert_vram_mib <= effective_vram_cap_mib + 1e-6
     if not vram_ok:
         violations.append(
-            f"VRAM {total_vram_mib:.2f} MiB ({total_vram_gib:.2f} GiB) exceeds cap {vram_cap_mib:.2f} MiB"
+            f"VRAM {total_vram_mib:.2f} MiB ({total_vram_gib:.2f} GiB) exceeds cap {effective_vram_cap_mib:.2f} MiB"
         )
     if moe_pin.pinned_slots == 0:
         vram_ok = False
@@ -772,6 +812,8 @@ def evaluate_packing_config(
     )
 
     env_vars = build_v0229_env_vars(cfg)
+    if secondary_gpu_vram_mib > 0.0:
+        env_vars["CUDA_VISIBLE_DEVICES"] = "0"
     cli_args = build_recommended_cli_args(cfg, eff_profile, moe_pin, max(0.0, ram_margin_gib))
 
     notes: list[str] = []
@@ -790,6 +832,11 @@ def evaluate_packing_config(
     if cfg.statetier:
         notes.append(
             f"STATETIER INT8 keeps {cfg.checkpoints} resting GDN checkpoints in {gdn_ckpts_mib:.1f} MiB RAM while active 30 GDN layers remain FP32 (61.4 MiB VRAM)."
+        )
+    if secondary_gpu_vram_mib > 0.0:
+        notes.append(
+            f"Heterogeneous multi-GPU pool enabled (+{secondary_gpu_vram_mib:.0f} MiB secondary CUDA GPU, e.g. RTX 3060 12 GiB sm_86; "
+            f"combined cap {effective_vram_cap_mib:.0f} MiB): use host-staged PCIe transfers (no direct AMD<->NVIDIA P2P)."
         )
 
     return PackingEvaluation(
@@ -837,6 +884,7 @@ def optimize_packing(
     kv_formats: Sequence[str] | None = None,
     checkpoints: int = DEFAULT_CHECKPOINTS,
     top_k: int = 5,
+    secondary_gpu_vram_mib: float = 0.0,
 ) -> dict[str, Any]:
     """Search Model x PLE x KV space under optimal RX 7800 XT packing flags and return best plan."""
     m_list = list(model_quants) if model_quants else list(MODEL_QUANTS.keys())
@@ -866,6 +914,7 @@ def optimize_packing(
                     vram_cap_mib=vram_cap_mib,
                     total_ram_gib=total_ram_gib,
                     min_free_ram_gib_override=min_free_ram_gib_override,
+                    secondary_gpu_vram_mib=secondary_gpu_vram_mib,
                 )
                 all_evals.append(ev)
 
@@ -889,6 +938,15 @@ def optimize_packing(
             "cpu": CPU_NAME,
             "total_ram_gib": round(float(total_ram_gib), 2),
             "strict_zero_ssd": True,
+            **(
+                {
+                    "secondary_gpu_vram_mib": round(float(secondary_gpu_vram_mib), 2),
+                    "combined_vram_cap_mib": round(float(vram_cap_mib) + float(secondary_gpu_vram_mib), 2),
+                    "combined_vram_cap_gib": round((float(vram_cap_mib) + float(secondary_gpu_vram_mib)) / MIB_PER_GIB, 2),
+                }
+                if secondary_gpu_vram_mib > 0.0
+                else {}
+            ),
         },
         "request": {
             "ctx_k": ctx_k,
@@ -982,6 +1040,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--min-free-ram-gib", type=float, default=None, help="Optional override for minimum free RAM (GiB)")
     p.add_argument("--vram-cap-mib", type=float, default=DEFAULT_VRAM_CAP_MIB, help="Hard VRAM cap in MiB (default 14848)")
+    p.add_argument(
+        "--secondary-gpu-vram-mib",
+        type=float,
+        default=0.0,
+        help="Optional secondary GPU safe VRAM cap in MiB (e.g. 11264 for RTX 3060 12 GiB CUDA sm_86)",
+    )
+    p.add_argument(
+        "--secondary-gpu-preset",
+        choices=sorted(SECONDARY_GPU_PRESETS.keys()),
+        default="none",
+        help="Optional secondary GPU preset (default: none; rtx3060_12g adds 11264 MiB safe CUDA cap)",
+    )
     p.add_argument("--total-ram-gib", type=float, default=DEFAULT_TOTAL_RAM_GIB, help="Total physical RAM in GiB (default 32.0)")
     p.add_argument("--model-quant", choices=sorted(MODEL_QUANTS.keys()), default=None, help="Filter to a single model quant")
     p.add_argument("--ple-quant", choices=sorted(PLE_QUANTS.keys()), default=None, help="Filter to a single PLE quant")
@@ -996,6 +1066,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+    secondary_mib = args.secondary_gpu_vram_mib
+    if secondary_mib == 0.0 and args.secondary_gpu_preset != "none":
+        secondary_mib = float(SECONDARY_GPU_PRESETS[args.secondary_gpu_preset]["safe_vram_cap_mib"])
+
     ctx_k = parse_ctx_k(args.ctx)
     result = optimize_packing(
         ctx_k=ctx_k,
@@ -1008,10 +1090,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         kv_formats=[args.kv_format] if args.kv_format else None,
         checkpoints=args.checkpoints,
         top_k=args.top_k,
+        secondary_gpu_vram_mib=secondary_mib,
     )
 
     if args.json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
+        print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(_format_human_summary(result))
 

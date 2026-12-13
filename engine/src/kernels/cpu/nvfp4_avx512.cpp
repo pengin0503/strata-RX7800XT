@@ -64,11 +64,9 @@ inline __m512i codes64(const uint8_t* qs) {
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i lo = _mm256_and_si256(q, m4);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
-    const __m256i ul = _mm256_unpacklo_epi64(lo, hi);                 // [lo 0-7, hi 0-7 | lo 16-23, hi 16-23]
-    const __m256i uh = _mm256_unpackhi_epi64(lo, hi);                 // [lo 8-15, hi 8-15 | lo 24-31, hi 24-31]
-    const __m256i s01 = _mm256_permute2x128_si256(ul, uh, 0x20);      // sub-blocks 0, 1
-    const __m256i s23 = _mm256_permute2x128_si256(ul, uh, 0x31);      // sub-blocks 2, 3
-    return _mm512_inserti64x4(_mm512_castsi256_si512(s01), s23, 1);
+    const __m512i lohi = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+    const __m512i idx = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
+    return _mm512_permutexvar_epi64(idx, lohi);
 }
 
 // lanes 4 s .. 4 s + 3 = ue4m3(d[s])
@@ -128,7 +126,12 @@ template <int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
              float sg, float su) {
     float g[NT], u[NT];
+    const bool do_pf = prefetch_distance() > 0;
     for (int r = r0; r < r1; ++r) {
+        if (do_pf && r + 1 < r1) {
+            _mm_prefetch((const char*) (blob + (size_t) (r + 1) * gu_row), _MM_HINT_T0);
+            _mm_prefetch((const char*) (blob + up_off + (size_t) (r + 1) * gu_row), _MM_HINT_T0);
+        }
         row_dot<NT>(blob + (size_t) r * gu_row, a, g);
         row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
         for (int t = 0; t < NT; ++t) {
@@ -141,7 +144,9 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, f
 template <int NT>
 void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
     float res[NT];
+    const bool do_pf = prefetch_distance() > 0;
     for (int r = r0; r < r1; ++r) {
+        if (do_pf && r + 1 < r1) _mm_prefetch((const char*) (w + (size_t) (r + 1) * row_bytes), _MM_HINT_T0);
         row_dot<NT>(w + (size_t) r * row_bytes, a, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
     }

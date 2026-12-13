@@ -1,4 +1,5 @@
 import { tr } from '../lib/i18n';
+import { useImeKeys } from '../lib/ime-keys';
 /** Settings panels share the existing preference controls. */
 import { useRef, useState, type ReactNode } from 'react';
 import { Btn, Field, Icon, Select, type IconName } from '../components/ui';
@@ -28,9 +29,12 @@ const panelId = (name: typeof PANELS[number]['name']) => name.replaceAll(' ', '-
 export function SettingsScreen() {
     const prefs = useStore(s => s);
     const [shell, saveShell] = useShellState();
+    const ime = useImeKeys();
     const active = prefs.settingsSection === 'Engine' ? 'About' : prefs.settingsSection;
     const scrollRef = useRef<HTMLDivElement>(null);
     const [search, setSearch] = useState('');
+    const contentFontSize = Number.isFinite(prefs.contentFontSize) ? Math.max(CONTENT_FONT_RANGE.min, Math.min(CONTENT_FONT_RANGE.max, prefs.contentFontSize)) : CONTENT_FONT_RANGE.min;
+    const uiScale = Number.isFinite(prefs.uiScale) && prefs.uiScale > 0 ? prefs.uiScale : 1;
     const fields: {
         section: string;
         label: string;
@@ -63,8 +67,8 @@ export function SettingsScreen() {
         { section: 'Reading & focus', label: 'Font', hint: 'Choose an installed font for the interface and conversations.', control: <FontChoice /> },
         { section: 'General', label: 'Keyboard shortcuts', hint: 'Set the key combinations that feel natural to you.', aliases: 'command keys hotkeys', control: <Btn size="sm" onClick={() => setShortcuts(true)}>{tr("Edit shortcuts")}</Btn> },
         { section: 'Reading & focus', label: 'Appearance', hint: 'System follows your computer by default.', aliases: 'theme light dark system automatic', control: <Select value={prefs.theme} ariaLabel={tr("Appearance")} options={[{ value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }, { value: 'system', label: 'System' }]} onChange={setTheme}/> },
-        { section: 'Reading & focus', label: 'Reading size', hint: 'Conversation text size. Interface controls stay separate.', aliases: 'font text zoom', control: <label className="row"><input aria-label={tr("Reading text size")} type="range" className="st-slider" min={CONTENT_FONT_RANGE.min} max={CONTENT_FONT_RANGE.max} value={prefs.contentFontSize} onChange={e => setContentFontSize(Number(e.target.value))}/><output>{tr(prefs.contentFontSize)}{tr(" px")}</output></label> },
-        { section: 'Reading & focus', label: 'Interface size', hint: 'Makes all text, buttons and menus in Strata larger or smaller.', aliases: 'zoom scale font text size bigger smaller 4k 90% 100% 110% 125% 150% 175% 200%', control: <Select value={String(prefs.uiScale)} ariaLabel={tr("Interface size")} options={UI_SCALES.map(v => ({ value: String(v), label: `${Math.round(v * 100)}%` }))} onChange={v => setUiScale(Number(v))}/> },
+        { section: 'Reading & focus', label: 'Reading size', hint: 'Conversation text size. Interface controls stay separate.', aliases: 'font text zoom', control: <label className="row"><input aria-label={tr("Reading text size")} type="range" className="st-slider" min={CONTENT_FONT_RANGE.min} max={CONTENT_FONT_RANGE.max} value={contentFontSize} onChange={e => { const n = Number(e.target.value); if (Number.isFinite(n) && n >= CONTENT_FONT_RANGE.min && n <= CONTENT_FONT_RANGE.max) setContentFontSize(n); }}/><output>{tr(contentFontSize)}{tr(" px")}</output></label> },
+        { section: 'Reading & focus', label: 'Interface size', hint: 'Makes all text, buttons and menus in Strata larger or smaller.', aliases: 'zoom scale font text size bigger smaller 4k 90% 100% 110% 125% 150% 175% 200%', control: <Select value={String(uiScale)} ariaLabel={tr("Interface size")} options={UI_SCALES.map(v => ({ value: String(v), label: `${Math.round(v * 100)}%` }))} onChange={v => { const n = Number(v); if (Number.isFinite(n) && n > 0) setUiScale(n); }}/> },
         { section: 'Reading & focus', label: 'Reply width', hint: 'How wide the text of an answer can be. Tables and code always use the whole width.', aliases: 'measure line length column wide narrow answer text', control: <Select value={prefs.replyWidth} ariaLabel={tr("Reply width")} options={[{ value: 'comfortable', label: 'Comfortable' }, { value: 'wide', label: 'Wide' }, { value: 'full', label: 'Full width' }]} onChange={setReplyWidth}/> },
         { section: 'Reading & focus', label: 'Spacing', hint: 'Comfortable spacing by default.', aliases: 'density comfortable compact', control: <Select value={prefs.density} ariaLabel={tr("Interface spacing")} options={[{ value: 'comfortable', label: 'Comfortable' }, { value: 'compact', label: 'Compact' }]} onChange={setDensity}/> },
         { section: 'Reading & focus', label: 'Motion', hint: 'Reduced motion also disables smooth scrolling.', aliases: 'animation system full reduced', control: <Select value={prefs.motion} ariaLabel={tr("Motion")} options={[{ value: 'system', label: 'Follow system' }, { value: 'full', label: 'Full' }, { value: 'reduced', label: 'Reduced' }]} onChange={setMotion}/> },
@@ -80,10 +84,13 @@ export function SettingsScreen() {
     const matchedPanels = needle ? PANELS.filter(p => `${p.name} ${tr(p.name)}`.toLowerCase().includes(needle)) : [];
     return <div className="settings-layout">
     <nav className="settingsindex" role="tablist" aria-label={tr("Settings sections")} onKeyDown={e => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process')
+                return;
             if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
                 return;
             e.preventDefault();
-            const index = PANELS.findIndex(p => p.name === active);
+            const rawIndex = PANELS.findIndex(p => p.name === active);
+            const index = rawIndex >= 0 ? rawIndex : 0;
             const next = e.key === 'Home' ? 0 : e.key === 'End' ? PANELS.length - 1 : (index + (['ArrowDown', 'ArrowRight'].includes(e.key) ? 1 : -1) + PANELS.length) % PANELS.length;
             activate(PANELS[next].name);
             document.getElementById(`settings-tab-${panelId(PANELS[next].name)}`)?.focus();
@@ -94,7 +101,7 @@ export function SettingsScreen() {
       <div className="settings-search-wrap">
         <div className="settings-search">
           <Icon name="search" size={16}/>
-          <input className="st-input" type="search" aria-label={tr("Search settings")} placeholder={tr("Search settings…")} value={search} onChange={e => setSearch(e.target.value)}/>
+          <input className="st-input" type="search" aria-label={tr("Search settings")} placeholder={tr("Search settings…")} value={search} onChange={e => setSearch(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } if (e.key === 'Escape' && search) { e.preventDefault(); setSearch(''); } }}/>
           {tr(search ? <Btn size="sm" variant="ghost" onClick={() => setSearch('')}>{tr("Clear")}</Btn> : null)}
         </div>
       </div>

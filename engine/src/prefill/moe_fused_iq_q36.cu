@@ -128,8 +128,8 @@ bool native_supported_ext(int gu_type, int d_type) {
 // Whether the engine takes the fused kernels for a layer of this pair on the current device: STRATA_PF_FUSED=1 on every card whose kernels cover the pair, unset on the cards
 // the Flash-Next engine's default rule takes (fused_tile::q36_takes, which is takes_by_default for the card, the staged gate/up and the staged down), =0 never.
 bool native_layer_ext(int gu_type, int d_type) {
-    static const int env = strata::prefill::fused_tile::pf_env(std::getenv("STRATA_PF_FUSED"));
-    static const int sm40_env = strata::prefill::fused_tile::sm40_env_of(std::getenv("STRATA_PF_FUSED_SM40"));
+    const int env = strata::prefill::fused_tile::pf_env(std::getenv("STRATA_PF_FUSED"));
+    const int sm40_env = strata::prefill::fused_tile::sm40_env_of(std::getenv("STRATA_PF_FUSED_SM40"));
     if (env == 0 || !native_supported_ext(gu_type, d_type)) return false;
     const DevInfo& d = dev_info();
 #if defined(__HIPCC__)
@@ -165,8 +165,10 @@ void experts_native_ext(const Batch& b, const NativeGeom& g, int n_expert, int64
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / NW_ROWS), (int64_t) d.sms * wgp_blocks(d.occ));
-    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / NW_ROWS), (int64_t) d.sms * wgp_blocks(d.occ));
+    constexpr int kGfx1101CUs = 60;
+    const int64_t sms = d.sms > 0 ? d.sms : kGfx1101CUs;
+    const unsigned g_gu = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (GU_ROWS_N / NW_ROWS), sms * wgp_blocks(d.occ)));
+    const unsigned g_d = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (D_ROWS_N / NW_ROWS), sms * wgp_blocks(d.occ)));
     const uint8_t* xa8 = (const uint8_t*) xa;
     uint8_t* ha8 = (uint8_t*) ha;
     if (g.gu_type == T_Q4_K) native_w11_kernel<T_Q4_K, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr);

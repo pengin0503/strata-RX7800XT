@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import threading
@@ -56,27 +57,23 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
 
 
+def _add_update_flags(p: argparse.ArgumentParser) -> None:
+    _common(p)
+    p.add_argument("--check", action="store_true", help="only read the feed and say what would change")
+    p.add_argument("--app", action="store_true", help="also download and verify the desktop app's installer")
+    p.add_argument("--app-version", default=None, help=f"the installed app's version (default: ${ENV_APP_VERSION})")
+    p.add_argument("--no-engine", action="store_true")
+    p.add_argument("--no-control", action="store_true")
+    p.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
+    p.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
+    p.add_argument("--start-again", action="store_true", help="after the update, start the model(s) that were stopped for it again with the same settings")
+
+
 def add_parsers(sp, components_sp) -> list:
     update = sp.add_parser("update", help="download and install the engine for this PC (and Control) from the signed feed; switches only after a test start")
-    _common(update)
-    update.add_argument("--check", action="store_true", help="only read the feed and say what would change")
-    update.add_argument("--app", action="store_true", help="also download and verify the desktop app's installer")
-    update.add_argument("--app-version", default=None, help=f"the installed app's version (default: ${ENV_APP_VERSION})")
-    update.add_argument("--no-engine", action="store_true")
-    update.add_argument("--no-control", action="store_true")
-    update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
-    update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
-    update.add_argument("--start-again", action="store_true", help="after the update, start the model(s) that were stopped for it again with the same settings")
+    _add_update_flags(update)
     comp_update = components_sp.add_parser("update", help="the same as `strata update` (engine and Control)")
-    _common(comp_update)
-    comp_update.add_argument("--check", action="store_true")
-    comp_update.add_argument("--app", action="store_true")
-    comp_update.add_argument("--app-version", default=None)
-    comp_update.add_argument("--no-engine", action="store_true")
-    comp_update.add_argument("--no-control", action="store_true")
-    comp_update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
-    comp_update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
-    comp_update.add_argument("--start-again", action="store_true", help="after the update, start the model(s) that were stopped for it again with the same settings")
+    _add_update_flags(comp_update)
     rollback = components_sp.add_parser("rollback", help="return to the previous engine version the last update kept")
     _common(rollback)
     engines = components_sp.add_parser("engines", help="list the engines installed on this computer and which one is in use")
@@ -114,7 +111,7 @@ class _EngineFamilies(tuple):
 _ENGINE_FAMILIES = _EngineFamilies(("qwen",))
 
 
-def _emit_factory(a, lines: list):
+def _emit_factory(a, lines: list | None = None):
     machine = a.output in ("json", "jsonl")
     state = {"pct": -10}
 
@@ -127,15 +124,15 @@ def _emit_factory(a, lines: list):
         if event.get("event") == "progress":
             pct = event.get("percent", 0)
             if sys.stdout.isatty():
-                print(f"\r  downloading {event.get('label', '')}: {pct}%  ({event['done'] // 1_000_000} of {event['total'] // 1_000_000} MB)   ",
+                done_mb = (event.get("done") or 0) // 1_000_000
+                total_mb = (event.get("total") or 0) // 1_000_000
+                print(f"\r  downloading {event.get('label', '')}: {pct}%  ({done_mb} of {total_mb} MB)   ",
                       end="" if pct < 100 else "\n", flush=True)
             elif pct >= state["pct"] + 10 or pct == 100:
                 state["pct"] = pct
                 print(f"  downloading {event.get('label', '')}: {pct}%", flush=True)
-        elif event.get("event") == "phase" and event.get("phase") != "download":
-            print(f"  {event['message']}", flush=True)
-        elif event.get("event") == "waiting":
-            print(f"  {event['message']}", flush=True)
+        elif (event.get("event") == "phase" and event.get("phase") != "download") or event.get("event") == "waiting":
+            print(f"  {event.get('message', '')}", flush=True)
     return emit
 
 
@@ -318,9 +315,8 @@ def run(a) -> int:
     root = Path(a.components_dir) if a.components_dir else default_components_dir(ec)
     try:
         hardware = requested_hardware(a.backend) if a.backend else updater.detect_hardware()
-        lines: list = []
         cancel = threading.Event()
-        ctx = updater.Context(components=root, source="", trusted={}, hardware=hardware, emit=_emit_factory(a, lines), cancel=cancel,
+        ctx = updater.Context(components=root, source="", trusted={}, hardware=hardware, emit=_emit_factory(a), cancel=cancel,
                               force=getattr(a, "force", False), run_config=a.model_config, wait=a.wait or 0.0,
                               app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION))
         if getattr(a, "components_command", None) == "rollback":
@@ -421,8 +417,9 @@ def _gate_for(a, ctx, machine: bool):
                                    emit=ctx.emit, allow_stop=bool(getattr(a, "stop_model", False)), start_again=bool(getattr(a, "start_again", False)))
 
 
-def _gb(n: int | None) -> str:
-    n = n or 0
+def _gb(n: int | float | None) -> str:
+    if n is None or isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) or n < 0:
+        n = 0
     return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{max(1, round(n / 1e6))} MB"
 
 
@@ -446,7 +443,7 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
     return 0
 
 
-def _engines_command(a, ctx, machine: bool, fail) -> int:
+def _engines_command(a, ctx, machine: bool, fail=None) -> int:
     """`strata components engines | use | remove`: the same list and the same switch / delete the app's Settings > Engine uses (strata_control/engine_library.py)."""
     from strata_control import engine_library as lib, updater
     ctx.serving = updater.serving_now
@@ -480,13 +477,15 @@ def _engines_command(a, ctx, machine: bool, fail) -> int:
         elif out["status"] == "already":                 # the engine of the PC's other card: keeping that make's choice is the switch
             from strata_control import engine_component as ec
             print(f"Engine {out['to']} is now in use. Models you start from now on run on it.")
-            print(f"The engine for {ec.MAKE_NAMES[out['backend_saved']]} cards is used, now and next time. "
+            make = ec.MAKE_NAMES.get(out["backend_saved"], out["backend_saved"])
+            print(f"The engine for {make} cards is used, now and next time. "
                   "`strata launch --backend auto` goes back to the PC's own choice.")
         else:
             print(f"Engine {out['to']} is now in use (was {out.get('from') or 'none'}). Models you start from now on run on it.")
             if out.get("backend_saved"):
                 from strata_control import engine_component as ec
-                print(f"The engine for {ec.MAKE_NAMES[out['backend_saved']]} cards is used, now and next time. "
+                make = ec.MAKE_NAMES.get(out["backend_saved"], out["backend_saved"])
+                print(f"The engine for {make} cards is used, now and next time. "
                       "`strata launch --backend auto` goes back to the PC's own choice.")
             print("Saved tuning presets are marked for the short re-check; none were deleted." if out.get("presets_marked") else
                   "Saved tuning presets are unchanged.")
@@ -514,6 +513,9 @@ def _maybe_wait(a, ctx, machine: bool) -> None:
         return                                   # Strata's own launch: run_update says the one next step (stop the model first) instead of asking
     if machine or not sys.stdin.isatty():
         return                                   # run_update raises Busy (exit 7) with the same names
-    answer = input(f"{names} is serving. Wait for it to stop and then update? [y/N] ").strip().lower()
+    try:
+        answer = input(f"{names} is serving. Wait for it to stop and then update? [y/N] ").strip().lower()
+    except EOFError:
+        return
     if answer in ("y", "yes"):
         ctx.wait = 6 * 3600.0

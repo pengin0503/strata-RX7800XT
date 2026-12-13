@@ -55,16 +55,20 @@ export interface TuneResult {
 }
 
 const q = (o: Record<string, string | undefined>) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v as string)}`).join('&');
+const withQuery = (path: string, params: Record<string, string | undefined>) => {
+  const qs = q(params);
+  return qs ? `${path}?${qs}` : path;
+};
 
-export const tuneStatus = (model: string, resourceProfile: string, vision: string) =>
-  api.get<TuneStatus>(`/api/native/tune/status?${q({ model, resourceProfile, vision })}`);
+export const tuneStatus = (model: string, resourceProfile: string, vision: string, signal?: AbortSignal) =>
+  api.get<TuneStatus>(withQuery('/api/native/tune/status', { model, resourceProfile, vision }), signal);
 export const tunePresetAction = (id: string, action: 'apply' | 'rename' | 'delete' | 'undo', body: Record<string, unknown> = {}) =>
-  api.post(`/api/native/tune/presets/${id}/${action}`, body);
+  api.post(`/api/native/tune/presets/${encodeURIComponent(id)}/${action}`, body);
 export const tuneOff = (model: string, resourceProfile: string, vision: string) =>
   api.post('/api/native/tune/off', { model, resourceProfile, vision });
 /** What a start will really run: the saved tuning's values on top of the configuration (Expert mode shows these). */
-export const tuneEffective = (model: string, resourceProfile: string, vision: string) =>
-  api.get<{ applied: boolean; preset: { id: string; name: string } | null; args: string[]; env: Record<string, string>; changed: { flag: string; was: string | null; now: string | null }[]; why_not?: string | null }>(`/api/native/tune/effective?${q({ model, resourceProfile, vision })}`);
+export const tuneEffective = (model: string, resourceProfile: string, vision: string, signal?: AbortSignal) =>
+  api.get<{ applied: boolean; preset: { id: string; name: string } | null; args: string[]; env: Record<string, string>; changed: { flag: string; was: string | null; now: string | null }[]; why_not?: string | null }>(withQuery('/api/native/tune/effective', { model, resourceProfile, vision }), signal);
 export const tuneUndo = (model: string, resourceProfile: string, vision: string) =>
   api.post('/api/native/tune/undo', { model, resourceProfile, vision });
 
@@ -77,8 +81,12 @@ export const ANSWER_NOTICE: Record<string, string> = {
 };
 
 /** Where the standard setup is itself not repeatable (RTX 3060 in low-RAM mode, Arc A750), an exact setting cannot promise identical answers. */
-export const answerNotice = (cls?: string, defaultRepeatable?: boolean) =>
-  cls === 'exact' && defaultRepeatable === false ? 'Answers can differ from run to run on this PC even with the standard setup; this setting does not add to that.' : ANSWER_NOTICE[cls ?? ''] ?? '';
+export const answerNotice = (cls?: string, defaultRepeatable?: boolean) => {
+  if (cls === 'exact' && defaultRepeatable === false) {
+    return 'Answers can differ from run to run on this PC even with the standard setup; this setting does not add to that.';
+  }
+  return cls && Object.prototype.hasOwnProperty.call(ANSWER_NOTICE, cls) ? ANSWER_NOTICE[cls] : '';
+};
 
 /**
  * Why Start tuning is greyed out (#4804). Every condition that disables it, in the order they are checked:

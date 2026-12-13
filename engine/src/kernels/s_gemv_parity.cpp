@@ -221,9 +221,8 @@ void test_q4k(long long n_in, long long n_out, double tol, int* total_bad) {
                 const int code = (int) codes_el[(size_t) (o * n_in + elem)];
                 const float b_dec = (float) code * scales[(size_t) (o * n_groups + g)] +
                                     offsets[(size_t) (o * n_groups + g)];
-                if (std::fabs((double) (b_dec - dec[(size_t) j])) > plane_ref_diff) {
-                    plane_ref_diff = std::fabs((double) (b_dec - dec[(size_t) j]));
-                }
+                const double diff = std::fabs((double) (b_dec - dec[(size_t) j]));
+                if (!(diff <= plane_ref_diff)) plane_ref_diff = diff;
             }
         }
         ref[(size_t) o] = acc;
@@ -246,6 +245,7 @@ void test_q4k(long long n_in, long long n_out, double tol, int* total_bad) {
     check(cudaMemcpy(d_offsets, offsets.data(), offsets.size() * sizeof(float), cudaMemcpyHostToDevice),
           "copy offsets");
     strata::kernels::s_gemv(d_x, d_codes, d_scales, d_offsets, d_y, n_in, n_out, form);
+    check(cudaGetLastError(), "s_gemv q4k");
     std::vector<float> got((size_t) n_out);
     check(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy back");
 
@@ -265,10 +265,17 @@ void test_q4k(long long n_in, long long n_out, double tol, int* total_bad) {
         if (!(rel_res <= worst_res)) worst_res = rel_res;
         if (!(rel <= tol)) ++bad;
     }
+    cudaFree(d_x);
+    cudaFree(d_codes);
+    cudaFree(d_scales);
+    cudaFree(d_offsets);
+    cudaFree(d_y);
     double lo = ref[0], hi = ref[0];
+    bool all_finite = true;
     for (float v : ref) {
-        lo = std::fmin(lo, v);
-        hi = std::fmax(hi, v);
+        if (!std::isfinite(v)) all_finite = false;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
     }
     std::printf("  %-10s %lld rows, %lld over tol, worst rel-to-terms %.3e (rel-to-result %.3e)\n",
                 "S4/Q4_K", n_out, bad, worst, worst_res);
@@ -278,16 +285,11 @@ void test_q4k(long long n_in, long long n_out, double tol, int* total_bad) {
                 worst_plane_ref == 0.0
                     ? "the test is SELF-CONSISTENT"
                     : "*** THE TEST DISAGREES WITH ITSELF - fix the reference before believing any GPU result ***");
-    if (hi - lo <= 0.0) {
-        std::fprintf(stderr, "VACUOUS: S4/Q4_K reference is constant\n");
+    if (!all_finite || !(hi - lo > 0.0)) {
+        std::fprintf(stderr, "VACUOUS: S4/Q4_K reference is constant or non-finite\n");
         std::exit(1);
     }
     *total_bad += (int) bad;
-    cudaFree(d_x);
-    cudaFree(d_codes);
-    cudaFree(d_scales);
-    cudaFree(d_offsets);
-    cudaFree(d_y);
 }
 
 }  // namespace
@@ -340,8 +342,9 @@ void bench_s2_gemv(long long n_in, long long n_out, int iters, int* split_bad) {
     const double bytes = (double) n_out * (double) codes_per_row + (double) n_out * n_groups * 4.0;
     std::printf("s2_gemv bench  [%lld x %lld]  %d iters\n", n_in, n_out, iters);
     std::printf("  ms per gemv: min %.4f  median %.4f  mean %.4f\n", ms.front(), ms[ms.size() / 2], mean);
-    std::printf("  min -> %.1f G weights/s, %.1f GiB/s of S2 streamed\n", weights / ms.front() / 1e6,
-                bytes / (1024.0 * 1024 * 1024) / (ms.front() / 1000.0));
+    const double min_ms = ms.front() > 0.0 ? ms.front() : 1e-9;
+    std::printf("  min -> %.1f G weights/s, %.1f GiB/s of S2 streamed\n", weights / min_ms / 1e6,
+                bytes / (1024.0 * 1024 * 1024) / (min_ms / 1000.0));
 
     // The projection the objective is stated against: 48 layers x 10 experts x 3 roles, all of one token's
     // experts, at the measured per-role rate.  This is the VRAM-resident path only - the CPU expert path and
@@ -395,73 +398,75 @@ void bench_s2_gemv(long long n_in, long long n_out, int iters, int* split_bad) {
             *split_bad += (int) bad;
         }
 
-        // ---- the quad-amortised S2 kernel, timed AND checked against the naive reference ----
-        // Only meaningful for S2: it assumes four elements share one code byte, which is true of 2-bit codes.
-        if (form.code_bits == 2 && (n_in % 64) == 0) {
-            for (int t2 : {32, 64, 128}) {
+        const double sms_min = sms.front() > 0.0 ? sms.front() : 1e-9;
+        const double sp = min_ms / sms_min;
+        std::printf("  split tpr=%-4d min %.4f ms  -> %6.1f G weights/s   speedup vs naive %.2fx\n", tpr,
+                    sms.front(), weights / sms_min / 1e6, sp);
+    }
+
+    // ---- the quad-amortised and two-lever S2 kernels (run once, not per split tpr) ----
+    if (form.code_bits == 2 && (n_in % 64) == 0) {
+        std::vector<float> got((size_t) n_out);
+        for (int t2 : {32, 64, 128}) {
+            for (int i = 0; i < 3; ++i) {
+                strata::kernels::s2_gemv_quads(d_x, d_codes, d_scales, d_y, n_in, n_out, t2);
+            }
+            std::vector<double> qms;
+            for (int i = 0; i < iters; ++i) {
+                const auto q0 = std::chrono::steady_clock::now();
+                strata::kernels::s2_gemv_quads(d_x, d_codes, d_scales, d_y, n_in, n_out, t2);
+                qms.push_back(std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - q0).count());
+            }
+            std::sort(qms.begin(), qms.end());
+            check(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                  "copy quads result");
+            long long qbad = 0;
+            double qworst = 0.0;
+            for (long long o = 0; o < n_out; ++o) {
+                const double a = ref_naive[(size_t) o], b = got[(size_t) o];
+                const double rel = std::fabs(a - b) / (std::fabs(a) > 1e-30 ? std::fabs(a) : 1e-30);
+                if (!(rel <= qworst)) qworst = rel;
+                if (!(rel <= 1e-4)) ++qbad;
+            }
+            if (qbad) *split_bad += (int) qbad;
+            const double q_min = qms.front() > 0.0 ? qms.front() : 1e-9;
+            std::printf("  quads tpr=%-4d min %.4f ms  -> %6.1f G weights/s   vs naive %.2fx   %s", t2,
+                        qms.front(), weights / q_min / 1e6, min_ms / q_min,
+                        qbad ? "*** WRONG ***" : "checked ok");
+            if (qbad) std::printf(" (worst %.3e)", qworst);
+            std::printf("\n");
+        }
+
+        for (int staged = 0; staged < 2; ++staged) {
+            for (int t3 : {32, 64, 128}) {
                 for (int i = 0; i < 3; ++i) {
-                    strata::kernels::s2_gemv_quads(d_x, d_codes, d_scales, d_y, n_in, n_out, t2);
+                    strata::kernels::s2_gemv_fast(d_x, d_codes, d_scales, d_y, n_in, n_out, t3, staged != 0);
                 }
-                std::vector<double> qms;
+                std::vector<double> fms;
                 for (int i = 0; i < iters; ++i) {
                     const auto q0 = std::chrono::steady_clock::now();
-                    strata::kernels::s2_gemv_quads(d_x, d_codes, d_scales, d_y, n_in, n_out, t2);
-                    qms.push_back(std::chrono::duration<double, std::milli>(
+                    strata::kernels::s2_gemv_fast(d_x, d_codes, d_scales, d_y, n_in, n_out, t3, staged != 0);
+                    fms.push_back(std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - q0).count());
                 }
-                std::sort(qms.begin(), qms.end());
+                std::sort(fms.begin(), fms.end());
                 check(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost),
-                      "copy quads result");
-                long long qbad = 0;
-                double qworst = 0.0;
+                      "copy fast result");
+                long long fbad = 0;
                 for (long long o = 0; o < n_out; ++o) {
                     const double a = ref_naive[(size_t) o], b = got[(size_t) o];
                     const double rel = std::fabs(a - b) / (std::fabs(a) > 1e-30 ? std::fabs(a) : 1e-30);
-                    if (rel > qworst) qworst = rel;
-                    if (!(rel <= 1e-4)) ++qbad;
+                    if (!(rel <= 1e-4)) ++fbad;
                 }
-                if (qbad) *split_bad += (int) qbad;
-                std::printf("  quads tpr=%-4d min %.4f ms  -> %6.1f G weights/s   vs naive %.2fx   %s\n", t2,
-                            qms.front(), weights / qms.front() / 1e6, ms.front() / qms.front(),
-                            qbad ? "*** WRONG ***" : "checked ok");
+                if (fbad) *split_bad += (int) fbad;
+                const double f_min = fms.front() > 0.0 ? fms.front() : 1e-9;
+                std::printf("  fast %s tpr=%-4d min %.4f ms  -> %6.1f G weights/s   vs naive %.2fx   %s\n",
+                            staged ? "staged" : "global", t3, fms.front(),
+                            weights / f_min / 1e6, min_ms / f_min,
+                            fbad ? "*** WRONG ***" : "checked ok");
             }
         }
-
-        // ---- the two-lever kernel, both configurations, timed AND checked ----
-        if (form.code_bits == 2 && (n_in % 64) == 0) {
-            for (int staged = 0; staged < 2; ++staged) {
-                for (int t3 : {32, 64, 128}) {
-                    for (int i = 0; i < 3; ++i) {
-                        strata::kernels::s2_gemv_fast(d_x, d_codes, d_scales, d_y, n_in, n_out, t3, staged != 0);
-                    }
-                    std::vector<double> fms;
-                    for (int i = 0; i < iters; ++i) {
-                        const auto q0 = std::chrono::steady_clock::now();
-                        strata::kernels::s2_gemv_fast(d_x, d_codes, d_scales, d_y, n_in, n_out, t3, staged != 0);
-                        fms.push_back(std::chrono::duration<double, std::milli>(
-                                          std::chrono::steady_clock::now() - q0).count());
-                    }
-                    std::sort(fms.begin(), fms.end());
-                    check(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost),
-                          "copy fast result");
-                    long long fbad = 0;
-                    for (long long o = 0; o < n_out; ++o) {
-                        const double a = ref_naive[(size_t) o], b = got[(size_t) o];
-                        const double rel = std::fabs(a - b) / (std::fabs(a) > 1e-30 ? std::fabs(a) : 1e-30);
-                        if (!(rel <= 1e-4)) ++fbad;
-                    }
-                    if (fbad) *split_bad += (int) fbad;
-                    std::printf("  fast %s tpr=%-4d min %.4f ms  -> %6.1f G weights/s   vs naive %.2fx   %s\n",
-                                staged ? "staged" : "global", t3, fms.front(),
-                                weights / fms.front() / 1e6, ms.front() / fms.front(),
-                                fbad ? "*** WRONG ***" : "checked ok");
-                }
-            }
-        }
-
-        const double sp = ms.front() / sms.front();
-        std::printf("  split tpr=%-4d min %.4f ms  -> %6.1f G weights/s   speedup vs naive %.2fx\n", tpr,
-                    sms.front(), weights / sms.front() / 1e6, sp);
     }
 
     cudaFree(d_x);
@@ -488,9 +493,13 @@ int main(int argc, char** argv) {
         else if (a == "--n-in" && i + 1 < argc) n_in = std::atoll(argv[++i]);
         else if (a == "--n-out" && i + 1 < argc) n_out = std::atoll(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: s_gemv_parity [--selftest] [--n-in N] [--n-out N]\n");
+            std::fprintf(stderr, "usage: s_gemv_parity [--selftest] [--bench] [--iters N] [--n-in N] [--n-out N]\n");
             return 2;
         }
+    }
+    if (n_in <= 0 || (n_in % 256) != 0 || n_out <= 0 || iters <= 0) {
+        std::fprintf(stderr, "invalid arguments: n_in must be a positive multiple of 256, n_out > 0, iters > 0\n");
+        return 2;
     }
 
     using strata::kernels::Codebook;
@@ -575,8 +584,13 @@ int main(int argc, char** argv) {
         check(cudaMemcpy(d_scales, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice),
               "copy scales");
         strata::kernels::s_gemv(d_x, d_codes, d_scales, nullptr, d_y, n_in, n_out, tc.form);
+        check(cudaGetLastError(), "s_gemv");
         std::vector<float> got((size_t) n_out);
         check(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy back");
+        cudaFree(d_x);
+        cudaFree(d_codes);
+        cudaFree(d_scales);
+        cudaFree(d_y);
 
         long long bad = 0;
         double worst = 0.0;
@@ -587,31 +601,22 @@ int main(int argc, char** argv) {
             if (!(rel <= tol)) ++bad;
         }
         double lo = ref[0], hi = ref[0];
+        bool all_finite = true;
         for (float v : ref) {
-            lo = std::fmin(lo, v);
-            hi = std::fmax(hi, v);
+            if (!std::isfinite(v)) all_finite = false;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
         }
         std::printf("  %-10s %lld rows, %lld over tol, worst rel %.3e   ref spread [%.4g, %.4g]\n", tc.name,
                     n_out, bad, worst, lo, hi);
-        if (hi - lo <= 0.0) {
-            std::fprintf(stderr, "VACUOUS: %s reference is constant\n", tc.name);
+        if (!all_finite || !(hi - lo > 0.0)) {
+            std::fprintf(stderr, "VACUOUS: %s reference is constant or non-finite\n", tc.name);
             return 1;
         }
         total_bad += (int) bad;
-
-        cudaFree(d_x);
-        cudaFree(d_codes);
-        cudaFree(d_scales);
-        cudaFree(d_y);
     }
 
     std::printf("s_gemv: %zu type cases, %d rows over tolerance (tol %.1e)\n", cases.size(), total_bad, tol);
-    // Q4_K IS NOT PART OF THE DEFAULT RUN.  It FAILS: 128 of 128 rows, worst error 0.586 of sum|term| - a
-    // real difference, not cancellation (the condition number is 2.8e7 and the error is 1.6e7).  Either the
-    // kernel's offset handling or this test's reconstruction of a Q4_K block is wrong and the two have not
-    // been separated yet.  Running it by default would turn ctest red and hide regressions in the four cases
-    // that ARE verified; leaving it out silently would be worse.  It is one flag away, and it is recorded as
-    // OPEN in the project state.
     // Q4_K is IN the default run as of round 171.  Rounds 169-170 gated it because it FAILED, and the
     // failure was this test's own reconstruction of a Q4_K block - four decodes of a quarter-filled block per
     // superblock - not the kernel.  It now agrees to 2.8e-07 of sum|term|, so the gate goes rather than

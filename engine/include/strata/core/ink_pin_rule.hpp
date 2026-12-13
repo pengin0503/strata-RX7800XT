@@ -8,8 +8,10 @@
 // An unknown available RAM (0) pins up to 8 GiB on Windows and always on Linux, as before. The caller falls back to the pageable path with one INFO line
 // when this says no, or when the allocation fails.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 namespace strata {
 
@@ -25,10 +27,14 @@ inline InkPinRule ink_pin_rule(bool windows, uint64_t bytes, uint64_t avail, con
     InkPinRule r;
     if (env_gib != nullptr && env_gib[0] != 0) {
         const double n = std::atof(env_gib);
-        if (!(n > 0.0)) { r.why = "STRATA_INK_PIN_GB=0 turns pinning off"; return r; }
-        r.cap = (uint64_t)(n * (double)GiB);
+        if (!std::isfinite(n) || !(n > 0.0)) { r.why = "STRATA_INK_PIN_GB=0 turns pinning off"; return r; }
+        constexpr double kTwoPow64 = 18446744073709551616.0;
+        const double scaled = n * static_cast<double>(GiB);
+        r.cap = (!std::isfinite(scaled) || scaled >= kTwoPow64)
+                    ? std::numeric_limits<uint64_t>::max()
+                    : static_cast<uint64_t>(scaled);
         if (bytes > r.cap) { r.why = "larger than STRATA_INK_PIN_GB"; return r; }
-        if (windows && avail != 0 && avail < bytes + kFloor) { r.why = "would leave less than 8 GiB of RAM available"; return r; }
+        if (windows && avail != 0 && (avail < kFloor || bytes > avail - kFloor)) { r.why = "would leave less than 8 GiB of RAM available"; return r; }
         r.pin = true;
         r.why = "STRATA_INK_PIN_GB";
         return r;
@@ -36,7 +42,7 @@ inline InkPinRule ink_pin_rule(bool windows, uint64_t bytes, uint64_t avail, con
     if (windows) {
         r.cap = (avail != 0) ? std::min<uint64_t>(16 * GiB, (uint64_t)(0.35 * (double)avail)) : 8 * GiB;
         if (bytes > r.cap) { r.why = "larger than min(16 GiB, 35% of the available RAM)"; return r; }
-        if (avail != 0 && avail < bytes + kFloor) { r.why = "would leave less than 8 GiB of RAM available"; return r; }
+        if (avail != 0 && (avail < kFloor || bytes > avail - kFloor)) { r.why = "would leave less than 8 GiB of RAM available"; return r; }
         r.pin = true;
         r.why = "within min(16 GiB, 35% of the available RAM)";
         return r;

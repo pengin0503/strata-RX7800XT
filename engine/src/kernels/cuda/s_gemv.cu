@@ -32,18 +32,67 @@ namespace {
 __constant__ signed char kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                        1,   13,   25,  38,  53,  69,  89,  113};
 
-template <int CODE_BITS>
-__device__ __forceinline__ float decode(int code, int bias, int codebook) {
-    if (codebook == (int) Codebook::Iq4Nl) return (float) kIq4Nl[code & 0x0F];
-    return (float) (code + bias);       // the bias is applied to the CODE, in the integer domain
-}
-
-/// The same decode with the codebook in SHARED memory, which is what the hot kernels use - see the measurement
+/// Decode with the codebook in SHARED memory, which is what the hot kernels use - see the measurement
 /// above.  A divergent read of a 16-entry table is the one access pattern constant memory is worst at.
 template <int CODE_BITS>
 __device__ __forceinline__ float decode_tbl(int code, int bias, int codebook, const signed char* tbl) {
     if (codebook == (int) Codebook::Iq4Nl) return (float) tbl[code & 0x0F];
-    return (float) (code + bias);
+    return (float) (code + bias);       // the bias is applied to the CODE, in the integer domain
+}
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "s_gemv requires RDNA3 Wave32 (gfx1101)");
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_SGEMV_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_SGEMV_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+__device__ __forceinline__ void s_gemv_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+// Bit-exact Wave32 down-reduction (16 -> 8 -> 4 -> 2 -> 1) for lane 0:
+// uses zero-LDS DPP row_xmask + v_permlanex16 on RDNA3 Wave32 (gfx1101).
+__device__ __forceinline__ float s_gemv_wsum32_down(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
+#define STRATA_SGEMV_DPP(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += STRATA_SGEMV_DPP(v, 0x168);
+    v += STRATA_SGEMV_DPP(v, 0x164);
+    v += STRATA_SGEMV_DPP(v, 0x162);
+    v += STRATA_SGEMV_DPP(v, 0x161);
+#undef STRATA_SGEMV_DPP
+#else
+#pragma unroll
+    for (int step = 16; step > 0; step >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, step, 32);
+#endif
+    return v;
+}
+
+// Zero-LDS single-wave sub-32 DPP reduction for power-of-two n in {2, 4, 8, 16}.
+__device__ __forceinline__ float s_gemv_wsum_sub32(float v, int n) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
+#define STRATA_SGEMV_DPP_SUB(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
+    if (n >= 16) v += STRATA_SGEMV_DPP_SUB(v, 0x168);
+    if (n >= 8)  v += STRATA_SGEMV_DPP_SUB(v, 0x164);
+    if (n >= 4)  v += STRATA_SGEMV_DPP_SUB(v, 0x162);
+    if (n >= 2)  v += STRATA_SGEMV_DPP_SUB(v, 0x161);
+#undef STRATA_SGEMV_DPP_SUB
+#else
+    const unsigned mask = (n >= 32) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    for (int step = n >> 1; step > 0; step >>= 1) v += __shfl_down_sync(mask, v, step, 32);
+#endif
+    return v;
 }
 
 // ---- Q8_K ACTIVATIONS ----------------------------------------------------------------------------------
@@ -88,7 +137,7 @@ __device__ __forceinline__ float q8_0_at(const uint8_t* __restrict__ x, long lon
 /// differs (`uint16_t*` vs `uint8_t*`) and a templated pointer would need a cast at every call site - which is
 /// where a wrong stride would hide.
 template <int CODE_BITS>
-__global__ void s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void STRATA_SGEMV_LB(128, 4) s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                   const float* __restrict__ scales, const float* __restrict__ offset,
                                   float* __restrict__ y, long long n_in, long long n_out, int bias,
                                   int codebook, int group_elems, int has_offset) {
@@ -96,8 +145,10 @@ __global__ void s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* 
     // THE LOAD AND THE BARRIER COME BEFORE THE EARLY RETURN: `o` is per-THREAD in this kernel, so a thread
     // that returned first would leave the others waiting at a barrier it never reaches.
     __shared__ signed char s_iq4nl[16];
-    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-    __syncthreads();
+    if (codebook == (int) Codebook::Iq4Nl) {
+        if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
+        s_gemv_lds_barrier();
+    }
     const long long o = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
 
@@ -140,7 +191,7 @@ __global__ void s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* 
 /// different loader would be a second thing to get wrong, and the only difference IS the loader - the weight
 /// decode, the quad loop, the shared codebook and the reduction are identical.
 template <int CODE_BITS, bool Q8K>
-__global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void STRATA_SGEMV_LB(256, 2) s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                         const float* __restrict__ scales, const float* __restrict__ offset,
                                         float* __restrict__ y, long long n_in, long long n_out, int bias,
                                         int codebook, int group_shift, int has_offset) {
@@ -158,8 +209,10 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
     // avoid.  `o` is per-WARP, so the return below keeps whole warps together and the shuffle reduction's
     // full mask stays valid.
     __shared__ signed char s_iq4nl[16];
-    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-    __syncthreads();
+    if (codebook == (int) Codebook::Iq4Nl) {
+        if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
+        s_gemv_lds_barrier();
+    }
     if (o >= n_out) return;
 
     const long long n_groups = n_in >> group_shift;
@@ -203,6 +256,7 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
     // uint16) and single bytes for S8 (whose four codes are a uint32).  `s_gemv_q8k_parity` failed on
     // exactly that, which is what it is for.
     constexpr int QW = 4 * CODE_BITS / 8;              // 1 for S2, 2 for S4, 4 for S8
+    constexpr int PER_BYTE_SHIFT = (CODE_BITS == 2 ? 2 : CODE_BITS == 4 ? 1 : 0);
     constexpr unsigned MASK = (1u << CODE_BITS) - 1u;
     long long i = (long long) lane * QE;
     // **`#pragma unroll 4` WAS TRIED HERE AND DID NOTHING.**  Measured: 184.6 -> 183.9 GB/s at n_out 10240,
@@ -220,11 +274,11 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
         const long long g = i >> group_shift;          // the whole octet is in one group: group_elems % 8 == 0
         const float d = s[g];
         const float b = off ? off[g] : 0.0f;
-        const uint8_t* cp = c + i / PER_BYTE;
+        const uint8_t* cp = c + (i >> PER_BYTE_SHIFT);
         unsigned v, v2, v3, v4;
-        if (QW == 1) { v = cp[0]; v2 = cp[1]; v3 = cp[2]; v4 = cp[3]; }
-        else if (QW == 2) { v = *(const uint16_t*) cp; v2 = *(const uint16_t*) (cp + 2);
-                            v3 = *(const uint16_t*) (cp + 4); v4 = *(const uint16_t*) (cp + 6); }
+        if constexpr (QW == 1) { v = cp[0]; v2 = cp[1]; v3 = cp[2]; v4 = cp[3]; }
+        else if constexpr (QW == 2) { v = *(const uint16_t*) cp; v2 = *(const uint16_t*) (cp + 2);
+                                      v3 = *(const uint16_t*) (cp + 4); v4 = *(const uint16_t*) (cp + 6); }
         else { v = *(const uint32_t*) cp; v2 = *(const uint32_t*) (cp + 4);
                v3 = *(const uint32_t*) (cp + 8); v4 = *(const uint32_t*) (cp + 12); }
         // ---- THE ACTIVATION BLOCK IS HOISTED OUT OF THE SIXTEEN ELEMENTS, AND THAT WAS THE KERNEL'S COST.
@@ -243,9 +297,10 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
         // This is exact, not an approximation: `xi + QE <= blk_elems` holds for every reachable `xi`, so no
         // lane-iteration can straddle a block boundary.  The tail loop below still uses the accessors because
         // its elements do not share a block, and it runs at most once per lane.
-        const int blk_elems = Q8K ? Q8K_BLOCK_ELEMS : Q8_0_BLOCK_ELEMS;
-        const uint8_t* xb = x + (i / blk_elems) * (Q8K ? Q8K_BLOCK_BYTES : Q8_0_BLOCK_BYTES);
-        const int xi = (int) (i % blk_elems);
+        constexpr int BLK_SHIFT = Q8K ? 8 : 5;
+        constexpr int BLK_MASK = (1 << BLK_SHIFT) - 1;
+        const uint8_t* xb = x + (i >> BLK_SHIFT) * (Q8K ? Q8K_BLOCK_BYTES : Q8_0_BLOCK_BYTES);
+        const int xi = (int) (i & BLK_MASK);
         const float xd = Q8K ? __ldg((const float*) xb)
                              : __half2float(__ushort_as_half(*(const uint16_t*) xb));
         const int8_t* xq = (const int8_t*) (xb + (Q8K ? 4 : 2)) + xi;
@@ -294,12 +349,12 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
     }
     float acc = (((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7))) +
                 (((acc8 + acc9) + (acc10 + acc11)) + ((acc12 + acc13) + (acc14 + acc15)));
-    for (int step = 16; step > 0; step >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, step);
+    acc = s_gemv_wsum32_down(acc);
     if (lane == 0) y[o] = acc;
 }
 
 template <int CODE_BITS>
-__global__ void s_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void STRATA_SGEMV_LB(128, 4) s_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
                               const float* __restrict__ scales, const float* __restrict__ offset,
                               float* __restrict__ y, long long n_in, long long n_out, int bias, int codebook,
                               int group_elems, int has_offset) {
@@ -307,8 +362,10 @@ __global__ void s_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __r
     // THE LOAD AND THE BARRIER COME BEFORE THE EARLY RETURN: `o` is per-THREAD in this kernel, so a thread
     // that returned first would leave the others waiting at a barrier it never reaches.
     __shared__ signed char s_iq4nl[16];
-    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-    __syncthreads();
+    if (codebook == (int) Codebook::Iq4Nl) {
+        if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
+        s_gemv_lds_barrier();
+    }
     const long long o = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
 
@@ -398,18 +455,29 @@ namespace {
 // divisor is passed as its logarithm and the division becomes a shift.  The host wrapper refuses a
 // non-power-of-two group rather than silently computing a wrong index.
 template <int CODE_BITS>
-__global__ void s_gemv_split_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(1024, 1) s_gemv_split_kernel(
+#else
+__global__ void s_gemv_split_kernel(
+#endif
+const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                     const float* __restrict__ scales, const float* __restrict__ offset,
                                     float* __restrict__ y, long long n_in, long long n_out, int bias,
                                     int codebook, int group_elems, int group_shift, int has_offset,
                                     int threads_per_row) {
     extern __shared__ float partial[];
     // THE CODEBOOK, IN SHARED MEMORY - 16 bytes, loaded once per block.  See the note on `kIq4Nl`.
-    // THE LOAD AND THE BARRIER COME BEFORE THE EARLY RETURN: `o` is per-THREAD in this kernel, so a thread
-    // that returned first would leave the others waiting at a barrier it never reaches.
+    // Single-wave blocks (threads_per_row <= 32) skip workgroup s_barrier on RDNA3 Wave32.
     __shared__ signed char s_iq4nl[16];
-    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-    __syncthreads();
+    if (codebook == (int) Codebook::Iq4Nl) {
+        if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
+#if defined(__HIP_PLATFORM_AMD__)
+        if (threads_per_row > 32) s_gemv_lds_barrier();
+        else __builtin_amdgcn_wave_barrier();
+#else
+        __syncthreads();
+#endif
+    }
     const long long o = blockIdx.x;
     if (o >= n_out) return;
     const int tid = threadIdx.x;
@@ -434,6 +502,7 @@ __global__ void s_gemv_split_kernel(const uint16_t* __restrict__ x, const uint8_
     // model keeps the old instruction count.
     constexpr int QE = 4;
     constexpr int QB = QE * CODE_BITS / 8;             // 1 for S2, 2 for S4, 4 for S8
+    constexpr int PER_BYTE_SHIFT = (CODE_BITS == 2 ? 2 : CODE_BITS == 4 ? 1 : 0);
     constexpr unsigned MASK = (1u << CODE_BITS) - 1u;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     long long i = (long long) tid * QE;
@@ -441,10 +510,10 @@ __global__ void s_gemv_split_kernel(const uint16_t* __restrict__ x, const uint8_
         const long long g = i >> group_shift;
         const float d = s[g];
         const float b = off ? off[g] : 0.0f;
-        const uint8_t* cp = c + i / PER_BYTE;
+        const uint8_t* cp = c + (i >> PER_BYTE_SHIFT);
         unsigned v;
-        if (QB == 1) v = cp[0];
-        else if (QB == 2) v = *(const uint16_t*) cp;
+        if constexpr (QB == 1) v = cp[0];
+        else if constexpr (QB == 2) v = *(const uint16_t*) cp;
         else v = *(const uint32_t*) cp;
         // four halves in ONE 8-byte load; `i` is a multiple of four, so `x + i` is 8-byte aligned
         const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(x + i));
@@ -464,13 +533,50 @@ __global__ void s_gemv_split_kernel(const uint16_t* __restrict__ x, const uint8_
                     __half2float(__ushort_as_half(x[e]));
         }
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    float acc = (acc0 + acc1) + (acc2 + acc3);
+    if (threads_per_row == 1) {
+        y[o] = acc;
+        return;
+    }
+    if (threads_per_row < 32) {
+        const float v = s_gemv_wsum_sub32(acc, threads_per_row);
+        if (tid == 0) y[o] = v;
+        return;
+    }
+    acc = s_gemv_wsum32_down(acc);
+    if (threads_per_row == 32) {
+        if (tid == 0) y[o] = acc;
+        return;
+    }
+    if ((tid & 31) == 0) partial[tid >> 5] = acc;
+    s_gemv_lds_barrier();
+    if (tid < 32) {
+        const int n_waves = threads_per_row >> 5;
+        float v = (tid < n_waves) ? partial[tid] : 0.0f;
+        v = (n_waves < 32) ? s_gemv_wsum_sub32(v, n_waves) : s_gemv_wsum32_down(v);
+        if (tid == 0) y[o] = v;
+    }
+#else
     partial[tid] = (acc0 + acc1) + (acc2 + acc3);
     __syncthreads();
-    for (int step = threads_per_row / 2; step > 0; step >>= 1) {
-        if (tid < step) partial[tid] += partial[tid + step];
-        __syncthreads();
+    if (threads_per_row >= 32) {
+        for (int step = threads_per_row / 2; step >= 32; step >>= 1) {
+            if (tid < step) partial[tid] += partial[tid + step];
+            __syncthreads();
+        }
+        if (tid < 32) {
+            const float v = s_gemv_wsum32_down(partial[tid]);
+            if (tid == 0) y[o] = v;
+        }
+    } else {
+        for (int step = threads_per_row / 2; step > 0; step >>= 1) {
+            if (tid < step) partial[tid] += partial[tid + step];
+            __syncthreads();
+        }
+        if (tid == 0) y[o] = partial[0];
     }
-    if (tid == 0) y[o] = partial[0];
+#endif
 }
 
 }  // namespace
@@ -499,7 +605,11 @@ static void s_gemv_split_impl(const uint16_t* x, const uint8_t* codes, const flo
     }
     int group_shift = 0;
     while ((1 << group_shift) < form.group_elems) ++group_shift;
+#if defined(__HIP_PLATFORM_AMD__)
+    const size_t smem = (threads_per_row > 32) ? (size_t) (threads_per_row >> 5) * sizeof(float) : 0u;
+#else
     const size_t smem = (size_t) threads_per_row * sizeof(float);
+#endif
     const unsigned grid = (unsigned) n_out;
     switch (form.code_bits) {
         case 2:

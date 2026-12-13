@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 
 def _copy(src, dst) -> None:
@@ -45,7 +46,19 @@ def _copy(src, dst) -> None:
     except OSError:
         pass
     shutil.copy2(src, dst)
-from pathlib import Path
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 SYSTEM_DIRS = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/")
 DRIVER_PATTERNS = ("libcuda.so*", "libnvidia-*", "libnvcuvid*", "libze_intel_gpu*", "libigdrcl*", "libOpenCL.so*",
@@ -70,14 +83,14 @@ def _owner_package(path: str) -> tuple[str, str] | None:
     for command, parse in ((["dpkg-query", "-S", path], lambda t: t.split(":", 1)[0].strip()),
                            (["rpm", "-qf", "--qf", "%{NAME}\n", path], lambda t: t.strip())):
         try:
-            done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         except (OSError, subprocess.SubprocessError):
             continue
         if done.returncode == 0 and done.stdout.strip():
             package = parse(done.stdout.splitlines()[0])
             ask = ["dpkg-query", "-W", "-f", "${Version}", package] if command[0] == "dpkg-query" else ["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", package]
             try:
-                version = subprocess.run(ask, capture_output=True, text=True, timeout=30).stdout.strip()
+                version = subprocess.run(ask, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout.strip()
             except (OSError, subprocess.SubprocessError):
                 version = ""
             return package, version
@@ -96,11 +109,17 @@ def copy_notice(name: str, out: Path, origin: str = "") -> None:
     folder = out / "licenses"
     folder.mkdir(parents=True, exist_ok=True)
     text = source.read_text(encoding="utf-8")
-    owner = (_owner_package(origin) or _owner_package(str(Path(origin).resolve())) or        # /lib vs /usr/lib on a merged-/usr system
-             _owner_package(origin.replace("/lib/", "/usr/lib/", 1) if origin.startswith("/lib/") else origin)) if origin else None
+    owner = None
     if origin:
+        candidates = [origin, str(Path(origin).resolve())]
+        if origin.startswith("/lib/"):
+            candidates.append(origin.replace("/lib/", "/usr/lib/", 1))  # /lib vs /usr/lib on a merged-/usr system
+        for cand in dict.fromkeys(candidates):
+            owner = _owner_package(cand)
+            if owner:
+                break
         text += f"\nCopied from {origin}" + (f" (distribution package {owner[0]} {owner[1]})" if owner else "") + " on the build machine.\n"
-    (folder / source.name).write_text(text, encoding="utf-8")
+    _write_text_atomic(folder / source.name, text)
     if owner and Path(f"/usr/share/doc/{owner[0]}/copyright").is_file():
         _copy(Path(f"/usr/share/doc/{owner[0]}/copyright"), folder / f"{stem}-copyright.txt")
     if Path("/usr/share/common-licenses/GPL-3").is_file():
@@ -121,10 +140,16 @@ def copy_vendor_notices(copied: dict[str, str], out: Path) -> list[str]:
     math and runtime support libraries: all come from the oneAPI folder of the build machine), followed by their names and where they were copied
     from, and the installation's own license and third-party-notices files (<oneapi>/licensing/<version>/*.txt) when it has them.  Returns the
     names of the libraries covered.  No library from a oneAPI folder, no notice."""
-    intel = {name: path for name, path in copied.items() if oneapi_root(path) is not None}
+    intel: dict[str, str] = {}
+    roots: set[str] = set()
+    for name, path in copied.items():
+        root = oneapi_root(path)
+        if root is not None:
+            intel[name] = path
+            roots.add(str(root))
     if not intel:
         return []
-    return write_intel_notice(intel, sorted({str(oneapi_root(p)) for p in intel.values()}), out)
+    return write_intel_notice(intel, sorted(roots), out)
 
 
 def write_intel_notice(intel: dict[str, str], roots: list[str], out: Path) -> list[str]:
@@ -138,7 +163,7 @@ def write_intel_notice(intel: dict[str, str], roots: list[str], out: Path) -> li
     folder = out / "licenses"
     folder.mkdir(parents=True, exist_ok=True)
     text = source.read_text(encoding="utf-8") + "\n" + "".join(f"  {name} <- {path}\n" for name, path in sorted(intel.items()))
-    (folder / source.name).write_text(text, encoding="utf-8")
+    _write_text_atomic(folder / source.name, text)
     wanted = (("intel-oneapi-license.txt", ("license.txt", "license")), ("intel-oneapi-third-party-programs.txt", ("third-party-programs.txt", "third-party-programs")))
     found = set()
     for root in roots:
@@ -166,15 +191,19 @@ def is_driver(name: str) -> bool:
 GFX = re.compile(r"gfx[0-9a-f]+", re.I)
 
 
-def arch_wanted(name: str, wanted: str) -> bool:
+def arch_wanted(name: str, wanted: str | frozenset[str]) -> bool:
     """Data files for other GPU architectures are left out; shared ones (no gfx name) stay."""
     if not wanted:
         return True
+    wanted_set = wanted if isinstance(wanted, frozenset) else frozenset(w.strip().lower() for w in wanted.split(",") if w.strip())
+    if not wanted_set:
+        return True
     named = {m.group(0).lower() for m in GFX.finditer(name)}
-    return not named or bool(named & {w.strip().lower() for w in wanted.split(",") if w.strip()})
+    return not named or bool(named & wanted_set)
 
 
-ELF_MAGIC = bytes([0x7F]) + b"ELF"
+ELF_MAGIC = b"\x7fELF"
+SONAME_RE = re.compile(r"\(SONAME\)\s+Library soname: \[([^\]]+)\]")
 
 
 def is_elf(path: Path) -> bool:
@@ -187,8 +216,11 @@ def is_elf(path: Path) -> bool:
 
 def soname(path: Path) -> str | None:
     """The library's own name (DT_SONAME), which is the name its users ask the loader for."""
-    done = subprocess.run(["readelf", "-d", str(path)], capture_output=True, text=True)
-    match = re.search(r"\(SONAME\)\s+Library soname: \[([^\]]+)\]", done.stdout)
+    try:
+        done = subprocess.run(["readelf", "-d", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = SONAME_RE.search(done.stdout)
     return match.group(1) if match else None
 
 
@@ -196,7 +228,7 @@ def dependencies(binary: Path, search: list[str]) -> tuple[dict[str, str], list[
     """{soname: resolved path} and the sonames ldd could not find."""
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = ":".join(search + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else []))
-    done = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, env=env, timeout=120)
+    done = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=120)
     found, missing = {}, []
     for line in done.stdout.splitlines():
         if "not found" in line:
@@ -223,6 +255,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     a.out.mkdir(parents=True, exist_ok=True)
     copied: dict[str, str] = {}
+    copied_reals: set[str] = set()
     system: set[str] = set()
     queue = [a.binary]
     seen = set()
@@ -245,7 +278,9 @@ def main(argv=None) -> int:
                 continue
             real = Path(path).resolve()
             _copy(real, a.out / name)                    # the real file under its soname (a package holds no symlinks)
-            copied[name] = str(real)
+            real_str = str(real)
+            copied[name] = real_str
+            copied_reals.add(real_str)
             if is_system(path):
                 copy_notice(name, a.out, path)
             queue.append(a.out / name)
@@ -257,13 +292,15 @@ def main(argv=None) -> int:
             if not hit.is_file() or not is_elf(hit):
                 continue
             real = hit.resolve()
-            if str(real) in copied.values():          # libX.so -> libX.so.1 -> libX.so.1.2.3: one file, one name (the soname)
+            real_str = str(real)
+            if real_str in copied_reals:          # libX.so -> libX.so.1 -> libX.so.1.2.3: one file, one name (the soname)
                 continue
             name = soname(real) or hit.name
             if name in copied:
                 continue
             _copy(real, a.out / name)
-            copied[name] = str(real)
+            copied[name] = real_str
+            copied_reals.add(real_str)
             found, missing = dependencies(a.out / name, a.search)
             for dep in missing:
                 if not is_driver(dep):
@@ -274,23 +311,27 @@ def main(argv=None) -> int:
                 if is_system(path) and not bundled_anyway(dep, a.bundle_system):
                     system.add(dep)
                 else:
-                    _copy(Path(path).resolve(), a.out / dep)
-                    copied[dep] = str(Path(path).resolve())
+                    dep_real = Path(path).resolve()
+                    _copy(dep_real, a.out / dep)
+                    dep_real_str = str(dep_real)
+                    copied[dep] = dep_real_str
+                    copied_reals.add(dep_real_str)
                     if is_system(path):
                         copy_notice(dep, a.out, path)
+    data_arch_set = frozenset(w.strip().lower() for w in a.data_arch.split(",") if w.strip())
     for spec in a.data:
         src, _, dest = spec.partition("=")
         if not dest:
             ap.error(f"--data {spec!r} is not SRC=DEST")
         for path in sorted(Path(src).rglob("*")):
-            if path.is_file() and (not a.data_glob or any(fnmatch.fnmatch(path.name, g) for g in a.data_glob))                     and arch_wanted(path.name, a.data_arch):
+            if path.is_file() and (not a.data_glob or any(fnmatch.fnmatch(path.name, g) for g in a.data_glob)) and arch_wanted(path.name, data_arch_set):
                 target = a.out / dest / path.relative_to(src)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 _copy(path.resolve(), target)
     covered = copy_vendor_notices(copied, a.out)
     if covered:
         print(f"licenses/intel-oneapi.txt: notice for {len(covered)} Intel oneAPI libraries")
-    (a.out / "SYSTEM-LIBS.txt").write_text("\n".join(sorted(system)) + "\n", encoding="utf-8")
+    _write_text_atomic(a.out / "SYSTEM-LIBS.txt", "\n".join(sorted(system)) + "\n")
     total = sum(p.stat().st_size for p in a.out.rglob("*") if p.is_file())
     print(f"copied {len(copied)} libraries ({total / (1 << 20):.1f} MiB incl. data) to {a.out}; {len(system)} system libraries left to the OS")
     for name in sorted(copied):

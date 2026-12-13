@@ -37,10 +37,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
 import tarfile
+import tempfile
 import time
 import zipfile
 from dataclasses import asdict, dataclass
@@ -89,10 +91,11 @@ class Artifact:
             for block in iter(lambda: fh.read(1 << 20), b""):
                 digest.update(block)
                 size += len(block)
-        if digest.hexdigest() != self.sha256:
+        actual = digest.hexdigest()
+        if actual != self.sha256:
             raise ComponentError(
                 f"{path.name} does not match its manifest: expected {self.sha256[:16]}…, "
-                f"got {digest.hexdigest()[:16]}…")
+                f"got {actual[:16]}…")
         if self.bytes and size != self.bytes:
             raise ComponentError(f"{path.name} is {size} bytes, the manifest declares {self.bytes}")
 
@@ -122,7 +125,7 @@ class Component:
         about the bytes rather than about a string someone typed.
         """
         joined = "|".join(f"{a.name}:{a.sha256}" for a in sorted(self.artifacts, key=lambda a: a.name))
-        return hashlib.sha256(f"{self.id}@{self.version}|{joined}".encode()).hexdigest()
+        return hashlib.sha256(f"{self.id}@{self.version}|{joined}".encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -160,6 +163,8 @@ def parse_manifest(payload: str | bytes | dict) -> Component:
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", str(data["id"])):
         raise ComponentError(f"the component id {data['id']!r} is not a plain lowercase name")
 
+    if not isinstance(data["artifacts"], list):
+        raise ComponentError("the component manifest's artifacts must be a list")
     artifacts: list[Artifact] = []
     for raw in data["artifacts"]:
         if not isinstance(raw, dict):
@@ -171,6 +176,8 @@ def parse_manifest(payload: str | bytes | dict) -> Component:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ComponentError(
                 f"an artifact's sha256 is not a 64-character hex digest: {raw['sha256']!r}")
+        if isinstance(raw["bytes"], bool):
+            raise ComponentError(f"an artifact's bytes is not a number: {raw['bytes']!r}")
         try:
             size = int(raw["bytes"])
         except (TypeError, ValueError):
@@ -245,8 +252,6 @@ def _is_unsafe_member(name: str) -> str | None:
         return "an absolute path"
     if re.match(r"^[A-Za-z]:", normalised):
         return "a drive-letter path"
-    if normalised.startswith("//"):
-        return "a UNC path"
     parts = PurePosixPath(normalised).parts
     if any(part == ".." for part in parts):
         return "a '..' segment"
@@ -305,7 +310,7 @@ def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) ->
                 source = tar.extractfile(member)
                 if source is None:
                     continue
-                with target.open("wb") as out:
+                with source, target.open("wb") as out:
                     shutil.copyfileobj(source, out)
                 # Preserve the executable bit, which a bundled runtime or engine needs, and nothing
                 # else: the archive's own permission bits are not trusted for setuid or setgid.
@@ -414,18 +419,28 @@ class ComponentStore:
             return {"schema_version": SCHEMA_VERSION, "components": {}}
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             # A damaged state file must not make the store unusable; the cache on disk is the truth
             # about what is present, and the state file is rebuilt from it as things are activated.
             return {"schema_version": SCHEMA_VERSION, "components": {}}
-        if data.get("schema_version") != SCHEMA_VERSION:
+        if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
             return {"schema_version": SCHEMA_VERSION, "components": {}}
+        if not isinstance(data.get("components"), dict):
+            data["components"] = {}
         return data
 
     def _save_state(self, data: dict[str, Any]) -> None:
-        temp = self.state_path.parent / (self.state_path.name + ".tmp")
-        temp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-        _atomic_mod.replace(temp, self.state_path)
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, indent=1, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{self.state_path.name}.", suffix=".tmp", dir=self.state_path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            _atomic_mod.replace(tmp_path, self.state_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     # ------------------------------------------------------------------ cache and installation
 
@@ -467,7 +482,7 @@ class ComponentStore:
             for artifact in component.artifacts:
                 data = self._obtain(artifact, source=source, payloads=payloads)
                 artifact.verify_bytes(data)
-                into = staging / (artifact.unpack_to or "")
+                into = _check_member_within(staging, artifact.unpack_to) if artifact.unpack_to else staging
                 into.mkdir(parents=True, exist_ok=True)
                 if artifact.format in ("tar.gz", "tar.xz", "tar.bz2", "tar", "zip"):
                     temp_archive = staging / f".{artifact.name}.archive"
@@ -533,9 +548,12 @@ class ComponentStore:
         from strata_control import tls
         tls.install()
         partial = self.root / "partial" / artifact.name
-        have = partial.stat().st_size if partial.exists() else 0
+        try:
+            have = partial.stat().st_size if partial.is_file() else 0
+        except OSError:
+            have = 0
         if have > artifact.bytes:
-            partial.unlink()                       # a stale file from a different artifact
+            partial.unlink(missing_ok=True)        # a stale file from a different artifact
             have = 0
         headers = {"Range": f"bytes={have}-"} if have else {}
         request = urllib.request.Request(artifact.url, headers=headers)

@@ -58,39 +58,45 @@ export interface PlaceOptions {
  */
 export function placeAnchored(o: PlaceOptions): Placement {
     const scale = sane(o.scale);
-    const m = o.margin ?? 12;
+    const m = Math.max(0, finite(o.margin ?? 12, 12));
     const vw = Math.max(0, finite(o.viewport.width, 0)), vh = Math.max(0, finite(o.viewport.height, 0));
     const maxW = Math.max(0, vw - 2 * m);
     const width = Math.min(Math.max(0, finite(o.size.width, 0)), maxW);
+    const rawHeight = Math.max(0, finite(o.size.height, 0));
+    const anchorLeft = finite(o.anchor.left, m);
+    const anchorTop = finite(o.anchor.top, m);
+    const anchorRight = finite(o.anchor.right, anchorLeft);
+    const anchorBottom = finite(o.anchor.bottom, anchorTop);
     let left: number, top: number, above = false, maxH: number;
     if (o.side) {
-        left = Math.min(o.anchor.right + (o.gapBelow ?? 12), Math.max(m, vw - width - m));
+        const sideGap = Math.max(0, finite(o.gapBelow ?? 12, 12));
+        left = Math.max(m, Math.min(anchorRight + sideGap, Math.max(m, vw - width - m)));
         maxH = Math.max(0, vh - 2 * m);
-        const height = Math.min(Math.max(0, finite(o.size.height, 0)), maxH);
-        top = Math.max(m, Math.min(o.anchor.top, vh - height - m));
+        const height = Math.min(rawHeight, maxH);
+        top = Math.max(m, Math.min(anchorTop, vh - height - m));
     }
     else {
-        left = Math.max(m, Math.min(o.anchor.left, vw - width - m));
-        const gapBelow = o.gapBelow ?? 8, gapAbove = o.gapAbove ?? 6;
-        const height = Math.max(0, finite(o.size.height, 0));
-        const roomBelow = vh - (o.anchor.bottom + gapBelow) - m;
-        const roomAbove = o.anchor.top - gapAbove - m;
-        above = height > roomBelow && roomAbove > roomBelow;
+        left = Math.max(m, Math.min(anchorLeft, vw - width - m));
+        const gapBelow = Math.max(0, finite(o.gapBelow ?? 8, 8));
+        const gapAbove = Math.max(0, finite(o.gapAbove ?? 6, 6));
+        const roomBelow = vh - (anchorBottom + gapBelow) - m;
+        const roomAbove = anchorTop - gapAbove - m;
+        above = rawHeight > roomBelow && roomAbove > roomBelow;
         const room = Math.max(0, above ? roomAbove : roomBelow);
-        if (room < Math.min(height, MIN_ROOM)) {
+        if (room < Math.min(rawHeight, MIN_ROOM)) {
             // a short window: neither side has room worth using, so the panel covers part of its anchor rather than shrinking to nothing
             above = false;
             maxH = Math.max(0, vh - 2 * m);
-            const shown = Math.min(height, maxH);
-            top = Math.max(m, Math.min(o.anchor.top, vh - shown - m));
+            const shown = Math.min(rawHeight, maxH);
+            top = Math.max(m, Math.min(anchorTop, vh - shown - m));
         }
         else {
             maxH = room;
-            const shown = Math.min(height, room);
-            top = above ? o.anchor.top - gapAbove - shown : o.anchor.bottom + gapBelow;
+            const shown = Math.min(rawHeight, room);
+            top = above ? anchorTop - gapAbove - shown : anchorBottom + gapBelow;
         }
     }
-    const heightShown = Math.min(Math.max(0, finite(o.size.height, 0)), maxH);
+    const heightShown = Math.min(rawHeight, maxH);
     return {
         left: left / scale,
         top: top / scale,
@@ -114,28 +120,33 @@ export interface Frame { scale: number; viewport: Size }
  * big enough: the menu went below the sidebar's More item, off the window, at 125% and up. The fixed box is measured like every other rectangle, so
  * the anchor and the window are always in the same units, whichever way the engine counts.
  */
-export function measureFrame(host: HTMLElement = document.body): Frame {
-    const fallback = (): Size => (typeof window === 'undefined' ? { width: 0, height: 0 } : { width: window.innerWidth, height: window.innerHeight });
+export function measureFrame(host: HTMLElement | null = typeof document !== 'undefined' ? document.body : null): Frame {
+    const fallback = (): Size => (typeof window === 'undefined' ? { width: 0, height: 0 } : { width: Math.max(0, finite(window.innerWidth, 0)), height: Math.max(0, finite(window.innerHeight, 0)) });
+    if (!host) return { scale: 1, viewport: fallback() };
+    let probe: HTMLDivElement | undefined;
+    let frame: HTMLDivElement | undefined;
     try {
-        const probe = document.createElement('div');
+        probe = document.createElement('div');
         probe.style.cssText = 'position:fixed;left:0;top:0;width:100px;height:1px;visibility:hidden;pointer-events:none;';
-        const frame = document.createElement('div');
+        frame = document.createElement('div');
         frame.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;visibility:hidden;pointer-events:none;';
         host.appendChild(probe);
         host.appendChild(frame);
         const scale = probe.getBoundingClientRect().width / 100;
         const r = frame.getBoundingClientRect();
-        probe.remove();
-        frame.remove();
         const viewport = r.width > 0 && r.height > 0 ? { width: r.width, height: r.height } : fallback();
         return { scale: sane(scale), viewport };
     }
     catch {
         return { scale: 1, viewport: fallback() };
     }
+    finally {
+        try { probe?.remove(); } catch { /* ignore */ }
+        try { frame?.remove(); } catch { /* ignore */ }
+    }
 }
 
 /** Visual pixels per CSS pixel where `host` lives (see `measureFrame`). */
-export function measureScale(host: HTMLElement = document.body): number {
+export function measureScale(host: HTMLElement | null = typeof document !== 'undefined' ? document.body : null): number {
     return measureFrame(host).scale;
 }

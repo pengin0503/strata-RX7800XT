@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 const RECENT_RESULTS = 64;
+const MAX_PENDING_CALLS = 256;
 const REPEATED_RESULT_LIMIT = 4;
 const STEPS_WITHOUT_PROGRESS = 12;
 const WAIT_TOOLS = new Set(['job_wait', 'wait_for_job', 'wait_for_subagent']);
@@ -32,18 +33,28 @@ const TEST_REPORTERS = [
 /** Catch a clearly periodic suffix in the model's reasoning, without reading tool drafts or answer text. */
 function repeatsPassage(text) {
   const words = text.toLowerCase().replace(/\s+/g, ' ').trim();
-  if (words.length < 1500) return false;
-  for (let length = 80; length <= 768 && length * 3 <= words.length; length++) {
-    const passage = words.slice(-length);
-    if (words.endsWith(passage.repeat(3)) && /[\p{L}\p{N}]/u.test(passage)) return true;
+  const n = words.length;
+  if (n < 1500) return false;
+  for (let length = 80; length <= 768 && length * 3 <= n; length++) {
+    const passage = words.slice(n - length);
+    if (words.endsWith(passage, n - length) && words.endsWith(passage, n - 2 * length) && /[\p{L}\p{N}]/u.test(passage)) {
+      return true;
+    }
   }
   return false;
 }
 
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
+function canonical(value, seen = new WeakSet()) {
+  if (typeof value === 'bigint') return value.toString();
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) return value.map(item => canonical(item, seen));
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key], seen)]));
+    } finally {
+      seen.delete(value);
+    }
   }
   return value;
 }
@@ -96,11 +107,14 @@ export class ProgressGuard {
 
   newInstruction() {
     this.recent.clear();
+    this.thinking = '';
+    this.sinceThinkingCheck = 0;
+    this.attempt = null;
     this.progress();
   }
 
   observeStream(frame) {
-    if (frame.type !== 'chunk' || frame.chunk?.type !== 'reasoning-delta' || !frame.chunk.text) return null;
+    if (!frame || frame.type !== 'chunk' || frame.chunk?.type !== 'reasoning-delta' || typeof frame.chunk.text !== 'string' || !frame.chunk.text) return null;
     if (frame.attemptId !== this.attempt) {
       this.attempt = frame.attemptId;
       this.thinking = '';
@@ -120,10 +134,14 @@ export class ProgressGuard {
   }
 
   observe(event) {
+    if (!event || typeof event !== 'object') return null;
     const data = event.data ?? {};
     switch (event.type) {
       case 'tool/call':
-        if (data.callId) this.calls.set(data.callId, { name: data.name, args: argumentsOf(data.arguments) });
+        if (data.callId) {
+          this.calls.set(data.callId, { name: data.name, args: argumentsOf(data.arguments) });
+          if (this.calls.size > MAX_PENDING_CALLS) this.calls.delete(this.calls.keys().next().value);
+        }
         break;
       case 'tool/result': {
         const message = data.message;
@@ -154,6 +172,8 @@ export class ProgressGuard {
       }
       case 'turn/end':
         this.calls.clear();
+        this.thinking = '';
+        this.sinceThinkingCheck = 0;
         break;
     }
     return null;

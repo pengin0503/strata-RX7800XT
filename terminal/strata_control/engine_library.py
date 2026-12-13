@@ -14,6 +14,7 @@ deleted, nor one a running program uses.
 """
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import uuid
@@ -57,8 +58,10 @@ def _version_of(folder_name: str) -> str:
     return str(folder_name).split("-")[0]
 
 
-def _label(version: str, backend: str, variant: str = "") -> str:
-    return version + (f" ({backend}{'-' + variant if variant else ''})" if backend else "")
+def _valid_folder_name(folder: object) -> bool:
+    return (isinstance(folder, str) and bool(folder) and not folder.startswith(".")
+            and "/" not in folder and "\\" not in folder and "\x00" not in folder
+            and folder == Path(folder).name)
 
 
 # ----------------------------------------------------------------------------------------------- Qwen engine
@@ -75,11 +78,14 @@ def _unfit(item: ec.EngineComponent, *, wanted: str | None, target: str, runtime
         return ("It was made for a different kind of graphics card than this computer has.", "gpu_make", [])
     if item.min_runtime and runtime and ec._version_key(runtime) < ec._version_key(item.min_runtime):
         return (f"It needs Strata {item.min_runtime} or newer; this is {runtime}.", "strata", [item.min_runtime, runtime])
-    if item.cuda_archs and cuda_here and not ec.arch_covers(item.cuda_archs, cuda_here):
+    if item.backend == "cuda" and item.cuda_archs and cuda_here and not ec.arch_covers(item.cuda_archs, cuda_here):
         return ("It does not include support for this computer's graphics card.", "gpu_arch", [])
-    if item.hip_archs and hip_here and not set(item.hip_archs) & set(hip_here):
-        return ("It does not include support for this computer's graphics card.", "gpu_arch", [])
-    need = item.min_driver.get("nvidia")
+    if item.backend == "hip" and item.hip_archs and hip_here:
+        item_hip = {b for a in item.hip_archs if isinstance(a, str) and (b := a.strip().split(":", 1)[0].lower())}
+        host_hip = {b for a in hip_here if isinstance(a, str) and (b := a.strip().split(":", 1)[0].lower())}
+        if item_hip and host_hip and not (item_hip & host_hip):
+            return ("It does not include support for this computer's graphics card.", "gpu_arch", [])
+    need = item.min_driver.get("nvidia") if item.backend == "cuda" else None
     if need and driver_here and ec._version_key(driver_here) < ec._version_key(need):
         return (f"It needs NVIDIA driver {need} or newer; this computer has {driver_here}.", "driver", [need, driver_here])
     try:
@@ -108,6 +114,12 @@ def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id
     cuda_here = ec.cuda_archs_present() if "cuda" in seen else []
     driver_here = ec.nvidia_driver_version() if "cuda" in seen else None
     hip_here = ec.hip_archs_present() if "hip" in seen else []
+    if "hip" in seen and not hip_here and os.name != "nt" and hasattr(ec, "hip_archs_from_pci"):
+        hip_here = ec.hip_archs_from_pci()
+    if "hip" in seen and hip_here and hasattr(ec, "hip_counted"):
+        hip_cards = ec.hip_cards_present() if hasattr(ec, "hip_cards_present") else []
+        hip_main = ec.hip_main_arch(hip_cards) if hasattr(ec, "hip_main_arch") else ""
+        hip_here = list(ec.hip_counted(hip_here, main=hip_main))
     try:
         active = ec.resolve(root, backend=wanted, full=False, runtime=ctx.hardware.get("runtime"), component_id=component_id).root.name
     except ec.EngineMissing:
@@ -137,7 +149,7 @@ def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id
 
 # ----------------------------------------------------------------------------------------------- the list
 
-def _decorate(rows: list[dict], serving: bool) -> None:
+def _decorate(rows: list[dict]) -> None:
     for row in rows:
         busy = _process_uses(Path(row["path"]))
         row["running"] = busy
@@ -160,7 +172,7 @@ def list_engines(ctx: "updater.Context") -> dict:
     qwen = _qwen_entries(ctx)
     shapes = _shape_families(ctx)
     for rows in (qwen, *(f["engines"] for f in shapes)):
-        _decorate(rows, serving)
+        _decorate(rows)
         rows.sort(key=lambda r: (ec._version_key(r["version"]), r["folder"]), reverse=True)
     families = [{"family": QWEN, "title": TITLES[QWEN], "engines": qwen}]
     families += shapes                                  # none on a PC that never had a model of another shape: the list is what it was
@@ -217,7 +229,7 @@ def use_engine(ctx: "updater.Context", family: str, folder: str, root: str | Non
         raise updater.UpdateError(retired.NOT_OFFERED, 2)
     if family not in FAMILIES and shape is None:
         raise updater.UpdateError("choose the Qwen engine", 2)
-    if not folder or folder != Path(folder).name or folder.startswith("."):
+    if not _valid_folder_name(folder):
         raise updater.UpdateError("that is not an installed engine", 2)
     with updater.update_lock(ctx.components):
         try:
@@ -238,10 +250,12 @@ def _use_shape(ctx: "updater.Context", shape: str, folder: str) -> dict:
     if target is None:
         raise updater.UpdateError("that engine is not installed (it may have been deleted already)", 2)
     backend, runtime = ctx.hardware.get("backend"), ctx.hardware.get("runtime")
+    other_makes = frozenset(m for m in (ctx.hardware.get("makes") or []) if m in updater.GPU_MAKES and m != backend)
+    effective_backend = target.backend if (backend and target.backend != backend and target.backend in other_makes) else backend
 
     def picked() -> str | None:
         try:
-            return ec.resolve(base, backend=backend, full=True, runtime=runtime, component_id=cid).root.name
+            return ec.resolve(base, backend=effective_backend, full=True, runtime=runtime, component_id=cid).root.name
         except ec.EngineMissing:
             return None
     before = picked()
@@ -256,21 +270,35 @@ def _use_shape(ctx: "updater.Context", shape: str, folder: str) -> dict:
     state = updater.State(base)
     section = state.section("engine")
     old_pin = section.pop("pinned", None)
-    state.save()
-    automatic = picked() == folder
-    if not automatic:
-        section["pinned"] = folder
-        state.save()
-    if picked() != folder:
+    def _restore_pin() -> None:
         if old_pin:
             section["pinned"] = old_pin
         else:
             section.pop("pinned", None)
+        try:
+            state.save()
+        except OSError:
+            pass
+    try:
         state.save()
-        raise updater.UpdateError(f"engine {target.version} can no longer be used: a start would not pick it", 5)
-    state.history({"at": (ctx.now or updater.dt.datetime.now(updater.dt.timezone.utc)).isoformat(), "action": "use-shape-engine", "shape": shape,
-                   "from": _version_of(before) if before else None, "to": target.version, "ok": True})
-    state.save()
+        automatic = picked() == folder
+        if not automatic:
+            section["pinned"] = folder
+            state.save()
+        if picked() != folder:
+            _restore_pin()
+            raise updater.UpdateError(f"engine {target.version} can no longer be used: a start would not pick it", 5)
+        state.history({"at": (ctx.now or updater.dt.datetime.now(updater.dt.timezone.utc)).isoformat(), "action": "use-shape-engine", "shape": shape,
+                       "from": _version_of(before) if before else None, "to": target.version, "ok": True})
+        state.save()
+    except updater.UpdateError:
+        raise
+    except OSError as exc:
+        _restore_pin()
+        raise updater.UpdateError(f"could not save engine selection ({longpath.describe_oserror(exc)})", 6) from None
+    except BaseException:
+        _restore_pin()
+        raise
     return {"component": cid, "family": family, "status": "switched", "changed": True, "automatic": automatic,
             "from": _version_of(before) if before else None, "to": target.version, "folder": folder}
 
@@ -283,12 +311,17 @@ def _use_qwen(ctx: "updater.Context", folder: str) -> dict:
         # An engine for this PC's other card (an AMD card beside an NVIDIA one): choosing it is choosing that card, the same choice
         # `strata launch --backend amd` keeps ("now and next time"). Without it a start would go on picking the engine of the first make.
         before = ec.saved_backend()
+        prev_hardware = ctx.hardware
         ec.save_backend(target.backend)
-        ctx.hardware = {**updater.detect_hardware(), "backend_source": "saved choice"}
         try:
+            ctx.hardware = {**updater.detect_hardware(), "backend_source": "saved choice"}
             out = use_qwen_unlocked(ctx, updater.State(ctx.components), folder)
         except BaseException:
-            ec.save_backend(before)                     # nothing was switched: the make chosen before stays
+            ctx.hardware = prev_hardware
+            try:
+                ec.save_backend(before)                 # nothing was switched: the make chosen before stays
+            except OSError:
+                pass
             raise
         return {**out, "backend_saved": target.backend}
     return use_qwen_unlocked(ctx, updater.State(ctx.components), folder)
@@ -323,7 +356,7 @@ def delete_engine(ctx: "updater.Context", family: str, folder: str, root: str | 
         raise updater.UpdateError(retired.NOT_OFFERED, 2)
     if family not in FAMILIES and shape is None:
         raise updater.UpdateError("choose the Qwen engine", 2)
-    if not folder or folder != Path(folder).name or folder.startswith("."):
+    if not _valid_folder_name(folder):
         raise updater.UpdateError("that is not an installed engine", 2)
     with updater.update_lock(ctx.components):
         listing = list_engines(ctx)
@@ -339,6 +372,9 @@ def delete_engine(ctx: "updater.Context", family: str, folder: str, root: str | 
         try:
             os.replace(longpath.long_path(target), longpath.long_path(aside))
         except OSError as exc:
+            if exc.errno == errno.EROFS:
+                raise updater.UpdateError(f"the engine could not be removed because the storage is read-only ({longpath.describe_oserror(exc)}). "
+                                          "Nothing was changed.", 6) from None
             raise updater.UpdateError(f"the engine could not be removed because something is using it ({longpath.describe_oserror(exc)}). "
                                       "Close programs that use Strata and try again; nothing was changed.", 6) from None
         shutil.rmtree(longpath.long_path(aside), ignore_errors=True)      # a file that is held stays in .deleting-*; the next delete sweeps it

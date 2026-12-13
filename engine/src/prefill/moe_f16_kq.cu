@@ -45,6 +45,7 @@ constexpr unsigned long long kWarpFullMask = 0xffffffffull;
 #else
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
+constexpr int kGfx1101CUs = 60;
 constexpr size_t kGfx1101MaxLdsBytes = 65536u;
 static_assert(THREADS % 32 == 0, "gfx1101 Wave32 threadblock multiple");
 
@@ -338,6 +339,7 @@ bool covers_down(int d_type) { return d_type == (int) strata::quant::Type::Q5_1;
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n,
              int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s) {
+    if (work_bound <= 0 || n <= 0) return;
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * GU_NFB);
     const bool q5k = g.gu_type == T_Q5_K;
     if (pick_bn(n, n_expert) == 2 * kTileRows) launch_gu<2 * kTileRows>(grid, q5k, b, g, ts, tiles, off, act, src, out, s);
@@ -346,6 +348,7 @@ void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2*
 
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert,
           int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s, bool d16) {
+    if (work_bound <= 0 || n <= 0) return;
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * D_NFB);
     if (pick_bn(n, n_expert) == 2 * kTileRows) launch_down<2 * kTileRows>(grid, d16, b, g, ts, tiles, off, h, dm, s);
     else launch_down<kTileRows>(grid, d16, b, g, ts, tiles, off, h, dm, s);

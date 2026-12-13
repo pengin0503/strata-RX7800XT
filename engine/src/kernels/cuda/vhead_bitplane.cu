@@ -23,7 +23,29 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "vhead_bitplane requires Wave32 on RX 7800 XT (gfx1101)");
+#endif
+
+#ifndef STRATA_HIP_LDS_BARRIER
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_HIP_LDS_BARRIER() asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
+#define STRATA_HIP_LDS_BARRIER()                                        \
+    do {                                                                \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
+        __builtin_amdgcn_s_barrier();                                   \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+#else
+#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +91,48 @@ static_assert(sizeof(Q81Block) == 36);
 #else
 #define STRATA_VHEAD_SM80 0
 #endif
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+// RDNA3 Wave32 DPP butterfly primitives on gfx1101 (permlanex16 + row_xmask mov_dpp, zero LDS traffic),
+// with __shfl_xor_sync fallback for CUDA (sm_86 / NVIDIA).
+template <int O>
+__device__ __forceinline__ int vhead_shfl_xor_i32(int v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ float vhead_shfl_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    return __int_as_float(vhead_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ double vhead_shfl_xor_f64(double v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    int h[2];
+    memcpy(h, &v, sizeof(double));
+    h[0] = vhead_shfl_xor_i32<O>(h[0]);
+    h[1] = vhead_shfl_xor_i32<O>(h[1]);
+    double out;
+    memcpy(&out, h, sizeof(double));
+    return out;
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
+}
 
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
     const int32_t i = __float_as_int(f);
@@ -128,7 +192,7 @@ __device__ __forceinline__ uint16_t pack_q8_hi4(const int8_t* qs, int k0) {
     return (uint16_t) (h0 | (h1 << 4) | (h2 << 8) | (h3 << 12));
 }
 
-__global__ void repack_q8_0_tiled_kernel(const uint8_t* __restrict__ src, uint2* __restrict__ hi_tiled,
+__global__ void __launch_bounds__(256, 2) repack_q8_0_tiled_kernel(const uint8_t* __restrict__ src, uint2* __restrict__ hi_tiled,
                                          uint16_t* __restrict__ d_tiled, float* __restrict__ rho,
                                          int n_in, int n_out) {
     const int tile = (int) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -191,10 +255,10 @@ __global__ void repack_q8_0_tiled_kernel(const uint8_t* __restrict__ src, uint2*
             make_uint2((uint32_t) p00 | ((uint32_t) p10 << 16), (uint32_t) p01 | ((uint32_t) p11 << 16));
     }
 
-    err_sq0 += __shfl_xor_sync(0xffffffffu, err_sq0, 1);
-    err_sq0 += __shfl_xor_sync(0xffffffffu, err_sq0, 2);
-    err_sq1 += __shfl_xor_sync(0xffffffffu, err_sq1, 1);
-    err_sq1 += __shfl_xor_sync(0xffffffffu, err_sq1, 2);
+    err_sq0 += vhead_shfl_xor_f64<1>(err_sq0);
+    err_sq0 += vhead_shfl_xor_f64<2>(err_sq0);
+    err_sq1 += vhead_shfl_xor_f64<1>(err_sq1);
+    err_sq1 += vhead_shfl_xor_f64<2>(err_sq1);
     if (tig == 0) {
         if (v0) rho[r0] = (float) sqrt(err_sq0) * kBoundSafety;
         if (v1) rho[r1] = (float) sqrt(err_sq1) * kBoundSafety;
@@ -217,7 +281,7 @@ __device__ __forceinline__ int decode_q6k_elem(const uint8_t* blk, int sub, int 
     return (int) (low4 | (hi2 << 4)) - 32;
 }
 
-__global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32_t* __restrict__ hi_tiled,
+__global__ void __launch_bounds__(256, 2) repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32_t* __restrict__ hi_tiled,
                                          uint16_t* __restrict__ d_tiled, float* __restrict__ rho,
                                          int n_in, int n_out) {
     const int tile = (int) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -287,10 +351,10 @@ __global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32
         hi_tiled[((size_t) tile * n_scales + gsub) * 32 + lane] = (uint32_t) p0 | ((uint32_t) p1 << 16);
     }
 
-    err_sq0 += __shfl_xor_sync(0xffffffffu, err_sq0, 1);
-    err_sq0 += __shfl_xor_sync(0xffffffffu, err_sq0, 2);
-    err_sq1 += __shfl_xor_sync(0xffffffffu, err_sq1, 1);
-    err_sq1 += __shfl_xor_sync(0xffffffffu, err_sq1, 2);
+    err_sq0 += vhead_shfl_xor_f64<1>(err_sq0);
+    err_sq0 += vhead_shfl_xor_f64<2>(err_sq0);
+    err_sq1 += vhead_shfl_xor_f64<1>(err_sq1);
+    err_sq1 += vhead_shfl_xor_f64<2>(err_sq1);
     if (tig == 0) {
         if (v0) rho[r0] = (float) sqrt(err_sq0) * kBoundSafety;
         if (v1) rho[r1] = (float) sqrt(err_sq1) * kBoundSafety;
@@ -299,7 +363,7 @@ __global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32
 
 // ---- Per-step prep kernel ----
 template <bool IS_Q6K>
-__global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int T,
+__global__ void __launch_bounds__(128, 4) vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int T,
                                   float* __restrict__ x_norm, float* __restrict__ x_sum,
                                   int32_t* __restrict__ d_max_lo, unsigned long long* __restrict__ d_best) {
     const int t = (int) blockIdx.x;
@@ -315,21 +379,22 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
     }
 
     double sq = 0.0;
+    constexpr int kOnes4 = 0x01010101;
     for (int b = tid; b < nb32; b += blockDim.x) {
         const float dx = __low2float(xt[b].ds);
-        const int8_t* q = xt[b].qs;
+        const int* q4 = reinterpret_cast<const int*>(xt[b].qs);
         int s_lo = 0, s_hi = 0, q_sq = 0;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int v = (int) q[j];
-            s_lo += v;
-            q_sq += v * v;
+        for (int j = 0; j < 4; ++j) {
+            const int w = __ldg(q4 + j);
+            s_lo = STRATA_DP4A(w, kOnes4, s_lo);
+            q_sq = STRATA_DP4A(w, w, q_sq);
         }
 #pragma unroll
-        for (int j = 16; j < 32; ++j) {
-            const int v = (int) q[j];
-            s_hi += v;
-            q_sq += v * v;
+        for (int j = 4; j < 8; ++j) {
+            const int w = __ldg(q4 + j);
+            s_hi = STRATA_DP4A(w, kOnes4, s_hi);
+            q_sq = STRATA_DP4A(w, w, q_sq);
         }
         if constexpr (IS_Q6K) {
             x_sum[(size_t) t * n_scales + 2 * b + 0] = (float) s_lo * dx;
@@ -339,16 +404,16 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
         }
         sq += (double) dx * (double) dx * (double) q_sq;
     }
-    __shared__ double s_red[8];
+    __shared__ double s_red[4];
     const int lane = tid & 31, warp = tid >> 5;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    sq += vhead_shfl_xor_f64<16>(sq); sq += vhead_shfl_xor_f64<8>(sq);
+    sq += vhead_shfl_xor_f64<4>(sq); sq += vhead_shfl_xor_f64<2>(sq); sq += vhead_shfl_xor_f64<1>(sq);
     if (lane == 0) s_red[warp] = sq;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         double v = lane < (blockDim.x >> 5) ? s_red[lane] : 0.0;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        v += vhead_shfl_xor_f64<16>(v); v += vhead_shfl_xor_f64<8>(v);
+        v += vhead_shfl_xor_f64<4>(v); v += vhead_shfl_xor_f64<2>(v); v += vhead_shfl_xor_f64<1>(v);
         if (lane == 0) x_norm[t] = (float) sqrt(v);
     }
 }
@@ -356,8 +421,14 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
 // ---- Stage 1 Screen: High-occupancy K-chunked INT8 TC streaming over hi_tiled (~5 KB smem -> 4-6 CTAs/SM!) ----
 // 4 warps (128 threads) per block, 64 output rows per block, non-persistent full grid (matching dense_i8_tc's
 // 621 GB/s bandwidth utilization!), writing L2-resident tile_hi[T][n_tiles] with zero candidate-list atomics.
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_VHEAD_STAGE1_LB __launch_bounds__(128, 2)
+#else
+#define STRATA_VHEAD_STAGE1_LB __launch_bounds__(128)
+#endif
+
 template <bool IS_Q6K, int MAX_NTILES>
-__global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
+__global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_tc_kernel(
     const void* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled, const float* __restrict__ rho,
     const Q81Block* __restrict__ xq, const float* __restrict__ x_norm, const float* __restrict__ x_sum,
     int n_in, int n_out, int T,
@@ -518,11 +589,12 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 
             float tile_lo = fmaxf(lo0, lo1);
             float tile_hi = fmaxf(hi0, hi1);
-#pragma unroll
-            for (int o = 4; o < 32; o <<= 1) {
-                tile_lo = fmaxf(tile_lo, __shfl_xor_sync(0xffffffffu, tile_lo, o));
-                tile_hi = fmaxf(tile_hi, __shfl_xor_sync(0xffffffffu, tile_hi, o));
-            }
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<4>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<4>(tile_hi));
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<8>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<8>(tile_hi));
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<16>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<16>(tile_hi));
             if (active && g == 0) {
                 d_tile_hi[(size_t) tc * (size_t) n_tiles + (size_t) tile] = tile_hi;
                 if (tile_lo > ordered_to_float(*reinterpret_cast<volatile int32_t*>(d_max_lo + tc))) {
@@ -556,8 +628,8 @@ __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__
         }
         sum = fmaf(dw * dx, (float) dot, sum);
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    sum += vhead_shfl_xor_f32<16>(sum); sum += vhead_shfl_xor_f32<8>(sum);
+    sum += vhead_shfl_xor_f32<4>(sum); sum += vhead_shfl_xor_f32<2>(sum); sum += vhead_shfl_xor_f32<1>(sum);
     return sum;
 }
 
@@ -585,14 +657,14 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
         for (int j = 0; j < 16; ++j) dot += decode_q6k_elem(blk, sub, j) * (int) xq16[j];
         sum = fmaf(d_sub * dx, (float) dot, sum);
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    sum += vhead_shfl_xor_f32<16>(sum); sum += vhead_shfl_xor_f32<8>(sum);
+    sum += vhead_shfl_xor_f32<4>(sum); sum += vhead_shfl_xor_f32<2>(sum); sum += vhead_shfl_xor_f32<1>(sum);
     return sum;
 }
 
 // ---- Stage 2 Multi-CTA Exact Tile Refinement (grid = (32, T), 4 warps/CTA = 128 warps/token) ----
 template <bool IS_Q6K>
-__global__ void __launch_bounds__(128) vhead_stage2_tiles_kernel(
+__global__ void __launch_bounds__(128, 4) vhead_stage2_tiles_kernel(
     const uint8_t* __restrict__ raw_w, const Q81Block* __restrict__ xq, int n_in, int n_out, int n_tiles,
     const int32_t* __restrict__ d_max_lo, const float* __restrict__ d_tile_hi,
     unsigned long long* __restrict__ d_best) {
@@ -627,7 +699,7 @@ __global__ void __launch_bounds__(128) vhead_stage2_tiles_kernel(
     }
 }
 
-__global__ void vhead_extract_tokens_kernel(const unsigned long long* __restrict__ d_best,
+__global__ void __launch_bounds__(32, 1) vhead_extract_tokens_kernel(const unsigned long long* __restrict__ d_best,
                                             const float* __restrict__ d_x_norm, int T,
                                             int32_t* __restrict__ out_tokens,
                                             uint32_t* __restrict__ out_nonfinite, int nf_stride) {
@@ -649,15 +721,21 @@ int current_cc() {
 #if defined(__HIPCC__)
     return 0;
 #else
+    static std::atomic<int> cc_cache[32] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return 0; }
-    int mj = 0, mn = 0;
-    if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) { (void) cudaGetLastError(); return 0; }
+    int cc = cc_cache[dev].load(std::memory_order_relaxed);
+    if (cc == 0) {
+        int mj = 0, mn = 0;
+        if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        cc = mj * 10 + mn;
+        cc_cache[dev].store(cc, std::memory_order_relaxed);
     }
-    return mj * 10 + mn;
+    return cc;
 #endif
 }
 

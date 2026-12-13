@@ -135,6 +135,11 @@ struct Scratch {
     void* p = nullptr;
     uint64_t bytes = 0;
     int64_t cap = 0;
+    Scratch() = default;
+    Scratch(const Scratch&) = delete;
+    Scratch& operator=(const Scratch&) = delete;
+    Scratch(Scratch&& o) noexcept : p(o.p), bytes(o.bytes), cap(o.cap) { o.p = nullptr; }
+    ~Scratch() { if (p) cudaFree(p); }
     uint64_t gu_bytes() const { return ((uint64_t) cap * 2 * FF * 4 + 15) & ~15ull; }
     uint64_t q8_bytes() const { return ((uint64_t) cap * NCH_D * 34 + 15) & ~15ull; }
 };
@@ -215,7 +220,10 @@ void reference(const char* name, const Run& r, const Scratch& s, const std::vect
             const float got = gu[(size_t) s.cap * FF + e * FF + (size_t) rr];
             ++checked;
             if (!close_to(got, ref, mag)) ++bad;
-            if (mag > 0) worst = std::max(worst, std::fabs((double) got - ref) / mag);
+            if (mag > 0) {
+                const double rel = std::fabs((double) got - ref) / mag;
+                if (!(rel <= worst)) worst = rel;
+            }
         }
         const uint8_t* hrow = hq + e * (size_t) NCH_D * 34;
         const float* hsr = xs ? hs + e * (size_t) NCH_D : nullptr;
@@ -226,7 +234,10 @@ void reference(const char* name, const Run& r, const Scratch& s, const std::vect
             const float got = r.out[(size_t) ent[e].dst * H + (size_t) rr];
             ++checked;
             if (!close_to(got, ref, mag)) ++bad;
-            if (mag > 0) worst = std::max(worst, std::fabs((double) got - ref) / mag);
+            if (mag > 0) {
+                const double rel = std::fabs((double) got - ref) / mag;
+                if (!(rel <= worst)) worst = rel;
+            }
         }
     }
     std::printf("  %-44s host reference: %ld rows, %ld outside tolerance, worst %.2e of sum|term|\n", name, checked,
@@ -238,6 +249,11 @@ struct Fixture {
     int nb = 0;
     std::vector<uint8_t> h;   // nb blobs
     uint8_t* d = nullptr;
+    Fixture() = default;
+    Fixture(const Fixture&) = delete;
+    Fixture& operator=(const Fixture&) = delete;
+    Fixture(Fixture&& o) noexcept : nb(o.nb), h(std::move(o.h)), d(o.d) { o.d = nullptr; }
+    ~Fixture() { if (d) cudaFree(d); }
     const uint8_t* hb(int i) const { return h.data() + (size_t) i * BLOB; }
 };
 
@@ -299,6 +315,7 @@ void check_all() {
             }, &r);
             reference(name.c_str(), r, s, ent, x, scaled ? &xs : nullptr);
         }
+        cudaFree(d_slot); cudaFree(d_dst); cudaFree(d_out);
     }
 
     // ---- 2. moe_hit_grouped_s2_dev: capacity 10, device count 7
@@ -334,6 +351,7 @@ void check_all() {
             }
         std::printf("  %-44s rows past the count written: %ld\n", "moe_hit_grouped_s2_dev (count 7 of 10)", touched);
         if (touched) ++g_fail;
+        cudaFree(d_slot); cudaFree(d_dst); cudaFree(d_count); cudaFree(d_out);
     }
 
     // ---- 3. moe_hit_grouped_s2_multi: 4 tokens x 10 routed entries, 29 hits
@@ -364,6 +382,7 @@ void check_all() {
                                         nullptr);
         }, &r);
         reference("moe_hit_grouped_s2_multi (4 tokens, 29 hits)", r, s, ent, x, &xs);
+        cudaFree(d_slot); cudaFree(d_dst); cudaFree(d_count); cudaFree(d_out);
     }
 
     // ---- 4. moe_grouped_s2: 8 tokens x 10 entries in groups of 1..8, one group on a mapped host blob
@@ -421,6 +440,7 @@ void check_all() {
             }, &r);
             reference(name.c_str(), r, s, ent, x, scaled ? &xs : nullptr);
         }
+        cudaFree(d_gptr); cudaFree(d_gstart); cudaFree(d_ng); cudaFree(d_edst); cudaFree(d_etok); cudaFree(d_out);
         ck(cudaFreeHost(h_host), "free host blob");
     }
 
@@ -458,6 +478,7 @@ void check_all() {
             }, &r);
             reference(name.c_str(), r, s, ent, x, scaled ? &xs : nullptr);
         }
+        cudaFree(d_ids); cudaFree(d_gptr); cudaFree(d_gstart); cudaFree(d_counts); cudaFree(d_edst); cudaFree(d_etok); cudaFree(d_out);
     }
 
     // ---- 6. a 2-byte aligned activation row: the new path must decline and the previous kernels run
@@ -479,6 +500,7 @@ void check_all() {
             k::moe_hit_grouped_s2(fx.d, d_slot, d_dst, n_hits, (int64_t) BLOB, d_x2 + 2, s.p, d_out, nullptr, d_xs);
         }, &r, /*expect_new=*/false);
         reference("moe_hit_grouped_s2 (2-byte aligned x)", r, s, ent, x, &xs);
+        cudaFree(d_x2); cudaFree(d_slot); cudaFree(d_dst); cudaFree(d_out);
     }
 
     // ---- 7. slots BLOB + 4 bytes apart, and 8. an arena at an address that is 4 mod 8: per-hit fallback
@@ -519,7 +541,10 @@ void check_all() {
             }, &r, /*expect_new=*/false);
             reference("moe_hit_grouped_s2 (arena 4 mod 8)", r, s, ent, x, &xs);
         }
+        cudaFree(d_arena); cudaFree(d_slot); cudaFree(d_dst); cudaFree(d_out);
     }
+    cudaFree(d_x);
+    cudaFree(d_xs);
 }
 
 // ---------------------------------------------------------------- --bench
@@ -574,8 +599,10 @@ void bench() {
         }
         k::moe_grouped_select_old(-1);
         const double gb = blobs_per_call * (double) BLOB / 1e3;   // bytes / us = MB/s ... / 1e3 -> GB/s
+        const double u0 = us[0] > 0.0 ? us[0] : 1e-9;
+        const double u1 = us[1] > 0.0 ? us[1] : 1e-9;
         std::printf("  %-40s previous %8.1f us (%6.0f GB/s)   new %8.1f us (%6.0f GB/s)   x%.2f\n", name, us[0],
-                    gb / us[0], us[1], gb / us[1], us[0] / us[1]);
+                    gb / u0, us[1], gb / u1, u0 / u1);
     };
 
     // per-hit path, decode: 9 hits of 10 (5090-like residency), 5 of 10, and the low-residency 1-3 hits, where the
@@ -595,6 +622,7 @@ void bench() {
             k::moe_hit_grouped_s2(fx.d, d_slots + (size_t) set * n_hits, d_dst, n_hits, (int64_t) BLOB, d_x, s.p,
                                   d_out, nullptr, d_xs);
         });
+        cudaFree(d_slots); cudaFree(d_dst); cudaFree(d_out);
     }
     // grouped path, verify window: T tokens x 10, routed with `share` = the chance an entry reuses an expert already
     // routed by an earlier token of the window
@@ -660,7 +688,12 @@ void bench() {
                               d_edst + (size_t) set * n, d_etok + (size_t) set * n, n, n, d_x, d_xs, s.p, d_out,
                               nullptr);
         });
+        cudaFree(d_gptr); cudaFree(d_gstart); cudaFree(d_ng); cudaFree(d_edst); cudaFree(d_etok); cudaFree(d_out);
     }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaFree(d_x);
+    cudaFree(d_xs);
 }
 }  // namespace
 

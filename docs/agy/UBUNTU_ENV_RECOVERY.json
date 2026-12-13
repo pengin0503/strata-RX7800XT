@@ -1,0 +1,108 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-10",
+  "purpose": "Machine-readable Ubuntu 24.04.5 LTS + apt ROCm 10.2 + RX 7800 XT (gfx1101) environment diagnostics and safe non-destructive recovery runbook for agy (Neon).",
+  "safety_rules": [
+    "Always mount Windows NTFS K:\\Models as read-only (ro) to protect Windows Fast Startup / NTFS metadata.",
+    "Never enable swapfile or set STRATA_DRIVE_TEMP as a workaround for memory pressure (0-SSD invariant).",
+    "Never modify BIOS settings automatically; only report iGPU headless status and point to docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md."
+  ],
+  "checks_and_recoveries": [
+    {
+      "id": "ENV_ROCM102_RUNTIME",
+      "area": "ROCm 10.2 / gfx1101 Visibility",
+      "detect": [
+        "bash tools/ROCM-ENV-DOCTOR-LINUX.sh",
+        "rocminfo | grep -E 'Name:|gfx1101'"
+      ],
+      "common_failures": [
+        {
+          "symptom": "User lacks render/video group permission (/dev/kfd or /dev/dri/renderD* denied)",
+          "safe_fix": "Verify groups (`id`); if render/video missing, request user to run `sudo usermod -aG render,video $USER` and re-login."
+        },
+        {
+          "symptom": "Wrong HIP/ROCm path or Clang version mismatch (expected apt ROCm 10.2 / Clang 24.0.0)",
+          "safe_fix": "Export PATH=/opt/rocm/bin:/opt/rocm/llvm/bin:$PATH and LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH; re-run tools/ROCM-ENV-DOCTOR-LINUX.sh."
+        },
+        {
+          "symptom": "iGPU (Ryzen 7 9700X Raphael) picked as GPU 0 instead of RX 7800 XT (gfx1101)",
+          "safe_fix": "Pin ROCR_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES to the gfx1101 device index reported by tools/DETECT-GFX1101-HEADLESS-LINUX.sh."
+        }
+      ]
+    },
+    {
+      "id": "ENV_NTFS_MODELS_RO_MOUNT",
+      "area": "Windows NTFS K:\\Models Read-Only Mount",
+      "detect": [
+        "bash tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh --check || mount | grep -i models"
+      ],
+      "common_failures": [
+        {
+          "symptom": "NTFS mount refused due to Windows Fast Startup / dirty hibernated volume",
+          "safe_fix": "Do NOT run ntfsfix destructively; mount strictly read-only (`-o ro,noload` / `ntfs3` ro) via tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh or advise clean Windows shutdown."
+        },
+        {
+          "symptom": "Models directory empty after reboot",
+          "safe_fix": "Re-run bash tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh and verify read access to target .mix / .gguf model files."
+        }
+      ]
+    },
+    {
+      "id": "ENV_IGPU_HEADLESS_PROFILE",
+      "area": "Display vs Headless VRAM Ceiling (15,360 vs 15,872 MiB)",
+      "detect": [
+        "bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh"
+      ],
+      "common_failures": [
+        {
+          "symptom": "Compositor/Xorg/Wayland holding ~300-600 MiB VRAM on RX 7800 XT",
+          "safe_fix": "Use ubuntu_2404_display profile (total_cap 15,360 MiB, safe_ceiling 14,848 MiB). Only use ubuntu_2404_headless (15,872 / 15,360 MiB) when display is confirmed on 9700X iGPU."
+        }
+      ]
+    },
+    {
+      "id": "ENV_ZERO_SSD_SYSCTL",
+      "area": "0-SSD / Swap Invariant",
+      "detect": [
+        "bash tools/ZERO-SPILL-AUDIT-LINUX.sh",
+        "env | grep STRATA_DRIVE_TEMP || true"
+      ],
+      "common_failures": [
+        {
+          "symptom": "pswpin_delta > 0 or pswpout_delta > 0 during model load or prefill",
+          "safe_fix": "Run bash tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh, unset STRATA_DRIVE_TEMP, and verify host free RAM before retrying."
+        }
+      ]
+    },
+    {
+      "id": "ENV_TAURI_WEBKITGTK_LINUX",
+      "area": "Ubuntu Tauri Desktop (WebKitGTK / Wayland / X11)",
+      "detect": [
+        "bash tools/LAUNCH-TAURI-DESKTOP-LINUX.sh --dry-run || true"
+      ],
+      "common_failures": [
+        {
+          "symptom": "Blank white window or DMABUF crash on Wayland + AMD Mesa + WebKitGTK",
+          "safe_fix": "Test with WEBKIT_DISABLE_DMABUF_RENDERER=1 (and if needed GDK_BACKEND=x11) and inspect app/desktop/src-tauri/src/renderer_choice.rs."
+        },
+        {
+          "symptom": "Desktop app cannot reach local --serve backend",
+          "safe_fix": "Check loopback port/health via terminal/serve/ready.py and inspect app/desktop/src-tauri/src/supervisor.rs logs."
+        }
+      ]
+    },
+    {
+      "id": "ENV_TELEMETRY_DEPS",
+      "area": "ROCm Telemetry & Power/Thermal Logging",
+      "detect": [
+        "bash tools/CHECK-TELEMETRY-DEPS-LINUX.sh"
+      ],
+      "common_failures": [
+        {
+          "symptom": "rocm-smi / amd-smi missing or power/temp metrics empty",
+          "safe_fix": "Fallback to sysfs /sys/class/drm/card*/device/hwmon/hwmon*/power1_average and temp1_input via tools/rocm_power_thermal_cost.py."
+        }
+      ]
+    }
+  ]
+}

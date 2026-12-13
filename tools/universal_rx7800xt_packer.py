@@ -276,16 +276,16 @@ def build_gemma5_moe_spec(
       - native_ctx in [131072, 1048576] (128K to 1M)
       - ple_params_b >= 0.0 (optional PLE/Engram table)
     """
-    if not (25.0 <= total_params_b <= 45.0):
+    if not (math.isfinite(total_params_b) and 25.0 <= total_params_b <= 45.0):
         raise ValueError(f"Gemma 5 MoE total_params_b must be in [25.0, 45.0], got {total_params_b}")
-    if not (3.0 <= active_params_b <= 4.0):
+    if not (math.isfinite(active_params_b) and 3.0 <= active_params_b <= 4.0):
         raise ValueError(f"Gemma 5 MoE active_params_b must be in [3.0, 4.0], got {active_params_b}")
     if kv_mode not in ("hybrid_swa", "gqa"):
         raise ValueError(f"Gemma 5 MoE kv_mode must be 'hybrid_swa' or 'gqa', got {kv_mode!r}")
     if not (131072 <= native_ctx <= 1048576):
         raise ValueError(f"Gemma 5 MoE native_ctx must be in [131072, 1048576], got {native_ctx}")
-    if ple_params_b < 0.0:
-        raise ValueError(f"ple_params_b must be >= 0.0, got {ple_params_b}")
+    if not math.isfinite(ple_params_b) or ple_params_b < 0.0:
+        raise ValueError(f"ple_params_b must be finite and >= 0.0, got {ple_params_b}")
     if n_layers < 8 or experts_per_layer < 8 or active_experts_per_tok < 1:
         raise ValueError("Invalid layer/expert geometry for Gemma 5 MoE template")
 
@@ -592,14 +592,22 @@ class PackVerdict:
 # ---------------------------------------------------------------------------
 def parse_ctx_tokens(raw: int | str) -> int:
     """Parse context size such as 262144, '256K', '512k', or '1M' into tokens."""
+    if isinstance(raw, bool):
+        raise ValueError(f"Context tokens must be > 0, got {raw!r}")
     if isinstance(raw, int):
         val = raw * 1024 if raw <= 2048 else raw
     else:
         s = str(raw).strip().lower()
         if s.endswith("k"):
-            val = int(round(float(s[:-1]) * 1024))
+            num = float(s[:-1])
+            if not math.isfinite(num):
+                raise ValueError(f"Context tokens must be finite, got {raw!r}")
+            val = int(round(num * 1024))
         elif s.endswith("m"):
-            val = int(round(float(s[:-1]) * 1024 * 1024))
+            num = float(s[:-1])
+            if not math.isfinite(num):
+                raise ValueError(f"Context tokens must be finite, got {raw!r}")
+            val = int(round(num * 1024 * 1024))
         else:
             parsed = int(s)
             val = parsed * 1024 if parsed <= 2048 else parsed
@@ -698,7 +706,7 @@ def allocate_moe_slots(spec: ModelArchSpec, total_slots: int, *, min_per_layer: 
         slots = [0] * n_layers
     else:
         weights = _default_layer_weights(spec)
-        base_min = min(min_per_layer, clamped // n_layers, e_per_layer)
+        base_min = max(0, min(min_per_layer, clamped // n_layers, e_per_layer))
         slots = [base_min] * n_layers
         remaining = clamped - sum(slots)
         heap: list[tuple[float, int]] = []
@@ -746,6 +754,19 @@ def estimate_roofline(
     decode_eval_ctx: int | None = None,
 ) -> RooflineEstimate:
     """First-principles RX 7800 XT (624 GB/s, 74.6 TFLOPS) + 9700X (55 GB/s) roofline model."""
+    for _hw_name, _hw_val in (
+        ("vram_peak_bw_gbs", hw.vram_peak_bw_gbs),
+        ("vram_sustained_bw_gbs", hw.vram_sustained_bw_gbs),
+        ("ram_bw_gbs", hw.ram_bw_gbs),
+        ("wmma_peak_tflops", hw.wmma_peak_tflops),
+        ("wmma_sustained_tflops", hw.wmma_sustained_tflops),
+    ):
+        if not (math.isfinite(_hw_val) and _hw_val > 0.0):
+            raise ValueError(f"HardwareBudget.{_hw_name} must be finite and > 0, got {_hw_val}")
+    if not (math.isfinite(vram_weights_gib) and math.isfinite(ram_weights_gib)):
+        raise ValueError("vram_weights_gib and ram_weights_gib must be finite")
+    if prefill_batch < 1:
+        raise ValueError(f"prefill_batch must be >= 1, got {prefill_batch}")
     # 1. Decode (batch=1) active weight traffic in GB (decimal, matching GB/s)
     if spec.is_moe:
         trunk_gb = min(vram_weights_gib, qspec.trunk_gib) * GIB_TO_GB
@@ -763,7 +784,7 @@ def estimate_roofline(
 
     # 2. Decode KV cache read traffic per token
     eff_ctx = decode_eval_ctx if decode_eval_ctx is not None else min(ctx_tokens, max(32768, ctx_tokens // 2))
-    ctx_frac = min(1.0, float(eff_ctx) / float(max(1, ctx_tokens)))
+    ctx_frac = max(0.0, min(1.0, float(eff_ctx) / float(max(1, ctx_tokens))))
     if kv_bd.kv_placement == "NOSI_HOT_VRAM_COLD_RAM":
         kv_vram_read_gb = (kv_bd.kv_vram_mib / MIB_PER_GIB) * GIB_TO_GB
         kv_ram_read_gb = min(0.064, (kv_bd.kv_ram_mib / MIB_PER_GIB) * 0.02) * GIB_TO_GB
@@ -852,6 +873,56 @@ def estimate_roofline(
 # ---------------------------------------------------------------------------
 # Core Model-Agnostic Auto-Packer
 # ---------------------------------------------------------------------------
+def estimate_quant_bpw(quant: str) -> float:
+    """Quantization-agnostic bits-per-weight estimator for arbitrary GGUF/MIX/custom quant names."""
+    q = quant.strip().upper()
+    import re as _re
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*BPW", q)
+    if m:
+        return max(1.0, min(32.0, float(m.group(1))))
+    table = (
+        ("BF16", 16.0), ("F16", 16.0), ("FP16", 16.0), ("F32", 32.0), ("FP32", 32.0),
+        ("FP8", 8.5), ("Q8_0", 8.5), ("Q8_K", 8.5), ("INT8", 8.5),
+        ("Q6_K", 6.56), ("Q5_K_M", 5.68), ("Q5_K_S", 5.54), ("Q5_K", 5.60), ("Q5_0", 5.50),
+        ("MXFP4", 4.25), ("NVFP4", 4.25), ("Q4_K_M", 4.85), ("Q4_K_S", 4.58), ("Q4_K", 4.70),
+        ("Q4_0", 4.50), ("IQ4_NL", 4.50), ("IQ4_XS", 4.25),
+        ("Q3_K_L", 4.27), ("Q3_K_M", 3.91), ("Q3_K_S", 3.50), ("Q3_K", 3.80),
+        ("IQ3_M", 3.66), ("IQ3_S", 3.44), ("IQ3_XS", 3.30), ("IQ3_XXS", 3.06),
+        ("Q2_K", 3.00), ("IQ2_M", 2.70), ("IQ2_S", 2.50), ("IQ2_XS", 2.31), ("IQ2_XXS", 2.06),
+        ("TQ2_0", 2.06), ("IQ1_M", 1.75), ("IQ1_S", 1.56), ("TQ1_0", 1.69),
+    )
+    for token, bpw in table:
+        if token in q:
+            return bpw
+    return 4.75
+
+
+def _resolve_quant_variant(spec: ModelArchSpec, quant: str) -> QuantVariant:
+    if quant in spec.quants:
+        return spec.quants[quant]
+    if not quant or not quant.strip():
+        raise ValueError(f"Empty quant name for {spec.key}")
+    bpw = estimate_quant_bpw(quant)
+    ref = next(iter(spec.quants.values())) if spec.quants else None
+    if ref is not None and ref.eff_bpw > 0.0:
+        scale = bpw / ref.eff_bpw
+        weights_gib = round(ref.weights_gib * scale, 3)
+        trunk_gib = round(ref.trunk_gib * scale, 3)
+    else:
+        weights_gib = round((getattr(spec, "total_params_b", 7.0) * bpw) / 8.0, 3)
+        trunk_gib = weights_gib
+    q_up = quant.upper()
+    return QuantVariant(
+        name=quant,
+        weights_gib=weights_gib,
+        eff_bpw=bpw,
+        trunk_gib=trunk_gib,
+        quality_score=92.0,
+        is_iq2_or_sub3=("IQ2" in q_up or bpw < 3.0),
+        is_fp8=("FP8" in q_up),
+    )
+
+
 def pack_model(
     spec: ModelArchSpec,
     quant: str,
@@ -869,14 +940,20 @@ def pack_model(
     strict_kld_gate: bool = False,
 ) -> PackVerdict:
     """Pack any dense or MoE model into RX 7800 XT VRAM (<=14.50 GiB) + RAM (<=25.50 GiB)."""
-    if quant not in spec.quants:
+    if not isinstance(quant, str) or not quant.strip():
         raise ValueError(f"Unknown quant {quant!r} for {spec.key}. Available: {sorted(spec.quants)}")
     if ctx_tokens <= 0:
         raise ValueError(f"ctx_tokens must be > 0, got {ctx_tokens}")
+    if checkpoints < 0:
+        raise ValueError(f"checkpoints must be >= 0, got {checkpoints}")
+    if not (math.isfinite(hw.vram_cap_gib) and hw.vram_cap_gib > 0.0):
+        raise ValueError(f"HardwareBudget.vram_cap_gib must be finite and > 0, got {hw.vram_cap_gib}")
+    if not (math.isfinite(hw.ram_cap_gib) and hw.ram_cap_gib > 0.0):
+        raise ValueError(f"HardwareBudget.ram_cap_gib must be finite and > 0, got {hw.ram_cap_gib}")
 
     kv_key = normalize_kv_format(kv_format)
     kv_spec = KV_FORMATS[kv_key]
-    qspec = spec.quants[quant]
+    qspec = _resolve_quant_variant(spec, quant)
 
     violations: list[str] = []
     warnings: list[str] = []
@@ -898,7 +975,7 @@ def pack_model(
     resolved_ple: str | None = None
     if spec.ple_params_b > 0.0:
         if ple_quant is None:
-            resolved_ple = "Q5_1" if "Q5_1" in spec.ple_variants else next(iter(spec.ple_variants))
+            resolved_ple = "Q5_1" if "Q5_1" in spec.ple_variants else next(iter(spec.ple_variants), None)
         elif ple_quant.lower() == "none":
             resolved_ple = None
         else:
@@ -1227,6 +1304,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     ctx_tokens = parse_ctx_tokens(args.ctx)
+    if not (math.isfinite(args.vram_cap_gib) and args.vram_cap_gib > 0.0):
+        raise ValueError(f"--vram-cap-gib must be finite and > 0, got {args.vram_cap_gib}")
+    if not (math.isfinite(args.ram_cap_gib) and args.ram_cap_gib > 0.0):
+        raise ValueError(f"--ram-cap-gib must be finite and > 0, got {args.ram_cap_gib}")
     hw = HardwareBudget(vram_cap_gib=args.vram_cap_gib, ram_cap_gib=args.ram_cap_gib)
 
     if args.model == "gemma5-moe-template":
@@ -1243,7 +1324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.matrix or args.quant is None:
         results = plan_matrix(spec, ctx_tokens, kv_format=args.kv, hw=hw, strict_kld_gate=args.strict_kld_gate)
         if args.json:
-            print(json.dumps([verdict_to_dict(r) for r in results], indent=2, ensure_ascii=False))
+            print(json.dumps([verdict_to_dict(r) for r in results], indent=2, ensure_ascii=False, allow_nan=False))
         else:
             for r in results:
                 print(_format_human(r))
@@ -1260,7 +1341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict_kld_gate=args.strict_kld_gate,
     )
     if args.json:
-        print(json.dumps(verdict_to_dict(verdict), indent=2, ensure_ascii=False))
+        print(json.dumps(verdict_to_dict(verdict), indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(_format_human(verdict))
     return 0 if verdict.verdict == "PASS" else 2

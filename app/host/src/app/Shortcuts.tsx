@@ -1,5 +1,5 @@
 import { tr } from '../lib/i18n';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Dialog, Btn, IconBtn } from '../components/ui';
 import { setShortcuts, useStore } from '../lib/store';
 import { getCommands, MOD } from '../lib/commands';
@@ -8,8 +8,18 @@ export function ShortcutsDialog() {
     const open = useStore(s => s.shortcutsOpen);
     useBindings();
     const [recording, setRecording] = useState<string | null>(null), [error, setError] = useState('');
+    useEffect(() => {
+        if (!open) {
+            setRecording(null);
+            setError('');
+        }
+    }, [open]);
     const rows = [...getCommands().filter(c => c.key).map(c => ({ id: c.id, label: c.label, binding: c.binding ?? null, group: c.group })), { id: 'chat:send', label: 'Send message', binding: bindingFor('chat:send', { key: 'enter', mod: false, alt: false, shift: false }), group: 'Chat' }];
     function record(id: string, e: React.KeyboardEvent) {
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+            e.stopPropagation();
+            return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (['Meta', 'Control', 'Shift', 'Alt'].includes(e.key))
@@ -20,6 +30,8 @@ export function ShortcutsDialog() {
             return;
         }
         const b = eventBinding(e);
+        if (!b || !b.key)
+            return;
         if (id === 'chat:send' ? b.key !== 'enter' || b.alt || b.shift : !b.mod || ['tab', 'escape', 'enter'].includes(b.key)) {
             setError(id === 'chat:send' ? 'Use Enter or Command/Ctrl + Enter. Shift + Enter stays available for a new line.' : 'Use Command/Ctrl with a letter, number or punctuation key.');
             return;
@@ -34,7 +46,7 @@ export function ShortcutsDialog() {
         setError('');
     }
     const inDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-    return <Dialog open={open} title={tr("Keyboard shortcuts")} onClose={() => { setRecording(null); setShortcuts(false); }} actions={<><Btn onClick={() => { resetBindings(); setRecording(null); setError(''); }}>{tr("Restore defaults")}</Btn><Btn variant="primary" onClick={() => { setRecording(null); setError(''); setShortcuts(false); }}>{tr("Done")}</Btn></>}>
+    return <Dialog open={open} title={tr("Keyboard shortcuts")} onClose={() => { setRecording(null); setError(''); setShortcuts(false); }} actions={<><Btn onClick={() => { resetBindings(); setRecording(null); setError(''); }}>{tr("Restore defaults")}</Btn><Btn variant="primary" onClick={() => { setRecording(null); setError(''); setShortcuts(false); }}>{tr("Done")}</Btn></>}>
     <p className="small muted">{tr(inDesktop ? "Click a shortcut, then press your preferred keys. Changes are saved on this device. Escape cancels recording." : "Click a shortcut, then press your preferred keys. Changes are saved in this browser. Escape cancels recording.")}</p>
     {tr(error ? <p className="inline-error" role="alert">{tr(error)}</p> : null)}
     <div className="shortcut-editor">{tr([...new Set(rows.map(r => r.group))].map(group => <section key={group}><h3 className="modal__group">{tr(group)}</h3>{tr(rows.filter(r => r.group === group).map(r => <div className="shortcutrow" key={r.id}><span className="shortcutrow__label">{tr(r.label)}</span><button className="shortcut-capture" aria-label={tr("Change shortcut for {0}", [tr(r.label)])} data-recording={recording === r.id || undefined} onClick={() => { setRecording(r.id); setError(''); }} onKeyDown={e => {

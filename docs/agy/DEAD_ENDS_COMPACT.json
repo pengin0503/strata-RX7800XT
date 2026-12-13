@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-10",
+  "purpose": "Compact machine-readable digest of proven dead ends and gfx1101 traps so agy avoids repeating failed experiments while knowing exact revisit conditions.",
+  "dead_ends": [
+    {
+      "id": "DE_HC_Q8",
+      "setting_or_idea": "STRATA_HC_Q8=1",
+      "why_failed": "Violates quality invariant (KLD / precision degradation on RX 7800 XT target).",
+      "revisit_condition": "Never under current Qwen4 quality bar (hard invariant: STRATA_HC_Q8=0)."
+    },
+    {
+      "id": "DE_KV_FP8",
+      "setting_or_idea": "STRATA_KV_FP8=1",
+      "why_failed": "Degrades long-context Needle/KLD compared to k8v4 (7.68 MiB/1K) and fp16/int8.",
+      "revisit_condition": "Never under current quality bar (hard invariant: STRATA_KV_FP8=0)."
+    },
+    {
+      "id": "DE_SSD_SWAP_SPILL",
+      "setting_or_idea": "STRATA_DRIVE_TEMP or host swap spill (pswpin/pswpout > 0)",
+      "why_failed": "Destroys interactive latency and violates 0-SSD wear/invariant.",
+      "revisit_condition": "Never (hard invariant: 0-SSD)."
+    },
+    {
+      "id": "DE_64WG_ON_60CU_TAIL",
+      "setting_or_idea": "Naive 64-WG grid launch (e.g. experts.gate_up) on 60-CU gfx1101",
+      "why_failed": "1.07 WG/CU causes a 2-wave tail where 56 CUs sit idle during the second wave.",
+      "revisit_condition": "Reshape grid to multiples of 60 CU / 30 WGP or higher wave-per-CU occupancy."
+    },
+    {
+      "id": "DE_UNPADDED_LDS_FP16_TILE",
+      "setting_or_idea": "Power-of-two LDS stride (e.g. BK=32 halfs = 64 B) for WMMA tiles",
+      "why_failed": "Triggers 32-bank LDS conflicts on RDNA 3 during ds_read_b128.",
+      "revisit_condition": "Pad LDS row stride to BK+8 (e.g. 40 halfs) or swizzle XOR bank layout."
+    },
+    {
+      "id": "DE_F16_WMMA_ACCUM",
+      "setting_or_idea": "FP16 accumulator in RDNA 3 WMMA prefill GEMM",
+      "why_failed": "Risk of precision drift / NaN exceeding delta_kld <= 0.005.",
+      "revisit_condition": "Always accumulate in f32 via v_wmma_f32_16x16x16_f16 / bf16."
+    },
+    {
+      "id": "DE_BLIND_HIP_GRAPH",
+      "setting_or_idea": "Enabling STRATA_HIP_GRAPH=1 unconditionally without A/B gate",
+      "why_failed": "Can regress or break capture depending on ROCm 10.2 stream/allocator behavior.",
+      "revisit_condition": "Enable only after passing bash tools/ROCM-HIPGRAPH-AB-LINUX.sh on target Ubuntu build."
+    },
+    {
+      "id": "DE_BLIND_RESUME_N",
+      "setting_or_idea": "Issuing --serve RESUME n when prompt was edited rather than strictly extended",
+      "why_failed": "Reuses stale KV/recurrent GDN state and corrupts generation.",
+      "revisit_condition": "Use RESUME n strictly when new token sequence is an exact prefix extension of cached turn."
+    }
+  ]
+}

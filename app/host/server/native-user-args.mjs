@@ -4,14 +4,26 @@
 export const USER_KEY='user_args',WRITTEN_KEY='args_written';
 /** Options the app or setup choose from their own answers (context, KV type, pictures, draft layer, layer split): never taken from "args" as hand edits. */
 export const CHOICE_FLAGS=new Set(['--max-context','--kv','--vision','--mtp','--spec-min-p','--batch-mtp','--layer-split']);
+const SAFE_FLAG=/^--[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const UNSAFE_ARG_CHARS=/[\0\r\n]/;
 
 export function groups(args){
  const out=[];
- for(const raw of Array.isArray(args)?args:[]){const a=String(raw);if(a.startsWith('--')||!out.length)out.push([a]);else out[out.length-1].push(a);}
+ for(const raw of Array.isArray(args)?args:[]){
+  if(raw===null||raw===undefined)continue;
+  const a=String(raw);
+  if(UNSAFE_ARG_CHARS.test(a))continue;
+  if(a.startsWith('--')||!out.length)out.push([a]);else out[out.length-1].push(a);
+ }
  return out;
 }
 export const flat=gs=>gs.flat();
-export const flagOf=g=>g?.[0]?.startsWith('--')?g[0]:'';
+export const flagOf=g=>{
+ const head=g?.[0];
+ if(typeof head!=='string'||head.length<=2||!head.startsWith('--'))return '';
+ const eq=head.indexOf('=');
+ return eq>2?head.slice(0,eq):head;
+};
 /** `args` with every option the person set replaced by theirs (appended after the generated ones). */
 export function merge(args,user){
  const ug=groups(user),mine=new Set(ug.map(flagOf).filter(Boolean));
@@ -30,18 +42,30 @@ export function capture(cfg,skip=CHOICE_FLAGS){
  return flat([...mine.values()].flat());
 }
 export function setFlag(user,flag,value){
+ if(typeof flag!=='string'||!SAFE_FLAG.test(flag))return flat(groups(user));
  const rest=groups(user).filter(g=>flagOf(g)!==flag);
- if(value!==null&&value!==undefined)rest.push([flag,String(value)]);
+ if(value!==null&&value!==undefined){
+  const str=String(value);
+  if(!UNSAFE_ARG_CHARS.test(str))rest.push([flag,str]);
+ }
  return flat(rest);
 }
 export function flagValue(args,flag){
- const list=(Array.isArray(args)?args:[]).map(String),at=list.indexOf(flag);
- return at>=0&&at+1<list.length?list[at+1]:null;
+ if(typeof flag!=='string'||!flag)return null;
+ const list=(Array.isArray(args)?args:[]).filter(v=>v!==null&&v!==undefined).map(String);
+ for(let i=list.length-1;i>=0;i--){
+  const item=list[i];
+  if(item===flag)return i+1<list.length&&!list[i+1].startsWith('--')?list[i+1]:null;
+  if(item.startsWith(`${flag}=`))return item.slice(flag.length+1);
+ }
+ return null;
 }
 /** `config` with the person's options merged into "args", recorded in "user_args", and "args_written" refreshed (only when the config has one). */
 export function stamped(config,user){
- const next={...config};
- if(user.length){next.args=merge(next.args,user);next[USER_KEY]=user;}else delete next[USER_KEY];
- if(WRITTEN_KEY in config)next[WRITTEN_KEY]=[...(next.args??[])];
+ const base=config&&typeof config==='object'?config:{};
+ const list=Array.isArray(user)?user:[];
+ const next={...base};
+ if(list.length){next.args=merge(next.args,list);next[USER_KEY]=list;}else delete next[USER_KEY];
+ if(WRITTEN_KEY in base)next[WRITTEN_KEY]=[...(next.args??[])];
  return next;
 }

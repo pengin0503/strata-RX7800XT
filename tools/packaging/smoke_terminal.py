@@ -23,12 +23,14 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -41,13 +43,19 @@ def free_port() -> int:
 
 
 def extract(archive: Path, dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest.resolve()
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest)
+            for info in zf.infolist():
+                target = (dest_resolved / info.filename).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    raise SystemExit(f"unsafe path in zip archive: {info.filename!r}")
+            zf.extractall(dest_resolved)
     else:
         with tarfile.open(archive) as tf:
-            tf.extractall(dest)
-    roots = [p for p in dest.iterdir() if p.is_dir()]
+            tf.extractall(dest_resolved, filter="tar")
+    roots = [p for p in dest_resolved.iterdir() if p.is_dir()]
     if len(roots) != 1:
         raise SystemExit(f"expected one folder in the archive, found {[p.name for p in roots]}")
     return roots[0]
@@ -58,11 +66,13 @@ def clean_env(sandbox: Path) -> tuple[dict, list[str]]:
     home.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         system32 = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32")
+        home_drive = home.drive or "C:"
+        home_path = str(home)[len(home_drive):]
         env = {"PATH": system32, "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
                "SystemDrive": os.environ.get("SystemDrive", "C:"), "COMSPEC": os.environ.get("COMSPEC", ""),
                "TEMP": str(sandbox / "tmp"), "TMP": str(sandbox / "tmp"), "USERPROFILE": str(home),
                "APPDATA": str(home / "AppData" / "Roaming"), "LOCALAPPDATA": str(home / "AppData" / "Local"),
-               "HOMEDRIVE": "C:", "HOMEPATH": str(home)[2:], "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
+               "HOMEDRIVE": home_drive, "HOMEPATH": home_path, "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
         shell = ["cmd", "/c"]
     else:
         minimal = sandbox / "minbin"
@@ -95,9 +105,24 @@ def as_command(args: list[str]):
 
 def run(cmd: list[str], env: dict, cwd: Path, timeout: int = 120) -> dict:
     t = time.time()
-    r = subprocess.run(as_command(cmd), env=env, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
-    return {"cmd": " ".join(cmd), "rc": r.returncode, "seconds": round(time.time() - t, 2),
-            "stdout": r.stdout, "stderr": r.stderr}
+    try:
+        r = subprocess.run(
+            as_command(cmd),
+            env=env,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return {"cmd": " ".join(cmd), "rc": r.returncode, "seconds": round(time.time() - t, 2),
+                "stdout": r.stdout, "stderr": r.stderr}
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return {"cmd": " ".join(cmd), "rc": -1, "seconds": round(time.time() - t, 2),
+                "stdout": out, "stderr": f"{err}\n[TIMEOUT after {timeout}s]".strip()}
 
 
 def inside_archive(root: Path, text: str) -> bool:
@@ -110,22 +135,44 @@ def kill_tree(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=20)
+        except (subprocess.TimeoutExpired, OSError):
+            proc.kill()
     else:
-        proc.terminate()
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.terminate()
     try:
         proc.wait(timeout=20)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def http(url: str, body: dict | None = None, timeout: float = 20) -> tuple[int, str]:
     # the dead proxy is for the child processes; this client talks to loopback directly
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8") if body is not None else None,
                                  headers={"Content-Type": "application/json"})
-    with opener.open(req, timeout=timeout) as resp:
-        return resp.status, resp.read().decode("utf-8", "replace")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return exc.code, exc.read().decode("utf-8", "replace")
 
 
 def main() -> int:
@@ -149,9 +196,20 @@ def main() -> int:
         if os.name == "nt":
             found = {"rc": 1, "stdout": "", "stderr": ""}
             for name in ("python", "py", "python3"):
-                w = subprocess.run(["where", name], env=env, capture_output=True, text=True)
-                if w.returncode == 0 and w.stdout.strip():
-                    found = {"rc": 0, "stdout": w.stdout, "stderr": ""}
+                try:
+                    w = subprocess.run(
+                        ["where", name],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15,
+                    )
+                    if w.returncode == 0 and w.stdout.strip():
+                        found = {"rc": 0, "stdout": w.stdout, "stderr": ""}
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
         else:
             found = {"rc": 1, "stdout": "", "stderr": ""}
             for name in ("python", "python3", "py"):
@@ -201,11 +259,12 @@ def main() -> int:
                                    "args": [], "model_name": "mock"}), encoding="utf-8")
         port = free_port()
         log = sandbox / "serve.log"
+        popen_kwargs = {"start_new_session": True} if os.name != "nt" else {}
         with log.open("wb") as lf:
             proc = subprocess.Popen(as_command([*strata, "serve", "--profile", str(cfg), "--engine", "mock",
                                                 "--port", str(port), "--host", "127.0.0.1"]),
                                     env=env, cwd=str(root), stdout=lf, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL)
+                                    stdin=subprocess.DEVNULL, **popen_kwargs)
         health = None
         deadline = time.time() + 60
         while time.time() < deadline and proc.poll() is None:
@@ -214,16 +273,23 @@ def main() -> int:
                 if status == 200:
                     health = body
                     break
-            except OSError:
+                time.sleep(0.5)
+            except (urllib.error.URLError, OSError):
                 time.sleep(0.5)
         check("serve: /health", health is not None, port=port, body=(health or "")[:200],
-              exited=proc.poll(), log=log.read_text(errors="replace")[-600:] if health is None else "")
+              exited=proc.poll(), log=log.read_text(encoding="utf-8", errors="replace")[-600:] if health is None else "")
         if health is not None:
-            status, models = http(f"http://127.0.0.1:{port}/v1/models")
+            try:
+                status, models = http(f"http://127.0.0.1:{port}/v1/models")
+            except (urllib.error.URLError, OSError) as exc:
+                status, models = 0, str(exc)
             check("serve: /v1/models", status == 200, body=models[:200])
-            status, chat = http(f"http://127.0.0.1:{port}/v1/chat/completions",
-                                {"model": "mock", "messages": [{"role": "user", "content": "hello"}],
-                                 "max_tokens": 16})
+            try:
+                status, chat = http(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                    {"model": "mock", "messages": [{"role": "user", "content": "hello"}],
+                                     "max_tokens": 16})
+            except (urllib.error.URLError, OSError) as exc:
+                status, chat = 0, str(exc)
             text = ""
             try:
                 msg = json.loads(chat)["choices"][0]["message"]

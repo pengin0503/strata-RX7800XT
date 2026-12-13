@@ -42,9 +42,9 @@ if sys.platform == "win32":
 
 import contextlib
 import json
+import math
 import os
 import statistics
-import sys
 import threading
 import time
 from pathlib import Path
@@ -97,7 +97,10 @@ def chat_ids(tok, text: str) -> list[int]:
 
 
 def arg_value(args: list[str], flag: str) -> str | None:
-    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+    if flag not in args:
+        return None
+    idx = args.index(flag) + 1
+    return args[idx] if idx < len(args) else None
 
 
 def with_arg(args: list[str], flag: str, value: str | None) -> list[str]:
@@ -169,7 +172,7 @@ def measure_pipe(eng, make, say=print) -> tuple[float, dict]:
             last = eng.last or {}
             ms += float(last.get("prompt_ms") or 0.0)
             toks += float(last.get("prompt_read") or (last.get("prompt_tokens") or 0) - (last.get("reused") or 0))
-        return toks / (ms / 1000.0) if ms > 0 and toks > 0 else 0.0
+        return toks / (ms / 1000.0) if math.isfinite(ms) and math.isfinite(toks) and ms > 0 and toks > 0 else 0.0
 
     rate(0)                                            # the first long read after a start faults the weights in
     by_value = {}
@@ -183,7 +186,7 @@ def measure_pipe(eng, make, say=print) -> tuple[float, dict]:
         for r in range(SWEEP_ROUNDS):
             for k in ((0, best) if r % 2 == 0 else (best, 0)):
                 confirm[k].append(rate(k))
-        gains = [c / d - 1.0 for d, c in zip(confirm[0], confirm[best]) if d > 0]
+        gains = [c / d - 1.0 for d, c in zip(confirm[0], confirm[best]) if math.isfinite(d) and math.isfinite(c) and d > 0]
         if len(gains) == SWEEP_ROUNDS and min(gains) > 0.0 and statistics.median(gains) > MIN_GAIN:
             chosen = best
     return chosen, {"pipe_sweep": {str(k): v for k, v in by_value.items()},
@@ -192,7 +195,11 @@ def measure_pipe(eng, make, say=print) -> tuple[float, dict]:
 
 def pick(measured: dict, default_key, min_gain: float = MIN_GAIN):
     """The key with the best median tok/s, or `default_key` unless the best beats it by more than min_gain."""
-    med = {k: statistics.median(v) for k, v in measured.items() if v}
+    med = {}
+    for k, v in measured.items():
+        finite = [x for x in v if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
+        if finite:
+            med[k] = statistics.median(finite)
     if not med or default_key not in med:
         return default_key
     best = max(med, key=med.get)
@@ -219,7 +226,7 @@ class Session:
                     if t is not None)
             _check_cancel(self.cancel_event)
             ms = (self.engine.last or {}).get("decode_ms") or 0.0
-            if n > 8 and ms > 0:
+            if n > 8 and isinstance(ms, (int, float)) and not isinstance(ms, bool) and math.isfinite(ms) and ms > 0:
                 rates.append(n / (ms / 1000.0))
         return statistics.median(rates) if rates else 0.0
 
@@ -257,7 +264,7 @@ def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=
         for t, i in vocab.items():
             toks[i] = t
         tok = ST.Tokenizer(toks, (tpath / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                           json.loads((tpath / "token_type.json").read_text()))
+                           json.loads((tpath / "token_type.json").read_text(encoding="utf-8")))
         ids_list = [chat_ids(tok, p) for p in PROMPTS]
         if progress is None and cancel_event is None:
             return measure(engine_args(cfg), ids_list, start_engine, say, host_worker_extras(), doc_prompt(tok),
@@ -302,6 +309,8 @@ def sweep(s, values: list, base_tune: dict, key: str, label: str, say,
     and the median over the rounds keeps a single bad sample from deciding.  The caller takes the winner from the
     medians, so every value keeps the same chance the others had.
     """
+    if not values:
+        return {}
     out = {v: [] for v in values}
     if stage is not None:
         _progress(progress, stage, 0, len(values) * SWEEP_ROUNDS)
@@ -384,10 +393,10 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
     base_rate = statistics.median(confirm[chosen]) if confirm.get(chosen) else None
     # 4. fewer CPU workers (a restart each), with the chosen settings.  #1337's rule covers a death during a
     # measurement too: an engine that exits mid-rate is that candidate losing; the measurements so far stay.
-    if d_workers and len(worker_candidates(d_workers, extra_workers)) > 1:
+    workers = worker_candidates(d_workers, extra_workers) if d_workers else []
+    if d_workers and len(workers) > 1:
         tuned = with_arg(with_arg(base_args, "--pcie-frac", f"{chosen[0]:.2f}"), "--spec-min-p", f"{chosen[1]:.2f}")
         by_workers = {}
-        workers = worker_candidates(d_workers, extra_workers)
         _progress(progress, "cpu_workers", 0, len(workers))
         for index, w in enumerate(workers, 1):
             _check_cancel(cancel_event)
@@ -515,7 +524,9 @@ def close(eng):
         proc.stdin.close()
         proc.wait(60)
     except Exception:
-        proc.kill()
+        with contextlib.suppress(Exception):
+            proc.kill()
+            proc.wait(5)
 
 
 DEFAULTS = {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None,   # None: the engine's own choice

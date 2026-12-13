@@ -45,9 +45,114 @@ pub fn nvidia_loaded(sys: &Path) -> bool {
     sys.join("module/nvidia").is_dir()
 }
 
+/// AMD PCI vendor ID (`0x1002`) and discrete RX 7800 XT (Navi 32 / `gfx1101`) PCI device ID (`0x747e`).
+pub const AMD_PCI_VENDOR_ID: u16 = 0x1002;
+pub const RX7800XT_PCI_DEVICE_ID: u16 = 0x747e;
+const DISCRETE_VRAM_MIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrmCardInfo {
+    pub card_name: String,
+    pub driver: String,
+    pub vendor_id: Option<u16>,
+    pub device_id: Option<u16>,
+    pub vram_total_bytes: Option<u64>,
+    pub boot_vga: bool,
+}
+
+fn parse_hex_u16(text: &str) -> Option<u16> {
+    let trimmed = text.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// Enumerate `/sys/class/drm/cardN` devices (ignoring connector entries and `renderD*`),
+/// sorted deterministically by numeric card index.
+pub fn enumerate_drm_cards(sys: &Path) -> Vec<DrmCardInfo> {
+    let mut indexed: Vec<(u32, DrmCardInfo)> = Vec::new();
+    let Ok(entries) = fs::read_dir(sys.join("class/drm")) else { return Vec::new() };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("card") else { continue };
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(card_idx) = rest.parse::<u32>() else { continue };
+        let dev = entry.path().join("device");
+        let driver = fs::read_link(dev.join("driver"))
+            .ok()
+            .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let vendor_id = fs::read_to_string(dev.join("vendor")).ok().and_then(|s| parse_hex_u16(&s));
+        let device_id = fs::read_to_string(dev.join("device")).ok().and_then(|s| parse_hex_u16(&s));
+        let vram_total_bytes = fs::read_to_string(dev.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let boot_vga = fs::read_to_string(dev.join("boot_vga"))
+            .ok()
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        indexed.push((
+            card_idx,
+            DrmCardInfo {
+                card_name: name,
+                driver,
+                vendor_id,
+                device_id,
+                vram_total_bytes,
+                boot_vga,
+            },
+        ));
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, info)| info).collect()
+}
+
+/// Dual-GPU Linux filter: selects the discrete RX 7800 XT (`0x1002:0x747e`) and ignores
+/// integrated GPUs such as the Ryzen 7 9700X iGPU. Falls back to the largest-VRAM discrete
+/// `amdgpu` card (>= 4 GiB) if `0x747e` is not present.
+pub fn select_discrete_rx7800xt(sys: &Path) -> Option<DrmCardInfo> {
+    let amd_cards: Vec<DrmCardInfo> = enumerate_drm_cards(sys)
+        .into_iter()
+        .filter(|c| c.driver == "amdgpu" && c.vendor_id == Some(AMD_PCI_VENDOR_ID))
+        .collect();
+    if let Some(exact) = amd_cards.iter().find(|c| c.device_id == Some(RX7800XT_PCI_DEVICE_ID)) {
+        return Some(exact.clone());
+    }
+    amd_cards
+        .into_iter()
+        .filter(|c| c.vram_total_bytes.unwrap_or(0) >= DISCRETE_VRAM_MIN_BYTES)
+        .max_by_key(|c| c.vram_total_bytes.unwrap_or(0))
+}
+
 /// The whole decision for the system under `sys`.
 pub fn disable_dmabuf_here(sys: &Path) -> bool {
     disable_dmabuf(nvidia_loaded(sys), &drm_drivers(sys))
+}
+
+/// Session-aware WebKitGTK DMA-BUF decision for Wayland, X11, and headless/Xvfb sessions.
+/// Keeps hardware acceleration enabled on Ubuntu 24.04.5 LTS Wayland/X11 with AMD `amdgpu`
+/// (including dual-GPU RX 7800 XT + Ryzen 7 9700X), while disabling DMA-BUF when NVIDIA,
+/// virtual/unknown GPUs, or headless sessions without Wayland/X11 display sockets are detected.
+pub fn disable_dmabuf_for_session(
+    sys: &Path,
+    session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+) -> bool {
+    let has_wayland = wayland_display.map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let has_x11 = display.map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let is_tty_or_headless = matches!(
+        session_type.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("tty" | "unspecified")
+    ) || (!has_wayland && !has_x11);
+    if is_tty_or_headless {
+        return true;
+    }
+    disable_dmabuf_here(sys)
 }
 
 #[cfg(test)]
@@ -102,5 +207,36 @@ mod tests {
         let root = std::env::temp_dir().join(format!("strata-drm-none-{}", std::process::id()));
         assert!(drm_drivers(&root).is_empty());
         assert!(disable_dmabuf_here(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selects_discrete_rx7800xt_and_ignores_ryzen_igpu() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("strata-drm-dual-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bus/pci/drivers/amdgpu")).unwrap();
+        // card0: Ryzen 7 9700X iGPU (512 MiB UMA)
+        let igpu = root.join("class/drm/card0/device");
+        fs::create_dir_all(&igpu).unwrap();
+        symlink(root.join("bus/pci/drivers/amdgpu"), igpu.join("driver")).unwrap();
+        fs::write(igpu.join("vendor"), "0x1002\n").unwrap();
+        fs::write(igpu.join("device"), "0x164e\n").unwrap();
+        fs::write(igpu.join("mem_info_vram_total"), "536870912\n").unwrap();
+        // card1: RX 7800 XT (0x747e, 16 GiB VRAM)
+        let dgpu = root.join("class/drm/card1/device");
+        fs::create_dir_all(&dgpu).unwrap();
+        symlink(root.join("bus/pci/drivers/amdgpu"), dgpu.join("driver")).unwrap();
+        fs::write(dgpu.join("vendor"), "0x1002\n").unwrap();
+        fs::write(dgpu.join("device"), "0x747e\n").unwrap();
+        fs::write(dgpu.join("mem_info_vram_total"), "17179869184\n").unwrap();
+
+        let selected = select_discrete_rx7800xt(&root).expect("RX 7800 XT selected");
+        assert_eq!(selected.card_name, "card1");
+        assert_eq!(selected.device_id, Some(RX7800XT_PCI_DEVICE_ID));
+        assert!(!disable_dmabuf_for_session(&root, Some("wayland"), Some("wayland-0"), Some(":0")));
+        assert!(!disable_dmabuf_for_session(&root, Some("x11"), None, Some(":0")));
+        assert!(disable_dmabuf_for_session(&root, Some("tty"), None, None));
+        let _ = fs::remove_dir_all(&root);
     }
 }

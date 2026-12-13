@@ -12,21 +12,93 @@
 
 /** The shell did not answer at all (its address is closed, reset or silent), as opposed to answering with an error. */
 export function connectionLost(error) {
-  const text = [error?.name, error?.message, error?.cause?.code, error?.cause?.message].filter(x => typeof x === 'string').join(' ');
-  return /fetch failed|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|terminated|TimeoutError|AbortError|other side closed/i.test(text);
+  const text = [error?.name, error?.message, error?.code, error?.cause?.code, error?.cause?.message]
+    .filter(x => typeof x === 'string')
+    .join(' ');
+  return /fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|terminated|TimeoutError|AbortError|other side closed/i.test(text);
+}
+
+/** Node 18-compatible timeout + external AbortSignal combinator with leak-free cleanup. */
+function withTimeoutSignal(timeoutMs, externalSignal) {
+  if (!externalSignal) {
+    return { signal: AbortSignal.timeout(timeoutMs), cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(externalSignal.reason);
+  if (externalSignal.aborted) {
+    controller.abort(externalSignal.reason);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  externalSignal.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    const err = new Error('The operation timed out.');
+    err.name = 'TimeoutError';
+    controller.abort(err);
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal.removeEventListener('abort', onAbort);
+    },
+  };
 }
 
 export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
   const base = env.STRATA_SHELL_BRIDGE;
   const token = env.STRATA_SHELL_TOKEN;
   if (!base || !token || !/^http:\/\/127\.0\.0\.1:\d+$/.test(base)) return null;
-  async function call(path, method = 'GET', timeoutMs = 120_000, fallback = 'The Strata app could not check for updates') {
-    const response = await fetcher(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(timeoutMs) });
-    let body = null;
-    try { body = await response.json(); } catch { /* no body */ }
-    if (!response.ok) throw new Error(body?.error ?? `${fallback} (${response.status}).`);
-    return body;
+
+  async function call(path, method = 'GET', timeoutMs = 120_000, fallback = 'The Strata app could not check for updates', externalSignal = null) {
+    if (externalSignal?.aborted) throw new Error('The app update was stopped.');
+    const { signal, cleanup } = withTimeoutSignal(timeoutMs, externalSignal);
+    try {
+      const response = await fetcher(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}` }, signal });
+      let body = null;
+      try { body = await response.json(); } catch { /* no body */ }
+      if (!response.ok) throw new Error(body?.error ?? `${fallback} (${response.status}).`);
+      return body;
+    } catch (error) {
+      if (externalSignal?.aborted) throw new Error('The app update was stopped.');
+      throw error;
+    } finally {
+      cleanup();
+    }
   }
+
+  async function pollUntilDone(startPath, { onProgress = () => {}, signal = null, pollMs = 500, restartGraceMs = 20_000, now = () => Date.now() } = {}) {
+    const waitMs = Number.isFinite(pollMs) && pollMs >= 0 ? pollMs : 500;
+    const graceMs = Number.isFinite(restartGraceMs) && restartGraceMs >= 0 ? restartGraceMs : 20_000;
+    await call(startPath, 'POST', 120_000, 'The Strata app could not start the update', signal);
+    let lostAt = null;
+    for (;;) {
+      if (signal?.aborted) throw new Error('The app update was stopped.');
+      let status;
+      try {
+        status = await call('/app-update/status', 'GET', 15_000, 'The Strata app could not check update progress', signal);
+        lostAt = null;
+      } catch (error) {
+        /* The installer ends the app when it starts (the shell, then this host): the shell's address stops answering while the update goes through. That is how
+           a successful update ends here, not a failure ("update-strata failed: fetch failed" in the log after every successful app update, 0.2.16 N-A2). The host
+           waits for its own end; only when it is still here after restartGraceMs is the lost connection the error. An answer from the shell (an error status) is
+           never taken for this. */
+        if (signal?.aborted) throw new Error('The app update was stopped.');
+        if (!connectionLost(error)) throw error;
+        lostAt ??= now();
+        if (now() - lostAt >= graceMs) throw error;
+        await sleep(waitMs);
+        continue;
+      }
+      if (status && typeof status === 'object') {
+        onProgress(status);
+        if (status.state === 'error') throw new Error(status.error ?? 'The app update failed.');
+        if (status.state === 'done') return status;
+      }
+      await sleep(waitMs);
+    }
+  }
+
   return {
     openHelper: (sessionId, helperId, name) => call(
       `/shell/helper?${new URLSearchParams({ sessionId, helperId, name })}`, 'POST', 10_000,
@@ -39,71 +111,32 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
      * so models and active chats keep running until the download is 100% ready.
      */
     async download({ onProgress = () => {}, signal = null, pollMs = 500 } = {}) {
-      const initial = await call('/app-update/download', 'POST');
+      const waitMs = Number.isFinite(pollMs) && pollMs >= 0 ? pollMs : 500;
+      const initial = await call('/app-update/download', 'POST', 120_000, 'The Strata app could not download the update', signal);
       if (initial?.state === 'staged' || initial?.state === 'done') return initial;
       for (;;) {
         if (signal?.aborted) throw new Error('The app update was stopped.');
-        const status = await call('/app-update/status', 'GET', 15_000);
-        onProgress(status);
-        if (status.state === 'error') throw new Error(status.error ?? 'The app update download failed.');
-        if (status.state === 'staged' || status.state === 'done') return status;
-        await sleep(pollMs);
+        const status = await call('/app-update/status', 'GET', 15_000, 'The Strata app could not check update progress', signal);
+        if (status && typeof status === 'object') {
+          onProgress(status);
+          if (status.state === 'error') throw new Error(status.error ?? 'The app update download failed.');
+          if (status.state === 'staged' || status.state === 'done') return status;
+        }
+        await sleep(waitMs);
       }
     },
     /**
      * Apply a previously downloaded (`staged`) app update and restart Strata.
      */
-    async apply({ onProgress = () => {}, signal = null, pollMs = 500, restartGraceMs = 20_000, now = () => Date.now() } = {}) {
-      await call('/app-update/apply', 'POST');
-      let lostAt = null;
-      for (;;) {
-        if (signal?.aborted) throw new Error('The app update was stopped.');
-        let status;
-        try {
-          status = await call('/app-update/status', 'GET', 15_000);
-          lostAt = null;
-        } catch (error) {
-          if (!connectionLost(error)) throw error;
-          lostAt ??= now();
-          if (now() - lostAt >= restartGraceMs) throw error;
-          await sleep(pollMs);
-          continue;
-        }
-        onProgress(status);
-        if (status.state === 'error') throw new Error(status.error ?? 'The app update failed.');
-        if (status.state === 'done') return status;
-        await sleep(pollMs);
-      }
+    apply(options = {}) {
+      return pollUntilDone('/app-update/apply', options);
     },
     /**
      * Download, verify and install the app update. Resolves when the shell reports it finished; on Windows the installer ends
      * the app first, so the host may be stopped before this returns.
      */
-    async install({ onProgress = () => {}, signal = null, pollMs = 500, restartGraceMs = 20_000, now = () => Date.now() } = {}) {
-      await call('/app-update/install', 'POST');
-      let lostAt = null;
-      for (;;) {
-        if (signal?.aborted) throw new Error('The app update was stopped.');
-        let status;
-        try {
-          status = await call('/app-update/status', 'GET', 15_000);
-          lostAt = null;
-        } catch (error) {
-          /* The installer ends the app when it starts (the shell, then this host): the shell's address stops answering while the update goes through. That is how
-             a successful update ends here, not a failure ("update-strata failed: fetch failed" in the log after every successful app update, 0.2.16 N-A2). The host
-             waits for its own end; only when it is still here after restartGraceMs is the lost connection the error. An answer from the shell (an error status) is
-             never taken for this. */
-          if (!connectionLost(error)) throw error;
-          lostAt ??= now();
-          if (now() - lostAt >= restartGraceMs) throw error;
-          await sleep(pollMs);
-          continue;
-        }
-        onProgress(status);
-        if (status.state === 'error') throw new Error(status.error ?? 'The app update failed.');
-        if (status.state === 'done') return status;
-        await sleep(pollMs);
-      }
+    install(options = {}) {
+      return pollUntilDone('/app-update/install', options);
     },
   };
 }

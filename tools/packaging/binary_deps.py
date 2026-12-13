@@ -16,8 +16,10 @@ Library names are compared case-insensitively on Windows and by soname elsewhere
 from __future__ import annotations
 
 import fnmatch
+import json
 import struct
 import sys
+import tarfile
 from pathlib import Path
 
 # ---- Windows ---------------------------------------------------------------------------------------------------------------
@@ -111,7 +113,7 @@ def pe_imports(path: Path) -> list[str]:
     if delay_rva and delay_size:
         o = off(delay_rva)
         while True:
-            attrs, name_rva = struct.unpack_from("<II", data, o)
+            _, name_rva = struct.unpack_from("<II", data, o)
             if not name_rva:
                 break
             names.append(cstr(off(name_rva)))
@@ -126,7 +128,7 @@ def elf_needed(path: Path) -> list[str]:
 
 def elf_needed_bytes(data: bytes, where: str = "the file") -> list[str]:
     """elf_needed() for the bytes of an ELF file (a member of a package archive that is never unpacked)."""
-    if data[:4] != b"\x7fELF":
+    if len(data) < 52 or data[:4] != b"\x7fELF":
         raise ValueError(f"{where}: not an ELF file")
     is64 = data[4] == 2
     le = "<" if data[5] == 1 else ">"
@@ -145,7 +147,7 @@ def elf_needed_bytes(data: bytes, where: str = "the file") -> list[str]:
         else:
             stype, = struct.unpack_from(le + "I", data, base + 4)
             offset, size, link = struct.unpack_from(le + "III", data, base + 0x10)
-        if stype != 6:      # SHT_DYNAMIC
+        if stype != 6 or link >= shnum:      # SHT_DYNAMIC
             continue
         sbase = shoff + link * shentsize
         stroff = struct.unpack_from(le + ("Q" if is64 else "I"), data, sbase + (0x18 if is64 else 0x10))[0]
@@ -166,14 +168,16 @@ def _macho_commands(path: Path):
     base = 0
     if magic in (0xCAFEBABE, 0xCAFEBABF):
         base = struct.unpack_from(">I", data, 16)[0] if magic == 0xCAFEBABE else struct.unpack_from(">Q", data, 24)[0]
-        magic = struct.unpack_from(">I", data, base)[0]
-    if struct.unpack_from("<I", data, base)[0] not in (0xFEEDFACF, 0xFEEDFACE):
+    slice_magic = struct.unpack_from("<I", data, base)[0]
+    if slice_magic not in (0xFEEDFACF, 0xFEEDFACE):
         raise ValueError(f"{path}: not a Mach-O file")
-    is64 = struct.unpack_from("<I", data, base)[0] == 0xFEEDFACF
+    is64 = slice_magic == 0xFEEDFACF
     ncmds, = struct.unpack_from("<I", data, base + 16)
     o = base + (32 if is64 else 28)
     for _ in range(ncmds):
         cmd, size = struct.unpack_from("<II", data, o)
+        if size < 8:
+            break
         yield data, cmd, o
         o += size
 
@@ -241,7 +245,6 @@ def uncovered(folder: Path, files: list[str] | None = None) -> list[tuple[str, s
     lib_dirs = {""}
     if any(r == "BUILD.json" for r in rels):
         try:
-            import json
             lib_dirs |= {str(d).strip("/\\").replace("\\", "/") for d in json.loads((folder / "BUILD.json").read_text(encoding="utf-8")).get("lib_dirs", [])}
         except (OSError, ValueError):
             pass
@@ -275,7 +278,6 @@ def archive_uncovered(archive: Path, base: tuple[str, ...] | None = None) -> lis
     """The Linux rule of `uncovered` for a finished package archive (.tar.gz), read member by member and never unpacked: (file, imported
     library) pairs whose library is neither a file in the archive nor on ``base`` (default LINUX_OS) nor a GPU driver library. A symlink in the
     archive does not count as bundled: the package manifest and the install never keep symlinks (package_engine.py, engine_component.verify)."""
-    import tarfile
     base = LINUX_OS if base is None else base
     needs: list[tuple[str, str]] = []
     bundled: set[str] = set()
@@ -285,9 +287,12 @@ def archive_uncovered(archive: Path, base: tuple[str, ...] | None = None) -> lis
                 continue
             bundled.add(member.name.rsplit("/", 1)[-1])
             stream = tar.extractfile(member)
-            if stream is None or stream.read(4) != b"\x7fELF":
+            if stream is None:
                 continue
-            data = b"\x7fELF" + stream.read()
+            with stream:
+                if stream.read(4) != b"\x7fELF":
+                    continue
+                data = b"\x7fELF" + stream.read()
             try:
                 needs += [(member.name, n) for n in elf_needed_bytes(data, member.name)]
             except (ValueError, struct.error):
@@ -308,14 +313,8 @@ def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print(__doc__)
         return 2
-    if argv[1].endswith((".tar.gz", ".tgz", ".tar")) and Path(argv[1]).is_file():
-        bad = archive_uncovered(Path(argv[1]))
-        for rel, name in bad:
-            print(f"{rel}: needs {name}, which is not in the package and not an OS or driver library")
-        if not bad:
-            print(f"{argv[1]}: every imported library is bundled or belongs to the OS / GPU driver")
-        return 1 if bad else 0
-    bad = uncovered(Path(argv[1]))
+    target = Path(argv[1])
+    bad = archive_uncovered(target) if argv[1].endswith((".tar.gz", ".tgz", ".tar")) and target.is_file() else uncovered(target)
     for rel, name in bad:
         print(f"{rel}: needs {name}, which is not in the package and not an OS or driver library")
     if not bad:

@@ -4,7 +4,7 @@
 Parses rocprofv3 --kernel-trace CSV output, buckets wall-clock GPU time into
 Qwen4-35B-A3B verify-window categories (GDN, QSA, MoE, lm_head_lora, MTP, other),
 compares against the Win11 2026-12-07 anchor (11.935 ms/round), filters out
-confirmed permanent dead ends, and ranks the top actionable optimization keys.
+unchanged historical failures, and ranks the top actionable optimization keys.
 """
 
 from __future__ import annotations
@@ -13,12 +13,12 @@ import argparse
 import csv
 import io
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
 
 WIN11_VERIFY_ANCHOR_MS = 11.935
-RX7800XT_BW_GBS = 624.0
 
 BUCKET_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("gdn", ("gdn", "deltanet", "conv1d", "ssm", "recurrent")),
@@ -45,13 +45,13 @@ OPTIMIZATION_PLAYBOOK: dict[str, dict[str, Any]] = {
         "key": "QSA KV-cache coalesced Wave32 read + KFD STRATA_HIP_GRAPH=1 launch-overhead cut",
         "expected_gain_pct": 8.5,
         "verify_cmd": "bash tools/ROCM-HIPGRAPH-AB-LINUX.sh",
-        "guardrail": "Never enable STRATA_KV_FP8=1 or STRATA_QSA_SEL_BATCH=64 (confirmed dead ends).",
+        "guardrail": "Avoid unchanged FP8 KV and QSA batch 64 trials; redesigned mechanisms require quality and A/B validation.",
     },
     "lm_head_lora": {
         "key": "lm_head + GPU LoRA fused epilogue with Wave32 occupancy-safe unroll (MAX_T<=4)",
         "expected_gain_pct": 7.0,
         "verify_cmd": "python3 tools/audit_rdna3_roofline.py",
-        "guardrail": "Never use MAX_T=8 (VGPR spill & occupancy collapse on gfx1101).",
+        "guardrail": "Prior MAX_T=8 caused VGPR spill; retest only with changed register allocation or scheduling.",
     },
     "mtp": {
         "key": "MTP draft/verify overlap under Linux KFD HIP Graph (decoupled STRATA_MTP_HIP_GRAPH)",
@@ -63,7 +63,7 @@ OPTIMIZATION_PLAYBOOK: dict[str, dict[str, Any]] = {
         "key": "Host-device launch latency reduction via KFD HIP Graph & kernel fusion",
         "expected_gain_pct": 5.0,
         "verify_cmd": "bash tools/ROCM-HIPGRAPH-AB-LINUX.sh",
-        "guardrail": "Never set GPU_MAX_HW_QUEUES=1/6 or STRATA_HC_Q8=1.",
+        "guardrail": "Keep GPU_MAX_HW_QUEUES unset; HC Q8 redesign requires quality and A/B validation.",
     },
 }
 
@@ -87,21 +87,30 @@ def classify_kernel(kernel_name: str) -> str:
 
 
 def parse_rocprof_csv(csv_text: str, rounds: int = 1) -> dict[str, float]:
-    reader = csv.DictReader(io.StringIO(csv_text.strip()))
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff").strip()))
     totals_ms: dict[str, float] = {b: 0.0 for b, _ in BUCKET_RULES}
     totals_ms["other"] = 0.0
     for row in reader:
-        norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        norm = {
+            k.strip().lower(): v.strip()
+            for k, v in row.items()
+            if isinstance(k, str) and isinstance(v, str)
+        }
         name = norm.get("kernel_name") or norm.get("name") or norm.get("kernel") or ""
         if not name:
             continue
         dur_ms = 0.0
-        if norm.get("duration_ms"):
-            dur_ms = float(norm["duration_ms"])
-        elif norm.get("duration_ns"):
-            dur_ms = float(norm["duration_ns"]) / 1e6
-        elif norm.get("start_timestamp") and norm.get("end_timestamp"):
-            dur_ms = (float(norm["end_timestamp"]) - float(norm["start_timestamp"])) / 1e6
+        try:
+            if norm.get("duration_ms"):
+                dur_ms = float(norm["duration_ms"])
+            elif norm.get("duration_ns"):
+                dur_ms = float(norm["duration_ns"]) / 1e6
+            elif norm.get("start_timestamp") and norm.get("end_timestamp"):
+                dur_ms = (float(norm["end_timestamp"]) - float(norm["start_timestamp"])) / 1e6
+        except ValueError:
+            continue
+        if not math.isfinite(dur_ms):
+            continue
         totals_ms[classify_kernel(name)] += max(dur_ms, 0.0)
     divisor = max(rounds, 1)
     return {k: round(v / divisor, 4) for k, v in totals_ms.items()}
@@ -120,8 +129,12 @@ def sample_dry_run_csv() -> str:
 
 
 def analyze_bottlenecks(bucket_ms: dict[str, float]) -> dict[str, Any]:
-    total_ms = sum(bucket_ms.values())
-    ranked = sorted(bucket_ms.items(), key=lambda kv: kv[1], reverse=True)
+    clean_ms = {
+        b: (float(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) and math.isfinite(ms) and ms > 0 else 0.0)
+        for b, ms in bucket_ms.items()
+    }
+    total_ms = sum(clean_ms.values())
+    ranked = sorted(clean_ms.items(), key=lambda kv: kv[1], reverse=True)
     buckets_detail = [
         {
             "bucket": b,
@@ -134,7 +147,7 @@ def analyze_bottlenecks(bucket_ms: dict[str, float]) -> dict[str, Any]:
     for b, ms in ranked[:3]:
         if ms <= 0:
             continue
-        pb = OPTIMIZATION_PLAYBOOK[b]
+        pb = OPTIMIZATION_PLAYBOOK.get(b, OPTIMIZATION_PLAYBOOK["other"])
         est_save = round(ms * (pb["expected_gain_pct"] / 100.0), 3)
         top_keys.append(
             {
@@ -184,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="Run with realistic RX 7800 XT sample trace")
     p.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = p.parse_args(argv)
-    csv_text = args.rocprof_csv.read_text(encoding="utf-8") if args.rocprof_csv else sample_dry_run_csv()
+    csv_text = args.rocprof_csv.read_text(encoding="utf-8-sig") if (args.rocprof_csv and not args.dry_run) else sample_dry_run_csv()
     res = analyze_bottlenecks(parse_rocprof_csv(csv_text, rounds=args.rounds))
     sys.stdout.write(json.dumps(res, indent=2, ensure_ascii=False) + "\n" if args.format == "json" else render_markdown(res))
     return 0

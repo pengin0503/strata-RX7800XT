@@ -58,12 +58,13 @@ export function exportSessions(sessions: Session[]): string {
 
 /* ------------------------------------------------------------- the browser's old storage (read only) */
 
-function readIndex(storage: StorageLike): string[] {
+function readIndex(storage: StorageLike | null | undefined): string[] {
+  if (!storage) return [];
   try {
     const raw = storage.getItem(SESSION_INDEX_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as { ids?: unknown };
-    return Array.isArray(parsed.ids) ? parsed.ids.filter((id): id is string => typeof id === 'string') : [];
+    const parsed = JSON.parse(raw) as { ids?: unknown } | null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.ids) ? parsed.ids.filter((id): id is string => typeof id === 'string') : [];
   } catch {
     return [];
   }
@@ -73,8 +74,9 @@ function readIndex(storage: StorageLike): string[] {
  * Every chat in the browser's storage, from both layouts: one entry per chat (strata.session.v2.<id>) and the old whole list
  * (strata.sessions.v1). Where a chat is in both, the per-chat entry wins. Nothing is written, moved or removed.
  */
-export function readBrowserSessions(storage: StorageLike): { sessions: Session[]; damaged: string[] } {
+export function readBrowserSessions(storage: StorageLike | null | undefined): { sessions: Session[]; damaged: string[] } {
   const damaged: string[] = [];
+  if (!storage) return { sessions: [], damaged };
   const found = new Map<string, Session>();
   try {
     const raw = storage.getItem(LEGACY_SESSIONS_KEY);
@@ -99,7 +101,7 @@ export function readBrowserSessions(storage: StorageLike): { sessions: Session[]
     for (const key of keys) {
       try {
         const parsed = JSON.parse(storage.getItem(key) ?? 'null') as Session | null;
-        if (parsed && typeof parsed === 'object' && typeof parsed.id === 'string') found.set(parsed.id, parsed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.id === 'string' && parsed.id.length > 0) found.set(parsed.id, parsed);
         else damaged.push(key);
       } catch { damaged.push(key); }
     }
@@ -110,7 +112,8 @@ export function readBrowserSessions(storage: StorageLike): { sessions: Session[]
     if (ra !== undefined && rb !== undefined) return ra - rb;
     if (ra !== undefined) return -1;
     if (rb !== undefined) return 1;
-    return String(b.createdAt ?? '') < String(a.createdAt ?? '') ? -1 : 1;
+    const ta = String(a.createdAt ?? ''), tb = String(b.createdAt ?? '');
+    return tb < ta ? -1 : tb > ta ? 1 : 0;
   });
   return { sessions, damaged };
 }
@@ -210,7 +213,8 @@ function sameFingerprint(a: SessionFingerprint | undefined, b: SessionFingerprin
 }
 
 /** Remove migrated v1/v2 browser-storage chat entries once host file ownership (HOST_FLAG_KEY === '1') is confirmed. */
-export function purgeMigratedBrowserSessions(storage: StorageLike): number {
+export function purgeMigratedBrowserSessions(storage: StorageLike | null | undefined): number {
+  if (!storage) return 0;
   try {
     if (storage.getItem(HOST_FLAG_KEY) !== '1') return 0;
     const keys: string[] = [];
@@ -229,10 +233,11 @@ export function purgeMigratedBrowserSessions(storage: StorageLike): number {
 
 export function createSessionWriter(options: SessionWriterOptions) {
   const transport = options.transport;
-  const delayMs = options.delayMs ?? 1_000;
-  const retryMs = options.retryMs ?? 8_000;
-  const bytesPerSecond = options.bytesPerSecond ?? 64 * 1024;
-  const maxDelayMs = Math.max(delayMs, options.maxDelayMs ?? 5_000);
+  const delayMs = Number.isFinite(options.delayMs) && options.delayMs! >= 0 ? options.delayMs! : 1_000;
+  const retryMs = Number.isFinite(options.retryMs) && options.retryMs! > 0 ? options.retryMs! : 8_000;
+  const bytesPerSecond = Number.isFinite(options.bytesPerSecond) && options.bytesPerSecond! > 0 ? options.bytesPerSecond! : 64 * 1024;
+  const rawMaxDelay = Number.isFinite(options.maxDelayMs) && options.maxDelayMs! >= 0 ? options.maxDelayMs! : 5_000;
+  const maxDelayMs = Math.max(delayMs, rawMaxDelay);
   let scheduled: Session[] = [];
   let enabled = options.enabled ?? true;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -300,7 +305,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
     }
     lastResult = { ok: failedIds.size === 0 && failed.length === 0, failed, written, deleted };
     if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
-    if (!lastResult.ok) {
+    if (!lastResult.ok && enabled) {
       // Tried again, a little later each time (up to a minute); the timer never keeps a closing page or process alive.
       failures = Math.min(failures + 1, 6);
       retryTimer = setTimeout(() => { retryTimer = null; if (pending === null) pending = lastSessions; void flush(); }, Math.min(retryMs * 2 ** (failures - 1), 60_000));
@@ -376,6 +381,12 @@ export function createSessionWriter(options: SessionWriterOptions) {
     notOnHost(): Session[] {
       const list = pending ?? lastSessions;
       return list.filter(s => !sameFingerprint(sent.get(s.id), metaOf(s)));
+    },
+    /** Stop all scheduled timers cleanly on unmount/teardown. */
+    dispose() {
+      enabled = false;
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
     },
   };
 }

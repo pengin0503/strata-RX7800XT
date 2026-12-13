@@ -1,9 +1,10 @@
 import { tr } from '../lib/i18n';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Btn, Dialog, Select } from './ui';
 import { TuneRunView, TuneOutcomeCard } from './TuneRunView';
 import { failureDetails, readOutcome } from '../lib/tune-outcome';
 import { go } from '../lib/store';
+import { useImeKeys } from '../lib/ime-keys';
 import { nativeAction, useNative, type NativeJob } from '../lib/native';
 import { TUNE_BLOCK_TEXT, answerNotice, tunePresetAction, tuneStartBlock, tuneStatus, tuneUndo, type TuneProgress, type TunePreset, type TuneResult, type TuneStatus } from '../lib/native-tune';
 
@@ -24,6 +25,10 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
     visionUnavailable?: boolean;
 }) {
     const native = useNative();
+    const ime = useImeKeys();
+    const mountedRef = useRef(true);
+    const busyRef = useRef(false);
+    const reloadSeqRef = useRef(0);
     const [status, setStatus] = useState<TuneStatus | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false);
     const [mode, setMode] = useState<'quick' | 'thorough'>('quick'), [use, setUse] = useState<'chat' | 'coding'>('chat'), [allowSmall, setAllowSmall] = useState(false);
     const [jobId, setJobId] = useState(''), [renaming, setRenaming] = useState<TunePreset | null>(null), [name, setName] = useState('');
@@ -32,32 +37,62 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
     const phase: Phase = job?.state === 'running' ? 'running' : job && job.id === jobId ? 'result' : 'idle';
     const other = native?.jobs.find(j => j.state === 'running' && j.kind !== 'autotune' && j.kind !== 'recheck');
 
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            reloadSeqRef.current += 1;
+        };
+    }, []);
+
     const reload = useCallback(async () => {
-        try { setStatus(await tuneStatus(model, resourceProfile, vision)); setError(''); }
-        catch (e) { setStatus(null); setError(e instanceof Error ? e.message : String(e)); }
+        const seq = ++reloadSeqRef.current;
+        try {
+            const next = await tuneStatus(model, resourceProfile, vision);
+            if (!mountedRef.current || seq !== reloadSeqRef.current) return;
+            setStatus(next);
+            setError('');
+        } catch (e) {
+            if (!mountedRef.current || seq !== reloadSeqRef.current) return;
+            setStatus(null);
+            setError(e instanceof Error ? e.message : String(e));
+        }
     }, [model, resourceProfile, vision]);
     useEffect(() => { if (open && phase !== 'running') void reload(); }, [open, phase, reload, job?.state]);
-    useEffect(() => { if (open && running && !jobId) setJobId(running.id); }, [open, running?.id]);
+    useEffect(() => { if (open && running && !jobId) setJobId(running.id); }, [open, running?.id, jobId]);
+    useEffect(() => { if (!open) setRenaming(null); }, [open]);
 
     async function start(kind: 'autotune' | 'recheck') {
+        if (busyRef.current) return;
+        busyRef.current = true;
         setBusy(true); setError('');
         try {
             const started = await nativeAction<NativeJob>('operations', { kind, args: { model, resourceProfile, vision, ...(visionUnavailable ? { visionUnavailable: true } : {}), mode, use, allowSmallDifferences: allowSmall, presetId: status?.active?.id } });
-            setJobId(started.id);
-        } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-        finally { setBusy(false); }
+            if (mountedRef.current) setJobId(started.id);
+        } catch (e) { if (mountedRef.current) setError(e instanceof Error ? e.message : String(e)); }
+        finally {
+            busyRef.current = false;
+            if (mountedRef.current) setBusy(false);
+        }
     }
     async function act(fn: () => Promise<unknown>) {
+        if (busyRef.current) return;
+        busyRef.current = true;
         setBusy(true); setError('');
-        try { await fn(); await reload(); }
-        catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-        finally { setBusy(false); }
+        try { await fn(); if (mountedRef.current) await reload(); }
+        catch (e) { if (mountedRef.current) setError(e instanceof Error ? e.message : String(e)); }
+        finally {
+            busyRef.current = false;
+            if (mountedRef.current) setBusy(false);
+        }
     }
-    function close() { if (phase !== 'running') setJobId(''); onClose(); }
+    function close() { if (phase !== 'running') setJobId(''); setRenaming(null); onClose(); }
 
     const progress = job?.progress as TuneProgress | undefined;
     const result = job?.state === 'done' ? (job.result as TuneResult | null) : null;
-    const ratio = progress && progress.runsPlanned ? Math.min(0.96, progress.runsDone / progress.runsPlanned) : 0;
+    const ratio = progress && typeof progress.runsPlanned === 'number' && Number.isFinite(progress.runsPlanned) && progress.runsPlanned > 0 && typeof progress.runsDone === 'number' && Number.isFinite(progress.runsDone)
+        ? Math.max(0, Math.min(0.96, progress.runsDone / progress.runsPlanned))
+        : 0;
     const active = status?.active ?? null;
     const block = tuneStartBlock({ busy, otherRunning: !!other, status, error });
     // The one sentence beside a greyed-out Start tuning, in the footer so it is never below the fold of a scrolling body (the same line serves Tune again and Check again).
@@ -68,24 +103,25 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
     let actions;
     if (phase === 'running') {
         body = <TuneRunView progress={progress} ratio={ratio} saving={false}/>;
-        actions = <><Btn onClick={() => void act(() => nativeAction(`operations/${job!.id}/cancel`))} disabled={busy}>{tr("Stop")}</Btn></>;
+        actions = <><Btn onClick={() => { if (job) void act(() => nativeAction(`operations/${job.id}/cancel`)); }} disabled={busy || !job}>{tr("Stop")}</Btn></>;
     } else if (phase === 'result') {
         const outcome = readOutcome(result, job?.state);
         const ok = outcome.tone === 'ok';
         body = <div className="stack"><TuneOutcomeCard outcome={outcome} details={job?.state === 'error' ? (job.details || job.error) : outcome.code === 'failed' || outcome.code === 'busy_pc' ? failureDetails(job?.result as TuneResult | null, native?.hardware) : null}/>{outcome.code === 'faster' ? notice(result?.answers?.class, result?.answers?.default_repeatable) : null}</div>;
         const again = <Btn variant={ok ? undefined : 'primary'} disabled={busy || !!other} onClick={() => void start('autotune')}>{tr(outcome.code === 'faster' || outcome.code === 'already_fastest' || outcome.code === 'still_fast' ? 'Tune again' : 'Try again')}</Btn>;
         actions = <>
-            {status?.can_undo && outcome.code === 'faster' ? <Btn disabled={busy} onClick={() => void act(async () => { await tuneUndo(model, resourceProfile, vision); setJobId(''); })}>{tr("Undo")}</Btn> : null}
+            {status?.can_undo && outcome.code === 'faster' ? <Btn disabled={busy} onClick={() => void act(async () => { await tuneUndo(model, resourceProfile, vision); if (mountedRef.current) setJobId(''); })}>{tr("Undo")}</Btn> : null}
             {why}
             <span className="tune-actions-gap"/>
             {ok ? <>{again}<Btn variant="primary" onClick={() => { close(); go('chat'); }}>{tr(outcome.code === 'faster' ? 'Start chatting' : 'Close')}</Btn></> : <><Btn onClick={close}>{tr("Close")}</Btn>{again}</>}
         </>;
     } else {
         const stale = active && status?.state && status.state !== 'fresh';
+        const gainPct = typeof active?.gain_pct === 'number' && Number.isFinite(active.gain_pct) && active.gain_pct > 0 ? Math.round(active.gain_pct) : null;
         body = <div className="stack">
             {error ? <p className="small inline-error" role="alert">{error}</p> : null}
             {block === 'loading' ? <p className="small muted">{tr("Checking for saved tunings\u2026")}</p> : active ? <div><p className="strong">{tr("Saved tuning in use: {0}", [active.name])}</p>
-                {active.gain_pct ? <p className="small muted">{tr("+{0}% faster answers", [Math.round(active.gain_pct)])}</p> : null}
+                {gainPct !== null ? <p className="small muted">{tr("+{0}% faster answers", [gainPct])}</p> : null}
                 {notice(active.answers?.class, active.answers?.default_repeatable)}
                 {stale ? <p className="small">{status?.state === 'hard' ? tr("This PC changed since it was tuned, so these settings are not used until you tune again.") : tr("This PC or the engine changed since it was tuned. A short check takes about 2 minutes.")}</p> : null}</div>
                 : status ? <p className="small muted">{tr("No saved tuning for these choices yet.")}</p> : null}
@@ -100,7 +136,20 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
                         <Btn size="sm" variant="ghost" disabled={busy} onClick={() => { setRenaming(p); setName(p.name); }}>{tr("Rename")}</Btn>
                         <Btn size="sm" variant="ghost" disabled={busy} onClick={() => void act(() => tunePresetAction(p.id, 'delete'))}>{tr("Delete")}</Btn></span></div>)}
             </section> : null}
-            {renaming ? <div className="row"><input className="st-input" aria-label={tr("Name")} value={name} maxLength={80} onChange={e => setName(e.target.value)}/><Btn size="sm" variant="primary" disabled={!name.trim() || busy} onClick={() => void act(async () => { await tunePresetAction(renaming.id, 'rename', { name: name.trim() }); setRenaming(null); })}>{tr("Save")}</Btn><Btn size="sm" onClick={() => setRenaming(null)}>{tr("Cancel")}</Btn></div> : null}
+            {renaming ? <div className="row"><input className="st-input" aria-label={tr("Name")} value={name} maxLength={80} onChange={e => setName(e.target.value)} {...ime.events} onKeyDown={e => {
+                if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+                    if (e.key === 'Escape' || e.key === 'Process') e.stopPropagation();
+                    return;
+                }
+                if (e.key === 'Enter' && name.trim() && !busy) {
+                    e.preventDefault();
+                    void act(async () => { await tunePresetAction(renaming.id, 'rename', { name: name.trim() }); if (mountedRef.current) setRenaming(null); });
+                } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setRenaming(null);
+                }
+            }}/><Btn size="sm" variant="primary" disabled={!name.trim() || busy} onClick={() => void act(async () => { await tunePresetAction(renaming.id, 'rename', { name: name.trim() }); if (mountedRef.current) setRenaming(null); })}>{tr("Save")}</Btn><Btn size="sm" onClick={() => setRenaming(null)}>{tr("Cancel")}</Btn></div> : null}
         </div>;
         actions = <>
             {why}

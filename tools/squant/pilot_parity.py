@@ -8,10 +8,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, Tuple
 
 import numpy as np
 import torch
@@ -37,21 +39,54 @@ PILOT_PROMPTS = [
 ]
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(text)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def kl_divergence(logits_ref: torch.Tensor, logits_cand: torch.Tensor) -> Tuple[float, float, float]:
     """Compute mean KL(ref || cand), max KL, and top-1 agreement across tokens [T, V]."""
-    p_log = F.log_softmax(logits_ref.to(torch.float32), dim=-1)
-    q_log = F.log_softmax(logits_cand.to(torch.float32), dim=-1)
+    if logits_ref.numel() == 0 or logits_cand.numel() == 0:
+        return 0.0, 0.0, 0.0
+    ref_f = logits_ref.to(torch.float32)
+    cand_f = logits_cand.to(torch.float32)
+    if not (torch.isfinite(ref_f).all() and torch.isfinite(cand_f).all()):
+        return float("inf"), float("inf"), 0.0
+    p_log = F.log_softmax(ref_f, dim=-1)
+    q_log = F.log_softmax(cand_f, dim=-1)
     p = torch.exp(p_log)
-    kl_tok = (p * (p_log - q_log)).sum(dim=-1)
-    top1_agree = (logits_ref.argmax(dim=-1) == logits_cand.argmax(dim=-1)).float().mean().item()
+    terms = torch.where(p > 0.0, p * (p_log - q_log), torch.zeros_like(p))
+    kl_tok = terms.sum(dim=-1).clamp_min(0.0)
+    top1_agree = (ref_f.argmax(dim=-1) == cand_f.argmax(dim=-1)).float().mean().item()
     return float(kl_tok.mean().item()), float(kl_tok.max().item()), float(top1_agree)
 
 
 def run_pilot(model_dir: Path, engram_q8_path: Path, out_json: Path, device: str = "cuda") -> None:
     t0 = time.time()
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
-    # Build calibration + eval token sequences (~1024 tokens for pilot capture + eval)
-    cal_texts = PILOT_PROMPTS * 2
+    # Build eval token sequence (~512 tokens for pilot capture + eval)
     eval_text = "\n\n".join(PILOT_PROMPTS)
     eval_ids = np.array(tok.encode(eval_text, add_special_tokens=True)[:512], dtype=np.int64)
     print(f"[Pilot] Eval sequence length: {len(eval_ids)} tokens")
@@ -71,12 +106,13 @@ def run_pilot(model_dir: Path, engram_q8_path: Path, out_json: Path, device: str
     logits_q8eng = out_q8eng["logits"].detach().cpu()
     kl_eng, kl_eng_max, top1_eng = kl_divergence(logits_bf16, logits_q8eng)
     # Also compute low-entropy (<2.5 nat) KL matching generated-token distribution (09-EVALUATION.md §1.1)
-    p_ref = F.softmax(logits_bf16.float(), dim=-1)
-    ent = -(p_ref * F.log_softmax(logits_bf16.float(), dim=-1)).sum(dim=-1)
+    log_p_ref = F.log_softmax(logits_bf16.float(), dim=-1)
+    p_ref = torch.exp(log_p_ref)
+    ent = -torch.where(p_ref > 0.0, p_ref * log_p_ref, torch.zeros_like(p_ref)).sum(dim=-1)
     low_m = ent < 2.5
     kl_eng_low, _, top1_eng_low = kl_divergence(logits_bf16[low_m], logits_q8eng[low_m]) if low_m.any() else (kl_eng, kl_eng_max, top1_eng)
     print(f"[Q0-02] Engram-Q8.strata vs BF16: all-prompt KL={kl_eng:.6f} (top1={top1_eng*100:.2f}%) | low-entropy KL={kl_eng_low:.6f} (top1={top1_eng_low*100:.2f}%)")
-    assert kl_eng_low < 0.025, f"Engram-Q8 low-entropy parity failed: KL={kl_eng_low}"
+    assert math.isfinite(kl_eng_low) and kl_eng_low < 0.025, f"Engram-Q8 low-entropy parity failed: KL={kl_eng_low}"
 
     # 3. Controlled 3-layer Pilot Capture on Layers 0, 1, 2 (Q1-04)
     print("[Q1-04] Capturing Layer 1 & Layer 2 LatentMoE Hessians on pilot tokens...")
@@ -90,11 +126,12 @@ def run_pilot(model_dir: Path, engram_q8_path: Path, out_json: Path, device: str
     def hook(il: int, e: int, ze: torch.Tensor, h: torch.Tensor, w: torch.Tensor):
         if il not in (1, 2):
             return
-        w2 = (w * w).to(torch.float32)
+        w_abs = w.to(torch.float32).abs()
+        w2 = w_abs * w_abs
         usage[il][e] += float(w2.sum().item())
-        zf = ze.to(torch.float32) * torch.sqrt(w2).unsqueeze(-1)
+        zf = ze.to(torch.float32) * w_abs.unsqueeze(-1)
         H_gu[il].add_(zf.T @ zf)
-        hf = h.to(torch.float32) * torch.sqrt(w2).unsqueeze(-1)
+        hf = h.to(torch.float32) * w_abs.unsqueeze(-1)
         key = (il, e)
         if key not in H_dn_per_e:
             H_dn_per_e[key] = hf.T @ hf
@@ -132,7 +169,10 @@ def run_pilot(model_dir: Path, engram_q8_path: Path, out_json: Path, device: str
         H_layer_h64_map[il] = apply_h64_sym(H_gu[il])
         H_layer_chol_map[il] = damped_cholesky_inv(H_layer_h64_map[il], damp_frac=0.01)
         active_dn = [H_dn_per_e[(il, e)] for e in range(512) if (il, e) in H_dn_per_e]
-        H_dn_mean_map[il] = sum(active_dn) / max(1, len(active_dn))
+        if active_dn:
+            H_dn_mean_map[il] = torch.stack(active_dn, dim=0).mean(dim=0)
+        else:
+            H_dn_mean_map[il] = torch.eye(L_dn[il].shape[-1], device=device, dtype=torch.float32)
 
     # Cache quantized experts by (il, e, code) so identical codes across recipes are never recomputed!
     gu_cache: Dict[Tuple[int, int, str], torch.Tensor] = {}
@@ -147,6 +187,7 @@ def run_pilot(model_dir: Path, engram_q8_path: Path, out_json: Path, device: str
             H_d = H_dn_per_e.get((il, e), H_dn_mean_map[il])
             W_dn = L_dn[il][e]
             s_dn = compute_macaq_smooth_scale(torch.diag(H_d), W_dn.abs().amax(dim=0))
+            s_dn = torch.nan_to_num(s_dn, nan=1.0, posinf=1.0, neginf=1.0).clamp_min(1e-6)
             W_dn_s = W_dn * s_dn.unsqueeze(0)
             H_d_s = H_d / (s_dn.unsqueeze(1) * s_dn.unsqueeze(0))
             Q_dn_s, _ = gptq_flip_quantize_sk_gpu(W_dn_s, H_d_s, cd, max_flips=32)
@@ -189,8 +230,7 @@ def run_pilot(model_dir: Path, engram_q8_path: Path, out_json: Path, device: str
         results["pilot_3layer"][rname] = {"mean_kl": kl_m, "max_kl": kl_x, "top1_agree": top1, "seconds": round(dt_r, 1)}
         print(f"[Q1-06] 3-Layer Pilot {rname:6s}: mean KL={kl_m:.6f}, max KL={kl_x:.6f}, top1={top1*100:.2f}% ({dt_r:.1f}s)", flush=True)
 
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    _atomic_write_text(out_json, json.dumps(results, indent=2))
     print(f"[Pilot] Saved results -> {out_json}")
 
 

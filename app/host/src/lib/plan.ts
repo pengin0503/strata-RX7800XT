@@ -17,29 +17,32 @@ const PLAN_STATES = ['proposed', 'approved', 'rejected', 'running', 'paused', 'd
 const STEP_STATES = ['pending', 'running', 'done', 'failed', 'skipped'];
 
 export function readPlan(raw: unknown): Plan | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const p = raw as Record<string, unknown>;
-  if (typeof p.id !== 'string' || !p.id || !PLAN_STATES.includes(String(p.state)) || !Array.isArray(p.steps)) return null;
+  if (typeof p.id !== 'string' || !p.id || typeof p.state !== 'string' || !PLAN_STATES.includes(p.state) || !Array.isArray(p.steps)) return null;
   const steps: PlanStep[] = [];
   p.steps.forEach((s, i) => {
-    if (!s || typeof s !== 'object') return;
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return;
     const r = s as Record<string, unknown>;
     if (typeof r.text !== 'string' || !r.text.trim()) return;
     steps.push({
       id: typeof r.id === 'string' && r.id ? r.id : `s${i + 1}`, text: r.text,
-      state: STEP_STATES.includes(String(r.state)) ? r.state as StepState : 'pending',
+      state: typeof r.state === 'string' && STEP_STATES.includes(r.state) ? r.state as StepState : 'pending',
       ...(typeof r.detail === 'string' && r.detail ? { detail: r.detail } : {}),
       ...(typeof r.summary === 'string' && r.summary ? { summary: r.summary } : {}),
     });
   });
   if (!steps.length) return null;
-  return { id: p.id, title: typeof p.title === 'string' ? p.title : '', source: p.source === 'goal' ? 'goal' : 'plan', state: p.state as PlanState, steps };
+  return {
+    id: p.id, title: typeof p.title === 'string' ? p.title : '', source: p.source === 'goal' ? 'goal' : 'plan', state: p.state as PlanState, steps,
+    ...(typeof p.caution === 'string' && p.caution ? { caution: p.caution } : {}),
+  };
 }
 
 export function readQueue(raw: unknown): QueuedMessage[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((q): QueuedMessage[] => {
-    if (!q || typeof q !== 'object') return [];
+    if (!q || typeof q !== 'object' || Array.isArray(q)) return [];
     const r = q as Record<string, unknown>;
     return typeof r.id === 'string' && r.id && typeof r.text === 'string' && r.text
       ? [{ id: r.id, text: r.text, deliverAt: r.deliverAt === 'end' ? 'end' : 'step' }] : [];
@@ -84,13 +87,13 @@ export function useQueue(chatId: string | null | undefined): QueuedMessage[] {
 }
 
 export async function loadPlan(chatId: string) {
-  try { applyPlanFrame(chatId, (await api.get<{ plan: unknown }>(`/api/plan?sessionId=${encodeURIComponent(chatId)}`)).plan); }
+  try { applyPlanFrame(chatId, (await api.get<{ plan: unknown }>(`/api/plan?sessionId=${encodeURIComponent(chatId)}`))?.plan); }
   catch { /* an older host has no plan route: no plan */ }
 }
 
 /** The waiting messages. Without `release` this only reads; the host never sends them from here. */
 export async function loadQueue(chatId: string) {
-  try { applyQueueFrame(chatId, (await api.get<{ queue: unknown }>(`/api/chat/queue?sessionId=${encodeURIComponent(chatId)}`)).queue); }
+  try { applyQueueFrame(chatId, (await api.get<{ queue: unknown }>(`/api/chat/queue?sessionId=${encodeURIComponent(chatId)}`))?.queue); }
   catch { /* an older host has no queue route: nothing queued */ }
 }
 
@@ -98,26 +101,26 @@ export async function loadQueue(chatId: string) {
 export async function planEdit(chatId: string, plan: Plan, texts: string[]) {
   const steps = texts.map((text, i) => { const was = plan.steps[i]; return was && was.text === text && was.detail ? { text, detail: was.detail } : text; });
   const result = await api.post<{ plan: unknown }>('/api/plan/edit', { sessionId: chatId, planId: plan.id, steps });
-  applyPlanFrame(chatId, result.plan);
+  applyPlanFrame(chatId, result?.plan);
 }
 
 export async function planReject(chatId: string, planId: string) {
   const result = await api.post<{ plan: unknown }>('/api/plan/reject', { sessionId: chatId, planId });
-  applyPlanFrame(chatId, result.plan);
+  applyPlanFrame(chatId, result?.plan);
 }
 
 /** Approve: the host answers with the plan and the message that carries it out; the caller sends that message as an ordinary turn. */
 export async function planApprove(chatId: string, planId: string): Promise<{ prompt: string }> {
   const result = await api.post<{ plan: unknown; prompt: string }>('/api/plan/approve', { sessionId: chatId, planId });
-  applyPlanFrame(chatId, result.plan);
-  return { prompt: String(result.prompt ?? '') };
+  applyPlanFrame(chatId, result?.plan);
+  return { prompt: String(result?.prompt ?? '') };
 }
 
 /** Put a message behind the running goal. Returns false when no goal is running (409), so the caller can send it the normal way. */
 export async function queueMessage(chatId: string, message: string): Promise<boolean> {
   try {
     const result = await api.post<{ queue: unknown }>('/api/chat/queue', { sessionId: chatId, message });
-    applyQueueFrame(chatId, result.queue);
+    applyQueueFrame(chatId, result?.queue);
     return true;
   } catch (e) {
     if (e instanceof ApiError && e.status === 409) return false;
@@ -128,12 +131,12 @@ export async function queueMessage(chatId: string, message: string): Promise<boo
 /** Take a queued message back before it is sent. */
 export async function cancelQueued(chatId: string, id: string) {
   const result = await api.post<{ queue: unknown }>('/api/chat/queue/cancel', { sessionId: chatId, id });
-  applyQueueFrame(chatId, result.queue);
+  applyQueueFrame(chatId, result?.queue);
 }
 
 /** The step the queued message waits for: the one running now, or the next that has not started. 1-based, 0 if there is none. */
 export function currentStep(plan: Plan | null): number {
-  if (!plan) return 0;
+  if (!plan || !Array.isArray(plan.steps)) return 0;
   const running = plan.steps.findIndex(s => s.state === 'running');
   if (running >= 0) return running + 1;
   const next = plan.steps.findIndex(s => s.state === 'pending');
@@ -142,13 +145,13 @@ export function currentStep(plan: Plan | null): number {
 
 /** The words under a queued message: when it will be sent. The first one goes out after the current step, the next ones after that. */
 export function queuedWhen(item: QueuedMessage, index: number, plan: Plan | null): { id: string; args?: unknown[] } {
-  if (item.deliverAt === 'end') return { id: 'Queued — sends when the goal finishes' };
-  if (index > 0) return { id: 'Queued — sends after that' };
+  if (item?.deliverAt === 'end') return { id: 'Queued — sends when the goal finishes' };
+  if (Number.isFinite(index) && index > 0) return { id: 'Queued — sends after that' };
   const step = currentStep(plan);
   return step > 0 ? { id: 'Queued — sends when step {0} finishes', args: [step] } : { id: 'Queued — sends when the goal finishes' };
 }
 
-export const stepsDone = (plan: Plan) => plan.steps.filter(s => s.state === 'done').length;
+export const stepsDone = (plan: Plan) => (Array.isArray(plan?.steps) ? plan.steps.filter(s => s.state === 'done').length : 0);
 
 /** The stored plan of a chat without asking the host (the one that asks is usePlan, used once per chat). */
 export function usePlanQuiet(chatId: string | null | undefined): Plan | null {

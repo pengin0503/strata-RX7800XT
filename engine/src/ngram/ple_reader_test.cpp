@@ -601,6 +601,28 @@ int selftest(const std::string& dir, uint32_t rb) {
             // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
             check_rows(rd, {5, 5, 6, 7, 5, 0, N - 1, N, 0xFFFFFFFFu, 44, 45}, N, rb, "dedup/edges");
             if (cache == 0) {
+#if defined(__linux__)
+                // Both fixture widths straddle the first boundary (HEADER=192).
+                // A complete page 1 can join page 0, but a use spanning pages 1-2
+                // cannot: that would overflow a two-page slot. Exercise both planners.
+                const char* pair = std::getenv("STRATA_PLE_PAIR_PAGES");
+                const bool paired = pair && std::strcmp(pair, "1") == 0;
+                const uint32_t p1 = (uint32_t) ((ng::PAGE - HEADER + rb - 1) / rb);
+                const uint32_t p2 = (uint32_t) ((2 * ng::PAGE - HEADER + rb - 1) / rb);
+                auto check_reads = [&](std::vector<uint32_t> rows, uint64_t expected) {
+                    const uint64_t before = rd.snapshot().reads;
+                    check_coalescing(rd, rows, N, rb, "page pair");
+                    CHECK(rd.snapshot().reads - before == expected, "page pair: expected %llu reads",
+                          (unsigned long long) expected);
+                };
+                check_reads({p1, 0, p1, N}, paired ? 1 : 2);
+                check_reads({p1, p1 - 1}, paired ? 1 : 2);
+                check_reads({0, p2 - 1}, 2);
+                check_reads({0, p2}, 2);
+                std::vector<uint32_t> dense(65, p1);
+                dense[5] = 0;
+                check_reads(dense, paired ? 1 : 2);
+#endif
                 // batch sizes around the small-buffer bound (64), empty, one, and well above it; each shape twice, big and
                 // small alternating so the reusable overflow vector is reused at a smaller size too
                 for (size_t n : {(size_t) 0, (size_t) 1, (size_t) 2, (size_t) 15, (size_t) 16, (size_t) 63, (size_t) 64,

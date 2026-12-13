@@ -2,22 +2,31 @@
 //
 // The n-gram table (26.8 GiB) stays on the SSD and must never occupy RAM, including the OS file cache. A memory
 // map cannot promise that; an unbuffered read can. On Windows this is FILE_FLAG_NO_BUFFERING | OVERLAPPED with
-// an I/O completion port; on Linux, O_DIRECT preads.  Both issue the reads from a small thread pool (submit only
-// queues), so many reads are in flight: STRATA_IO_THREADS sets its size (default 4 on Windows, 16 on Linux).
+// an I/O completion port; on Linux, native kernel AIO (SYS_io_setup/io_submit/io_getevents/io_destroy) over
+// O_RDONLY | O_DIRECT with automatic fallback to a POSIX pread thread pool (STRATA_IO_THREADS, default 16;
+// 4 on Windows) if kernel AIO is unavailable.
 //
 // Contract of every read: offset, length and buffer address are multiples of `alignment()` (4096 here).
 // Reads past end of file return the bytes that exist; `Completion::bytes` says how many.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace strata::platform {
 
 struct Completion {
-    uint64_t tag = 0;      ///< the caller's tag from `submit`
+    uint64_t tag = 0;      ///< the caller's tag from `submit` / `submit_batch`
     uint32_t bytes = 0;    ///< bytes transferred (short only at end of file)
     bool ok = false;
+};
+
+struct ReadReq {
+    uint64_t offset = 0;   ///< byte offset in file (multiple of `sector_alignment()`)
+    void* buffer = nullptr;///< aligned destination buffer
+    uint32_t length = 0;   ///< byte length (non-zero multiple of `sector_alignment()`)
+    uint64_t tag = 0;      ///< caller tag echoed in `Completion::tag`
 };
 
 /// Pure helper: computes a power-of-two unbuffered I/O alignment >= 4096 from Windows FileStorageInfo / Linux STATX_DIOALIGN.
@@ -49,6 +58,11 @@ public:
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+
+    /// Queue up to `count` reads in a single batch (single syscall on Linux kernel AIO). Returns the number of
+    /// requests queued (0..count); if fewer than `count` were queued, `err` is set. Every queued request
+    /// produces exactly one completion.
+    int submit_batch(const ReadReq* reqs, int count, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.

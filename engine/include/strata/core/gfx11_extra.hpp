@@ -89,6 +89,18 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
             t.push_back({"HIP_FORCE_DEV_KERNARG", "1"});
             t.push_back({"HSA_ENABLE_MWAITX", "0"});
         }
+    } else {
+        // Wave 17 Linux ROCm 10.2 parity: STRATA_GFX1101_V7=1 (opt-in, default OFF) applies the Linux-valid
+        // low-latency & zero-SSD-I/O subset while omitting Windows-only PAL flags and harmful GPU_MAX_HW_QUEUES=1.
+        const char* v7 = std::getenv("STRATA_GFX1101_V7");
+        if (v7 != nullptr && v7[0] == '1') {
+            t.push_back({"STRATA_PLE_RAM_NOPIN", "1"});
+            t.push_back({"STRATA_PCIE_MIN1", "1"});
+            t.push_back({"GPU_STREAMOPS_CP_WAIT", "1"});
+            t.push_back({"HSA_ENABLE_SDMA_GPU_POLL", "1"});
+            t.push_back({"HIP_FORCE_DEV_KERNARG", "1"});
+            t.push_back({"HSA_ENABLE_MWAITX", "0"});
+        }
     }
     return t;
 }

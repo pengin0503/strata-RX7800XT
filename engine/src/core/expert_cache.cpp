@@ -1,8 +1,13 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
 #include "strata/core/wddm_anti_sawtooth.hpp"
+#endif
 #include "strata/core/mira_hot_stage_cache.hpp"
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include "strata/core/sota_expert_cache_hook.hpp"
+#endif
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -17,12 +22,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include "strata/core/on_device.hpp"
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <utility>
 #include <cstring>
 
@@ -62,7 +69,10 @@ bool nvml_device_free(size_t& out) {
             const auto init = (InitFn) (void*) GetProcAddress(h, "nvmlInit_v2");
             const auto bus = (ByBusFn) (void*) GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2");
             const auto m = (MemFn) (void*) GetProcAddress(h, "nvmlDeviceGetMemoryInfo");
-            if (init == nullptr || bus == nullptr || m == nullptr || init() != 0) return;
+            if (init == nullptr || bus == nullptr || m == nullptr || init() != 0) {
+                FreeLibrary(h);
+                return;
+            }
             by_bus = bus;
             mem = m;
         }
@@ -70,11 +80,27 @@ bool nvml_device_free(size_t& out) {
     static const Lib lib;
     if (lib.mem == nullptr) return false;
     int dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-    char bus[32];
-    std::snprintf(bus, sizeof bus, "%08X:%02X:%02X.0", (unsigned) prop.pciDomainID, (unsigned) prop.pciBusID,
-                  (unsigned) prop.pciDeviceID);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static std::atomic<int> bus_state[64];   // 0 = uninit, 1 = initializing, 2 = ready
+    static char bus_cache[64][32];
+    int st = bus_state[dev].load(std::memory_order_acquire);
+    if (st != 2) {
+        int expected = 0;
+        if (bus_state[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+                bus_state[dev].store(0, std::memory_order_release);
+                return false;
+            }
+            std::snprintf(bus_cache[dev], sizeof bus_cache[dev], "%08X:%02X:%02X.0", (unsigned) prop.pciDomainID,
+                          (unsigned) prop.pciBusID, (unsigned) prop.pciDeviceID);
+            bus_state[dev].store(2, std::memory_order_release);
+        } else {
+            while ((st = bus_state[dev].load(std::memory_order_acquire)) == 1) {}
+            if (st != 2) return false;
+        }
+    }
+    const char* bus = bus_cache[dev];
     void* handle = nullptr;
     Memory m{};
     if (lib.by_bus(bus, &handle) != 0 || lib.mem(handle, &m) != 0) return false;
@@ -138,16 +164,6 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
     return 0ULL;
 }
 
-// Low-overhead lock-free hotset hit/miss counters (strictly opt-in via STRATA_ONLINE_HOTSET_TRACKER=1).
-bool hotset_telemetry_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_ONLINE_HOTSET_TRACKER");
-        return v != nullptr && std::strcmp(v, "1") == 0;
-    }();
-    return on;
-}
-std::atomic<uint64_t> g_hotset_hits{0};
-std::atomic<uint64_t> g_hotset_misses{0};
 }  // namespace
 
 // See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the same:
@@ -191,14 +207,17 @@ size_t device_free_bytes() {
             while (std::fgets(line, sizeof line, m))
                 if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
             std::fclose(m);
-            // STRATA_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (said once)
-            static const long gib = [] {
+            // STRATA_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (evaluated dynamically)
+            const long gib = [] {
                 const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB");
                 if (h == nullptr) return 6L;
                 char* end = nullptr;
                 const long v = std::strtol(h, &end, 10);
                 if (end != h && *end == '\0' && v >= 0 && v <= 1024) return v;
-                std::fprintf(stderr, "strata: STRATA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "strata: STRATA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
+                }
                 return 6L;
             }();
             const unsigned long long head = (unsigned long long) gib << 30;
@@ -208,10 +227,8 @@ size_t device_free_bytes() {
     }
 #endif
 #if defined(STRATA_EC_NVML_FREE)
-    static const bool device_wide = [] {
-        const char* v = std::getenv("STRATA_VRAM_FREE");
-        return v != nullptr && std::strcmp(v, "device") == 0;
-    }();
+    const char* vram_free_env = std::getenv("STRATA_VRAM_FREE");
+    const bool device_wide = (vram_free_env != nullptr && std::strcmp(vram_free_env, "device") == 0);
     if (device_wide) {
         size_t nvml_b = 0;
         const bool got = nvml_device_free(nvml_b);
@@ -229,8 +246,7 @@ size_t device_free_bytes() {
     }
 #endif
 #if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-    static const bool sysfs_vram = sysfs_vram_accounting_env_enabled();
-    if (sysfs_vram) {
+    if (sysfs_vram_accounting_env_enabled()) {
         const SysfsVramInfo sysfs = query_linux_amdgpu_sysfs_vram();
         static std::atomic<bool> said_sysfs{false};
         if (!said_sysfs.exchange(true)) {
@@ -258,418 +274,14 @@ size_t device_free_bytes() {
     return free_b;
 }
 
-bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) {
-        err = "read_expert_profile: cannot open " + path;
-        return false;
-    }
-    char magic[4] = {0, 0, 0, 0};
-    uint32_t hdr[5] = {0, 0, 0, 0, 0};
-    if (std::fread(magic, 1, 4, f) != 4 || std::fread(hdr, 4, 5, f) != 5) {
-        std::fclose(f);
-        err = "read_expert_profile: " + path + " is too short to hold a header";
-        return false;
-    }
-    if (std::memcmp(magic, "STRP", 4) != 0) {
-        std::fclose(f);
-        err = "read_expert_profile: " + path + " does not start with STRP";
-        return false;
-    }
-    const uint32_t version = hdr[0], nl = hdr[1], ne = hdr[2], want = hdr[3], n_ranked = hdr[4];
-    // the version comes first: the fields after it are only known to be these in a version 1 file, so a later
-    // format is refused by its number rather than read as if it were this one
-    if (version != 1) {
-        std::fclose(f);
-        char buf[256];
-        std::snprintf(buf, sizeof buf,
-                      "read_expert_profile: %s is a version %u profile but this engine reads version 1 - it was "
-                      "written by a different release's tools/make_profile.py or --expert-profile-save",
-                      path.c_str(), version);
-        err = buf;
-        return false;
-    }
-    if ((int64_t) nl != n_layers || (int64_t) ne != n_expert) {
-        std::fclose(f);
-        char buf[256];
-        std::snprintf(buf, sizeof buf,
-                      "read_expert_profile: %s is %ux%u but this model is %lldx%lld - it is a profile for a "
-                      "different artifact", path.c_str(), nl, ne, (long long) n_layers, (long long) n_expert);
-        err = buf;
-        return false;
-    }
-    if (n_ranked > want) {
-        std::fclose(f);
-        err = "read_expert_profile: the header claims more ranked pairs than slots";
-        return false;
-    }
-    ranked.assign(n_ranked, {0, 0});
-    std::vector<uint16_t> raw((size_t) n_ranked * 2);
-    if (n_ranked > 0 && std::fread(raw.data(), 2, (size_t) n_ranked * 2, f) != (size_t) n_ranked * 2) {
-        std::fclose(f);
-        err = "read_expert_profile: the ranked list is truncated";
-        return false;
-    }
-    std::fclose(f);
-    for (uint32_t i = 0; i < n_ranked; ++i) {
-        const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
-            char buf[256];
-            std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range",
-                          i, l, e);
-            err = buf;
-            return false;
-        }
-        ranked[(size_t) i] = {l, e};
-    }
-    slots = (int64_t) want;
-    return true;
-}
-
-std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
-                                                              const std::vector<uint8_t>& resident,
-                                                              const std::vector<double>& heat,
-                                                              const std::vector<std::pair<int32_t, int32_t>>& prior) {
-    if (n_layers <= 0 || n_expert <= 0) return {};
-    if ((uint64_t) n_layers > (std::numeric_limits<size_t>::max)() / (uint64_t) n_expert) return {};
-    const size_t n = (size_t) ((uint64_t) n_layers * (uint64_t) n_expert);
-    std::vector<int64_t> prior_rank(n, INT64_MAX);
-    for (size_t r = 0; r < prior.size(); ++r) {
-        const auto [l, e] = prior[r];
-        if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) {
-            int64_t& pr = prior_rank[(size_t) (l * n_expert + e)];
-            if (pr == INT64_MAX) pr = (int64_t) r;
-        }
-    }
-    std::vector<int64_t> order(n);
-    for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
-    auto res = [&](int64_t i) { return (size_t) i < resident.size() && resident[(size_t) i] != 0; };
-    auto ht = [&](int64_t i) {
-        if ((size_t) i >= heat.size()) return 0.0;
-        const double v = heat[(size_t) i];
-        return std::isfinite(v) ? v : -std::numeric_limits<double>::infinity();
-    };
-    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-        if (res(a) != res(b)) return res(a);
-        if (ht(a) != ht(b)) return ht(a) > ht(b);
-        if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
-        return a < b;
-    });
-    std::vector<std::pair<int32_t, int32_t>> ranked(n);
-    for (size_t r = 0; r < n; ++r)
-        ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
-    return ranked;
-}
-
-bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
-    if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
-        err = "write_expert_profile: the model's layout does not fit the format";
-        return false;
-    }
-    std::vector<int32_t> table((size_t) (n_layers * n_expert), -1);
-    std::vector<uint16_t> pairs;
-    pairs.reserve(ranked.size() * 2);
-    for (size_t r = 0; r < ranked.size(); ++r) {
-        const auto [l, e] = ranked[r];
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
-            err = "write_expert_profile: a ranked pair is out of range";
-            return false;
-        }
-        table[(size_t) (l * n_expert + e)] = (int32_t) r;
-        pairs.push_back((uint16_t) l);
-        pairs.push_back((uint16_t) e);
-    }
-    const uint32_t hdr[5] = {1u, (uint32_t) n_layers, (uint32_t) n_expert, (uint32_t) ranked.size(),
-                             (uint32_t) ranked.size()};
-    const std::string tmp = path + ".tmp";
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (f == nullptr) {
-        err = "write_expert_profile: cannot create " + tmp;
-        return false;
-    }
-    // the format is little-endian (make_profile.py's "<"): so is every machine this engine runs on
-    bool ok = std::fwrite("STRP", 1, 4, f) == 4 && std::fwrite(hdr, 4, 5, f) == 5 &&
-              (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
-              std::fwrite(table.data(), 4, table.size(), f) == table.size();
-    ok = (std::fclose(f) == 0) && ok;
-    std::error_code ec;
-    if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
-    if (!ok || ec) {
-        std::filesystem::remove(tmp, ec);
-        err = "write_expert_profile: cannot write " + path;
-        return false;
-    }
-    return true;
-}
-
 ExpertCache::~ExpertCache() { close(); }
 
 namespace ec_test {   // strata/core/expert_cache_refuse.hpp: tests only, null in the engine
 bool (*refuse_segment_call)(const char* call, int64_t seg) = nullptr;
 }  // namespace ec_test
 
-// ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
-// runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
-// and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
-#if !defined(STRATA_EC_NO_VMM)
-namespace {
-struct Vmm {
-    CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
-    CUresult (CUDAAPI* attribute)(int*, CUdevice_attribute, CUdevice) = nullptr;
-    CUresult (CUDAAPI* granularity)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) = nullptr;
-    CUresult (CUDAAPI* reserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
-    CUresult (CUDAAPI* address_free)(CUdeviceptr, size_t) = nullptr;
-    CUresult (CUDAAPI* create)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*,
-                               unsigned long long) = nullptr;
-    CUresult (CUDAAPI* release)(CUmemGenericAllocationHandle) = nullptr;
-    CUresult (CUDAAPI* map)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
-    CUresult (CUDAAPI* unmap)(CUdeviceptr, size_t) = nullptr;
-    CUresult (CUDAAPI* set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
-    bool ok = false;
-};
 
-template <class F> bool entry(const char* name, F& f) {
-    void* p = nullptr;
-    cudaDriverEntryPointQueryResult q{};
-#if CUDART_VERSION >= 12050
-    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else
-    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
-    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    f = reinterpret_cast<F>(p);
-    return true;
-}
-
-const Vmm& vmm() {
-    static const Vmm v = [] {
-        Vmm x;
-        x.ok = entry("cuDeviceGet", x.device_get) && entry("cuDeviceGetAttribute", x.attribute) &&
-               entry("cuMemGetAllocationGranularity", x.granularity) && entry("cuMemAddressReserve", x.reserve) &&
-               entry("cuMemAddressFree", x.address_free) && entry("cuMemCreate", x.create) &&
-               entry("cuMemRelease", x.release) && entry("cuMemMap", x.map) && entry("cuMemUnmap", x.unmap) &&
-               entry("cuMemSetAccess", x.set_access);
-        return x;
-    }();
-    return v;
-}
-
-CUmemAllocationProp device_prop(int dev) {
-    CUmemAllocationProp prop{};
-    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = dev;
-    return prop;
-}
-
-// one segment: a physical allocation mapped at `va`, readable and writable by this device
-bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned long long& handle) {
-    const CUmemAllocationProp prop = device_prop(dev);
-    CUmemGenericAllocationHandle h = 0;
-    if (v.create(&h, bytes, &prop, 0) != CUDA_SUCCESS) return false;
-    if (v.map(va, bytes, 0, h, 0) != CUDA_SUCCESS) {
-        v.release(h);
-        return false;
-    }
-    CUmemAccessDesc access{};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = dev;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (v.set_access(va, bytes, &access, 1) != CUDA_SUCCESS) {
-        v.unmap(va, bytes);
-        v.release(h);
-        return false;
-    }
-    handle = (unsigned long long) h;
-    return true;
-}
-}  // namespace
-#endif
-
-#if !defined(STRATA_EC_NO_VMM)
-// the driver and this GPU offer the virtual memory functions the segmented arena needs (the check open_segmented makes first)
-static bool segmented_supported() {
-    const Vmm& v = vmm();
-    int dev = 0, supported = 0;
-    CUdevice cu = 0;
-    return v.ok && cudaGetDevice(&dev) == cudaSuccess && v.device_get(&cu, dev) == CUDA_SUCCESS &&
-           v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS && supported;
-}
-#endif
-
-bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
-#if defined(STRATA_EC_NO_VMM)
-    (void) want;
-    err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
-    return false;
-#else
-    const Vmm& v = vmm();
-    int dev = 0, supported = 0;
-    CUdevice cu = 0;
-    if (!v.ok || cudaGetDevice(&dev) != cudaSuccess || v.device_get(&cu, dev) != CUDA_SUCCESS ||
-        v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) != CUDA_SUCCESS ||
-        !supported) {
-        err = "ExpertCache: --vram-elastic needs the driver's virtual memory management, which this GPU or driver "
-              "does not offer";
-        return false;
-    }
-    const CUmemAllocationProp prop = device_prop(dev);
-    size_t gran = 0;
-    if (v.granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || gran == 0) {
-        err = "ExpertCache: cannot read the driver's allocation granularity";
-        return false;
-    }
-    const uint64_t g = (uint64_t) gran;
-    const uint64_t total = (want + g - 1) / g * g;
-    seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
-    CUdeviceptr va = 0;
-    if (v.reserve(&va, (size_t) total, 0, 0, 0) != CUDA_SUCCESS) {
-        err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
-        return false;
-    }
-    base_ = reinterpret_cast<uint8_t*>(va);
-    reserved_ = total;
-    for (uint64_t at = 0; at < total; at += (uint64_t) seg_) {
-        segs_.push_back(0);
-        seg_size_.push_back((int64_t) std::min<uint64_t>((uint64_t) seg_, total - at));
-    }
-    for (size_t i = 0; i < segs_.size(); ++i) {
-        if (!map_segment(v, dev, va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i],
-                         segs_[i])) {
-            char buf[200];
-            std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
-                          "segmented cache could not be allocated", i + 1, segs_.size(),
-                          (double) seg_size_[i] / 1073741824.0);
-            err = buf;   // "cudaMalloc failed": the auto cache's smaller-retry path reads it as an allocation failure
-            release_segmented();
-            return false;
-        }
-        mapped_segs_ = (int64_t) i + 1;
-    }
-    return true;
-#endif
-}
-
-void ExpertCache::release_segmented() {
-#if !defined(STRATA_EC_NO_VMM)
-    const Vmm& v = vmm();
-    if (base_ != nullptr) cudaDeviceSynchronize();
-    const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
-    for (size_t i = 0; i < segs_.size(); ++i)
-        if (segs_[i] != 0) {
-            // a handle past mapped_segs_ is one a shrink unmapped and the driver did not take back: released only
-            if (i < (size_t) mapped_segs_) v.unmap(va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i]);
-            v.release((CUmemGenericAllocationHandle) segs_[i]);
-        }
-    if (base_ != nullptr && reserved_ > 0) v.address_free(va, (size_t) reserved_);
-#endif
-    segs_.clear();
-    seg_size_.clear();
-    mapped_segs_ = 0;
-    reserved_ = 0;
-    base_ = nullptr;
-}
-
-int64_t ExpertCache::mapped_bytes() const {
-    if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
-    int64_t b = 0;
-    for (int64_t i = 0; i < mapped_segs_; ++i) b += seg_size_[(size_t) i];
-    return b;
-}
-
-int64_t ExpertCache::slots_within(int64_t bytes) const {
-    if (bytes >= full_bytes()) return slots_;
-    if (bytes <= 0) return 0;
-    if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
-    // off_[i + 1] is slot i's end: count the slots whose end is at most `bytes`
-    return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
-}
-
-bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
-    if (segs_.empty()) {
-        err = "the expert cache is not segmented (the engine needs --vram-elastic)";
-        return false;
-    }
-#if defined(STRATA_EC_NO_VMM)
-    (void) keep_bytes;
-    return false;
-#else
-    const Vmm& v = vmm();
-    const int64_t clamped_keep = keep_bytes > 0 ? keep_bytes : 0;
-    int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && at < clamped_keep) at += seg_size_[(size_t) keep++];
-    if (keep >= mapped_segs_) return true;
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
-    auto refused = [](const char* call, int64_t seg) {
-        return ec_test::refuse_segment_call != nullptr && ec_test::refuse_segment_call(call, seg);
-    };
-    for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
-        const CUdeviceptr p = va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_);
-        if (refused("unmap", i) || v.unmap(p, (size_t) seg_size_[(size_t) i]) != CUDA_SUCCESS) {
-            err = "the driver refused to release an expert-cache segment";
-            live_slots_ = slots_within(mapped_bytes());   // segment i is still mapped: [0, i] stay
-            return false;
-        }
-        mapped_segs_ = i;   // unmapped: its slots are gone, whether or not the driver takes the handle back
-        if (refused("release", i) || v.release((CUmemGenericAllocationHandle) segs_[(size_t) i]) != CUDA_SUCCESS) {
-            err = "the driver refused to release an expert-cache segment";
-            live_slots_ = slots_within(mapped_bytes());   // the handle stays in segs_[i]: grow and close release it again
-            return false;
-        }
-        segs_[(size_t) i] = 0;
-    }
-    live_slots_ = slots_within(mapped_bytes());
-    return true;
-#endif
-}
-
-bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
-    if (segs_.empty()) {
-        err = "the expert cache is not segmented (the engine needs --vram-elastic)";
-        return false;
-    }
-#if defined(STRATA_EC_NO_VMM)
-    (void) want_bytes;
-    return false;
-#else
-    const Vmm& v = vmm();
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
-    int64_t at = mapped_bytes();
-    while (mapped_segs_ < (int64_t) segs_.size() && at + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
-        const size_t i = (size_t) mapped_segs_;
-        if (segs_[i] != 0) {   // a shrink unmapped this segment and the driver kept its handle then: it goes back first
-            if (v.release((CUmemGenericAllocationHandle) segs_[i]) != CUDA_SUCCESS) {
-                err = "the driver has no VRAM for another expert-cache segment";
-                live_slots_ = slots_within(mapped_bytes());
-                return false;
-            }
-            segs_[i] = 0;
-        }
-        if (!map_segment(v, dev, va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i],
-                         segs_[i])) {
-            (void) cudaGetLastError();
-            err = "the driver has no VRAM for another expert-cache segment";
-            live_slots_ = slots_within(mapped_bytes());
-            return false;
-        }
-        at += seg_size_[i];
-        ++mapped_segs_;
-    }
-    live_slots_ = slots_within(mapped_bytes());
-    return true;
-#endif
-}
+#include "expert_cache_vmm_profile.inl"
 
 #if defined(STRATA_USE_HIP)
 bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
@@ -705,7 +317,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         return false;
     }
 
-    if ((uint64_t) n_slots > (std::numeric_limits<uint64_t>::max)() / (uint64_t) blob_bytes ||
+    if ((blob_bytes > 1 && n_slots > (std::numeric_limits<int32_t>::max)()) ||
+        (uint64_t) n_slots > (std::numeric_limits<size_t>::max)() / (uint64_t) blob_bytes ||
         (uint64_t) n_layers > (std::numeric_limits<size_t>::max)() / (uint64_t) n_expert) {
         err = "ExpertCache: requested slot arena or residency table size overflows";
         return false;
@@ -733,17 +346,19 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         if (!wddm_anti_sawtooth_enabled()) free_b = device_free_bytes();
-#else
-        free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
-#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+#elif defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        bool got_sysfs = false;
         if (sysfs_vram_accounting_env_enabled()) {
             const SysfsVramInfo sysfs = query_linux_amdgpu_sysfs_vram();
             if (sysfs.ok) {
                 free_b = (size_t) sysfs.free_bytes();
                 total_b = (size_t) sysfs.total_bytes;
+                got_sysfs = true;
             }
         }
-#endif
+        if (!got_sysfs) free_b = device_free_bytes();   // unified memory / fallback
+#else
+        free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
 #endif
         if (safe_cap_b > 0) {
             const uint64_t used_b = (total_b >= free_b) ? (uint64_t) (total_b - free_b) : 0ULL;
@@ -764,7 +379,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
                           "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
                           "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
                           (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
-                          (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
+                          (double) free_b / 1073741824.0,
+                          (double) (total_b >= free_b ? total_b - free_b : 0) / 1073741824.0,
                           (double) total_b / 1073741824.0);
             err = buf;
             return false;
@@ -816,7 +432,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         return false;
     }
 
-    residency_.assign((size_t) (n_layers * n_expert), kNotResident);
+    residency_.assign((size_t) n_layers * (size_t) n_expert, kNotResident);
     slots_ = n_slots;
     live_slots_ = n_slots;
     n_layers_ = n_layers;
@@ -846,12 +462,21 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
                      (long long) n_layers, (long long) n_slots, (long long) blob_bytes,
                      (double) want / 1073741824.0);
     }
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if (blob_bytes > 1 && sota_expert_cache_hook_active()) {
+        sota_expert_cache_emit_telemetry_once("expert_cache.open", n_layers, n_expert, n_slots, blob_bytes);
+    }
+#endif
     return true;
 }
 
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
                              std::string& err) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
+    if (slot_bytes.size() > (size_t) (std::numeric_limits<int32_t>::max)()) {
+        err = "ExpertCache: slot count exceeds int32 limit";
+        return false;
+    }
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
@@ -868,6 +493,10 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         }
         off[i + 1] = off[i] + stride;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
+    }
+    if (off.back() > (uint64_t) (std::numeric_limits<int64_t>::max)()) {
+        err = "ExpertCache: sized slot arena exceeds int64 limit";
+        return false;
     }
     // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
@@ -904,10 +533,30 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
                      (unsigned long long) hb.min_slot_bytes,
                      (unsigned long long) hb.max_slot_bytes);
     }
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if (sota_expert_cache_hook_active()) {
+        sota_expert_cache_emit_telemetry_once("expert_cache.open_sized", n_layers, n_expert, slots_, blob_);
+    }
+#endif
     return true;
 }
 
+namespace {
+bool drain_universal_h2d_if_active(std::string& err);
+}  // namespace
+
 void ExpertCache::close() {
+    {
+        std::string drain_err;
+        // The first failed handoff already attempts a copy-stream drain.
+        // Retry before unmapping an arena. If even that fence fails, close()
+        // has no error return; stop without destructors rather than free a
+        // possible DMA target or proceed to reuse it in open().
+        if (!drain_universal_h2d_if_active(drain_err) && !drain_universal_h2d_if_active(drain_err)) {
+            std::fprintf(stderr, "ExpertCache::close: unsafe to unmap pending DMA: %s\n", drain_err.c_str());
+            std::_Exit(EXIT_FAILURE);
+        }
+    }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     const uint64_t freed_b = (segs_.empty() && !vmm_ && base_ != nullptr) ? (uint64_t) full_bytes() : 0ULL;
 #endif
@@ -959,23 +608,15 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    const int32_t slot = residency_[(size_t) (layer * n_expert_ + expert)];
+    const int32_t slot = residency_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
     // Deterministic eviction guard: a slot outside [0, live_slots_) is never treated as resident.
-    const int32_t effective = (slot >= 0 && slot < live_slots_) ? slot : kNotResident;
-    if (hotset_telemetry_enabled()) {
-        if (effective != kNotResident) {
-            g_hotset_hits.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            g_hotset_misses.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    return effective;
+    return (slot >= 0 && slot < live_slots_) ? slot : kNotResident;
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    const size_t at = (size_t) (layer * n_expert_ + expert);
+    const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (residency_[at] != kNotResident) {
         return (residency_[at] < live_slots_) ? residency_[at] : kNotResident;
     }
@@ -1030,7 +671,11 @@ bool ExpertCache::scrub_loan_boundary(int32_t first_lent_slot, std::string& err,
 bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot", slot);
     const size_t cap = slot_capacity(slot);
-    const size_t n = (size_t) (bytes > 0 && (size_t) bytes <= cap ? bytes : (int64_t) cap);
+    if (bytes > 0 && (uint64_t) bytes > (uint64_t) cap) {
+        err = "ExpertCache::fill_slot: blob size exceeds slot capacity";
+        return false;
+    }
+    const size_t n = bytes > 0 ? (size_t) bytes : cap;
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot: slot " + std::to_string(slot) + " is outside 0.." +
@@ -1057,7 +702,11 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_blocking", slot);
     const size_t cap = slot_capacity(slot);
-    const size_t n = (size_t) (bytes > 0 && (size_t) bytes <= cap ? bytes : (int64_t) cap);
+    if (bytes > 0 && (uint64_t) bytes > (uint64_t) cap) {
+        err = "ExpertCache::fill_slot_blocking: blob size exceeds slot capacity";
+        return false;
+    }
+    const size_t n = bytes > 0 ? (size_t) bytes : cap;
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot_blocking: slot outside the arena";
@@ -1090,19 +739,42 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     return true;
 }
 
+namespace {
+
+// Lane 5 / Round-4 hardened: Quantization-agnostic & model-agnostic Zen 5 64-byte aligned double-buffered
+#include "universal_h2d.inl"
+
+bool drain_universal_h2d_if_active(std::string& err) {
+    return universal_h2d_pool().sync_and_handoff(err, nullptr, true);
+}
+
+}  // namespace
+
 bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_queued", slot);
     const size_t cap = slot_capacity(slot);
-    const size_t n = (size_t) (bytes > 0 && (size_t) bytes <= cap ? bytes : (int64_t) cap);
+    if (bytes > 0 && (uint64_t) bytes > (uint64_t) cap) {
+        err = "ExpertCache::fill_slot_queued: blob size exceeds slot capacity";
+        return false;
+    }
+    const size_t n = bytes > 0 ? (size_t) bytes : cap;
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr || host_blob == nullptr) {
         err = dst == nullptr ? "ExpertCache::fill_slot_queued: slot outside the arena"
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+    const size_t tail_len = (n < cap) ? std::min<size_t>(512, cap - n) : 0;
+    const BlobPart part{host_blob, n, 0};
+    bool staged = false;
+    if (!universal_h2d_pool().try_submit(dst, &part, 1, n, cap, staged, err)) return false;
+    if (staged) {
+        ++fills_;
+        return true;
+    }
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
-    if (e == cudaSuccess && n < cap) {
-        e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) 0);
+    if (e == cudaSuccess && tail_len > 0) {
+        e = cudaMemsetAsync(dst + n, 0, tail_len, (cudaStream_t) 0);
     }
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
@@ -1122,6 +794,15 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
     }
     uint64_t total = 0, max_end = 0;
     for (int i = 0; i < n; ++i) {
+        if (parts[i].n > 0 && parts[i].p == nullptr) {
+            err = "ExpertCache::fill_slot_queued_parts: null part pointer";
+            return false;
+        }
+        if (parts[i].n > (std::numeric_limits<uint64_t>::max)() - total ||
+            parts[i].at > (std::numeric_limits<uint64_t>::max)() - parts[i].n) {
+            err = "ExpertCache::fill_slot_queued_parts: part size/offset overflow";
+            return false;
+        }
         total += parts[i].n;
         max_end = std::max<uint64_t>(max_end, parts[i].at + parts[i].n);
     }
@@ -1129,20 +810,25 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
     }
-    for (int i = 0; i < n; ++i) {
-        const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice,
-                                              (cudaStream_t) 0);
-        if (e != cudaSuccess) {
-            err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
-            return false;
+    const size_t tail_len = (max_end < (uint64_t) cap) ? std::min<size_t>(512, cap - (size_t) max_end) : 0;
+    bool staged = false;
+    if (!universal_h2d_pool().try_submit(dst, parts, n, (size_t) max_end, cap, staged, err)) return false;
+    if (!staged) {
+        for (int i = 0; i < n; ++i) {
+            if (parts[i].n == 0) continue;
+            const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice,
+                                                  (cudaStream_t) 0);
+            if (e != cudaSuccess) {
+                err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
+                return false;
+            }
         }
-    }
-    if (max_end < (uint64_t) cap) {
-        const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end),
-                                              (cudaStream_t) 0);
-        if (e != cudaSuccess) {
-            err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
-            return false;
+        if (tail_len > 0) {
+            const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, tail_len, (cudaStream_t) 0);
+            if (e != cudaSuccess) {
+                err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
+                return false;
+            }
         }
     }
     ++fills_;
@@ -1150,6 +836,10 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
 }
 
 bool ExpertCache::sync_queued(std::string& err) {
+    // The opt-in is read dynamically. Never strand earlier work if it changed before this fence.
+    bool fenced = false;
+    if (!universal_h2d_pool().sync_and_handoff(err, &fenced)) return false;
+    if (fenced) return true;
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
@@ -1159,19 +849,25 @@ bool ExpertCache::sync_queued(std::string& err) {
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const int64_t nb = bytes > 0 && bytes <= blob_ ? bytes : blob_;
     const uint8_t* src = device_slot(slot);
-    if (src == nullptr) {
+    const size_t cap = slot_capacity(slot);
+    if (src == nullptr || cap == 0) {
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;
     }
-    if (host_blob == nullptr || nb <= 0) {
+    if (bytes > 0 && (uint64_t) bytes > (uint64_t) cap) {
+        err = "ExpertCache::verify_slot: byte count exceeds slot capacity";
+        return false;
+    }
+    const size_t nb = bytes > 0 ? (size_t) bytes : cap;
+    if (host_blob == nullptr || nb == 0) {
         err = "ExpertCache::verify_slot: invalid host blob or byte count";
         return false;
     }
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
+    if (!drain_universal_h2d_if_active(err)) return false;
     std::vector<uint8_t> got((size_t) nb);
     const cudaError_t e = cudaMemcpy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {
@@ -1183,8 +879,8 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         while (first < (size_t) nb && got[first] == host_blob[first]) ++first;
         char buf[256];
         std::snprintf(buf, sizeof buf,
-                      "ExpertCache::verify_slot: slot %d differs from the arena at byte %llu (of %lld)",
-                      (int) slot, (unsigned long long) first, (long long) blob_);
+                      "ExpertCache::verify_slot: slot %d differs from the arena at byte %llu (of %llu)",
+                      (int) slot, (unsigned long long) first, (unsigned long long) nb);
         err = buf;
         return false;
     }

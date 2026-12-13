@@ -259,6 +259,10 @@ async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
     Ok(out)
 }
 
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Result<StagedUpdate, String> {
     let updater = updater_for(app)?;
     let update = match updater.check().await.map_err(|e| e.to_string())? {
@@ -266,13 +270,13 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
         None => return Err("There is no newer version of the Strata app.".into()),
     };
     {
-        let mut p = progress.lock().unwrap();
+        let mut p = lock_unpoisoned(&progress);
         *p = Progress { state: "downloading", version: Some(update.version.clone()), ..Default::default() };
     }
     let on_chunk = {
         let progress = progress.clone();
         move |chunk: usize, total: Option<u64>| {
-            let mut p = progress.lock().unwrap();
+            let mut p = lock_unpoisoned(&progress);
             p.downloaded += chunk as u64;
             p.total = total.unwrap_or(p.total);
         }
@@ -283,11 +287,11 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
 
 async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<Mutex<Progress>>) {
     let fail = |message: String| {
-        let mut p = progress.lock().unwrap();
+        let mut p = lock_unpoisoned(&progress);
         p.state = "error";
         p.error = Some(message);
     };
-    progress.lock().unwrap().state = "installing";
+    lock_unpoisoned(&progress).state = "installing";
     #[cfg(windows)]
     {
         // Stop the App Host and Control Python tree before starting NSIS so DLLs/_bz2.pyd are unlocked (#7396).
@@ -298,12 +302,12 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
     // Job Object, so `launch_installer` starts NSIS outside the job before exiting; elsewhere `update.install` replaces in place.
     match launch_installer(&staged_update.update.version, &staged_update.bytes) {
         Ok(()) => {
-            progress.lock().unwrap().state = "done";
+            lock_unpoisoned(&progress).state = "done";
             app.exit(0);
         }
         Err(first) => match staged_update.update.install(&staged_update.bytes) {
             Ok(()) => {
-                progress.lock().unwrap().state = "done";
+                lock_unpoisoned(&progress).state = "done";
                 app.restart();
             }
             Err(e) => fail(format!("{first}; {e}")),
@@ -314,11 +318,11 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
 async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
     match stage_download(&app, &progress).await {
         Ok(ready) => {
-            *staged.lock().unwrap() = Some(ready);
-            progress.lock().unwrap().state = "staged";
+            *lock_unpoisoned(&staged) = Some(ready);
+            lock_unpoisoned(&progress).state = "staged";
         }
         Err(message) => {
-            let mut p = progress.lock().unwrap();
+            let mut p = lock_unpoisoned(&progress);
             p.state = "error";
             p.error = Some(message);
         }
@@ -326,13 +330,13 @@ async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: A
 }
 
 async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
-    let existing = staged.lock().unwrap().take();
+    let existing = lock_unpoisoned(&staged).take();
     let ready = match existing {
         Some(s) => s,
         None => match stage_download(&app, &progress).await {
             Ok(s) => s,
             Err(message) => {
-                let mut p = progress.lock().unwrap();
+                let mut p = lock_unpoisoned(&progress);
                 p.state = "error";
                 p.error = Some(message);
                 return;
@@ -395,6 +399,24 @@ fn same(a: &str, b: &str) -> bool {
 /// OS UI operation, so wait for Tauri's main thread to finish it before
 /// answering the host. In particular, WebView2 and macOS reject window work
 /// from this listener thread.
+fn set_title_on_main_thread(app: &AppHandle, title: &str) -> bool {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    let title = title.to_owned();
+    if app
+        .run_on_main_thread(move || {
+            let ok = tauri::Manager::get_webview_window(&app_for_main, "main")
+                .map(|w| w.set_title(&title).is_ok())
+                .unwrap_or(false);
+            let _ = sent.send(ok);
+        })
+        .is_err()
+    {
+        return false;
+    }
+    received.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+}
+
 fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &str, helper: &str, name: &str) -> Result<(), String> {
     let (sent, received) = mpsc::sync_channel(1);
     let app_for_main = app.clone();
@@ -430,7 +452,10 @@ fn handle(
     let mut lines = head.lines();
     let request = lines.next().unwrap_or_default().to_string();
     let supplied = lines
-        .find_map(|l| l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")))
+        .find_map(|l| {
+            let (name, val) = l.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("authorization").then_some(val)
+        })
         .map(|v| v.trim().trim_start_matches("Bearer ").to_string())
         .unwrap_or_default();
     if !same(&supplied, token) {
@@ -445,47 +470,46 @@ fn handle(
         },
         ("POST", "/app-update/download") => {
             {
-                let mut p = progress.lock().unwrap();
+                let mut p = lock_unpoisoned(&progress);
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
                 }
-                if p.state == "staged" && staged.lock().unwrap().is_some() {
+                if p.state == "staged" && lock_unpoisoned(&staged).is_some() {
                     return respond(&mut stream, "200 OK", &p.json());
                 }
                 *p = Progress { state: "downloading", ..Default::default() };
             }
             tauri::async_runtime::spawn(download_only(app.clone(), progress.clone(), staged.clone()));
-            respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
+            respond(&mut stream, "202 Accepted", &lock_unpoisoned(&progress).json());
         }
         ("POST", "/app-update/apply") => {
             let ready = {
-                let mut p = progress.lock().unwrap();
+                let mut p = lock_unpoisoned(&progress);
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
                 }
-                let taken = staged.lock().unwrap().take();
-                if taken.is_none() {
+                let Some(taken) = lock_unpoisoned(&staged).take() else {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "No downloaded app update is staged." }));
-                }
+                };
                 p.state = "installing";
-                taken.unwrap()
+                taken
             };
-            let snap = progress.lock().unwrap().json();
+            let snap = lock_unpoisoned(&progress).json();
             respond(&mut stream, "202 Accepted", &snap);
             tauri::async_runtime::spawn(apply_bytes(app.clone(), ready, progress.clone()));
         }
         ("POST", "/app-update/install") => {
             {
-                let mut p = progress.lock().unwrap();
+                let mut p = lock_unpoisoned(&progress);
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
                 }
                 *p = Progress { state: "downloading", ..Default::default() };
             }
             tauri::async_runtime::spawn(install(app.clone(), progress.clone(), staged.clone()));
-            respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
+            respond(&mut stream, "202 Accepted", &lock_unpoisoned(&progress).json());
         }
-        ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &progress.lock().unwrap().json()),
+        ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &lock_unpoisoned(&progress).json()),
         ("POST", p) if p.starts_with("/shell/helper?") => {
             let session = crate::shell::query_value(p, "sessionId").unwrap_or_default();
             let helper = crate::shell::query_value(p, "helperId").unwrap_or_default();
@@ -498,7 +522,7 @@ fn handle(
         ("POST", p) if p.starts_with("/shell/title") => {
             let title = crate::shell::clean_text(&crate::shell::query_value(p, "title").unwrap_or_default(), 120);
             let updated = if !title.is_empty() {
-                tauri::Manager::get_webview_window(app, "main").map(|w| w.set_title(&title).is_ok()).unwrap_or(false)
+                set_title_on_main_thread(app, &title)
             } else {
                 false
             };

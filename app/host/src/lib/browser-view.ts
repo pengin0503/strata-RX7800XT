@@ -55,12 +55,35 @@ const views = new Map<string, BrowserViewState>();
 const fetched = new Set<string>();
 const listeners = new Set<() => void>();
 
+function subscribeBrowserViews(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => { listeners.delete(fn); };
+}
+
 function notify() {
-  for (const fn of listeners) fn();
+  for (const fn of [...listeners]) {
+    try { fn(); } catch { /* ignore listener error */ }
+  }
 }
 
 export function browserTabId(sessionId: string): string {
   return `browser:${sessionId}`;
+}
+
+function validViewport(v: unknown): v is BrowserViewport {
+  return Boolean(
+    v && typeof v === 'object'
+    && Number.isFinite((v as BrowserViewport).width) && (v as BrowserViewport).width > 0
+    && Number.isFinite((v as BrowserViewport).height) && (v as BrowserViewport).height > 0,
+  );
+}
+
+function validCursor(c: unknown): c is BrowserCursor {
+  return Boolean(
+    c && typeof c === 'object'
+    && Number.isFinite((c as BrowserCursor).x)
+    && Number.isFinite((c as BrowserCursor).y),
+  );
 }
 
 export function applyBrowserViewEvent(raw: unknown): void {
@@ -79,12 +102,12 @@ export function applyBrowserViewEvent(raw: unknown): void {
     title: typeof incoming.title === 'string' ? incoming.title : (prev?.title ?? 'Live Browser'),
     isLocalStage: typeof incoming.isLocalStage === 'boolean' ? incoming.isLocalStage : (prev?.isLocalStage ?? false),
     stageHtml: active ? (incoming.stageHtml !== undefined ? incoming.stageHtml : (prev?.stageHtml ?? null)) : null,
-    viewport: incoming.viewport ?? prev?.viewport ?? { width: 1280, height: 800, preset: 'desktop' },
-    cursor: incoming.cursor ?? prev?.cursor ?? { x: 640, y: 360, visible: false, label: null, clicking: false, clickSeq: 0 },
+    viewport: validViewport(incoming.viewport) ? incoming.viewport : (prev?.viewport ?? { width: 1280, height: 800, preset: 'desktop' }),
+    cursor: validCursor(incoming.cursor) ? incoming.cursor : (prev?.cursor ?? { x: 640, y: 360, visible: false, label: null, clicking: false, clickSeq: 0 }),
     highlight: active ? (incoming.highlight !== undefined ? incoming.highlight : (prev?.highlight ?? null)) : null,
     steps: Array.isArray(incoming.steps) ? incoming.steps : (prev?.steps ?? []),
     consoleErrors: Array.isArray(incoming.consoleErrors) ? incoming.consoleErrors : (prev?.consoleErrors ?? []),
-    updatedAt: typeof incoming.updatedAt === 'number' ? incoming.updatedAt : Date.now(),
+    updatedAt: typeof incoming.updatedAt === 'number' && Number.isFinite(incoming.updatedAt) ? incoming.updatedAt : Date.now(),
     frame: active ? (typeof incoming.frame === 'string' && incoming.frame ? incoming.frame : prev?.frame ?? null) : null,
   };
   views.set(sid, next);
@@ -94,17 +117,29 @@ export function applyBrowserViewEvent(raw: unknown): void {
 
 export function useBrowserView(sessionId: string | undefined): BrowserViewState | null {
   const view = useSyncExternalStore(
-    fn => { listeners.add(fn); return () => listeners.delete(fn); },
+    subscribeBrowserViews,
     () => (sessionId ? views.get(sessionId) ?? null : null),
     () => null,
   );
 
   useEffect(() => {
     if (!sessionId || fetched.has(sessionId)) return;
+    let cancelled = false;
+    let settled = false;
     fetched.add(sessionId);
     api.get<{ state: BrowserViewState | null }>(`/api/visual-browser/state?sessionId=${encodeURIComponent(sessionId)}`)
-      .then(res => { if (res?.state) applyBrowserViewEvent(res.state); })
-      .catch(() => { /* optional state probe */ });
+      .then(res => {
+        settled = true;
+        if (!cancelled && fetched.has(sessionId) && res?.state) applyBrowserViewEvent(res.state);
+      })
+      .catch(() => {
+        settled = true;
+        if (!views.has(sessionId)) fetched.delete(sessionId);
+      });
+    return () => {
+      cancelled = true;
+      if (!settled && !views.has(sessionId)) fetched.delete(sessionId);
+    };
   }, [sessionId]);
 
   return view;

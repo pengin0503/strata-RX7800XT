@@ -86,22 +86,25 @@ class ApiHarness:
                                         env=None if self.env is None else quiet_crash_env(dict(self.env)),
                                         stdout=self._log, stderr=subprocess.STDOUT)
         except OSError as e:
+            self.close()
             raise MeasurementError(f"the worker could not be started: {e}") from e
 
         deadline = time.monotonic() + self.boot_timeout_s
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
+                code, tail = self._proc.returncode, self._log_tail()
+                self.close()
                 raise MeasurementError(
-                    f"the worker exited with code {self._proc.returncode} before becoming ready"
-                    + self._log_tail())
+                    f"the worker exited with code {code} before becoming ready" + tail)
             try:
                 with loopback.urlopen(f"{self.url}/health", timeout=2) as response:
                     if response.status == 200:
                         return
             except (urllib.error.URLError, OSError):
                 time.sleep(0.2)
-        raise MeasurementError(f"the worker did not answer /health within {self.boot_timeout_s:.0f}s"
-                               + self._log_tail())
+        tail = self._log_tail()
+        self.close()
+        raise MeasurementError(f"the worker did not answer /health within {self.boot_timeout_s:.0f}s" + tail)
 
     def _log_tail(self, limit: int = 500) -> str:
         if self._log is None:
@@ -122,17 +125,24 @@ class ApiHarness:
 
     def close(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
             try:
+                self._proc.terminate()
                 self._proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                try:
+                    self._proc.kill()
+                    self._proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
+                pass
         self._proc = None
         if self._log is not None:
             try:
                 self._log.close()
             except OSError:
                 pass
+            self._log = None
 
     def __enter__(self) -> "ApiHarness":
         self.start()
@@ -185,25 +195,38 @@ class ApiHarness:
                         frame = json.loads(payload)
                     except json.JSONDecodeError:
                         continue
-                    if frame.get("error"):
-                        raise MeasurementError(
-                            f"the worker reported an error: {frame['error'].get('message')}")
-                    if frame.get("usage"):
+                    if not isinstance(frame, dict):
+                        continue
+                    err_obj = frame.get("error")
+                    if err_obj:
+                        msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                        raise MeasurementError(f"the worker reported an error: {msg}")
+                    if isinstance(frame.get("usage"), dict):
                         usage = frame["usage"]
-                    choice = (frame.get("choices") or [{}])[0]
-                    delta = choice.get("delta") or {}
+                    choices = frame.get("choices")
+                    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+                    raw_delta = choice.get("delta")
+                    delta = raw_delta if isinstance(raw_delta, dict) else {}
                     piece = delta.get("content") or delta.get("reasoning_content")
-                    if piece:
+                    if isinstance(piece, str) and piece:
                         if first_token_at is None:
                             first_token_at = time.monotonic()
-                        if delta.get("content"):
+                        if isinstance(delta.get("content"), str) and delta.get("content"):
                             text_parts.append(delta["content"])
-                        else:
+                        elif isinstance(delta.get("reasoning_content"), str) and delta.get("reasoning_content"):
                             reasoning_parts.append(delta["reasoning_content"])
                     if choice.get("finish_reason"):
                         finish = choice["finish_reason"]
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")[:400]
+            try:
+                detail = e.read().decode("utf-8", errors="replace")[:400]
+            except OSError:
+                detail = ""
+            finally:
+                try:
+                    e.close()
+                except Exception:  # noqa: BLE001
+                    pass
             raise MeasurementError(f"the worker refused the request ({e.code}): {detail}") from None
         except (urllib.error.URLError, OSError) as e:
             raise MeasurementError(f"the request failed: {e}" + self._log_tail()) from None
@@ -270,7 +293,12 @@ def make_api_measure(*, python: Path | str, serve_dir: Path, config_path: Path, 
 
     from strata_control.tune_apply import apply_args_to_config, args_to_argv
 
-    base = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    try:
+        base = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise MeasurementError(f"could not read config {config_path}: {e}") from None
+    if not isinstance(base, dict):
+        raise MeasurementError(f"config {config_path} must be a JSON object")
 
     def measure(candidate) -> dict[str, float]:
         args = getattr(candidate, "args", candidate)

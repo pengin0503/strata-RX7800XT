@@ -89,8 +89,24 @@ pub fn colrv1_font_present(dirs: &[PathBuf]) -> Option<PathBuf> {
     found
 }
 
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// The configuration file's text: the system's own rules, then the rejection of the COLRv1 faces, then the outline family preferred.
 pub fn config_text(system_config: &str) -> String {
+    let escaped_system_config = xml_escape(system_config);
     let mut lines: Vec<String> = vec![
         "<?xml version=\"1.0\"?>".into(),
         "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">".into(),
@@ -98,7 +114,7 @@ pub fn config_text(system_config: &str) -> String {
         "     so those faces are hidden from the window; every other font is the system's own setup, included first.".into(),
         "     Off: STRATA_FONT_CONFIG=off. Your own file: set FONTCONFIG_FILE yourself. -->".into(),
         "<fontconfig>".into(),
-        format!("  <include ignore_missing=\"yes\">{system_config}</include>"),
+        format!("  <include ignore_missing=\"yes\">{escaped_system_config}</include>"),
         "  <selectfont>".into(),
     ];
     // fontconfig rejects a font only inside <selectfont>
@@ -145,12 +161,18 @@ pub fn ensure_config(dir: &Path, system_config: &Path) -> Option<PathBuf> {
 ///   3. `STRATA_FONT_CONFIG=<path>`: that file, when it exists.
 ///   4. no COLRv1 font installed: nothing.
 pub fn config_for(env: &dyn Fn(&str) -> Option<String>, dir: &Path, dirs: &[PathBuf], system_config: &Path) -> Option<PathBuf> {
-    if env("FONTCONFIG_FILE").is_some() || env("STRATA_FONT_CONFIG").as_deref() == Some(OFF) {
+    if env("FONTCONFIG_FILE").is_some_and(|v| !v.trim().is_empty()) {
         return None;
     }
     if let Some(custom) = env("STRATA_FONT_CONFIG") {
-        let p = PathBuf::from(custom);
-        return p.is_file().then_some(p);
+        let trimmed = custom.trim();
+        if trimmed.eq_ignore_ascii_case(OFF) {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return p.is_file().then_some(p);
+        }
     }
     colrv1_font_present(dirs)?;
     ensure_config(dir, system_config)

@@ -254,12 +254,20 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
     return j == images.size();
 }
 
+// Reject length and endpoint mismatches before walking a long shared
+// prompt. Endpoints are never proof of a hit: compare all IDs and images.
+template<class Token>
+bool conversation_prefix_possible(const ConversationCheckpoint& c, const std::vector<Token>& prompt) {
+    const size_t n = c.ids.size();
+    return n && n < prompt.size() && c.ids.front() == prompt.front() && c.ids.back() == prompt[n - 1];
+}
+
 template<class Token>
 int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
                             const std::vector<ConversationImageKey>& images) {
     const size_t n = c.ids.size();
     // The last prompt token always starts the next verify window.
-    if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
+    if (!conversation_prefix_possible(c, prompt) || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
@@ -267,6 +275,35 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     }
     if (j != c.imgs.size()) return 0;
     return (int64_t) n;
+}
+
+// Checkpoints can be unsorted, from different branches, or tied. Try the
+// longest plausible one first: a match dominates every shorter candidate.
+// On a false lead retain the original strict, first-on-tie full scan.
+template<class Token>
+const ConversationCheckpoint* conversation_checkpoint_above(const std::vector<ConversationCheckpoint>& checks,
+                                                            const std::vector<Token>& prompt,
+                                                            const std::vector<ConversationImageKey>& images,
+                                                            int64_t floor) {
+    const ConversationCheckpoint* lead = nullptr;
+    int64_t longest = floor;
+    for (const auto& c : checks) {
+        if ((int64_t) c.ids.size() <= longest || !conversation_prefix_possible(c, prompt)) continue;
+        lead = &c;
+        longest = (int64_t) c.ids.size();
+        if (c.ids.size() == prompt.size() - 1) break;
+    }
+    if (!lead || conversation_prefix(*lead, prompt, images)) return lead;
+    const ConversationCheckpoint* best = nullptr;
+    for (const auto& c : checks) {
+        if (&c == lead || (int64_t) c.ids.size() <= floor) continue;
+        if (conversation_prefix(c, prompt, images)) {
+            best = &c;
+            floor = (int64_t) c.ids.size();
+            if (floor == longest) break;
+        }
+    }
+    return best;
 }
 
 inline constexpr int conversation_cache_swap_default_block_mib = 0;
@@ -369,19 +406,26 @@ public:
     }
 
     template<class Token>
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+               int64_t floor_tokens = 0) const {
         Match best;
-        // Ties prefer the most recently parked branch. The caller prefers its
-        // already-active state when that offers the same prefix length.
+        // Ties prefer the most recently parked branch, then its live state.
+        // An already active session/slot of equal length wins before either.
+        int64_t floor = std::max<int64_t>(0, floor_tokens);
+        if (prompt.empty() || (size_t) floor >= prompt.size() - 1) return best;
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
             if (e.cvec != cvec) continue;
-            auto consider = [&](const ConversationCheckpoint& c, bool live) {
-                const int64_t n = conversation_prefix(c, prompt, images);
-                if (n > best.tokens) best = {i, n, live, serials_[i]};
-            };
-            consider(e.live, true);
-            for (const auto& c : e.checkpoints) consider(c, false);
+            if ((int64_t) e.live.ids.size() > floor && conversation_prefix(e.live, prompt, images)) {
+                floor = (int64_t) e.live.ids.size();
+                best = {i, floor, true, serials_[i]};
+                if ((size_t) floor == prompt.size() - 1) break;
+            }
+            if (const auto* c = conversation_checkpoint_above(e.checkpoints, prompt, images, floor)) {
+                floor = (int64_t) c->ids.size();
+                best = {i, floor, false, serials_[i]};
+                if ((size_t) floor == prompt.size() - 1) break;
+            }
         }
         return best;
     }

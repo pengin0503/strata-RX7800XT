@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import math
 import os
 import shutil
 import sys
@@ -165,6 +166,8 @@ def installed_model_config(name: str, catalog=None) -> Path:
 def _engine_exe(cfg: dict[str, Any]) -> str:
     from strata_control import engine_component
     ref = cfg.get("exe")
+    if not ref:
+        raise ValueError("configuration is missing an engine 'exe' path")
     if engine_component.is_reference(ref):
         return engine_component.expand(ref, cfg, full=False)
     p = Path(ref)
@@ -235,16 +238,19 @@ def report(a: argparse.Namespace) -> int:
 def _write_status(path: str | None, payload: dict[str, Any]) -> None:
     if not path:
         return
+    tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        tmp = path + ".tmp"
         Path(tmp).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
         _atomic_mod.replace(tmp, path)
     except OSError:
-        pass
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def minutes_text(seconds: float | None) -> str:
-    if seconds is None:
+    if seconds is None or isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
         return ""
     m = max(1, int(round(seconds / 60.0)))
     return f"about {m} min left"
@@ -328,11 +334,20 @@ def auto(a: argparse.Namespace) -> int:
     concurrency = 1 if concurrency is None else int(concurrency)
     if concurrency != 1 and not 2 <= concurrency <= 8:
         return _fail("--concurrency is a number of requests from 2 to 8", 2, machine)
-    exe = _engine_exe(cfg)
+    try:
+        exe = _engine_exe(cfg)
+    except ValueError as e:
+        return _fail(str(e), 2, machine)
     if not Path(exe).exists():
         return _fail(f"no engine was found at {exe}", 5, machine)
+    if a.minutes is not None and (not math.isfinite(a.minutes) or a.minutes <= 0):
+        return _fail("--time must be a positive finite number of minutes", 2, machine)
+    if not math.isfinite(a.boot_timeout) or a.boot_timeout <= 0:
+        return _fail("--boot-timeout must be a positive finite number of seconds", 2, machine)
     identity = presets.current_identity(cfg, exe=exe)
-    backend = (identity.get("engine") or {}).get("backend") or engine_component.detect_backend()[0] or "cpu"
+    detected = engine_component.detect_backend()
+    detected_backend = detected[0] if isinstance(detected, (list, tuple)) and detected else None
+    backend = (identity.get("engine") or {}).get("backend") or cfg.get("backend") or detected_backend or "cpu"
     flags = tuning.engine_flag_inventory(Path(exe), wanted=tuning.dimension_flags() | tune_knobs.arm_flags())
     opts = autotune.Options(mode=a.mode, goal=goal, reserve_mib=reserve, ram_wish_pct=a.leave_ram, use=a.use,
                             allow_placement=a.allow_small_differences, allow_nonrepeatable=a.allow_not_repeatable,
@@ -356,12 +371,17 @@ def auto(a: argparse.Namespace) -> int:
 
     def progress(p: dict[str, Any]) -> None:
         state.update(p)
-        state["minutes_left"] = None if p.get("eta_s") is None else max(1, int(round(p["eta_s"] / 60.0)))
-        state["text"] = (f"Finding the fastest settings for your PC… {minutes_text(p.get('eta_s'))}"
-                         if p.get("eta_s") is not None else "Finding the fastest settings for your PC…")
+        eta = p.get("eta_s")
+        eta_ok = isinstance(eta, (int, float)) and not isinstance(eta, bool) and math.isfinite(eta)
+        state["minutes_left"] = max(1, int(round(eta / 60.0))) if eta_ok else None
+        eta_words = minutes_text(eta) if eta_ok else ""
+        state["text"] = (f"Finding the fastest settings for your PC… {eta_words}"
+                         if eta_words else "Finding the fastest settings for your PC…")
         _write_status(a.status_file, state)
-        brackets = ", ".join(x for x in (run_words(p), minutes_text(p["eta_s"]) if p.get("eta_s") else "") if x)
-        say(f"[{p.get('elapsed_s', 0) // 60:>3d}m] {p['message']}" + (f"  ({brackets})" if brackets else ""))
+        brackets = ", ".join(x for x in (run_words(p), eta_words if eta_ok and eta else "") if x)
+        raw_elapsed = p.get("elapsed_s")
+        elapsed_m = int(raw_elapsed) // 60 if isinstance(raw_elapsed, (int, float)) and not isinstance(raw_elapsed, bool) and math.isfinite(raw_elapsed) else 0
+        say(f"[{elapsed_m:>3d}m] {p.get('message', '')}" + (f"  ({brackets})" if brackets else ""))
 
     workdir = Path(a.work_dir) if a.work_dir else Path(tempfile.mkdtemp(prefix="strata-tune-"))
     if not a.work_dir:
@@ -371,7 +391,8 @@ def auto(a: argparse.Namespace) -> int:
                             boot_timeout_s=a.boot_timeout, lock=_lock_factory(a, say), log=say)
     base_args = [str(x) for x in cfg.get("args") or []]
     # the wish becomes part of the base: leave-room asks the engine for the reserve if the configuration has none yet
-    if goal == "room" and reserve and "--vram-reserve-mib" not in base_args and ctx.family == "flash-next" \
+    has_vram_reserve = any(x == "--vram-reserve-mib" or x.startswith("--vram-reserve-mib=") for x in base_args)
+    if goal == "room" and reserve and not has_vram_reserve and ctx.family == "flash-next" \
             and backend in ("cuda", "hip") and (flags is None or "--vram-reserve-mib" in flags):
         base_args += ["--vram-reserve-mib", str(reserve)]
         ctx.base_args = list(base_args)
@@ -509,7 +530,17 @@ def presets_command(a: argparse.Namespace) -> int:
         if cmd == "export":
             data = presets.export_preset(a.preset)
             if a.file:
-                Path(a.file).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                dest = Path(a.file)
+                tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+                try:
+                    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                    _atomic_mod.replace(tmp, dest)
+                except BaseException:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
                 return _print({"file": a.file}, machine, f"Wrote {a.file}")
             print(json.dumps(data, indent=2, ensure_ascii=False))
             return 0
@@ -571,8 +602,8 @@ def _sources_words(where: dict[str, str], args: list[str]) -> str:
     if not where:
         return "Every setting is chosen automatically."
     lines = ["Where your settings come from (everything not listed is chosen automatically):"]
-    shown = [(f"{flag} {tune_knobs._current(args, flag) or ''}".rstrip(), SOURCE_WORDS[key]) for flag, key in where.items()]
-    width = max(len(s) for s, _w in shown)
+    shown = [(f"{flag} {tune_knobs._current(args, flag) or ''}".rstrip(), SOURCE_WORDS.get(key, str(key))) for flag, key in where.items()]
+    width = max((len(s) for s, _w in shown), default=0)
     lines += [f"  {s.ljust(width)}  {w}" for s, w in shown]
     return "\n".join(lines)
 
@@ -628,7 +659,7 @@ def _recheck(a: argparse.Namespace, machine: bool) -> int:
     compare_baseline = (presets.engine_changed(old_identity.get("engine") or {}, ident.get("engine") or {})
                         or old_identity.get("memory_policy") != ident.get("memory_policy"))
     opts = autotune.Options(use=saved_choices.get("use", "chat"))
-    ctx = autotune.context_from_config(cfg, engine_backend=(ident.get("engine") or {}).get("backend"), opts=opts,
+    ctx = autotune.context_from_config(cfg, engine_backend=(ident.get("engine") or {}).get("backend") or cfg.get("backend"), opts=opts,
                                        engine_flags=tuning.engine_flag_inventory(
                                            Path(exe), wanted=tuning.dimension_flags() | tune_knobs.arm_flags()))
     say = (lambda s: None) if machine else (lambda s: print(s, file=sys.stderr, flush=True))
@@ -652,6 +683,7 @@ def _recheck(a: argparse.Namespace, machine: bool) -> int:
     _write_status(a.status_file, state)
     human = {"keep": "Still as fast as when it was saved. Kept.",
              "retune": "Not as fast as before: " + str(out.get("reason")) + "\nYou can tune again with: strata tune auto",
-             "inconclusive": "Could not tell (the PC was busy). Kept; try again later."}[out["verdict"]]
+             "inconclusive": "Could not tell (the PC was busy). Kept; try again later."}.get(
+                 out.get("verdict"), str(out.get("reason") or out.get("verdict") or "Re-check finished."))
     return _print({"verdict": out["verdict"], "reason": out.get("reason"), "result": {k: v for k, v in out.items() if k != "identity"},
                    "preset": _summary(updated)}, machine, human)

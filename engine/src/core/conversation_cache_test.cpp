@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -238,7 +239,52 @@ void publication_allocation_failures() {
 }
 }
 
+// A cheap first/last ID test cannot decide an actual hit. Compare even
+// unsorted siblings with the original full scan, preserving first-on-tie.
+static void checked_prefix_lookup() {
+    std::mt19937 rng(920);
+    for (int iteration = 0; iteration < 3000; ++iteration) {
+        std::vector<int64_t> prompt(1 + rng() % 256);
+        for (auto& id : prompt) id = rng() % 10000;
+        const std::vector<ConversationImageKey> images = {{3, 122}, {85, 137}};
+        const int64_t floor = rng() % (prompt.size() + 1);
+        std::vector<ConversationCheckpoint> candidates(13);
+        const ConversationCheckpoint* winner = nullptr;
+        int64_t longest = floor;
+        for (auto& c : candidates) {
+            const size_t n = rng() % (prompt.size() + 1);
+            c.ids.assign(prompt.begin(), prompt.begin() + n);
+            for (const auto& im : images) if (im.start < (int64_t) n) c.imgs.push_back(im);
+            if (n && rng() % 2) c.ids[rng() % n] += 1;
+            if (!c.imgs.empty() && rng() % 3 == 0) c.imgs.back().hash += 1;
+            if (n >= prompt.size() || (int64_t) n <= longest || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin()))
+                continue;
+            bool matching = true;
+            for (size_t j = 0; j < c.imgs.size(); ++j) matching &= c.imgs[j] == images[j];
+            if (matching) { longest = (int64_t) n; winner = &c; }
+        }
+        allocation_count = 0;
+        count_allocations = true;
+        const auto* found = conversation_checkpoint_above(candidates, prompt, images, floor);
+        count_allocations = false;
+        check(found == winner && allocation_count == 0, "longest exact checkpoint with no lookup allocation");
+    }
+    ConversationCache cache(1 << 20, 4);
+    auto s = image({1,2,3,4});
+    s.checkpoints.resize(2);
+    s.checkpoints[0].ids = {1,2,3,4};
+    s.checkpoints[1].ids = {1,2,3};
+    check(cache.put(std::move(s)), "floor fixture admitted");
+    const std::vector<int64_t> q{1,2,3,4,5};
+    check(cache.best(q, {}, true, 3).live, "live wins equal size checkpoint");
+    check(cache.best(q, {}, true, 4).tokens == 0, "equal active floor must not be replaced");
+    auto wide = q;
+    wide[1] += (int64_t{1} << 32);
+    check(!cache.best(wide, {}, true).tokens, "never truncate int64 comparisons");
+}
+
 int main() {
+    checked_prefix_lookup();
     publication_allocation_failures();
     pool_reclaim_allocation_failure();
     {

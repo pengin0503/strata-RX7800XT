@@ -15,25 +15,35 @@ STRATA_ROWS_FN inline __m256i dot4(__m256i codes, __m256i act) {
 
 template <int NT> STRATA_ROWS_FN
 inline void row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, float* res) {
-    __m256 acc[NT];
-    float corr[NT];
-    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.f; }
+    alignas(64) __m256 acc0[NT], acc1[NT];
+    alignas(64) float corr[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc0[t] = _mm256_setzero_ps();
+        acc1[t] = _mm256_setzero_ps();
+        corr[t] = 0.f;
+    }
     for (int b = 0; b < nblocks; ++b) {
         const uint8_t* blk = row + (size_t) b * 18;
+        if (b + 16 < nblocks) {
+            _mm_prefetch((const char*) (blk + 288), _MM_HINT_T0);
+            _mm_prefetch((const char*) (blk + 576), _MM_HINT_T1);
+        }
         const float d = h2f(blk);
         __m256i lo, hi;
         unpack64(blk + 2, lo, hi);
         for (int t = 0; t < NT; ++t) {
             const int8_t* q = a[t]->q + b * 64;
+            if (b + 4 < nblocks) _mm_prefetch((const char*) (q + 256), _MM_HINT_T0);
             const __m256i s0 = dot4(lo, _mm256_loadu_si256((const __m256i*) q));
             const __m256i s1 = dot4(hi, _mm256_loadu_si256((const __m256i*) (q + 32)));
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b]), _mm256_cvtepi32_ps(s0), acc[t]);
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b + 1]), _mm256_cvtepi32_ps(s1), acc[t]);
+            acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b]),     _mm256_cvtepi32_ps(s0), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b + 1]), _mm256_cvtepi32_ps(s1), acc1[t]);
             corr[t] += d * (a[t]->hx[2 * b] + a[t]->hx[2 * b + 1]);
         }
     }
     for (int t = 0; t < NT; ++t) {
-        const __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
+        const __m256 sum = _mm256_add_ps(acc0[t], acc1[t]);
+        const __m128 h = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
         const __m128 s = _mm_add_ps(h, _mm_movehl_ps(h, h));
         res[t] = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s))) - corr[t];
     }
@@ -41,8 +51,9 @@ inline void row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, flo
 
 template <int NT> STRATA_ROWS_FN
 void rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1) {
-    float res[NT];
+    alignas(64) float res[NT];
     for (int r = r0; r < r1; ++r) {
+        if (r + 1 < r1) _mm_prefetch((const char*) (w + (size_t) (r + 1) * row_bytes), _MM_HINT_T1);
         row_multi<NT>(w + (size_t) r * row_bytes, a, nblocks, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }

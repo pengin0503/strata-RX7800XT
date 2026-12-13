@@ -10,7 +10,8 @@
  * (runs the person's command; asks first in Manual and is refused in Plan). A person's own tool server (a web address or a program)
  * is added as `mcp__custom-<name>__...` and asks first in Manual like any connected tool.
  */
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { GROUP_IDS, TOOL_GROUPS } from './tools-catalog.mjs';
 import { SHELLS, clampTimeoutSec } from './custom-command-run.mjs';
@@ -27,9 +28,11 @@ export const COMMANDS_SERVER = 'strata-commands';
 const slug = value => String(value).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'tool';
 const clean = (value, max) => String(value ?? '').replace(/\0/g, '').slice(0, max);
 
+const isValidTimeoutSec = v => v !== null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) >= 1 && Number(v) <= 3600;
+
 function normalize(raw, platform = process.platform) {
-  const r = raw && typeof raw === 'object' ? raw : {};
-  const search = r.search && typeof r.search === 'object' ? r.search : {};
+  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const search = r.search && typeof r.search === 'object' && !Array.isArray(r.search) ? r.search : {};
   return {
     off: [...new Set((Array.isArray(r.off) ? r.off : []).filter(id => GROUP_IDS.includes(id)))],
     search: { provider: SEARCH_PROVIDERS.includes(search.provider) ? search.provider : 'builtin', key: typeof search.key === 'string' ? search.key : '' },
@@ -40,8 +43,8 @@ function normalize(raw, platform = process.platform) {
     runAsAdmin: r.runAsAdmin === true,
     // #5737: folders the assistant may not touch, in any mode (blocked-folders.mjs; the approval gate refuses calls that name them)
     blockedFolders: [...new Set((Array.isArray(r.blockedFolders) ? r.blockedFolders : []).map(f => checkFolder(f, platform).folder).filter(Boolean))].slice(0, MAX_BLOCKED),
-    custom: (Array.isArray(r.custom) ? r.custom : []).filter(t => t && NAME.test(t.name ?? '') && KINDS.includes(t.kind)).slice(0, MAX_CUSTOM).map(t => ({
-      id: String(t.id), name: String(t.name), about: clean(t.about, 300), kind: t.kind, enabled: t.enabled !== false,
+    custom: (Array.isArray(r.custom) ? r.custom : []).filter(t => t && typeof t === 'object' && !Array.isArray(t) && typeof t.name === 'string' && NAME.test(t.name) && KINDS.includes(t.kind)).slice(0, MAX_CUSTOM).map(t => ({
+      id: clean(t.id, 64) || slug(t.name), name: clean(t.name, 40), about: clean(t.about, 300), kind: t.kind, enabled: t.enabled !== false,
       instructions: clean(t.instructions, 20000), command: clean(t.command, 2000), address: clean(t.address, 2000),
       args: (Array.isArray(t.args) ? t.args : []).slice(0, 50).map(a => clean(a, 1000)),
       // a command tool's folder, shell and time allowed (custom-command-run.mjs); '' / 'auto' / 120 when not set
@@ -51,6 +54,7 @@ function normalize(raw, platform = process.platform) {
 }
 
 function validateCustom(body, existing) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Give the tool a short name: letters, numbers, spaces or hyphens.');
   const name = String(body?.name ?? '').trim();
   if (!NAME.test(name)) throw new Error('Give the tool a short name: letters, numbers, spaces or hyphens.');
   const about = clean(body?.about, 300).trim();
@@ -71,7 +75,7 @@ function validateCustom(body, existing) {
     if (/[\r\n]/.test(out.cwd)) throw new Error('Put the folder on one line.');
     if (body.shell !== undefined && !SHELLS.includes(body.shell)) throw new Error('Choose how the command runs: automatic, cmd, PowerShell, bash or sh.');
     out.shell = body.shell !== undefined ? body.shell : before?.shell ?? 'auto';
-    if (body.timeoutSec !== undefined && !(Number(body.timeoutSec) >= 1 && Number(body.timeoutSec) <= 3600)) throw new Error('Give the time allowed in seconds, from 1 to 3600.');
+    if (body.timeoutSec !== undefined && !isValidTimeoutSec(body.timeoutSec)) throw new Error('Give the time allowed in seconds, from 1 to 3600.');
     out.timeoutSec = body.timeoutSec !== undefined ? clampTimeoutSec(body.timeoutSec) : before?.timeoutSec ?? clampTimeoutSec(undefined);
   } else {
     out.address = clean(body.address, 2000).trim();
@@ -83,7 +87,7 @@ function validateCustom(body, existing) {
     }
     out.args = (Array.isArray(body.args) ? body.args : []).slice(0, 50).map(a => clean(a, 1000)).filter(Boolean);
     const before = existing.find(t => t.id === body.id && t.kind === 'server');
-    if (body.timeoutSec !== undefined && !(Number(body.timeoutSec) >= 1 && Number(body.timeoutSec) <= 3600)) throw new Error('Give the time allowed in seconds, from 1 to 3600.');
+    if (body.timeoutSec !== undefined && !isValidTimeoutSec(body.timeoutSec)) throw new Error('Give the time allowed in seconds, from 1 to 3600.');
     out.timeoutSec = body.timeoutSec !== undefined ? clampTimeoutSec(body.timeoutSec) : before?.timeoutSec ?? clampTimeoutSec(undefined);
   }
   if (existing.some(t => t.name.toLowerCase() === name.toLowerCase() && t.id !== body.id)) throw new Error('You already have a tool with that name.');
@@ -113,9 +117,14 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       else if (t.kind === 'command') commands[key] = { description: t.about, command: t.command, cwd: t.cwd, shell: t.shell, timeoutSec: t.timeoutSec };
     }
     mkdirSync(join(dataDir, 'agent'), { recursive: true });
-    const tmp = `${filePath}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ instructions, commands }, null, 1));
-    renameSync(tmp, filePath);
+    const tmp = `${filePath}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify({ instructions, commands }, null, 1));
+      renameSync(tmp, filePath);
+    } catch (error) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      throw error;
+    }
     return { instructions: Object.keys(instructions).length, commands: Object.keys(commands).length };
   }
 
@@ -123,7 +132,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
 
   function view() {
     const s = state();
-    const probe = browser();
+    const probe = browser?.() ?? { found: false, name: null };
     return {
       groups: TOOL_GROUPS.map(g => ({ id: g.id, name: g.name, about: g.about, area: g.area, asks: g.asks, enabled: !s.off.includes(g.id) })),
       search: { provider: s.search.provider, keySet: !!s.search.key },
@@ -163,9 +172,14 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
         webWithoutAsking: s.webWithoutAsking,
         runAsAdminEnabled: s.runAsAdmin && platform === 'win32',
         blockedFolders: blockedForms(s.blockedFolders, { platform }),
-        browserEnabled: s.browser.enabled && !!(browser().found && browser().cli),
-        browserPath: browser().path ?? null,
-        browserCli: browser().cli ?? null,
+        ...(() => {
+          const probe = browser?.() ?? { found: false, name: null };
+          return {
+            browserEnabled: s.browser.enabled && !!(probe.found && probe.cli),
+            browserPath: probe.path ?? null,
+            browserCli: probe.cli ?? null,
+          };
+        })(),
         servers,
         hasInstructionTools: custom.some(t => t.kind === 'instructions'),
         hasCommandTools: custom.some(t => t.kind === 'command'),
@@ -173,21 +187,22 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       };
     },
     update(change) {
+      if (!change || typeof change !== 'object' || Array.isArray(change)) return view();
       const s = state();
-      if (change?.groups) {
+      if (change.groups && typeof change.groups === 'object' && !Array.isArray(change.groups)) {
         for (const [id, on] of Object.entries(change.groups)) {
           if (!GROUP_IDS.includes(id)) throw new Error('That tool is not known.');
           s.off = on === false ? [...new Set([...s.off, id])] : s.off.filter(x => x !== id);
         }
       }
-      if (change?.search) {
+      if (change.search && typeof change.search === 'object' && !Array.isArray(change.search)) {
         const provider = change.search.provider;
         if (provider !== undefined) {
           if (!SEARCH_PROVIDERS.includes(provider)) throw new Error('Choose one of the listed search services.');
           if (provider !== s.search.provider) s.search = { provider, key: '' };   // a key belongs to its service
         }
         if (change.search.key !== undefined) {
-          const key = String(change.search.key).trim();
+          const key = typeof change.search.key === 'string' ? change.search.key.trim() : '';
           if (!key || key.length > 500 || /[\s\0]/.test(key)) throw new Error('That key does not look right. Paste it again without spaces.');
           s.search = { ...s.search, key };
         }
@@ -204,7 +219,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       }
       if (typeof change?.blockedFolders?.remove === 'string') s.blockedFolders = s.blockedFolders.filter(f => f !== change.blockedFolders.remove);
       if (change?.browser && typeof change.browser.enabled === 'boolean') s.browser = { enabled: change.browser.enabled };
-      if (change?.custom) {
+      if (change.custom && typeof change.custom === 'object' && !Array.isArray(change.custom)) {
         for (const [id, on] of Object.entries(change.custom)) {
           const t = s.custom.find(x => x.id === id);
           if (!t) throw new Error('That tool is not in your list.');
@@ -223,6 +238,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       return view();
     },
     editCustom(id, body) {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Give the tool a short name: letters, numbers, spaces or hyphens.');
       const s = state();
       const at = s.custom.findIndex(t => t.id === id);
       if (at < 0) throw new Error('That tool is not in your list.');

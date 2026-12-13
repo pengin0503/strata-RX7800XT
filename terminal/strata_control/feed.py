@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import math
 import json
 import logging
 import re
@@ -43,6 +44,7 @@ PLATFORMS = ("windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-arm64", "
 TAURI_TARGETS = {"windows-x86_64": "windows-x86_64", "linux-x86_64": "linux-x86_64", "linux-aarch64": "linux-aarch64",
                  "macos-arm64": "darwin-aarch64", "macos-x86_64": "darwin-x86_64"}
 _VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?")
+_PRE_VERSION = re.compile(r"[0-9A-Za-z.]+")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _log = logging.getLogger("strata.feed")
 
@@ -77,14 +79,14 @@ def app_version_key(value: str) -> tuple[int, ...]:
     """Compare the INSTALLED app's version: like `version_key`, but a pre-release (0.2.0-beta) is allowed and sorts below the same number without
     the suffix. The feed's own versions stay strict (`version_key`)."""
     base, dash, pre = str(value).partition("-")
-    if dash and not re.fullmatch(r"[0-9A-Za-z.]+", pre):
+    if dash and not _PRE_VERSION.fullmatch(pre):
         raise FeedError(f"{value!r} is not a version number (expected like 0.2.0 or 0.2.0-beta)")
     return version_key(base) + (0 if dash else 1,)
 
 
 def _need(obj: dict, key: str, kind, where: str):
     value = obj.get(key)
-    if not isinstance(value, kind) or isinstance(value, bool) and kind is int:
+    if not isinstance(value, kind) or (isinstance(value, bool) and kind is not bool):
         raise FeedError(f"the feed's {where} has no valid {key}")
     return value
 
@@ -307,8 +309,11 @@ class Feed:
 
 def _time(value, what: str) -> dt.datetime:
     try:
-        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
+        raw = str(value).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
         raise FeedError(f"the feed's {what} is not a timestamp") from None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
@@ -372,8 +377,14 @@ def _shape_engine_package(item: dict, skipped: list | None = None) -> EnginePack
     return dataclasses.replace(pkg, shape=shape) if pkg is not None else None
 
 
+def _reject_non_finite_json(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _control_package(item: dict, version: str, skipped: list | None = None) -> ControlPackage | None:
     where = "control entry"
+    if not isinstance(item, dict):
+        raise FeedError("a control package entry in the feed is not an object")
     platform = _need(item, "platform", str, where)
     if platform not in PLATFORMS:
         _skipping(skipped, f"Control {version} {platform}", "for a platform this Strata does not know")
@@ -395,7 +406,7 @@ def _drafter_package(item: dict) -> DrafterPackage:
         raise FeedError("a drafter entry in the feed is not an object")
     where = f"drafter entry {item.get('name')!r}"
     name = _need(item, "name", str, where)
-    if "/" in name or "\\" in name or name.startswith("."):
+    if not name.strip() or "/" in name or "\\" in name or "\x00" in name or name.startswith("."):
         raise FeedError(f"the feed's {where} has a name that is not a plain file name")
     size = _need(item, "size", int, where)
     if size <= 0:
@@ -421,20 +432,22 @@ def _model_file(item, where: str) -> ModelFile:
     if not isinstance(item, dict):
         raise FeedError(f"{where} lists a file that is not an object")
     name = _need(item, "name", str, where)
-    if "/" in name or "\\" in name or name.startswith(".") or not name.lower().endswith(".gguf"):
+    if "/" in name or "\\" in name or "\x00" in name or name.startswith(".") or not name.lower().endswith(".gguf"):
         raise FeedError(f"{where} has a file name that is not a plain .gguf name")
     size = _need(item, "size", int, where)
     if size <= 0:
         raise FeedError(f"{where} declares a size that cannot be a real file")
     path = item.get("path")
     if path is not None:
-        if not isinstance(path, str) or not path or path.startswith(("/", ".")) or "\\" in path or ".." in path.split("/") or path.rsplit("/", 1)[-1] != name:
+        segments = path.split("/") if isinstance(path, str) else []
+        if (not isinstance(path, str) or not path or path.startswith(("/", ".")) or "\\" in path or "\x00" in path
+                or any(seg in ("", ".", "..") for seg in segments) or segments[-1] != name):
             raise FeedError(f"{where} has a file path that does not end in the file's name")
     return ModelFile(name=name, size=size, sha256=_hex(item.get("sha256"), where), path=path or "")
 
 
 def _number(value, low: float, high: float) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and low <= value <= high
 
 
 def _model_entry(item) -> FeedModel:
@@ -529,6 +542,7 @@ def _models_member(raw) -> tuple[list[FeedModel], list[str]]:
         _log.warning(dropped[-1])
         return [], dropped
     out: list[FeedModel] = []
+    seen_ids: set[str] = set()
     for item in raw["packages"]:
         try:
             model = _model_entry(item)
@@ -537,10 +551,11 @@ def _models_member(raw) -> tuple[list[FeedModel], list[str]]:
             dropped.append(f"The update feed lists a model ({label!r}) that is not well-formed, so it is skipped: {exc}")
             _log.warning(dropped[-1])
             continue
-        if any(m.id == model.id for m in out):
+        if model.id in seen_ids:
             dropped.append(f"The update feed lists the model {model.id!r} twice: the second one is skipped.")
             _log.warning(dropped[-1])
             continue
+        seen_ids.add(model.id)
         out.append(model)
     return out, dropped
 
@@ -548,7 +563,7 @@ def _models_member(raw) -> tuple[list[FeedModel], list[str]]:
 def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
     """The feed document, strictly. Unknown members are ignored; missing or mistyped ones are errors."""
     try:
-        data = json.loads(payload.decode("utf-8-sig"))
+        data = json.loads(payload.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
     except (ValueError, UnicodeError):
         raise FeedError("the update feed is not valid JSON") from None
     if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
@@ -581,10 +596,13 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
                 continue
             if not isinstance(entry, dict):
                 raise FeedError(f"the feed's app entry for {target!r} is not an object")
+            app_size = _need(entry, "size", int, "app entry")
+            if app_size <= 0:
+                raise FeedError("the feed's app entry declares a size that cannot be a real file")
             parsed_platforms[plat] = {"url": _need(entry, "url", str, "app entry"),
                                       "signature": _need(entry, "signature", str, "app entry"),
                                       "sha256": _hex(entry.get("sha256"), "app entry"),
-                                      "size": _need(entry, "size", int, "app entry"), "target": target}
+                                      "size": app_size, "target": target}
         app = AppRelease(version=raw_app["version"], notes=str(raw_app.get("notes") or ""),
                          pub_date=str(raw_app.get("pub_date") or ""), platforms=parsed_platforms)
     control = []
@@ -594,7 +612,10 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
             raise FeedError("the feed's control member is not an object")
         cver = _need(raw_control, "version", str, "control entry")
         version_key(cver)
-        control = [c for c in (_control_package(item, cver, skipped) for item in (raw_control.get("packages") or [])) if c is not None]
+        raw_pkgs = raw_control.get("packages")
+        if raw_pkgs is not None and not isinstance(raw_pkgs, list):
+            raise FeedError("the feed's control packages member is not a list")
+        control = [c for c in (_control_package(item, cver, skipped) for item in (raw_pkgs or [])) if c is not None]
     engine = []
     raw_engine = data.get("engine")
     if raw_engine is not None:
@@ -656,9 +677,11 @@ def verify_and_parse(payload: bytes, signature_bytes: bytes, *, source: str, tru
         raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
                         "so no update can be verified; nothing was downloaded")
     try:
-        signature = json.loads(signature_bytes.decode("utf-8-sig"))
+        signature = json.loads(signature_bytes.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
     except (ValueError, UnicodeError):
         raise FeedError("the update feed's signature file is not valid") from None
+    if not isinstance(signature, dict):
+        raise FeedError("the update feed's signature file is not valid")
     try:
         key_id = signing.verify_bytes(trusted, payload, signature)
     except signing.SignatureError as exc:
@@ -667,6 +690,10 @@ def verify_and_parse(payload: bytes, signature_bytes: bytes, *, source: str, tru
     if channel and feed.channel != channel:
         raise FeedError(f"the feed is for the {feed.channel!r} channel, this PC follows {channel!r}")
     now = now or dt.datetime.now(dt.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+    if server_now is not None and server_now.tzinfo is None:
+        server_now = server_now.replace(tzinfo=dt.timezone.utc)
     if feed.expires_at and _time(feed.expires_at, "expires_at") < now:
         raise FeedError(_expired_words(feed.expires_at, now, server_now))
     if last_sequence is not None and feed.sequence < last_sequence:
@@ -695,21 +722,28 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
         raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
                         "so no update can be verified; nothing was downloaded")
     location = source
-    if transfer.kind_of(source) == "path":
+    kind = transfer.kind_of(source)
+    if kind == "path":
         path = transfer._local_path(source)
         if path.is_dir():
-            location = str(path / feed_name())
-            if not (path / feed_name()).is_file() and (path / FEED_NAME).is_file():
+            fname = feed_name()
+            location = str(path / fname)
+            if not (path / fname).is_file() and (path / FEED_NAME).is_file():
                 location = str(path / FEED_NAME)                 # a local folder made for the common feed (a test feed, an offline copy)
-    elif transfer.kind_of(source) in ("http", "https") and not source.rsplit("/", 1)[-1].endswith(".json"):
-        location = source.rstrip("/") + "/" + feed_name()
+    elif kind in ("http", "https"):
+        base_url, sep, query = source.partition("?")
+        if not base_url.rsplit("/", 1)[-1].endswith(".json"):
+            location = base_url.rstrip("/") + "/" + feed_name() + (sep + query if sep else "")
+    sig_base, sig_sep, sig_query = location.partition("?")
+    sig_location = sig_base + SIGNATURE_SUFFIX + (sig_sep + sig_query if sig_sep else "")
     try:
         payload = transfer.read_small(location, timeout=timeout, say=say, automatic=automatic)
-        signature = transfer.read_small(location + SIGNATURE_SUFFIX, timeout=timeout, say=say, automatic=automatic)
+        signature = transfer.read_small(sig_location, timeout=timeout, say=say, automatic=automatic)
     except transfer.Unreachable as exc:
         f = exc.failure                                  # the network rule (W7 and its two companions): the host, and that nothing installed is lost
         key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
-        raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6) from None
+        secs = max(1, int(round(f.seconds))) if isinstance(f.seconds, (int, float)) and math.isfinite(f.seconds) else 1
+        raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=secs), 6) from None
     except transfer.TransferError as exc:
         raise FeedError(f"the update feed could not be read: {exc}", 6) from None
     guards.setdefault("server_now", transfer.server_date())
@@ -734,8 +768,9 @@ def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
     `updater.detect_hardware()` returns: platform, backend, nvidia driver, cuda archs, gfx names, runtime version."""
     from strata_control import engine_component as ec
     reasons = []
-    if pkg.platform != hardware["platform"]:
-        reasons.append(f"{pkg.label} is for {pkg.platform}, this PC is {hardware['platform']}")
+    hw_platform = hardware.get("platform")
+    if pkg.platform != hw_platform:
+        reasons.append(f"{pkg.label} is for {pkg.platform}, this PC is {hw_platform}")
         return reasons
     wanted = hardware.get("backend") or "cpu"
     if pkg.backend != wanted:
@@ -815,7 +850,7 @@ def _settle_hip_variants(fitting: list, hardware: dict, reasons: list[str]) -> l
         why = f"the {wanted} build was asked for"
     if not chosen:
         guesses = {g for g in (ec.gfx_from_name(n) for n in hardware.get("gpu_names") or []) if g}
-        chosen = [p for p in hip if any(a in guesses for a in p.archs)]
+        chosen = [p for p in hip if any(str(a).split(":", 1)[0].lower() in guesses for a in p.archs)]
         why = f"the GPU name ({', '.join(hardware.get('gpu_names') or [])}) is a {', '.join(sorted(guesses))}" if chosen else ""
     if not chosen and hardware.get("installed_variant"):
         chosen = [p for p in hip if p.variant == hardware["installed_variant"]]

@@ -37,7 +37,7 @@ function syncBackgroundInert() {
   }
   managedInert.clear();
   const top = activeSurfaces.at(-1)?.root;
-  if (!top) return;
+  if (!top || !top.isConnected) return;
   let branch = top;
   while (branch.parentElement) {
     // A lower surface may previously have made this branch inert.
@@ -55,7 +55,7 @@ function syncBackgroundInert() {
 
 function focusables(root: HTMLElement): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-    (el) => !el.closest('[inert]') && getComputedStyle(el).visibility === 'visible' && (el.offsetParent !== null || el === document.activeElement),
+    (el) => el.isConnected && !el.closest('[inert]') && getComputedStyle(el).visibility === 'visible' && (el.offsetParent !== null || el === document.activeElement),
   );
 }
 
@@ -76,7 +76,7 @@ export function useSurfaceFocus(
   useEffect(() => {
     if (!open || !ref.current) return;
     const identity = token.current;
-    returnTo.current = document.activeElement as HTMLElement | null;
+    returnTo.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     wasOpen.current = true;
     activeSurfaces.push({ identity, root: ref.current });
     syncBackgroundInert();
@@ -90,30 +90,41 @@ export function useSurfaceFocus(
   // Focus once the surface is genuinely visible, not merely mounted.
   useEffect(() => {
     if (!open) return undefined;
+    let cancelled = false;
     let frame = 0;
     let tries = 0;
     const attempt = () => {
+      frame = 0;
+      if (cancelled) return;
       const el = ref.current;
-      if (!el) return;
+      if (!el || !el.isConnected) return;
       if (getComputedStyle(el).visibility !== 'visible' && tries < 30) {
         tries += 1;
         frame = requestAnimationFrame(attempt);
         return;
       }
       const target = initial?.current ?? el.querySelector<HTMLElement>('[data-initial-focus]') ?? focusables(el)[0] ?? el;
-      target?.focus();
+      if (target && typeof target.focus === 'function') target.focus();
     };
     frame = requestAnimationFrame(attempt);
     // A page that is not being painted (a window that is covered or in the background) holds animation frames back, and then focus would stay
     // on whatever opened the surface, behind it (QA F03). A timer is not held back, so it moves focus in if the frame did not.
-    const fallback = setTimeout(() => { const el = ref.current; if (el && !el.contains(document.activeElement) && isTopSurface(el)) attempt(); }, 80);
-    return () => { cancelAnimationFrame(frame); clearTimeout(fallback); };
+    const fallback = setTimeout(() => {
+      if (cancelled) return;
+      const el = ref.current;
+      if (el && !el.contains(document.activeElement) && isTopSurface(el)) {
+        if (frame) { cancelAnimationFrame(frame); frame = 0; }
+        attempt();
+      }
+    }, 80);
+    return () => { cancelled = true; cancelAnimationFrame(frame); clearTimeout(fallback); };
   }, [open, ref, initial]);
 
   // Keep Tab inside while open.
   useEffect(() => {
     if (!open) return undefined;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
       if (activeSurfaces.at(-1)?.identity !== token.current) return;
       if (e.key !== 'Tab') return;
       const el = ref.current;
@@ -144,7 +155,8 @@ export function useSurfaceFocus(
     if (open || !wasOpen.current) return;
     wasOpen.current = false;
     const target = returnTo.current;
+    returnTo.current = null;
     const top = activeSurfaces.at(-1)?.root;
-    if (target && document.contains(target) && !target.closest('[inert]') && (!top || top.contains(target))) target.focus();
+    if (target && document.contains(target) && !target.closest('[inert]') && (!top || top.contains(target)) && typeof target.focus === 'function') target.focus();
   }, [open]);
 }

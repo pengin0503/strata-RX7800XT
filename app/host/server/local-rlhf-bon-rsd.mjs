@@ -97,8 +97,9 @@ function resolveWeights(weights = {}) {
  * @returns {number[]}
  */
 function buildDistinctSeeds(n, baseSeed = DEFAULT_BASE_SEED) {
+  const count = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
   const start = Number.isFinite(baseSeed) ? Math.floor(baseSeed) : DEFAULT_BASE_SEED;
-  return Array.from({ length: n }, (_, index) => start + index * DEFAULT_SEED_STRIDE);
+  return Array.from({ length: count }, (_, index) => start + index * DEFAULT_SEED_STRIDE);
 }
 
 /**
@@ -193,7 +194,7 @@ export async function runAdaptiveBestOfN({
 
   const scored = await Promise.all(
     candidateList.map(async (candidate, index) => {
-      const seed = seeds[index] ?? baseSeed + index * DEFAULT_SEED_STRIDE;
+      const seed = seeds[index];
       const ctx = { prompt, index, seed };
       const [rm, rlvr, ja] = await Promise.all([
         safeScore(rewardScorer, candidate, ctx),
@@ -201,10 +202,11 @@ export async function runAdaptiveBestOfN({
         safeScore(jaScorer, candidate, ctx),
       ]);
 
-      const rewardScore =
+      const rawScore =
         resolvedWeights.rm * rm +
         resolvedWeights.rlvr * rlvr +
         resolvedWeights.ja * ja;
+      const rewardScore = Number.isFinite(rawScore) ? rawScore : 0;
 
       const text =
         typeof candidate === 'string'
@@ -225,7 +227,7 @@ export async function runAdaptiveBestOfN({
   );
 
   // Deterministic descending sort by blended rewardScore; tie-break by original index.
-  const rankedCandidates = [...scored].sort((a, b) => {
+  const rankedCandidates = scored.sort((a, b) => {
     if (b.rewardScore !== a.rewardScore) {
       return b.rewardScore - a.rewardScore;
     }
@@ -234,8 +236,8 @@ export async function runAdaptiveBestOfN({
 
   const winner = rankedCandidates[0] ?? null;
   const runnerUp = rankedCandidates[1] ?? null;
-  const margin =
-    winner && runnerUp ? winner.rewardScore - runnerUp.rewardScore : 0;
+  const rawMargin = winner && runnerUp ? winner.rewardScore - runnerUp.rewardScore : 0;
+  const margin = Number.isFinite(rawMargin) ? rawMargin : 0;
 
   return {
     enabled: true,
@@ -341,7 +343,8 @@ export async function runRewardGuidedSpeculativeStep({
       index,
       prefixSegments: outputSegments,
     });
-    const reward = Number.isFinite(Number(rawReward)) ? Number(rawReward) : 0;
+    const numericReward = Number(rawReward);
+    const reward = Number.isFinite(numericReward) ? numericReward : 0;
 
     if (reward >= threshold) {
       acceptedCount += 1;

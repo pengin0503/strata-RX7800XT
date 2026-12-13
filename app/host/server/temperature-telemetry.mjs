@@ -13,40 +13,47 @@ import { readFile, readdir } from 'node:fs/promises';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
-import { createPowerShellLoop, endWithHost } from './windows-poll.mjs';
+import { createPowerShellLoop, endWithHost, untrackWithHost } from './windows-poll.mjs';
 import { stateRoot } from './platform-paths.mjs';
 
-const CPU_SENSORS = new Set(['coretemp', 'k10temp', 'zenpower', 'cpu_thermal', 'cpu-thermal']);
+const CPU_SENSORS = new Set(['coretemp', 'k10temp', 'zenpower', 'zenpower3', 'cpu_thermal', 'cpu-thermal']);
 const DISK_SENSORS = new Set(['nvme', 'drivetemp']);
+const TEMP_INPUT_RE = /^temp\d+_input$/;
 const plausible = c => Number.isFinite(c) && c > 0 && c < 150;
 
 /** hwmon entries [{name, temps: [milli-degrees…]}] -> the hottest processor and drive sensor. */
 export function pickTemperatures(entries) {
   let cpu = null, ssd = null;
-  for (const { name, temps } of entries) {
-    const hottest = Math.max(...temps.map(t => t / 1000).filter(plausible), -Infinity);
+  for (const { name, temps } of entries ?? []) {
+    if (!Array.isArray(temps) || !temps.length) continue;
+    let hottest = -Infinity;
+    for (let i = 0; i < temps.length; i++) {
+      const c = temps[i] / 1000;
+      if (plausible(c) && c > hottest) hottest = c;
+    }
     if (!Number.isFinite(hottest)) continue;
-    if (CPU_SENSORS.has(name)) cpu = Math.max(cpu ?? -Infinity, hottest);
-    else if (DISK_SENSORS.has(name)) ssd = Math.max(ssd ?? -Infinity, hottest);
+    if (CPU_SENSORS.has(name)) cpu = cpu === null ? hottest : Math.max(cpu, hottest);
+    else if (DISK_SENSORS.has(name)) ssd = ssd === null ? hottest : Math.max(ssd, hottest);
   }
   return { cpuTempC: cpu === null ? null : Math.round(cpu), ssdTempC: ssd === null ? null : Math.round(ssd) };
 }
 
 export async function readLinuxTemperatures({ base = '/sys/class/hwmon', read = readFile, list = readdir } = {}) {
-  const entries = [];
   let folders = [];
   try { folders = await list(base); } catch { return { cpuTempC: null, ssdTempC: null }; }
-  for (const folder of folders) {
+  const entries = await Promise.all(folders.map(async folder => {
     try {
       const name = String(await read(`${base}/${folder}/name`, 'utf8')).trim();
-      if (!CPU_SENSORS.has(name) && !DISK_SENSORS.has(name)) continue;
-      const files = (await list(`${base}/${folder}`)).filter(f => /^temp\d+_input$/.test(f));
-      const temps = [];
-      for (const file of files) temps.push(Number(String(await read(`${base}/${folder}/${file}`, 'utf8')).trim()));
-      entries.push({ name, temps });
-    } catch { /* a sensor that disappears is skipped */ }
-  }
-  return pickTemperatures(entries);
+      if (!CPU_SENSORS.has(name) && !DISK_SENSORS.has(name)) return null;
+      const files = (await list(`${base}/${folder}`)).filter(f => TEMP_INPUT_RE.test(f));
+      const temps = (await Promise.all(files.map(async file => {
+        try { return Number(String(await read(`${base}/${folder}/${file}`, 'utf8')).trim()); }
+        catch { return NaN; /* skip unreadable channel */ }
+      }))).filter(Number.isFinite);
+      return { name, temps };
+    } catch { return null; /* a sensor that disappears is skipped */ }
+  }));
+  return pickTemperatures(entries.filter(Boolean));
 }
 
 /** One line of the Windows loop: "ssd 53" or "ssd -". */
@@ -106,6 +113,8 @@ export const sentinelPath = (env = process.env, platform = process.platform) => 
  * out of the Monitor; deleting the file brings it back). It never asks again after a first pass that took longer than FIRST_PASS_MS either.
  */
 export function createWindowsSsdReader({ spawnFn = spawn, maxStarts = 2, now = Date.now, intervalSec = 30, sentinel = null, firstPassMs = FIRST_PASS_MS } = {}) {
+  const safeIntervalSec = typeof intervalSec === 'number' && Number.isFinite(intervalSec) && intervalSec > 0 ? intervalSec : 30;
+  const safeFirstPassMs = typeof firstPassMs === 'number' && Number.isFinite(firstPassMs) && firstPassMs > 0 ? firstPassMs : FIRST_PASS_MS;
   let latest = null, off = false, startedAt = null;
   const loop = createPowerShellLoop({
     script: WINDOWS_SCRIPT, spawnFn, maxStarts,
@@ -125,13 +134,13 @@ export function createWindowsSsdReader({ spawnFn = spawn, maxStarts = 2, now = D
           try { if (sentinel.exists()) { off = true; return null; } sentinel.write(); } catch { off = true; return null; }   // cannot leave the marker: do not ask
         }
         startedAt = now();
-      } else if (latest === null && now() - startedAt > firstPassMs) {
+      } else if (latest === null && now() - startedAt > safeFirstPassMs) {
         off = true;                                    // the first pass is stuck: ended, and the marker stays
         loop.stop();
         return null;
       }
       loop.start();
-      return latest && now() - latest.at < 4 * intervalSec * 1000 ? latest.value : null;
+      return latest && now() - latest.at < 4 * safeIntervalSec * 1000 ? latest.value : null;
     },
     stop() { loop.stop(); },
     get starts() { return loop.starts; },
@@ -150,11 +159,19 @@ export function fileSentinel(path = sentinelPath()) {
 
 let windowsReader = null;
 let linuxCache = { at: 0, value: { cpuTempC: null, ssdTempC: null } };
+let linuxInFlight = null;
 
 /** The temperatures this PC can give now: { cpuTempC, ssdTempC } (null where unreadable). Cheap to call every few seconds. */
 export async function readTemperatures({ platform = process.platform, now = Date.now } = {}) {
   if (platform === 'linux') {
-    if (now() - linuxCache.at > 10_000) linuxCache = { at: now(), value: await readLinuxTemperatures() };
+    if (linuxCache.at === 0 || now() - linuxCache.at > 10_000) {
+      if (!linuxInFlight) {
+        linuxInFlight = readLinuxTemperatures()
+          .then(value => { linuxCache = { at: now(), value }; return value; })
+          .finally(() => { linuxInFlight = null; });
+      }
+      return linuxInFlight;
+    }
     return linuxCache.value;
   }
   if (platform === 'win32') {
@@ -166,5 +183,5 @@ export async function readTemperatures({ platform = process.platform, now = Date
 
 /** Ends the Windows drive-temperature loop (the Monitor has not been open for a while); the next read starts it again. */
 export function stopTemperatures() {
-  if (windowsReader) { windowsReader.stop(); windowsReader = null; }
+  if (windowsReader) { windowsReader.stop(); untrackWithHost(windowsReader); windowsReader = null; }
 }

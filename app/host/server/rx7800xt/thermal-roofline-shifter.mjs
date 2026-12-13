@@ -81,34 +81,38 @@ function isFinitePositive(value) {
  *
  * Fails closed (never returns NaN) on invalid or non-positive inputs.
  */
-export function computePowerEfficiency({
-  tokPerSec,
-  gpuPowerW,
-  cpuPowerW = 0,
-  jpyPerKwh = JPY_PER_KWH,
-  tokensPer20TurnTask = DEFAULT_TOKENS_PER_20_TURN_TASK,
-} = {}) {
-  const validPower =
-    isFiniteNonNegative(gpuPowerW) &&
-    isFiniteNonNegative(cpuPowerW) &&
-    gpuPowerW + cpuPowerW > 0;
+export function computePowerEfficiency(params = {}) {
+  const {
+    tokPerSec,
+    gpuPowerW,
+    cpuPowerW = 0,
+    jpyPerKwh = JPY_PER_KWH,
+    tokensPer20TurnTask = DEFAULT_TOKENS_PER_20_TURN_TASK,
+  } = params && typeof params === 'object' ? params : {};
+  const totalPowerRaw =
+    isFiniteNonNegative(gpuPowerW) && isFiniteNonNegative(cpuPowerW)
+      ? gpuPowerW + cpuPowerW
+      : NaN;
+  const validPower = Number.isFinite(totalPowerRaw) && totalPowerRaw > 0;
   const validRate = isFinitePositive(tokPerSec);
   const validTariff = isFiniteNonNegative(jpyPerKwh);
   const validTaskTokens = isFinitePositive(tokensPer20TurnTask);
 
+  const failClosed = {
+    valid: false,
+    tokPerWatt: 0,
+    gpuTokPerWatt: 0,
+    totalPowerW: validPower ? totalPowerRaw : 0,
+    jpyPer1MTokens: Infinity,
+    jpyPer20TurnTask: Infinity,
+    kwhPer1MTokens: Infinity,
+  };
+
   if (!validPower || !validRate || !validTariff || !validTaskTokens) {
-    return {
-      valid: false,
-      tokPerWatt: 0,
-      gpuTokPerWatt: 0,
-      totalPowerW: validPower ? gpuPowerW + cpuPowerW : 0,
-      jpyPer1MTokens: Infinity,
-      jpyPer20TurnTask: Infinity,
-      kwhPer1MTokens: Infinity,
-    };
+    return failClosed;
   }
 
-  const totalPowerW = gpuPowerW + cpuPowerW;
+  const totalPowerW = totalPowerRaw;
   const tokPerWatt = tokPerSec / totalPowerW;
   const gpuTokPerWatt = gpuPowerW > 0 ? tokPerSec / gpuPowerW : 0;
 
@@ -116,6 +120,16 @@ export function computePowerEfficiency({
   const kwhPer1MTokens = (1_000_000 * totalPowerW) / (JOULES_PER_KWH * tokPerSec);
   const jpyPer1MTokens = kwhPer1MTokens * jpyPerKwh;
   const jpyPer20TurnTask = jpyPer1MTokens * (tokensPer20TurnTask / 1_000_000);
+
+  if (
+    !Number.isFinite(tokPerWatt) ||
+    !Number.isFinite(gpuTokPerWatt) ||
+    !Number.isFinite(kwhPer1MTokens) ||
+    !Number.isFinite(jpyPer1MTokens) ||
+    !Number.isFinite(jpyPer20TurnTask)
+  ) {
+    return failClosed;
+  }
 
   return {
     valid: true,
@@ -141,34 +155,54 @@ function normalizeTelemetry(sample) {
       ? sample.tMemC
       : sample.T_mem !== undefined
         ? sample.T_mem
-        : sample.memTempC;
+        : sample.memTempC !== undefined
+          ? sample.memTempC
+          : sample.t_mem_c;
 
   const tJunctionC =
     sample.tJunctionC !== undefined
       ? sample.tJunctionC
       : sample.T_junction !== undefined
         ? sample.T_junction
-        : sample.junctionTempC;
+        : sample.junctionTempC !== undefined
+          ? sample.junctionTempC
+          : sample.t_junction_c !== undefined
+            ? sample.t_junction_c
+            : sample.t_junc_c;
 
-  const gpuPowerW = sample.gpuPowerW;
+  const gpuPowerW =
+    sample.gpuPowerW !== undefined
+      ? sample.gpuPowerW
+      : sample.powerW !== undefined
+        ? sample.powerW
+        : sample.power_w !== undefined
+          ? sample.power_w
+          : sample.tbp_watts;
   const cpuPowerW = sample.cpuPowerW === undefined ? 0 : sample.cpuPowerW;
-  const tokPerSec = sample.tokPerSec === undefined ? 0 : sample.tokPerSec;
+  const tokPerSec =
+    sample.tokPerSec !== undefined
+      ? sample.tokPerSec
+      : sample.tokensPerSec !== undefined
+        ? sample.tokensPerSec
+        : sample.decodeTokS !== undefined
+          ? sample.decodeTokS
+          : 0;
   const timestampMs =
     sample.timestampMs === undefined ? null : sample.timestampMs;
 
-  if (!isFiniteNonNegative(tMemC)) {
+  if (!isFiniteNonNegative(tMemC) || tMemC > 200) {
     return { valid: false, reason: 'invalid_t_mem' };
   }
-  if (!isFiniteNonNegative(tJunctionC)) {
+  if (!isFiniteNonNegative(tJunctionC) || tJunctionC > 200) {
     return { valid: false, reason: 'invalid_t_junction' };
   }
-  if (!isFiniteNonNegative(gpuPowerW)) {
+  if (!isFiniteNonNegative(gpuPowerW) || gpuPowerW > 2000) {
     return { valid: false, reason: 'invalid_gpu_power' };
   }
-  if (!isFiniteNonNegative(cpuPowerW)) {
+  if (!isFiniteNonNegative(cpuPowerW) || cpuPowerW > 2000) {
     return { valid: false, reason: 'invalid_cpu_power' };
   }
-  if (!isFiniteNonNegative(tokPerSec)) {
+  if (!isFiniteNonNegative(tokPerSec) || tokPerSec > 1_000_000) {
     return { valid: false, reason: 'invalid_tok_per_sec' };
   }
   if (timestampMs !== null && !isFiniteNonNegative(timestampMs)) {
@@ -240,19 +274,20 @@ function buildGearProfile(gear, { baseSpecK, highCpuWorkers, guardedCpuWorkers }
  * @param {number} [options.slopeLookaheadTicks=1.5] - Thermal trend lookahead multiplier for proactive shift
  * @param {object} [options.thresholds] - Optional threshold overrides
  */
-export function createThermalRooflineShifter(options = {}) {
+export function createThermalRooflineShifter(rawOptions = {}) {
+  const options = rawOptions && typeof rawOptions === 'object' ? rawOptions : {};
   const initialGear = GEAR_ORDER.includes(options.initialGear)
     ? options.initialGear
     : GEARS.TURBO_PEAK;
 
   const baseSpecK =
     Number.isInteger(options.baseSpecK) && options.baseSpecK >= 2
-      ? options.baseSpecK
+      ? Math.min(64, options.baseSpecK)
       : 6;
 
   const highCpuWorkers =
     Number.isInteger(options.highCpuWorkers) && options.highCpuWorkers >= 1
-      ? options.highCpuWorkers
+      ? Math.min(128, options.highCpuWorkers)
       : 6;
 
   const guardedCpuWorkers =
@@ -263,7 +298,7 @@ export function createThermalRooflineShifter(options = {}) {
       : Math.min(4, highCpuWorkers);
 
   const pptLimitW = isFinitePositive(options.pptLimitW)
-    ? options.pptLimitW
+    ? Math.min(2000, options.pptLimitW)
     : PPT_LIMIT_W;
 
   const jpyPerKwh = isFiniteNonNegative(options.jpyPerKwh)
@@ -276,24 +311,30 @@ export function createThermalRooflineShifter(options = {}) {
 
   const cooldownHoldTicks =
     Number.isInteger(options.cooldownHoldTicks) && options.cooldownHoldTicks >= 1
-      ? options.cooldownHoldTicks
+      ? Math.min(1000, options.cooldownHoldTicks)
       : 3;
 
   const maxHistory =
     Number.isInteger(options.maxHistory) && options.maxHistory >= 1
-      ? options.maxHistory
+      ? Math.min(10000, options.maxHistory)
       : 128;
 
   const slopeLookaheadTicks = isFiniteNonNegative(options.slopeLookaheadTicks)
-    ? options.slopeLookaheadTicks
+    ? Math.min(10, options.slopeLookaheadTicks)
     : 1.5;
 
-  const thresholds = {
-    ...DEFAULT_THRESHOLDS,
-    ...(options.thresholds && typeof options.thresholds === 'object'
+  const rawThresholds =
+    options.thresholds && typeof options.thresholds === 'object'
       ? options.thresholds
-      : {}),
-  };
+      : {};
+  const thresholds = { ...DEFAULT_THRESHOLDS };
+  for (const [key] of Object.entries(DEFAULT_THRESHOLDS)) {
+    const candidate = rawThresholds[key];
+    if (typeof candidate !== 'number' || !Number.isFinite(candidate) || candidate <= 0) continue;
+    thresholds[key] = key.endsWith('PowerRatio')
+      ? Math.max(0.05, Math.min(1.0, candidate))
+      : Math.max(1, Math.min(150, candidate));
+  }
 
   const profileOpts = { baseSpecK, highCpuWorkers, guardedCpuWorkers };
 
@@ -305,8 +346,8 @@ export function createThermalRooflineShifter(options = {}) {
 
   function pushHistory(entry) {
     history.push(entry);
-    while (history.length > maxHistory) {
-      history.shift();
+    if (history.length > maxHistory) {
+      history.splice(0, history.length - maxHistory);
     }
   }
 
@@ -395,7 +436,8 @@ export function createThermalRooflineShifter(options = {}) {
     telemetryValid,
     predictedTMemC,
   }) {
-    const gear = GEAR_ORDER[gearIndex];
+    const safeGearIndex = Math.max(0, Math.min(GEAR_ORDER.length - 1, Number.isFinite(gearIndex) ? Math.trunc(gearIndex) : GEAR_ORDER.length - 1));
+    const gear = GEAR_ORDER[safeGearIndex];
     const profile = buildGearProfile(gear, profileOpts);
     return {
       ...profile,
@@ -456,8 +498,11 @@ export function createThermalRooflineShifter(options = {}) {
     const { tMemC, tJunctionC, gpuPowerW, cpuPowerW, tokPerSec } = norm;
 
     const deltaTMem = lastValidTMemC === null ? 0 : tMemC - lastValidTMemC;
-    const predictedTMemC =
+    const rawPredicted =
       deltaTMem > 0 ? tMemC + deltaTMem * slopeLookaheadTicks : tMemC;
+    const predictedTMemC = Number.isFinite(rawPredicted)
+      ? Math.max(0, Math.min(200, rawPredicted))
+      : tMemC;
     lastValidTMemC = tMemC;
 
     const { targetIndex, reason: downshiftReason } = evaluateDownshiftTarget(

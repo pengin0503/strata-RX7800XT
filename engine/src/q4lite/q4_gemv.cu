@@ -6,11 +6,35 @@
 // reads (speculative verify windows).  The result differs from gemv_s8p1 only by the float summation order (rounding level, deterministic).
 #include "q4_gemv.hpp"
 #include "ling32_dev.cuh"
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-static __device__ __forceinline__ float q4_ldcg(const float* p) { return __builtin_nontemporal_load(p); }
+// 128-bit cache-global / non-temporal load + Wave32 DPP (HIP RDNA3) / warp-shuffle (CUDA) reduction
+static __device__ __forceinline__ float4 q4_ldcg4(const float* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    using f32x4 = float __attribute__((ext_vector_type(4)));
+    const f32x4 v = __builtin_nontemporal_load(reinterpret_cast<const f32x4*>(p));
+    return make_float4(v[0], v[1], v[2], v[3]);
 #else
-static __device__ __forceinline__ float q4_ldcg(const float* p) { return __ldcg(p); }
+    return __ldcg(reinterpret_cast<const float4*>(p));
 #endif
+}
+
+static __device__ __forceinline__ float q4_w32_sum_dpp(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off, 32);
+#else
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+#endif
+    return v;
+}
 
 #include <cuda_fp16.h>
 
@@ -23,10 +47,7 @@ namespace {
 
 #if defined(STRATA_USE_HIP)
 inline bool gemv_nt_hip_enabled() {
-    static const bool on = [] {
-        return env_is_one("STRATA_Q4_GEMV_NT_HIP");
-    }();
-    return on;
+    return env_is_one("STRATA_Q4_GEMV_NT_HIP");
 }
 #endif
 
@@ -63,9 +84,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
         }
     }
 #pragma unroll
-    for (int t = 0; t < NT; ++t)
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    for (int t = 0; t < NT; ++t) acc[t] = q4_w32_sum_dpp(acc[t]);
     if (WPR == 1) {
         if (lane == 0 && row < rows)
 #pragma unroll
@@ -150,9 +169,7 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
 #pragma unroll
     for (int r = 0; r < RB; ++r)
 #pragma unroll
-        for (int t = 0; t < NT; ++t)
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
+        for (int t = 0; t < NT; ++t) acc[r][t] = q4_w32_sum_dpp(acc[r][t]);
     if (WPR == 1) {
         if (lane == 0)
 #pragma unroll
@@ -229,9 +246,7 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
         }
     }
 #pragma unroll
-    for (int t = 0; t < NT; ++t)
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    for (int t = 0; t < NT; ++t) acc[t] = q4_w32_sum_dpp(acc[t]);
     if (WPR == 1) {
         if (lane == 0 && row < rows)
 #pragma unroll
@@ -269,7 +284,7 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
 #if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
             if (gemv_nt_hip_enabled()) {
-                const int nsb_hip = K / 256;
+                const int nsb_hip = K >> 8;
                 if (nsb_hip >= 16 && rows >= 1024) {
                     k_s8_nt<4, NT, 2, true><<<(rows + 1) / 2, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
                     return;
@@ -301,7 +316,7 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
 #if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
             if (gemv_nt_hip_enabled()) {
-                const int nsb_hip = K / 256;
+                const int nsb_hip = K >> 8;
                 if (nsb_hip >= 16 && rows >= 1024) {
                     k_s8_nt<4, NT, 2, false><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
                     return;
@@ -380,11 +395,8 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
         row_dot_s8f<NT>(Wu + static_cast<size_t>(row) * nsb * 262, nsb, act, K, N, t0, lane, au);
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) {
-                ag[t] += __shfl_xor_sync(0xFFFFFFFFu, ag[t], off);
-                au[t] += __shfl_xor_sync(0xFFFFFFFFu, au[t], off);
-            }
+            ag[t] = q4_w32_sum_dpp(ag[t]);
+            au[t] = q4_w32_sum_dpp(au[t]);
         }
         if (lane == 0) {
 #pragma unroll
@@ -408,7 +420,8 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
     for (int t = warp; t < NT; t += 4) {
         if (t0 + t >= N) continue;
         const float* src = tmp + static_cast<size_t>(t0 + t) * rows + tile * 128 + lane * 4;
-        float v[4] = { q4_ldcg(src + 0), q4_ldcg(src + 1), q4_ldcg(src + 2), q4_ldcg(src + 3) };
+        const float4 v4 = q4_ldcg4(src);
+        float v[4] = { v4.x, v4.y, v4.z, v4.w };
         strata::ling32::gpu::dev::fwht128_warp(v, lane);
         *reinterpret_cast<float4*>(out + static_cast<size_t>(t0 + t) * out_stride + tile * 128 + lane * 4) =
             make_float4(v[0], v[1], v[2], v[3]);
@@ -426,7 +439,8 @@ __global__ void __launch_bounds__(128) k_fwht128_tile(
     const int t     = blockIdx.y;
     if (tile >= tiles || t >= N) return;
     const float* src = tmp + static_cast<size_t>(t) * rows + tile * 128 + lane * 4;
-    float v[4] = { q4_ldcg(src + 0), q4_ldcg(src + 1), q4_ldcg(src + 2), q4_ldcg(src + 3) };
+    const float4 v4 = q4_ldcg4(src);
+    float v[4] = { v4.x, v4.y, v4.z, v4.w };
     strata::ling32::gpu::dev::fwht128_warp(v, lane);
     *reinterpret_cast<float4*>(out + static_cast<size_t>(t) * out_stride + tile * 128 + lane * 4) =
         make_float4(v[0], v[1], v[2], v[3]);
@@ -460,46 +474,56 @@ void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int
 }
 
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    switch (N) {
-        case 1: launch_f<1>(W, rows, K, x, out, out_stride, N, s); break;
-        case 2: launch_f<2>(W, rows, K, x, out, out_stride, N, s); break;
-        case 3: launch_f<3>(W, rows, K, x, out, out_stride, N, s); break;
-        case 4: launch_f<4>(W, rows, K, x, out, out_stride, N, s); break;
-        case 5: launch_f<5>(W, rows, K, x, out, out_stride, N, s); break;
-        case 6: launch_f<6>(W, rows, K, x, out, out_stride, N, s); break;
-        case 7: launch_f<7>(W, rows, K, x, out, out_stride, N, s); break;
-        case 8: launch_f<8>(W, rows, K, x, out, out_stride, N, s); break;
-        case 9: launch_f<9>(W, rows, K, x, out, out_stride, N, s); break;
-        case 10: launch_f<10>(W, rows, K, x, out, out_stride, N, s); break;
-        case 11: launch_f<11>(W, rows, K, x, out, out_stride, N, s); break;
-        case 12: launch_f<12>(W, rows, K, x, out, out_stride, N, s); break;
-        case 13: launch_f<13>(W, rows, K, x, out, out_stride, N, s); break;
-        case 14: launch_f<14>(W, rows, K, x, out, out_stride, N, s); break;
-        case 15: launch_f<15>(W, rows, K, x, out, out_stride, N, s); break;
-        case 16: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
-        default: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
+    if (N <= 0 || rows <= 0 || K <= 0 || !W || !x || !out) return;
+    for (int off = 0; off < N; off += 16) {
+        const int cur = (N - off < 16) ? (N - off) : 16;
+        const float* x_cur = x + static_cast<size_t>(off) * K;
+        float* out_cur = out + static_cast<size_t>(off) * out_stride;
+        switch (cur) {
+            case 1: launch_f<1>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 2: launch_f<2>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 3: launch_f<3>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 4: launch_f<4>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 5: launch_f<5>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 6: launch_f<6>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 7: launch_f<7>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 8: launch_f<8>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 9: launch_f<9>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 10: launch_f<10>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 11: launch_f<11>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 12: launch_f<12>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 13: launch_f<13>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 14: launch_f<14>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 15: launch_f<15>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            default: launch_f<16>(W, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+        }
     }
 }
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    switch (N) {
-        case 1: launch<1>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 2: launch<2>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 3: launch<3>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 4: launch<4>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 5: launch<5>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 6: launch<6>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 7: launch<7>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 8: launch<8>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 9: launch<9>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 10: launch<10>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 11: launch<11>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 12: launch<12>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 13: launch<13>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 14: launch<14>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 15: launch<15>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 16: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        default: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
+    if (N <= 0 || rows <= 0 || K <= 0 || !q || !ep || !x || !out) return;
+    for (int off = 0; off < N; off += 16) {
+        const int cur = (N - off < 16) ? (N - off) : 16;
+        const float* x_cur = x + static_cast<size_t>(off) * K;
+        float* out_cur = out + static_cast<size_t>(off) * out_stride;
+        switch (cur) {
+            case 1: launch<1>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 2: launch<2>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 3: launch<3>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 4: launch<4>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 5: launch<5>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 6: launch<6>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 7: launch<7>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 8: launch<8>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 9: launch<9>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 10: launch<10>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 11: launch<11>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 12: launch<12>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 13: launch<13>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 14: launch<14>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            case 15: launch<15>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+            default: launch<16>(q, ep, rows, K, x_cur, out_cur, out_stride, cur, s); break;
+        }
     }
 }
 

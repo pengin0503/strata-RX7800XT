@@ -13,6 +13,11 @@ export const DEFAULT_LOCAL_RLHF_SETTINGS = Object.freeze({
 
 const VALID_VOTES = new Set(['A', 'B', 'tie']);
 const ROUTE_PREFIX = '/api/local-rlhf/';
+const MAX_BODY_BYTES = 1024 * 1024;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
 function clampUnit(value, fallback) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -22,11 +27,14 @@ function clampUnit(value, fallback) {
 }
 
 function roundScore(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return 0;
+  }
   return Math.round(value * 1e6) / 1e6;
 }
 
 export function normalizeLocalRlhfSettings(raw) {
-  const input = raw && typeof raw === 'object' ? raw : {};
+  const input = isPlainObject(raw) ? raw : {};
   const enabled =
     typeof input.enabled === 'boolean'
       ? input.enabled
@@ -47,7 +55,8 @@ export function normalizeLocalRlhfSettings(raw) {
       : DEFAULT_LOCAL_RLHF_SETTINGS.minPairsToTrain;
   const activeAdapter =
     typeof input.activeAdapter === 'string' &&
-    input.activeAdapter.trim().length > 0
+    input.activeAdapter.trim().length > 0 &&
+    !input.activeAdapter.includes('\0')
       ? input.activeAdapter.trim()
       : null;
 
@@ -88,7 +97,7 @@ function computeHybridScores(vote, alphaRlvr, rlvrScoreA, rlvrScoreB) {
 }
 
 export function createLocalRlhfStore(dataDir) {
-  if (typeof dataDir !== 'string' || dataDir.trim().length === 0) {
+  if (typeof dataDir !== 'string' || dataDir.trim().length === 0 || dataDir.includes('\0')) {
     throw new TypeError('dataDir must be a non-empty string');
   }
 
@@ -127,7 +136,12 @@ export function createLocalRlhfStore(dataDir) {
     if (!fs.existsSync(preferencesPath)) {
       return [];
     }
-    const content = fs.readFileSync(preferencesPath, 'utf8');
+    let content;
+    try {
+      content = fs.readFileSync(preferencesPath, 'utf8');
+    } catch {
+      return [];
+    }
     if (!content.trim()) {
       return [];
     }
@@ -136,7 +150,10 @@ export function createLocalRlhfStore(dataDir) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
-        entries.push(JSON.parse(trimmed));
+        const parsed = JSON.parse(trimmed);
+        if (isPlainObject(parsed)) {
+          entries.push(parsed);
+        }
       } catch {
         // Skip malformed trailing line
       }
@@ -148,7 +165,12 @@ export function createLocalRlhfStore(dataDir) {
     if (!fs.existsSync(preferencesPath)) {
       return 0;
     }
-    const content = fs.readFileSync(preferencesPath, 'utf8');
+    let content;
+    try {
+      content = fs.readFileSync(preferencesPath, 'utf8');
+    } catch {
+      return 0;
+    }
     if (!content.trim()) {
       return 0;
     }
@@ -178,8 +200,7 @@ export function createLocalRlhfStore(dataDir) {
 
   function updateSettings(patch) {
     const current = loadSettings();
-    const merged =
-      patch && typeof patch === 'object' ? { ...current, ...patch } : current;
+    const merged = isPlainObject(patch) ? { ...current, ...patch } : current;
     return saveSettings(merged);
   }
 
@@ -189,14 +210,18 @@ export function createLocalRlhfStore(dataDir) {
       return { ok: false, reason: 'disabled' };
     }
 
-    if (!entry || typeof entry !== 'object' || !VALID_VOTES.has(entry.vote)) {
+    if (!isPlainObject(entry) || !VALID_VOTES.has(entry.vote)) {
       return { ok: false, reason: 'invalid_vote' };
     }
 
     const rawRlvrA =
-      typeof entry.rlvrScoreA === 'number' ? entry.rlvrScoreA : entry.rlvrA;
+      typeof entry.rlvrScoreA === 'number' && Number.isFinite(entry.rlvrScoreA)
+        ? entry.rlvrScoreA
+        : entry.rlvrA;
     const rawRlvrB =
-      typeof entry.rlvrScoreB === 'number' ? entry.rlvrScoreB : entry.rlvrB;
+      typeof entry.rlvrScoreB === 'number' && Number.isFinite(entry.rlvrScoreB)
+        ? entry.rlvrScoreB
+        : entry.rlvrB;
 
     const scores = computeHybridScores(
       entry.vote,
@@ -219,7 +244,7 @@ export function createLocalRlhfStore(dataDir) {
       hybridScoreB: scores.hybridScoreB,
     };
 
-    if (entry.metadata && typeof entry.metadata === 'object') {
+    if (isPlainObject(entry.metadata)) {
       record.metadata = entry.metadata;
     }
 
@@ -259,52 +284,91 @@ export function createLocalRlhfStore(dataDir) {
 }
 
 function runCommandVerifier(bin, args, timeoutMs) {
+  const safeTimeout =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : 10_000;
   return new Promise((resolve) => {
-    execFile(
-      bin,
-      args,
-      { timeout: timeoutMs, windowsHide: true },
-      (error, stdout, stderr) => {
-        const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
-        resolve({
-          ok: true,
-          passed: exitCode === 0,
-          exitCode,
-          rlvrScore: exitCode === 0 ? 1.0 : 0.0,
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? ''),
-        });
-      },
-    );
+    try {
+      execFile(
+        bin,
+        args,
+        { timeout: safeTimeout, maxBuffer: 4 * 1024 * 1024, killSignal: 'SIGKILL', windowsHide: true },
+        (error, stdout, stderr) => {
+          const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
+          resolve({
+            ok: true,
+            passed: exitCode === 0,
+            exitCode,
+            rlvrScore: exitCode === 0 ? 1.0 : 0.0,
+            stdout: String(stdout ?? ''),
+            stderr: String(stderr ?? ''),
+          });
+        },
+      );
+    } catch (err) {
+      resolve({
+        ok: true,
+        passed: false,
+        exitCode: 1,
+        rlvrScore: 0.0,
+        stdout: '',
+        stderr: String(err?.message ?? err),
+      });
+    }
   });
 }
 
 function readJsonBody(req) {
   if (req && req.body !== undefined) {
-    return Promise.resolve(req.body);
+    if (isPlainObject(req.body)) {
+      return Promise.resolve(req.body);
+    }
+    return Promise.reject(new SyntaxError('JSON body must be an object'));
   }
   return new Promise((resolve, reject) => {
     const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
     req.on('data', (chunk) => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      totalBytes += buf.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        finish(reject, new Error('payload_too_large'));
+        return;
+      }
+      chunks.push(buf);
     });
     req.on('end', () => {
+      if (settled) return;
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) {
-        resolve({});
+        finish(resolve, {});
         return;
       }
       try {
-        resolve(JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        if (!isPlainObject(parsed)) {
+          finish(reject, new SyntaxError('JSON body must be an object'));
+          return;
+        }
+        finish(resolve, parsed);
       } catch (err) {
-        reject(err);
+        finish(reject, err);
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => finish(reject, err));
   });
 }
 
 function sendJson(res, statusCode, payload) {
+  if (!res || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
@@ -316,12 +380,19 @@ function sendJson(res, statusCode, payload) {
 export function createLocalRlhfHandler(opts = {}) {
   const store = opts.store ?? createLocalRlhfStore(opts.dataDir);
   const verifierTimeoutMs =
-    typeof opts.verifierTimeoutMs === 'number' && opts.verifierTimeoutMs > 0
+    typeof opts.verifierTimeoutMs === 'number' &&
+    Number.isFinite(opts.verifierTimeoutMs) &&
+    opts.verifierTimeoutMs > 0
       ? opts.verifierTimeoutMs
       : 10_000;
 
   return async function localRlhfHandler(req, res) {
-    const urlPath = new URL(req.url || '/', 'http://localhost').pathname;
+    let urlPath;
+    try {
+      urlPath = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      return false;
+    }
     if (!urlPath.startsWith(ROUTE_PREFIX)) {
       return false;
     }
@@ -337,8 +408,12 @@ export function createLocalRlhfHandler(opts = {}) {
     if (method === 'POST') {
       try {
         body = await readJsonBody(req);
-      } catch {
-        sendJson(res, 400, { ok: false, reason: 'invalid_json' });
+      } catch (err) {
+        const isTooLarge = err?.message === 'payload_too_large';
+        sendJson(res, isTooLarge ? 413 : 400, {
+          ok: false,
+          reason: isTooLarge ? 'payload_too_large' : 'invalid_json',
+        });
         return true;
       }
     }
@@ -372,12 +447,16 @@ export function createLocalRlhfHandler(opts = {}) {
       }
 
       if (typeof opts.runVerifier === 'function') {
-        const result = await opts.runVerifier(body, status);
-        sendJson(res, 200, { ok: true, ...result });
+        try {
+          const result = await opts.runVerifier(body, status);
+          sendJson(res, 200, { ok: true, ...(isPlainObject(result) ? result : {}) });
+        } catch (err) {
+          sendJson(res, 500, { ok: false, reason: 'verifier_failed', error: String(err?.message ?? err) });
+        }
         return true;
       }
 
-      if (typeof opts.verifierBin === 'string' && opts.verifierBin.length > 0) {
+      if (typeof opts.verifierBin === 'string' && opts.verifierBin.length > 0 && !opts.verifierBin.includes('\0')) {
         const args = Array.isArray(body.args)
           ? body.args.map((a) => String(a))
           : [];
@@ -424,13 +503,23 @@ export function createLocalRlhfHandler(opts = {}) {
       }
 
       if (typeof opts.runTrainer === 'function') {
-        const result = await opts.runTrainer(body, status, store);
-        sendJson(res, 200, { ok: true, ...result, status: store.getStatus() });
+        try {
+          const result = await opts.runTrainer(body, status, store);
+          sendJson(res, 200, {
+            ok: true,
+            ...(isPlainObject(result) ? result : {}),
+            status: store.getStatus(),
+          });
+        } catch (err) {
+          sendJson(res, 500, { ok: false, reason: 'trainer_failed', error: String(err?.message ?? err) });
+        }
         return true;
       }
 
       const adapterId =
-        typeof body.adapterId === 'string' && body.adapterId.trim().length > 0
+        typeof body.adapterId === 'string' &&
+        body.adapterId.trim().length > 0 &&
+        !body.adapterId.includes('\0')
           ? body.adapterId.trim()
           : `local-rlhf-${Date.now()}-${randomBytes(4).toString('hex')}`;
       store.updateSettings({ activeAdapter: adapterId });

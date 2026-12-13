@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+import unicodedata
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -48,27 +50,67 @@ SYSTEM_ROOM_GB = 10.0
 DENSE_EXTRA_GB = 1.0
 
 
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return default
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _disp_width(text: str) -> int:
+    total = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        total += 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+    return total
+
+
+def _clip_disp_width(text: str, max_width: int) -> str:
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        w = 0 if unicodedata.combining(ch) else (2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1)
+        if used + w > max_width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
 def _round1(n: float) -> float:
+    if not isinstance(n, (int, float)) or isinstance(n, bool) or not math.isfinite(n):
+        return 0.0
     return round(n * 10) / 10
 
 
 def memory_needed(v: dict) -> float:
-    if isinstance(v.get("memory_gb"), (int, float)):
-        return float(v["memory_gb"])
-    if v.get("mem_total") and isinstance(v.get("ram_needed_gb"), (int, float)):
-        return float(v["ram_needed_gb"])
-    return _round1(float(v.get("experts_gb") or v.get("ram_needed_gb") or 0) + DENSE_EXTRA_GB)
+    mem = _finite_float(v.get("memory_gb"), -1.0)
+    if mem >= 0.0:
+        return mem
+    if v.get("mem_total"):
+        rn = _finite_float(v.get("ram_needed_gb"), -1.0)
+        if rn >= 0.0:
+            return rn
+    base = _finite_float(v.get("experts_gb"), -1.0)
+    if base < 0.0:
+        base = _finite_float(v.get("ram_needed_gb"), 0.0)
+    return _round1(max(0.0, base) + DENSE_EXTRA_GB)
 
 
 def fit_on(v: dict, ram_gb: float | None, vram_gb: float | None) -> dict[str, Any]:
     """native-fit.ts `fitOn`: where the weights go on this computer. Returns memoryGb, vramUseGb, ramUseGb, spillGb, known."""
     memory = memory_needed(v)
-    vram = float(vram_gb or 0)
-    if not ram_gb or ram_gb <= 0:
+    vram = max(0.0, _finite_float(vram_gb, 0.0))
+    ram = _finite_float(ram_gb, 0.0)
+    if ram <= 0.0:
         return {"memoryGb": memory, "vramUseGb": 0.0, "ramUseGb": 0.0, "spillGb": 0.0, "known": False}
     experts = max(0.0, memory - DENSE_EXTRA_GB)
     on_gpu = max(0.0, min(experts, vram - DENSE_GB))
-    ram_room = max(0.0, float(ram_gb) - SYSTEM_ROOM_GB)
+    ram_room = max(0.0, ram - SYSTEM_ROOM_GB)
     spill = max(0.0, experts - on_gpu - ram_room)
     in_ram = max(0.0, experts - on_gpu - spill)
     vram_use = min(vram, DENSE_GB + on_gpu) if vram > 0 else 0.0
@@ -147,8 +189,7 @@ class ModelRow:
         """This row as it is when the download does fit after all (another drive, or the person's own files): the memory verdict alone."""
         if not self.mem_verdict:
             return self
-        import dataclasses
-        return dataclasses.replace(self, verdict=self.mem_verdict, words=self.mem_words, mem_verdict="", mem_words="", disk_need_gb=0.0, disk_free_gb=None)
+        return replace(self, verdict=self.mem_verdict, words=self.mem_words, mem_verdict="", mem_words="", disk_need_gb=0.0, disk_free_gb=None)
 
     @property
     def sentence(self) -> str:
@@ -205,7 +246,6 @@ class Computer:
     @property
     def new_card_note(self) -> tuple[str, str] | None:
         """(what, what to do) when a usable card is an Intel Arc B-series (Battlemage): allowed, but new to Strata and untested by the maintainers."""
-        import re
         from strata_control import gpu_fit
         for c in gpu_fit.usable_cards(gpu_fit.for_vendor(self.gpus, self.engine_vendor)[0])[0]:
             if c.get("vendor") == "intel" and re.search(r"Arc (?:Pro )?B\d", str(c.get("name", ""))):
@@ -215,32 +255,34 @@ class Computer:
 
     @property
     def main_vram_gb(self) -> float:
-        return max((float(g.get("vram_gb") or 0) for g in self.usable_gpus), default=0.0)
+        return max((max(0.0, _finite_float(g.get("vram_gb"), 0.0)) for g in self.usable_gpus), default=0.0)
 
     def line(self, data_dir: str | None = None, width: int | None = None) -> str:
         """The computer in one line. `width`: the room it has; the graphics card's NAME gives way (ending in an ellipsis), never the memory and disk figures at the end
         (0217 item 11: "... · 28 GB" lost its "free" at 80 columns)."""
         g = self.usable_gpus
+        ram_val = _finite_float(self.ram_gb, 0.0)
+        disk_val = _finite_float(self.disk_free_gb, -1.0) if self.disk_free_gb is not None else -1.0
+        disk = f"{disk_val:,.0f} GB free" if disk_val >= 0.0 else ""
         if g and g[0].get("unified_gb"):                       # a Mac: one pool of memory, the chip is the graphics
-            disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
-            rest = " · ".join(x for x in (f"{self.ram_gb:.0f} GB unified memory" if self.ram_gb else "memory unknown", disk) if x)
-            return " · ".join((self._fit_name(g[0].get("name", "Apple silicon"), "", rest, width), rest))
-        name = g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '') if g else "no usable graphics card found"
-        tail = (f" {g[0].get('vram_gb', 0):.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
-        ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM unknown"
-        disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
+            rest = " · ".join(x for x in (f"{ram_val:.0f} GB unified memory" if ram_val > 0 else "memory unknown", disk) if x)
+            return " · ".join((self._fit_name(str(g[0].get("name") or "Apple silicon"), "", rest, width), rest))
+        name = str(g[0].get("name") or "GPU").replace("NVIDIA GeForce ", "").replace("AMD Radeon ", "") if g else "no usable graphics card found"
+        vram0 = _finite_float(g[0].get("vram_gb"), 0.0) if g else 0.0
+        tail = (f" {vram0:.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
+        ram = f"{ram_val:.0f} GB RAM" if ram_val > 0 else "RAM unknown"
         rest = " · ".join(x for x in (ram, disk) if x)
         return " · ".join(x for x in (self._fit_name(name, tail, rest, width) + tail, rest) if x)
 
     @staticmethod
     def _fit_name(name: str, tail: str, rest: str, width: int | None) -> str:
-        if width is None or len(name) + len(tail) + 3 + len(rest) <= width:
+        if width is None or _disp_width(name) + _disp_width(tail) + 3 + _disp_width(rest) <= width:
             return name
         name = name.replace("(TM)", "").replace("(R)", "")
-        if len(name) + len(tail) + 3 + len(rest) <= width:
+        if _disp_width(name) + _disp_width(tail) + 3 + _disp_width(rest) <= width:
             return name
-        room = width - len(tail) - 3 - len(rest)
-        return name if room < 6 else name[:room - 1].rstrip() + "…"
+        room = width - _disp_width(tail) - 3 - _disp_width(rest)
+        return name if room < 6 else _clip_disp_width(name, room - 1).rstrip() + "…"
 
 
 def installer_folder(explicit: str | os.PathLike | None = None) -> Path:
@@ -322,7 +364,7 @@ def arc_vram_gb(card: Path) -> float | None:
     size = None
     for rel in ARC_VRAM_FILES:
         try:
-            size = int((card / rel).read_text().strip(), 0)
+            size = int((card / rel).read_text(encoding="utf-8", errors="replace").strip(), 0)
         except (OSError, ValueError):
             continue
         if size > 0:
@@ -350,9 +392,9 @@ def intel_arc_cards(root: str = "/sys/class/drm") -> list[dict]:
             continue
         dev = card / "device"
         try:
-            if (dev / "vendor").read_text().strip().lower() != "0x8086":
+            if (dev / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower() != "0x8086":
                 continue
-            did = (dev / "device").read_text().strip().lower()
+            did = (dev / "device").read_text(encoding="utf-8", errors="replace").strip().lower()
         except OSError:
             continue
         entry = _arc_entry(did)
@@ -384,12 +426,17 @@ class Catalog:
             if str(self.src) not in sys.path:
                 sys.path.insert(0, str(self.src))
             spec = importlib.util.spec_from_file_location(name, mcp)
+            if spec is None or spec.loader is None:
+                raise CatalogUnavailable(f"Cannot load catalog module from {mcp}")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
             real = sys.stdout
             sys.stdout = sys.stderr           # the module must not print into a screen
             try:
                 spec.loader.exec_module(mod)
+            except Exception:
+                sys.modules.pop(name, None)
+                raise
             finally:
                 sys.stdout = real
         self.mcp = mod
@@ -505,11 +552,12 @@ class Catalog:
                 cat, words = verdict(size.get("on_this_pc"))
                 out.append(ModelRow(
                     family=fam["family"], family_title=fam["title"], model=size["model"], id=size["id"],
-                    about=size["about"], download_gb=float(size["download_gb"]), need_vram_gb=f["vramUseGb"],
+                    about=size["about"], download_gb=_finite_float(size.get("download_gb"), 0.0), need_vram_gb=f["vramUseGb"],
                     need_ram_gb=f["ramUseGb"], spill_gb=f["spillGb"], verdict=cat, words=words,
                     experimental=bool(size.get("experimental") or fam.get("experimental")), images=bool(size.get("images")),
                     installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
-                    memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
+                    memory_gb=_finite_float(size.get("memory_gb"), 0.0),
+                    fit_gb=_finite_float(size.get("fit_gb") if size.get("fit_gb") is not None else size.get("memory_gb"), 0.0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
                     offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available"))))
         self.apply_disk(out, hw, own)
@@ -521,28 +569,29 @@ class Catalog:
     def custom_rows(self, official: list[ModelRow], hw: dict | None = None) -> list[ModelRow]:
         """The custom builds installed here (the person's own .strata / .gguf files), one row each, grouped with the family of their base model. Their fit
         figures are the base model's, scaled to the size of the person's files; the verdict is the base model's. They need no download."""
-        import dataclasses
         from strata_cli.launch import custom
         rows: list[ModelRow] = []
+        hw_card = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw)).main_vram_gb if hw else 0.0
+        hw_ram = _finite_float(hw.get("ram_gb"), 0.0) if hw else 0.0
         for e in custom.entries(self):
             base = next((r for r in official if r.family == e["base_family"] and r.model == e["base_model"]), None)
             if base is None:
                 continue
-            gb = e["bytes"] / 1e9
+            cbytes = _finite_float(e.get("bytes"), 0.0)
+            gb = cbytes / 1e9
             ratio = (gb / base.download_gb) if gb > 0 and base.download_gb > 0 else 1.0
             vram, ram, spill, memory, fit = (round(base.need_vram_gb * ratio, 1), round(base.need_ram_gb * ratio, 1), round(base.spill_gb * ratio, 1),
                                             base.memory_gb * ratio, base.fit_gb * ratio)
-            if hw and e["bytes"] > 0 and e["base_family"] in ("inkling-2-mini", "hy4-flash"):
+            if hw and cbytes > 0 and e["base_family"] in ("inkling-2-mini", "hy4-flash"):
                 try:                                       # the closest published build's rules with the real size of the files (strata_control/custom_models.py)
                     from strata_control import custom_models
-                    card = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw)).main_vram_gb
-                    placed = custom_models.fit_placement(e["cfg"], float(card) if card else None, float(hw.get("ram_gb") or 0))
+                    placed = custom_models.fit_placement(e["cfg"], float(hw_card) if hw_card else None, hw_ram)
                     if isinstance(placed, dict) and "vram_gb" in placed and "ram_gb" in placed:
                         vram, ram, spill = round(float(placed["vram_gb"]), 1), round(float(placed["ram_gb"]), 1), round(float(placed.get("ssd_gb") or 0), 1)
                         memory = fit = vram + ram
                 except Exception:                          # noqa: BLE001 - the scaled figures above stand
                     pass
-            rows.append(dataclasses.replace(
+            rows.append(replace(
                 base, id=e["id"], custom=True, display_name=e["display_name"], custom_bytes=e["bytes"], installed=self.installed_with_files(e["id"]),
                 recommended=False, offered=True, update=False, experimental=False, credit="", download_gb=round(gb, 1) if gb > 0 else base.download_gb,
                 need_vram_gb=vram, need_ram_gb=ram, spill_gb=spill, memory_gb=memory, fit_gb=fit,
@@ -566,6 +615,9 @@ class Catalog:
                 r.disk_need_gb, r.disk_free_gb = 0.0, None
         free = hw.get("disk_free_gb")
         if free is None:
+            return
+        free_val = _finite_float(free, -1.0)
+        if free_val < 0.0:
             return
         try:
             base = Path(self.data_dir())
@@ -591,12 +643,12 @@ class Catalog:
                                   if not f.name.lower().startswith("mmproj")) / 1e9
                 except OSError:
                     got = 0.0
-            need = max(r.download_gb - got, 0.0) + DISK_ROOM_GB
-            if need > float(free):
+            need = max(_finite_float(r.download_gb, 0.0) - got, 0.0) + DISK_ROOM_GB
+            if need > free_val:
                 r.mem_verdict, r.mem_words = r.verdict, r.words
                 r.verdict = DISK
                 r.words = "not enough disk space"                  # (a model that is also slow says so in the sentence under the list)
-                r.disk_need_gb, r.disk_free_gb = need, float(free)
+                r.disk_need_gb, r.disk_free_gb = need, free_val
 
     def unavailable(self, hw: dict | None = None) -> list[tuple[str, str]]:
         """(title, the plain reason) of each model of the signed feed that this engine does not run: nothing for a feed without such a model. The model list
@@ -647,7 +699,7 @@ class Catalog:
             return str(custom_id).lower()
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
-        return (all_families[family].get("tag", "") + model).lower()
+        return ((all_families.get(family) or {}).get("tag", "") + model).lower()
 
     def model_folder(self, base: Path, family: str, model: str) -> Path:
         """The folder a model's files are in under `base/models`. setup.py names it with the case kept (`models/IQ3_S`), the run-config tag is
@@ -664,7 +716,7 @@ class Catalog:
         if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
-        own = models / (all_families[family].get("tag", "") + model)
+        own = models / ((all_families.get(family) or {}).get("tag", "") + model)
         lower = models / self.tag_of(family, model)
         tried = []
         for candidate, rule in ((own, "exact"), (lower, "lower")):
@@ -688,25 +740,27 @@ class Catalog:
 
     def kv_gb(self, tokens: int, kv: str = "int8", family: str | None = None) -> float:
         """The conversation memory for this many tokens, in GB (setup.py's UD_FIT_KV_BYTES: 13 attention layers; Hy4-Flash: hy4_fit)."""
+        tok = max(0.0, _finite_float(tokens, 0.0))
         if family == "hy4-flash":
             from strata_control import hy4_fit
-            return tokens * hy4_fit.KV_GB_PER_TOKEN
+            return tok * hy4_fit.KV_GB_PER_TOKEN
         if family == "inkling-2-mini":
             from strata_control import inkling_fit
-            return inkling_fit.kv_cache_gb(tokens)
+            return inkling_fit.kv_cache_gb(int(tok))
         mod = self.strata.setup_module()
         table = getattr(mod, "UD_FIT_KV_BYTES", None) or {"fp16": 2112, "int8": 1056, "q4_0": 576, "k8v4": 816}
-        return tokens * 13 * table.get(kv, 1056) / 1e9
+        return tok * 13 * table.get(kv, 1056) / 1e9
 
     def max_context(self, family: str, model: str, hw: dict | None = None) -> int | None:
         """The context a model starts with: 128K on every card, or the largest size the model offers under it (strata_control/default_context.py,
         the one rule of the app, the Terminal and setup). A Mac keeps its unified-memory rule."""
         from strata_control import default_context
         hw = hw or self.hardware()
-        if hw.get("mac") and hw.get("ram_gb") and family not in ("hy4-flash", "inkling-2-mini"):
+        mac_ram = _finite_float(hw.get("ram_gb"), 0.0)
+        if hw.get("mac") and mac_ram > 0.0 and family not in ("hy4-flash", "inkling-2-mini"):
             mac = self.strata.mac()                           # a Mac: the context by unified memory (strata_control/mac_fit.py)
             if mac is not None:
-                return int(mac.recommend_context(float(hw["ram_gb"])))
+                return int(mac.recommend_context(mac_ram))
         if family == "inkling-2-mini":
             from strata_control import inkling_family
             return inkling_family.DEFAULT_CONTEXT
@@ -797,8 +851,11 @@ class Catalog:
         name = f"strata-{tag.lower()}.json"
         for folder in [self.root, *[p.path for p in self.places if p.path != self.root]]:
             p = folder / name
-            if p.is_file():
-                return p
+            try:
+                if p.is_file():
+                    return p
+            except OSError:
+                continue
         return None
 
     def installed_with_files(self, tag: str) -> bool:
@@ -810,7 +867,9 @@ class Catalog:
             return False
         try:
             from strata_control import discovery
-            cfg = json.loads(path.read_text(encoding="utf-8"))
+            cfg = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"), parse_constant=_reject_non_finite_json)
+            if not isinstance(cfg, dict):
+                return True
             gone = {m.kind for m in discovery.footprint(cfg, path).missing()}
         except (OSError, ValueError, AttributeError, TypeError):
             return True
@@ -832,7 +891,8 @@ class Catalog:
             if path is not None:
                 try:
                     from strata_control import discovery
-                    found = discovery.footprint(json.loads(path.read_text(encoding="utf-8-sig")), path).data_dir
+                    cfg = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"), parse_constant=_reject_non_finite_json)
+                    found = discovery.footprint(cfg, path).data_dir if isinstance(cfg, dict) else None
                     if found is not None:
                         return found
                 except (OSError, ValueError):

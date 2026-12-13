@@ -16,20 +16,29 @@ export const MAX_DENSITY = 6;
 /** Room kept free in a window for the engine's own framing and the chat template (the engine keeps 64 tokens of slack itself). */
 export const WINDOW_SLACK = 1024;
 
+function safeJsonLength(value) {
+  try {
+    const serialized = JSON.stringify(value ?? {});
+    return typeof serialized === 'string' ? serialized.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /** The Harness's price (4 characters a token) of one message, the same arithmetic as its token meter. */
 export function estimateMessage(message) {
   const content = Array.isArray(message?.content) ? message.content : [];
   if (message?.role === 'system') {
     if (!content.length) return 0;
     let chars = 0;
-    for (const block of content) chars += block?.type === 'text' ? String(block.text ?? '').length : JSON.stringify(block ?? {}).length;
+    for (const block of content) chars += block?.type === 'text' ? String(block.text ?? '').length : safeJsonLength(block);
     return Math.ceil(chars / CHARS_PER_TOKEN) + MESSAGE_OVERHEAD;
   }
   let tokens = MESSAGE_OVERHEAD;
   for (const block of content) {
     if (block?.type === 'text' || block?.type === 'reasoning') tokens += Math.ceil(String(block.text ?? '').length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
     else if (block?.type === 'tool-call') tokens += Math.ceil(String(block.name ?? '').length / CHARS_PER_TOKEN) + Math.ceil(String(block.arguments ?? '').length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
-    else tokens += BLOCK_OVERHEAD + Math.ceil(JSON.stringify(block ?? {}).length / CHARS_PER_TOKEN);
+    else tokens += BLOCK_OVERHEAD + Math.ceil(safeJsonLength(block) / CHARS_PER_TOKEN);
   }
   return tokens;
 }
@@ -38,7 +47,7 @@ export function estimateMessage(message) {
 export function estimateTools(header) {
   const tools = header?.tools;
   if (!Array.isArray(tools) || !tools.length) return 0;
-  return Math.ceil(JSON.stringify(tools).length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
+  return Math.ceil(safeJsonLength(tools) / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
 }
 
 /**
@@ -47,7 +56,7 @@ export function estimateTools(header) {
  * number would only delay compaction) and never above MAX_DENSITY (a wild sample must not make every step compact).
  */
 export function densityOf(real, estimated) {
-  if (!(real > 0) || !(estimated > 0)) return 1;
+  if (!Number.isFinite(real) || !Number.isFinite(estimated) || real <= 0 || estimated <= 0) return 1;
   return Math.min(MAX_DENSITY, Math.max(1, real / estimated));
 }
 
@@ -57,23 +66,29 @@ export function densityOf(real, estimated) {
  * density; the measured part is exact. Without a sample, or when the measurement is lower than the Harness's own price, the Harness's
  * price stands (it is never an underestimate that makes this smaller).
  */
-export function pressureNow({ sample = null, now }) {
-  if (!sample || !(sample.real > 0) || !(sample.estimated > 0)) return Math.max(0, now);
+export function pressureNow({ sample = null, now = 0 } = {}) {
+  const safeNow = Number.isFinite(now) ? Math.max(0, now) : 0;
+  if (!sample || !Number.isFinite(sample.real) || !Number.isFinite(sample.estimated) || sample.real <= 0 || sample.estimated <= 0) {
+    return safeNow;
+  }
   const density = densityOf(sample.real, sample.estimated);
-  return Math.max(Math.round(now), Math.round(sample.real + density * (now - sample.estimated)));
+  return Math.max(Math.round(safeNow), Math.round(sample.real + density * (safeNow - sample.estimated)));
 }
 
 /** The usage a finished model request reported, as the prompt side only: input plus the cache's reads and writes (output is not in the prompt). */
 export function promptTokensOf(usage) {
   if (!usage || typeof usage !== 'object') return 0;
-  const n = value => (Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0);
+  const n = value => {
+    const num = Number(value);
+    return Number.isFinite(num) ? Math.max(0, num) : 0;
+  };
   return n(usage.inputTokens) + n(usage.cacheReadTokens) + n(usage.cacheWriteTokens);
 }
 
 /** The usage of a settled assistant event (a `usage` on the message, or the last usage chunk of its stream). */
 export function usageOfEvent(event) {
   const data = event?.data;
-  if (!data) return null;
+  if (!data || typeof data !== 'object') return null;
   if (data.usage && typeof data.usage === 'object') return data.usage;
   const stream = Array.isArray(data.stream) ? data.stream : [];
   for (let i = stream.length - 1; i >= 0; i--) if (stream[i]?.type === 'chunk' && stream[i].chunk?.type === 'usage') return stream[i].chunk.usage ?? null;
@@ -84,11 +99,12 @@ export function usageOfEvent(event) {
  * A summarising request is: the conversation's system prompt and tools, the messages to condense, then the instruction. This is how many
  * real tokens the messages may take in a window so that all of it, the summary and a safety margin fit.
  */
-export function summaryBudget({ window, summaryTokens, toolsTokens = 0, systemTokens = 0, instructionTokens = 900, slack = WINDOW_SLACK }) {
-  return Math.floor(window - summaryTokens - toolsTokens - systemTokens - instructionTokens - slack);
+export function summaryBudget({ window = 0, summaryTokens = 0, toolsTokens = 0, systemTokens = 0, instructionTokens = 900, slack = WINDOW_SLACK } = {}) {
+  const f = (v, fallback = 0) => (Number.isFinite(v) ? v : fallback);
+  return Math.floor(f(window) - f(summaryTokens) - f(toolsTokens) - f(systemTokens) - f(instructionTokens, 900) - f(slack, WINDOW_SLACK));
 }
 
-/** Text blocks of a message, longest first: the ones worth shortening when a single message is bigger than the budget. */
+/** Text blocks of a message: the ones worth shortening when a single message is bigger than the budget. */
 function textBlocks(message) {
   return (Array.isArray(message?.content) ? message.content : []).filter(b => (b?.type === 'text' || b?.type === 'reasoning') && typeof b.text === 'string');
 }
@@ -99,12 +115,15 @@ function textBlocks(message) {
  * the whole message until the summary replaces it.
  */
 export function clipMessage(message, maxTokens, density = 1) {
-  if (estimateMessage(message) * density <= maxTokens) return message;
+  const safeDensity = Number.isFinite(density) && density > 0 ? density : 1;
+  if (!Number.isFinite(maxTokens) || estimateMessage(message) * safeDensity <= maxTokens) return message;
   const blocks = textBlocks(message);
   if (!blocks.length) return message;
-  const others = estimateMessage({ ...message, content: (message.content ?? []).filter(b => !blocks.includes(b)) }) * density;
+  const totalChars = blocks.reduce((n, b) => n + b.text.length, 0);
+  if (totalChars <= 0) return message;
+  const others = estimateMessage({ ...message, content: (message.content ?? []).filter(b => !blocks.includes(b)) }) * safeDensity;
   const room = Math.max(256, maxTokens - others);
-  const share = room / blocks.reduce((n, b) => n + b.text.length, 0) / density * CHARS_PER_TOKEN;   // characters kept per character
+  const share = (room / totalChars / safeDensity) * CHARS_PER_TOKEN;   // characters kept per character
   const content = (message.content ?? []).map((block) => {
     if (!blocks.includes(block)) return block;
     const keep = Math.max(200, Math.floor(block.text.length * Math.min(1, share) - 120));
@@ -132,9 +151,11 @@ function balancedBefore(messages, i) {
  * message when it can. A message bigger than the budget by itself is clipped first. Order is kept.
  */
 export function splitMessages(messages, budget, density = 1) {
-  const room = Math.max(512, budget);
-  const sized = messages.map(m => clipMessage(m, Math.floor(room * 0.8), density));
-  const cost = sized.map(m => estimateMessage(m) * density);
+  if (!Array.isArray(messages)) return [];
+  const room = Number.isFinite(budget) ? Math.max(512, budget) : 512;
+  const safeDensity = Number.isFinite(density) && density > 0 ? density : 1;
+  const sized = messages.map(m => clipMessage(m, Math.floor(room * 0.8), safeDensity));
+  const cost = sized.map(m => estimateMessage(m) * safeDensity);
   const runs = [];
   let start = 0, used = 0;
   for (let i = 0; i < sized.length; i++) {

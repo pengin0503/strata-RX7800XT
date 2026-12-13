@@ -26,8 +26,11 @@ export function parseVersion(text) {
 }
 export function versionAtLeast(found, minimum = MIN_VERSION) {
   const a = Array.isArray(found) ? found : parseVersion(found), b = Array.isArray(minimum) ? minimum : parseVersion(minimum);
-  if (!a || !b) return true; // an unreadable version (a custom build) is not a reason to refuse it
-  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  if (!a || !b || a.length < 3 || b.length < 3) return true; // an unreadable version (a custom build) is not a reason to refuse it
+  for (let i = 0; i < 3; i++) {
+    if (!Number.isFinite(a[i]) || !Number.isFinite(b[i])) return true;
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
   return true;
 }
 
@@ -41,27 +44,30 @@ const SOURCE_LABEL = {
 
 /** Candidate paths in search order, each as { path, source }. Pure: no disk access. */
 export function connectorCandidates({ directory, componentDirectory = null, platform = process.platform, env = process.env, home = homedir(), search = true } = {}) {
+  const safeEnv = env && typeof env === 'object' ? env : process.env;
   // STRATA_CLOUDFLARED=<file> uses exactly that connector; STRATA_CLOUDFLARED_SEARCH=own keeps the search to Strata's own folders.
   const windows = platform === 'win32', p = windows ? win32 : posix;
   const name = windows ? 'cloudflared.exe' : 'cloudflared';
-  if (env.STRATA_CLOUDFLARED) return [{ path: env.STRATA_CLOUDFLARED, source: 'setting' }];
-  if (env.STRATA_CLOUDFLARED_SEARCH === 'own') search = false;
+  if (typeof safeEnv.STRATA_CLOUDFLARED === 'string' && safeEnv.STRATA_CLOUDFLARED && !safeEnv.STRATA_CLOUDFLARED.includes('\0')) {
+    return [{ path: safeEnv.STRATA_CLOUDFLARED, source: 'setting' }];
+  }
+  if (safeEnv.STRATA_CLOUDFLARED_SEARCH === 'own') search = false;
   const out = [], seen = new Set();
   const add = (dir, source) => {
-    if (!dir) return;
+    if (!dir || typeof dir !== 'string' || dir.includes('\0')) return;
     const path = p.join(dir, name), key = windows ? path.toLowerCase() : path;
     if (!seen.has(key)) { seen.add(key); out.push({ path, source }); }
   };
   add(directory, 'strata');
   add(componentDirectory, 'component');
   if (!search) return out;
-  const pathVariable = windows ? (env.Path ?? env.PATH ?? '') : (env.PATH ?? '');
-  for (const dir of pathVariable.split(windows ? ';' : ':')) add(dir.replace(/^"|"$/g, '').trim(), 'path');
+  const pathVariable = windows ? (safeEnv.Path ?? safeEnv.PATH ?? '') : (safeEnv.PATH ?? '');
+  for (const dir of String(pathVariable).split(windows ? ';' : ':')) add(dir.replace(/^"|"$/g, '').trim(), 'path');
   if (windows) {
-    const roots = [env.ProgramFiles ?? 'C:\\Program Files', env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)'];
+    const roots = [safeEnv.ProgramFiles ?? 'C:\\Program Files', safeEnv['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)'];
     for (const root of roots) add(win32.join(root, 'cloudflared'), 'system');
-    if (env.LOCALAPPDATA) add(win32.join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'), 'system');
-    add(win32.join(env.ProgramData ?? 'C:\\ProgramData', 'chocolatey', 'bin'), 'system');
+    if (safeEnv.LOCALAPPDATA) add(win32.join(safeEnv.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'), 'system');
+    add(win32.join(safeEnv.ProgramData ?? 'C:\\ProgramData', 'chocolatey', 'bin'), 'system');
     if (home) add(win32.join(home, 'scoop', 'shims'), 'system');
   } else {
     for (const dir of ['/usr/bin', '/usr/local/bin', '/opt/homebrew/bin', '/home/linuxbrew/.linuxbrew/bin', '/snap/bin', '/opt/cloudflared']) add(dir, 'system');
@@ -72,14 +78,22 @@ export function connectorCandidates({ directory, componentDirectory = null, plat
 
 /** Runs `<path> --version`; resolves to the combined output, rejects when it does not run. */
 export function runVersion(path) {
+  if (typeof path !== 'string' || !path || path.includes('\0')) {
+    return Promise.reject(new Error('Invalid cloudflared path'));
+  }
   return new Promise((resolve, reject) => {
-    execFile(path, ['--version'], { timeout: 10000, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) reject(error); else resolve(`${stdout}\n${stderr}`.trim());
-    });
+    try {
+      execFile(path, ['--version'], { timeout: 10000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        if (error) reject(error); else resolve(`${stdout}\n${stderr}`.trim());
+      });
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
 async function isRunnableFile(path, platform) {
+  if (typeof path !== 'string' || !path || path.includes('\0')) return false;
   try {
     if (!(await stat(path)).isFile()) return false;
     await access(path, platform === 'win32' ? constants.F_OK : constants.X_OK);
@@ -118,9 +132,10 @@ export function describeConnector(found) {
 
 /** A person-readable reason when nothing usable was found but something unusable was. Null when nothing was seen. */
 export function skippedMessage(skipped) {
-  const old = skipped.find(s => s.reason === 'too-old');
+  if (!Array.isArray(skipped)) return null;
+  const old = skipped.find(s => s?.reason === 'too-old');
   if (old) return `The cloudflared at ${old.path} is version ${old.version}, which is too old. Strata needs ${MIN_VERSION} or newer. Update cloudflared, then retry.`;
-  const broken = skipped.find(s => s.reason === 'does-not-run' || s.reason === 'not-cloudflared');
+  const broken = skipped.find(s => s?.reason === 'does-not-run' || s?.reason === 'not-cloudflared');
   if (broken) return `The file at ${broken.path} did not run as cloudflared. Reinstall cloudflared, then retry.`;
   return null;
 }
@@ -132,27 +147,35 @@ export function skippedMessage(skipped) {
  * Failing to look is "not running": a missing ps must never block the tunnel.
  */
 export async function findRunningConnector({ platform = process.platform, exclude = [], run = defaultProbe } = {}) {
-  const skip = new Set(exclude.filter(Number.isInteger));
+  const skip = new Set((Array.isArray(exclude) ? exclude : []).filter(Number.isInteger));
+  const safeRun = async (cmd, args) => {
+    try {
+      const result = await run(cmd, args);
+      return typeof result === 'string' ? result : '';
+    } catch {
+      return '';
+    }
+  };
   let procs = [];
   if (platform === 'win32') {
-    const out = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', utf8Script("Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")]);
+    const out = await safeRun('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', utf8Script("Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")]);
     procs = out.split(/\r?\n/).map(l => /^(\d+)\t(.*)$/.exec(l)).filter(Boolean).map(m => ({ pid: Number(m[1]), command: m[2] }));
     if (!procs.length) {   // no PowerShell answer: at least the pids
-      const list = await run('tasklist', ['/FI', 'IMAGENAME eq cloudflared.exe', '/NH', '/FO', 'CSV']);
+      const list = await safeRun('tasklist', ['/FI', 'IMAGENAME eq cloudflared.exe', '/NH', '/FO', 'CSV']);
       procs = [...list.matchAll(/"cloudflared\.exe","(\d+)"/gi)].map(m => ({ pid: Number(m[1]), command: '' }));
     }
   } else {
-    const out = await run('ps', ['-axo', 'pid=,comm=,args=']);
+    const out = await safeRun('ps', ['-axo', 'pid=,comm=,args=']);
     procs = out.split('\n').map(l => /^\s*(\d+)\s+(\S+)\s*(.*)$/.exec(l)).filter(m => m && /(^|\/)cloudflared$/.test(m[2])).map(m => ({ pid: Number(m[1]), command: m[3] }));
   }
   procs = procs.filter(p => !skip.has(p.pid));
   if (!procs.length) return { running: false, kind: null, pids: [], procs: [] };
   let kind = 'process';
   if (platform === 'linux') {
-    const active = (await run('systemctl', ['is-active', 'cloudflared'])).trim();
+    const active = (await safeRun('systemctl', ['is-active', 'cloudflared'])).trim();
     if (active === 'active') kind = 'service';
   } else if (platform === 'win32') {
-    const service = await run('sc.exe', ['query', 'Cloudflared']);
+    const service = await safeRun('sc.exe', ['query', 'Cloudflared']);
     if (/RUNNING/.test(service)) kind = 'service';
   }
   return { running: true, kind, pids: procs.map(p => p.pid), procs };
@@ -163,12 +186,14 @@ export async function findRunningConnector({ platform = process.platform, exclud
  * its command line holds the same token) and tunnels of something else, which are none of Strata's business.
  */
 export function classifyRunning(running, { originUrl = '', token = '' } = {}) {
-  const port = /:(\d+)\/?$/.exec(String(originUrl))?.[1] ?? null;
+  const port = /:(\d+)\/?$/.exec(String(originUrl ?? ''))?.[1] ?? null;
+  const safeToken = typeof token === 'string' ? token : '';
   const own = [], others = [];
-  for (const p of running?.procs ?? []) {
-    const cmd = p.command ?? '';
+  for (const p of Array.isArray(running?.procs) ? running.procs : []) {
+    if (!p || typeof p !== 'object') continue;
+    const cmd = typeof p.command === 'string' ? p.command : '';
     const samePort = !!port && new RegExp(`--url[= ]\\S*:${port}(?:/|\\s|$)`).test(cmd);
-    const sameToken = token.length >= 20 && cmd.includes(token);
+    const sameToken = safeToken.length >= 20 && cmd.includes(safeToken);
     (samePort || sameToken ? own : others).push(p.pid);
   }
   return { own, others };
@@ -188,6 +213,10 @@ export function ownTunnelMessage(pids) {
 
 function defaultProbe(cmd, args) {
   return new Promise(resolve => {
-    execFile(cmd, args, { timeout: 4000, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout) => resolve(error ? '' : String(stdout)));
+    try {
+      execFile(cmd, args, { timeout: 4000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout) => resolve(error ? '' : String(stdout ?? '')));
+    } catch {
+      resolve('');
+    }
   });
 }

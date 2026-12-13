@@ -23,8 +23,7 @@ inline bool mmq_resident_sort_flag(const char* value) {
 }
 
 inline bool mmq_resident_sort_requested() {
-    static const bool on = mmq_resident_sort_flag(std::getenv("STRATA_MMQ_RESIDENT_SORT_NE"));
-    return on;
+    return mmq_resident_sort_flag(std::getenv("STRATA_MMQ_RESIDENT_SORT_NE"));
 }
 
 // STRATA_MMQ_GROUP_SORT=1: the same row-count order for the full 16-expert groups only; the last, partial group keeps
@@ -33,15 +32,14 @@ inline bool mmq_resident_sort_requested() {
 // width: each expert's rows get the same bits in any full group. The partial group can take the stream-k split, whose
 // K boundaries depend on the group's tile count - leaving it unchanged keeps the prompt's bits.
 inline bool mmq_group_sort_requested() {
-    static const bool on = mmq_resident_sort_flag(std::getenv("STRATA_MMQ_GROUP_SORT"));
-    return on;
+    return mmq_resident_sort_flag(std::getenv("STRATA_MMQ_GROUP_SORT"));
 }
 
 // STRATA_MMQ_TIER_SORT=1: GPUOS-inspired readiness-tier + row-count expert ordering across staged (!stream_all) and
-// layer-major (lm_run) MMQ prefill walks on any GPU architecture (from Volta sm_70 V100 through Ada sm_89 and newer).
+// layer-major (lm_run) MMQ prefill walks on any GPU architecture (from Volta sm_70 V100 through Ada sm_89 and newer,
+// as well as AMD RDNA3 gfx1101).
 inline bool mmq_tier_sort_requested() {
-    static const bool on = mmq_resident_sort_flag(std::getenv("STRATA_MMQ_TIER_SORT"));
-    return on;
+    return mmq_resident_sort_flag(std::getenv("STRATA_MMQ_TIER_SORT"));
 }
 
 // Operand readiness tier for an expert `e`:
@@ -95,7 +93,9 @@ inline void mmq_resident_sort_rows(const int32_t* ids, int64_t routes, int32_t k
                                    const int32_t* layer_resident = nullptr,
                                    const char* layer_pinned = nullptr) {
     const bool use_tiers = layer_resident != nullptr || layer_pinned != nullptr;
-    std::stable_sort(order.begin(), order.begin() + (ptrdiff_t) std::min(span, order.size()), [&](int32_t a, int32_t b) {
+    // Comparator defines a strict total order on unique expert IDs (ties broken by a < b), so in-place std::sort
+    // produces the exact same permutation as std::stable_sort with zero per-step temporary heap allocation.
+    std::sort(order.begin(), order.begin() + (ptrdiff_t) std::min(span, order.size()), [&](int32_t a, int32_t b) {
         if (use_tiers) {
             const int ta = mmq_expert_tier(a, layer_resident, layer_pinned);
             const int tb = mmq_expert_tier(b, layer_resident, layer_pinned);
@@ -112,7 +112,18 @@ inline void mmq_resident_sort_rows(const int32_t* ids, int64_t routes, int32_t k
         cursor += count[(size_t) e];
     }
     if (!off.empty() && (int64_t) cursor == routes) off.back() = cursor;
-    std::vector<int32_t> fill(off.begin(), off.end() - 1);
+    // Zero per-step heap allocation: stack buffer covers up to 512 experts (Flash-Next / Qwen3.6 / Ling32),
+    // with reusable thread_local fallback for larger expert tables.
+    constexpr size_t kStackExperts = 512;
+    const size_t n_exp = off.size() > 0 ? off.size() - 1 : 0;
+    int32_t stack_fill[kStackExperts];
+    int32_t* fill = stack_fill;
+    if (n_exp > kStackExperts) {
+        thread_local std::vector<int32_t> tls_fill;
+        tls_fill.resize(n_exp);
+        fill = tls_fill.data();
+    }
+    if (n_exp > 0) std::memcpy(fill, off.data(), n_exp * sizeof(int32_t));
     // Preserve token-major/rank-major traversal, hence the original within-expert row order.
     for (int64_t i = 0; i < routes; ++i) {
         const int32_t e = ids[(size_t) i];
@@ -130,7 +141,8 @@ inline void mmq_resident_sort_rows(const int32_t* ids, int64_t routes, int32_t k
 inline void mmq_lm_sort_uniq(const std::vector<int32_t>& count, std::vector<int32_t>& off,
                              std::vector<int32_t>& uniq, const int32_t* layer_resident,
                              const char* layer_pinned, bool keep_tier2_id_order) {
-    std::stable_sort(uniq.begin(), uniq.end(), [&](int32_t a, int32_t b) {
+    // Strict total order on unique expert IDs -> in-place std::sort with zero per-step heap allocation.
+    std::sort(uniq.begin(), uniq.end(), [&](int32_t a, int32_t b) {
         const int ta = mmq_expert_tier(a, layer_resident, layer_pinned);
         const int tb = mmq_expert_tier(b, layer_resident, layer_pinned);
         if (ta != tb) return ta < tb;

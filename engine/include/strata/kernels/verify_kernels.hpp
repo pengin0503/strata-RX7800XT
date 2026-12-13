@@ -252,6 +252,12 @@ void draft_head2_argmax_prob(const float* logits, int n_rows, int n_vocab, const
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
 inline constexpr int kNonfiniteBlocks = 16;
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
+#if defined(STRATA_USE_HIP)
+/// Capture-safe guarded greedy head. False means no work launched: caller
+/// must use both argmax_rows and logits_nonfinite_rows. Same scratch size.
+bool try_guarded_argmax_rows(const float* logits, int n_rows, int n, void* scratch,
+                             int32_t* out, uint32_t* flags, void* stream);
+#endif
 /// True where row_top_prob_split runs as its own kernel (CUDA; AMD keeps the one-block row_top_prob, so it calls
 /// that).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
 bool multi_block_head_ops();

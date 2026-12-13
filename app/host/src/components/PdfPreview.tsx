@@ -27,7 +27,7 @@ export default function PdfPreview({ url }: {
                 setDoc(pdf);
         }).catch(e => {
             if (alive) {
-                setError(e.message);
+                setError(e instanceof Error ? e.message : String(e ?? 'Unknown PDF error'));
                 setLoading(false);
             }
         });
@@ -36,7 +36,11 @@ export default function PdfPreview({ url }: {
     useEffect(() => {
         if (!container.current)
             return;
-        const observer = new ResizeObserver(entries => setWidth(entries[0].contentRect.width));
+        const observer = new ResizeObserver(entries => {
+            const nextWidth = entries[0]?.contentRect?.width;
+            if (typeof nextWidth === 'number' && Number.isFinite(nextWidth) && nextWidth > 0)
+                setWidth(nextWidth);
+        });
         observer.observe(container.current);
         return () => observer.disconnect();
     }, []);
@@ -51,7 +55,8 @@ export default function PdfPreview({ url }: {
             if (!alive || !canvas.current)
                 return;
             const viewport = p.getViewport({ scale: 1 });
-            const scale = zoom === 'fit' ? Math.max(.2, (width - 48) / viewport.width) : Number(zoom);
+            const rawScale = zoom === 'fit' ? (viewport.width > 0 ? (width - 48) / viewport.width : 1) : Number(zoom);
+            const scale = Number.isFinite(rawScale) && rawScale > 0 ? Math.max(.2, rawScale) : 1;
             const view = p.getViewport({ scale });
             const ratio = Math.min(devicePixelRatio || 1, 2);
             const el = canvas.current;
@@ -64,8 +69,8 @@ export default function PdfPreview({ url }: {
             if (alive)
                 setLoading(false);
         }).catch(e => {
-            if (alive && e.name !== 'RenderingCancelledException') {
-                setError(e.message);
+            if (alive && (e as { name?: string } | null)?.name !== 'RenderingCancelledException') {
+                setError(e instanceof Error ? e.message : String(e ?? 'Unknown render error'));
                 setLoading(false);
             }
         });

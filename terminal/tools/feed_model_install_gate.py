@@ -107,12 +107,18 @@ class Mirror:
                 size = p.stat().st_size
                 start, end, code = 0, size - 1, 200
                 rng = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
-                if rng:
+                if rng and any(rng.groups()):
                     a, b = rng.groups()
                     start = max(0, size - int(b)) if (a == "" and b != "") else int(a or 0)
                     end = min(int(b), size - 1) if (b and a != "") else size - 1
+                    if size == 0 or start > end or start >= size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     code = 206
-                n = end - start + 1
+                n = max(0, end - start + 1) if size > 0 else 0
                 self.send_response(code)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Accept-Ranges", "bytes")
@@ -172,7 +178,10 @@ def make_synthetic(out: Path, shape: dict, tokenizer_from: str | None) -> None:
         cmd += ["--set", shape["set"]]
     if tokenizer_from:
         cmd += ["--tokenizer-from", tokenizer_from]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SETUP_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"q4geo_synth timed out after {SETUP_TIMEOUT} s") from exc
     if r.returncode != 0:
         if "numpy" in (r.stderr or ""):
             raise NotRun("tools/q4geo_synth.py needs numpy")
@@ -246,7 +255,10 @@ def sandbox_env(work: Path, install: Path, feed: Path, trust: Path, port: int) -
 def kill_tree(proc: subprocess.Popen) -> None:
     """Only the process this script started and its children."""
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -258,15 +270,37 @@ def run_setup(env: dict, data: Path, extra: list[str], timeout: int = SETUP_TIME
     """setup.py in the app's mode. A run that does not end in `timeout` seconds (a fetch of something the model list did not name keeps retrying) is killed and reported."""
     cmd = [sys.executable, str(ROOT / "setup.py"), "--family", MODEL_ID, "--model", QUANT, "--data-dir", str(data), "--feed", env["STRATA_UPDATE_FEED"],
            "--yes", "--no-start", "--vision", "no", "--context", "32768", "--no-browser", *extra]
-    proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+    proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                             start_new_session=(os.name != "nt"))
     try:
         out, _ = proc.communicate(timeout=timeout)
         return proc.returncode, out or ""
     except subprocess.TimeoutExpired:
         kill_tree(proc)
-        out, _ = proc.communicate()
+        try:
+            out, _ = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            out = ""
         return 124, (out or "") + f"\n[the gate stopped setup after {timeout} s]\n"
+    except BaseException:
+        kill_tree(proc)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
 
 
 def newest(path: Path, pattern: str) -> list[Path]:
@@ -279,9 +313,9 @@ def check(work: Path, tokenizer_from: str | None, shape: dict, log) -> dict:
     model_dir = work / "mirror" / REPO
     model_dir.mkdir(parents=True)
     model = model_dir / FILE_NAME
-    t = time.time()
+    t = time.monotonic()
     make_synthetic(model, shape, tokenizer_from)
-    log(f"synthetic file {model.stat().st_size / 1e9:.2f} GB in {time.time() - t:.1f} s")
+    log(f"synthetic file {model.stat().st_size / 1e9:.2f} GB in {time.monotonic() - t:.1f} s")
     feed = work / "feed"
     trust = build_feed(feed, make_entry(model), work)
     install, data = work / "install", work / "data"
@@ -289,9 +323,9 @@ def check(work: Path, tokenizer_from: str | None, shape: dict, log) -> dict:
     with Mirror(work / "mirror") as mirror:
         env = sandbox_env(work, install, feed, trust, mirror.port)
         nvidia_stub_if_needed(env, work, log)
-        t = time.time()
+        t = time.monotonic()
         code, out = run_setup(env, data, [])
-        log(f"setup run 1: exit {code} in {time.time() - t:.0f} s")
+        log(f"setup run 1: exit {code} in {time.monotonic() - t:.0f} s")
         asked = [p for p in mirror.seen if "/resolve/" in p]
         if code != 0:
             problems.append(f"setup exited {code}")
@@ -312,7 +346,6 @@ def check(work: Path, tokenizer_from: str | None, shape: dict, log) -> dict:
         if shape is TINY or shape["layers"] != 48:
             if NEUTRAL_LINE not in out:
                 problems.append("setup did not say it made a neutral expert profile (F4)")
-        cfgs = [p for p in newest(install, "*.json") if "run" in p.name.lower() or p.parent.name in ("configs", "run")] or newest(install, "config*.json")
         configs = [p for p in newest(install, "*.json") if _is_run_config(p)]
         config = configs[-1] if configs else None
         if config is None:
@@ -324,10 +357,9 @@ def check(work: Path, tokenizer_from: str | None, shape: dict, log) -> dict:
             problems.append("a second copy of the experts was written: " + ", ".join(extra[:3]))
         # run 2: a finished install is left alone and downloads nothing
         before = len(mirror.seen)
-        mtime = config.stat().st_mtime if config else None
-        t = time.time()
+        t = time.monotonic()
         code2, out2 = run_setup(env, data, [])
-        log(f"setup run 2: exit {code2} in {time.time() - t:.0f} s")
+        log(f"setup run 2: exit {code2} in {time.monotonic() - t:.0f} s")
         if code2 != 0:
             problems.append(f"the second setup run exited {code2}")
         if len([p for p in mirror.seen[before:] if "/resolve/" in p and "Range" not in p]) and ("Downloading" in out2):
@@ -350,7 +382,6 @@ def config_problems(config: Path, data: Path, install: Path, out: str) -> list[s
     problems = []
     d = json.loads(config.read_text(encoding="utf-8-sig"))
     args = [str(a) for a in d.get("args", [])]
-    text = " ".join(args)
     if not any(a.endswith(".gguf") or ".gguf" in a for a in args) and "--model" not in args:
         problems.append("the run config names no model file")
     if d.get("backend") == "metal":                       # a Mac (setup's mac_control_setup): the Metal engine maps the GGUF in place, its arena is its RAM budget
@@ -384,27 +415,31 @@ def start_engine(config: Path, engine: Path, work: Path, log) -> list[str]:
     env = dict(os.environ, PYTHONUTF8="1")
     env.update({k: str(v) for k, v in (d.get("env") or {}).items()})
     libs = [str(engine)] + [str(x) for x in d.get("lib_dirs", [])]
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(libs + [env.get("LD_LIBRARY_PATH", "")])
+    existing_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(libs + ([existing_ld] if existing_ld else []))
     args = [sys.executable, "-m", "serve.server", "--engine", "strata", "--config", str(cfg_file), "--port", str(port), "--host", "127.0.0.1"]
     logfile = work / "engine.log"
     with logfile.open("wb") as lf:
         proc = subprocess.Popen(args, cwd=str(ROOT), env=env, stdout=lf, stderr=subprocess.STDOUT)
     try:
-        deadline, ready = time.time() + 600, False
-        while time.time() < deadline and proc.poll() is None:
+        deadline, ready = time.monotonic() + 600, False
+        while time.monotonic() < deadline and proc.poll() is None:
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=3).read()
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=3) as resp:
+                    resp.read()
                 ready = True
                 break
             except OSError:
                 time.sleep(2)
         if not ready:
-            return ["the engine did not come up: " + logfile.read_text(errors="replace")[-500:]]
-        models = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10).read())
+            return ["the engine did not come up: " + logfile.read_text(encoding="utf-8", errors="replace")[-500:]]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as resp:
+            models = json.loads(resp.read())
         body = json.dumps({"model": models["data"][0]["id"], "messages": [{"role": "user", "content": "What is the capital of France?"}], "max_tokens": 24,
-                           "temperature": 0}).encode()
+                           "temperature": 0}).encode("utf-8")
         req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", body, {"Content-Type": "application/json"})
-        reply = json.loads(urllib.request.urlopen(req, timeout=600).read())
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            reply = json.loads(resp.read())
         usage = reply.get("usage") or {}
         log(f"one request: finish {reply['choices'][0].get('finish_reason')}, usage {usage}")
         if not usage.get("completion_tokens"):
@@ -420,6 +455,10 @@ def start_engine(config: Path, engine: Path, work: Path, log) -> list[str]:
                 proc.wait(30)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    pass
     return problems
 
 

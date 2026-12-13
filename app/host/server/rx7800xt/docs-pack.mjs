@@ -54,11 +54,15 @@ export const DOCS_TOOL_DEFINITIONS = Object.freeze([
   }),
 ]);
 
-export function resolvePacksDir({ env = process.env, platform = process.platform, packsDir } = {}) {
-  if (packsDir) return resolve(packsDir);
-  if (env.STRATA_DOC_PACKS_DIR) return resolve(env.STRATA_DOC_PACKS_DIR);
-  if (platform === 'win32' || env.LOCALAPPDATA) {
-    return join(env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Strata', 'packs');
+export function resolvePacksDir(opts) {
+  const { env = process.env, platform = process.platform, packsDir } = opts && typeof opts === 'object' ? opts : {};
+  const safeEnv = env && typeof env === 'object' ? env : process.env;
+  if (typeof packsDir === 'string' && packsDir.trim() && !packsDir.includes('\0')) return resolve(packsDir);
+  if (typeof safeEnv.STRATA_DOC_PACKS_DIR === 'string' && safeEnv.STRATA_DOC_PACKS_DIR.trim() && !safeEnv.STRATA_DOC_PACKS_DIR.includes('\0')) {
+    return resolve(safeEnv.STRATA_DOC_PACKS_DIR);
+  }
+  if (platform === 'win32' || safeEnv.LOCALAPPDATA) {
+    return join(safeEnv.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Strata', 'packs');
   }
   return join(homedir(), '.local', 'share', 'Strata', 'packs');
 }
@@ -68,7 +72,7 @@ export function isDocsPacksEnabled(env = process.env) {
 }
 
 export function toSqliteReadOnlyUri(filePath) {
-  const normalized = String(filePath).replace(/\\/g, '/');
+  const normalized = String(filePath ?? '').replace(/\0/g, '').replace(/\\/g, '/');
   const prefixed = /^[a-zA-Z]:\//.test(normalized) ? `/${normalized}` : normalized;
   const encoded = prefixed
     .replace(/%/g, '%25')
@@ -129,7 +133,8 @@ export class InMemoryDocsIndex {
   }
 
   addDocuments(docs = []) {
-    if (!Array.isArray(docs)) return;
+    if (!Array.isArray(docs) || docs.length === 0) return;
+    let changed = false;
     for (const raw of docs) {
       if (!raw || !raw.doc_id) continue;
       const pack = String(raw.pack ?? 'default');
@@ -140,10 +145,22 @@ export class InMemoryDocsIndex {
       for (const t of tTok) tf.set(t, (tf.get(t) ?? 0) + 2);
       for (const t of bTok) tf.set(t, (tf.get(t) ?? 0) + 1);
       const entry = { ...doc, tf, length: tTok.length * 2 + bTok.length };
-      this._docs.push(entry);
-      this._byKey.set(`${pack}::${doc.doc_id}`, entry);
-      if (!this._byKey.has(`*::${doc.doc_id}`)) this._byKey.set(`*::${doc.doc_id}`, entry);
+      const key = `${pack}::${doc.doc_id}`;
+      const existing = this._byKey.get(key);
+      if (existing) {
+        const idx = this._docs.indexOf(existing);
+        if (idx >= 0) this._docs[idx] = entry;
+        else this._docs.push(entry);
+      } else {
+        this._docs.push(entry);
+      }
+      this._byKey.set(key, entry);
+      if (!this._byKey.has(`*::${doc.doc_id}`) || this._byKey.get(`*::${doc.doc_id}`) === existing) {
+        this._byKey.set(`*::${doc.doc_id}`, entry);
+      }
+      changed = true;
     }
+    if (!changed) return;
     this._df.clear();
     let totalLen = 0;
     for (const d of this._docs) {
@@ -177,7 +194,8 @@ export class InMemoryDocsIndex {
       }
     }
     scored.sort((a, b) => (b.score - a.score) || a.doc_id.localeCompare(b.doc_id));
-    const maxResults = Math.max(1, Math.min(20, Math.floor(Number(limit) || 5)));
+    const rawLimit = Number(limit);
+    const maxResults = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.max(1, Math.min(20, Math.floor(rawLimit))) : 5;
     return scored.slice(0, maxResults);
   }
 
@@ -186,8 +204,10 @@ export class InMemoryDocsIndex {
     const { pack = null, offset = 0, maxChars = 4000 } = options && typeof options === 'object' ? options : {};
     const entry = pack ? this._byKey.get(`${pack}::${docId}`) : this._byKey.get(`*::${docId}`);
     if (!entry) return null;
-    const start = Math.max(0, Math.floor(Number(offset) || 0));
-    const len = Math.max(128, Math.min(16384, Math.floor(Number(maxChars) || 4000)));
+    const rawOffset = Number(offset);
+    const start = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+    const rawMax = Number(maxChars);
+    const len = Number.isFinite(rawMax) && rawMax > 0 ? Math.max(128, Math.min(16384, Math.floor(rawMax))) : 4000;
     const content = entry.body.slice(start, start + len);
     return { doc_id: entry.doc_id, pack: entry.pack, title: entry.title, url: entry.url, offset: start, length: content.length, total_chars: entry.body.length, truncated: start + content.length < entry.body.length, content };
   }
@@ -202,55 +222,79 @@ async function defaultLoadSqlite() {
   }
 }
 
-export function createDocsPackEngine({ env = process.env, platform = process.platform, packsDir, sqliteLoader = defaultLoadSqlite, fallbackDocs = [] } = {}) {
+export function createDocsPackEngine(opts) {
+  const { env = process.env, platform = process.platform, packsDir, sqliteLoader = defaultLoadSqlite, fallbackDocs = [] } = opts && typeof opts === 'object' ? opts : {};
   const enabled = isDocsPacksEnabled(env);
   const resolvedDir = resolvePacksDir({ env, platform, packsDir });
   let initialized = false;
+  let closed = false;
+  let initPromise = null;
   let backend = enabled ? 'uninitialized' : 'disabled';
   let fallbackReason = null;
   const sqliteHandles = [];
   const memoryIndex = new InMemoryDocsIndex(fallbackDocs);
 
   async function ensureInit() {
-    if (initialized || !enabled) return;
-    initialized = true;
-    const dbFiles = existsSync(resolvedDir) ? readdirSync(resolvedDir).filter(f => f.endsWith('.pack.db')).sort().map(f => ({ pack: basename(f, '.pack.db'), path: join(resolvedDir, f) })) : [];
-    const sqliteMod = await sqliteLoader();
-    if (!sqliteMod?.DatabaseSync || dbFiles.length === 0) {
-      backend = 'memory-bm25';
-      fallbackReason = !sqliteMod?.DatabaseSync ? 'node:sqlite unavailable' : 'no .pack.db files found';
-      return;
-    }
-    // Keep total SQLite page cache across all packs bounded <= 8 MiB (well inside <20 MiB RAM cap)
-    const perPackCacheKiB = Math.max(256, Math.floor(8192 / Math.max(1, dbFiles.length)));
-    const pragmas = [
-      'PRAGMA query_only = ON',
-      `PRAGMA cache_size = -${perPackCacheKiB}`,
-      'PRAGMA mmap_size = 0',
-    ];
-    let fts5Ok = true;
-    for (const file of dbFiles) {
-      let db = null;
-      try {
-        db = new sqliteMod.DatabaseSync(toSqliteReadOnlyUri(file.path), { readOnly: true });
-        for (const pragma of pragmas) db.exec(pragma);
-        const probe = db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS fts5").get();
-        if (probe && Number(probe.fts5) === 0) throw new Error('no such module: fts5');
-        db.prepare('SELECT doc_id, title FROM docs_fts LIMIT 0').all();
-        sqliteHandles.push({ pack: file.pack, db });
-      } catch (err) {
-        if (FTS5_MISSING_RE.test(String(err?.message ?? err))) {
-          fts5Ok = false;
-          fallbackReason = 'no such module: fts5';
+    if (initialized || !enabled || closed) return;
+    if (!initPromise) {
+      initPromise = (async () => {
+        try {
+          let entries = [];
+          if (existsSync(resolvedDir)) {
+            try { entries = readdirSync(resolvedDir, { withFileTypes: true }); } catch { entries = []; }
+          }
+          const dbFiles = entries
+            .filter(e => e && !e.isDirectory() && typeof e.name === 'string' && e.name.endsWith('.pack.db') && e.name !== '.pack.db' && !e.name.includes('\0') && !e.name.includes('/') && !e.name.includes('\\'))
+            .map(e => e.name)
+            .sort()
+            .map(f => ({ pack: basename(f, '.pack.db'), path: join(resolvedDir, f) }));
+          let sqliteMod = null;
+          try { sqliteMod = await sqliteLoader(); } catch { sqliteMod = null; }
+          if (closed) return;
+          if (!sqliteMod?.DatabaseSync || dbFiles.length === 0) {
+            backend = 'memory-bm25';
+            fallbackReason = !sqliteMod?.DatabaseSync ? 'node:sqlite unavailable' : 'no .pack.db files found';
+            return;
+          }
+          // Keep total SQLite page cache across all packs bounded <= 8 MiB (well inside <20 MiB RAM cap)
+          const perPackCacheKiB = Math.max(256, Math.floor(8192 / Math.max(1, dbFiles.length)));
+          const pragmas = [
+            'PRAGMA query_only = ON',
+            `PRAGMA cache_size = -${perPackCacheKiB}`,
+            'PRAGMA mmap_size = 0',
+          ];
+          let fts5Ok = true;
+          for (const file of dbFiles) {
+            if (closed) break;
+            let db = null;
+            try {
+              db = new sqliteMod.DatabaseSync(toSqliteReadOnlyUri(file.path), { readOnly: true });
+              for (const pragma of pragmas) db.exec(pragma);
+              const probe = db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS fts5").get();
+              if (probe && Number(probe.fts5) === 0) throw new Error('no such module: fts5');
+              db.prepare('SELECT doc_id, title FROM docs_fts LIMIT 0').all();
+              if (closed) { try { db.close(); } catch {} break; }
+              sqliteHandles.push({ pack: file.pack, db });
+            } catch (err) {
+              if (FTS5_MISSING_RE.test(String(err?.message ?? err))) {
+                fts5Ok = false;
+                fallbackReason = 'no such module: fts5';
+              }
+              if (db) try { db.close(); } catch {}
+              if (!fts5Ok) break;
+            }
+          }
+          if (!fts5Ok || closed) {
+            for (const h of sqliteHandles) try { h.db.close(); } catch {}
+            sqliteHandles.length = 0;
+          }
+          backend = closed ? 'closed' : (fts5Ok && sqliteHandles.length > 0) ? 'sqlite-fts5' : 'memory-bm25';
+        } finally {
+          initialized = true;
         }
-        if (db) try { db.close(); } catch {}
-      }
+      })();
     }
-    if (!fts5Ok) {
-      for (const h of sqliteHandles) try { h.db.close(); } catch {}
-      sqliteHandles.length = 0;
-    }
-    backend = (fts5Ok && sqliteHandles.length > 0) ? 'sqlite-fts5' : 'memory-bm25';
+    await initPromise;
   }
 
   return {
@@ -262,9 +306,12 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
     },
     async search(options = {}) {
       if (!enabled) return { enabled: false, backend: 'disabled', results: [], total: 0 };
+      if (closed) return { enabled: true, backend: 'closed', fallbackReason, results: [], total: 0 };
       const { query, pack = null, limit = 5 } = options && typeof options === 'object' ? options : {};
       await ensureInit();
-      const maxResults = Math.max(1, Math.min(20, Math.floor(Number(limit) || 5)));
+      if (closed) return { enabled: true, backend: 'closed', fallbackReason, results: [], total: 0 };
+      const rawLimit = Number(limit);
+      const maxResults = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.max(1, Math.min(20, Math.floor(rawLimit))) : 5;
       if (backend === 'sqlite-fts5' && sqliteHandles.length > 0) {
         const qStr = sanitizeFts5Query(query);
         if (!qStr) return { enabled: true, backend, fallbackReason, results: [], total: 0 };
@@ -283,7 +330,7 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
                 pack: h.pack,
                 title: String(r.title ?? r.doc_id),
                 url: r.url ?? null,
-                score: Number((-Number(r.rank ?? 0)).toFixed(4)),
+                score: Number.isFinite(Number(r.rank)) ? Number((-Number(r.rank)).toFixed(4)) : 0,
                 snippet: String(r.snippet ?? ''),
               });
             }
@@ -300,17 +347,26 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
     },
     async read(options = {}) {
       if (!enabled) return { enabled: false, backend: 'disabled', document: null };
+      if (closed) return { enabled: true, backend: 'closed', document: null };
       const { doc_id, pack = null, offset = 0, max_chars = 4000 } = options && typeof options === 'object' ? options : {};
       await ensureInit();
+      if (closed) return { enabled: true, backend: 'closed', document: null };
       if (typeof doc_id !== 'string' || doc_id.trim() === '') {
         return { enabled: true, backend, document: null };
       }
       if (backend === 'sqlite-fts5' && sqliteHandles.length > 0) {
-        const start = Math.max(0, Math.floor(Number(offset) || 0));
-        const len = Math.max(128, Math.min(16384, Math.floor(Number(max_chars) || 4000)));
+        const rawOffset = Number(offset);
+        const start = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+        const rawMax = Number(max_chars);
+        const len = Number.isFinite(rawMax) && rawMax > 0 ? Math.max(128, Math.min(16384, Math.floor(rawMax))) : 4000;
         for (const h of sqliteHandles) {
           if (pack && h.pack !== pack) continue;
-          const row = h.db.prepare('SELECT doc_id, title, url, body FROM docs WHERE doc_id = ? LIMIT 1').get(doc_id);
+          let row = null;
+          try {
+            row = h.db.prepare('SELECT doc_id, title, url, body FROM docs WHERE doc_id = ? LIMIT 1').get(doc_id);
+          } catch {
+            continue;
+          }
           if (row) {
             const body = String(row.body ?? '');
             const content = body.slice(start, start + len);
@@ -336,8 +392,10 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
       return { enabled: true, backend, document: memoryIndex.read(doc_id, { pack, offset, maxChars: max_chars }) };
     },
     close() {
+      closed = true;
       for (const h of sqliteHandles) try { h.db.close(); } catch {}
       sqliteHandles.length = 0;
+      if (enabled) backend = 'closed';
     },
   };
 }

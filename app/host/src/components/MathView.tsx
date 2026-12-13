@@ -10,34 +10,43 @@ let loading: Promise<Katex> | null = null;
 const drawn = new Map<string, string>();
 
 function loadKatex(): Promise<Katex> {
-    loading ??= Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([module]) => module.default);
+    loading ??= Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([module]) => module.default, err => { loading = null; throw err; });
     return loading;
 }
 
-function draw(katex: Katex, tex: string, display: boolean): string {
-    const key = (display ? 'D' : 'I') + tex;
+function draw(katex: Katex, tex: string, display: boolean): string | null {
+    const safeTex = typeof tex === 'string' ? tex : '';
+    const key = (display ? 'D' : 'I') + safeTex;
     const known = drawn.get(key);
     if (known !== undefined)
         return known;
     // trust stays off (no \href, \url, \includegraphics); a broken formula is shown as its source, not as an error page
-    const html = katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: 'ignore', trust: false, maxSize: 30, maxExpand: 500 });
-    if (drawn.size > 400)
-        drawn.clear();
-    drawn.set(key, html);
-    return html;
+    try {
+        const html = katex.renderToString(safeTex, { displayMode: display, throwOnError: false, strict: 'ignore', trust: false, maxSize: 30, maxExpand: 500 });
+        if (drawn.size > 400)
+            drawn.clear();
+        drawn.set(key, html);
+        return html;
+    } catch {
+        return null;
+    }
 }
 
 const source = (tex: string, display: boolean) => (display ? `$$${tex}$$` : `$${tex}$`);
 
 export function MathView({ tex, display }: { tex: string; display: boolean }) {
-    const [html, setHtml] = useState<string | null>(() => drawn.get((display ? 'D' : 'I') + tex) ?? null);
+    const safeTex = typeof tex === 'string' ? tex : '';
+    const [html, setHtml] = useState<string | null>(() => drawn.get((display ? 'D' : 'I') + safeTex) ?? null);
     useEffect(() => {
         let live = true;
-        loadKatex().then(katex => { if (live) setHtml(draw(katex, tex, display)); }).catch(() => { /* stays as source text */ });
+        const cached = drawn.get((display ? 'D' : 'I') + safeTex) ?? null;
+        setHtml(cached);
+        if (cached !== null) return;
+        loadKatex().then(katex => { if (live) setHtml(draw(katex, safeTex, display)); }).catch(() => { if (live) setHtml(null); });
         return () => { live = false; };
-    }, [tex, display]);
+    }, [safeTex, display]);
     const cls = display ? 'md-math md-math--display' : 'md-math';
     if (html === null)
-        return <code className={cls + ' md-math--source'}>{source(tex, display)}</code>;
+        return <code className={cls + ' md-math--source'}>{source(safeTex, display)}</code>;
     return <span className={cls} dangerouslySetInnerHTML={{ __html: html }}/>;
 }

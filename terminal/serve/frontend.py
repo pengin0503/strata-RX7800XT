@@ -33,6 +33,14 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 LOGGER = logging.getLogger(__name__)
 
 
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _json_loads(raw: str):
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
 # ------------------------------------------------------------------------------------------------ template
 class _GenerationExtension(jinja2.ext.Extension):
     """No-op Jinja2 `{% generation %}...{% endgeneration %}` tag used by HuggingFace chat templates (e.g. Inkling-2-Mini)."""
@@ -62,7 +70,7 @@ class ChatTemplate:
                                             extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        self.source = Path(path).read_text(encoding="utf-8", errors="replace")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         self.template = env.from_string(self.source)
@@ -238,9 +246,11 @@ CLIENT_DEFAULT_THINKING_BUDGET = 31999
 
 def budget_effort(tokens) -> dict:
     """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high (clamped through EFFORT for Hy4-Flash)."""
+    if isinstance(tokens, bool) or (isinstance(tokens, float) and not math.isfinite(tokens)):
+        return {}
     try:
         n = int(tokens)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {}
     level = EFFORT.get("low", "low") if n < 2048 else EFFORT.get("medium", "medium") if n < 8192 else EFFORT["high"]
     return {"reasoning_effort": level}
@@ -538,7 +548,7 @@ def _object_list(value, name: str) -> list[dict]:
         return []
     if isinstance(value, str):
         try:
-            value = json.loads(value)
+            value = _json_loads(value)
         except ValueError:
             raise ValueError(f"{name} must be a list of objects (a string was sent that is not JSON)") from None
     if not isinstance(value, list) or not all(isinstance(m, dict) for m in value):
@@ -639,7 +649,7 @@ def tool_arguments(raw, declared=None) -> dict:
         return raw
     if isinstance(raw, str):
         try:
-            value = json.loads(raw)
+            value = _json_loads(raw)
         except ValueError:
             if declared is None or "arguments" not in declared:
                 cut = cut_arguments(raw)
@@ -889,7 +899,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         content = _check_parts(m.get("content"), f"messages[{i}].content", ANTHROPIC_BLOCKS)
         if isinstance(content, str):
-            messages.append({"role": m["role"], "content": content})
+            messages.append({"role": m.get("role"), "content": content})
             continue
         if m.get("role") == "user" and _has_image(content) and not any(
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
@@ -936,7 +946,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                                  "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
-            out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
+            out = {"role": m.get("role"), "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
@@ -1464,7 +1474,7 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
         body = body[m.end():].rstrip()
         body = body[:-3] if body.endswith("```") else body
     try:
-        obj = json.loads(body)
+        obj = _json_loads(body)
     except ValueError:
         return None
     if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or obj["name"] not in schemas:
@@ -1472,7 +1482,7 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
     args = obj.get("arguments", obj.get("parameters", {}))
     if isinstance(args, str):
         try:
-            args = json.loads(args)
+            args = _json_loads(args)
         except ValueError:
             return None
     if args is None:
@@ -1552,7 +1562,7 @@ class _Lenient:
         self.i = m.end()
         if m.group() in self._WORDS:
             return self._WORDS[m.group()]
-        return json.loads(m.group())            # a number, or ValueError
+        return _json_loads(m.group())            # a number, or ValueError
 
     def obj(self, depth: int):
         self.i += 1
@@ -1697,7 +1707,7 @@ def coerce_value(value: str, declared, notes: list | None = None):
     if declared is not None and not _declares(declared, "string") and (not s or s.lower() in ("null", "none")):
         return None if _declares(declared, "null") else _SKIP
     try:
-        v = json.loads(value)
+        v = _json_loads(value)
     except ValueError:
         if not _declares(declared, "string"):
             # Python-form numbers JSON refuses (+10, 010, .5) are the declared integer / number
@@ -1718,7 +1728,7 @@ def coerce_value(value: str, declared, notes: list | None = None):
         return v
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
-            return json.loads(v)
+            return _json_loads(v)
         except ValueError:
             return coerce_value(v, declared, notes)
     return v
@@ -2426,7 +2436,7 @@ class OutputParser:
                     self.ss = "between"
                     continue
                 # an undecided </parameter> (-2) is held from its start, like a tag still arriving
-                safe = min(k for k in (rest.find(c) for c in closers) if k >= 0) if end == -2 \
+                safe = min((k for k in (rest.find(c) for c in closers) if k >= 0), default=0) if end == -2 \
                     else len(rest) - self._hold(rest, closers)
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1

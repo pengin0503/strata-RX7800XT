@@ -343,10 +343,14 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     auto close = [](const std::vector<float>& x, const std::vector<float>& y) {
         double worst = 0.0, mag = 1e-30;
         for (size_t i = 0; i < x.size(); ++i) {
+            if (!std::isfinite(x[i]) || !std::isfinite(y[i])) {
+                std::printf("    tolerance: non-finite element at %zu (got %.3e, ref %.3e)\n", i, (double) x[i], (double) y[i]);
+                return false;
+            }
             worst = std::max(worst, (double) std::fabs(x[i] - y[i]));
             mag = std::max(mag, (double) std::fabs(y[i]));
         }
-        if (worst > 2e-6 * mag)
+        if (!(worst <= 2e-6 * mag))
             std::printf("    tolerance: worst %.3e of max |ref| %.3e (rel %.3e), n %zu\n", worst, mag, worst / mag, x.size());
         return worst <= 2e-6 * mag;
     };
@@ -796,15 +800,24 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < w_inject.size(); ++i) q_inject[i] = bf16_bits(w_inject[i]);
 
     // ---- device side
-    float *d_R = nullptr, *d_norm = nullptr, *d_mixed = nullptr, *d_inject = nullptr;
-    uint16_t *d_down = nullptr, *d_up = nullptr, *d_inj = nullptr;
-    check(cudaMalloc(&d_R, R.size() * sizeof(float)), "m R");
-    check(cudaMalloc(&d_norm, w_norm.size() * sizeof(float)), "m norm");
-    check(cudaMalloc(&d_down, q_down.size() * sizeof(uint16_t)), "m down");
-    check(cudaMalloc(&d_up, q_up.size() * sizeof(uint16_t)), "m up");
-    check(cudaMalloc(&d_inj, q_inject.size() * sizeof(uint16_t)), "m inj");
-    check(cudaMalloc(&d_mixed, (size_t) n_embd * sizeof(float)), "m mixed");
-    check(cudaMalloc(&d_inject, (size_t) hc * sizeof(float)), "m inject");
+    struct DevPool {
+        std::vector<void*> ptrs;
+        ~DevPool() { for (void* p : ptrs) if (p) (void) cudaFree(p); }
+        template <typename T>
+        T* alloc(size_t bytes, const char* tag) {
+            void* p = nullptr;
+            check(cudaMalloc(&p, bytes), tag);
+            ptrs.push_back(p);
+            return static_cast<T*>(p);
+        }
+    } dev_pool;
+    float* d_R = dev_pool.alloc<float>(R.size() * sizeof(float), "m R");
+    float* d_norm = dev_pool.alloc<float>(w_norm.size() * sizeof(float), "m norm");
+    uint16_t* d_down = dev_pool.alloc<uint16_t>(q_down.size() * sizeof(uint16_t), "m down");
+    uint16_t* d_up = dev_pool.alloc<uint16_t>(q_up.size() * sizeof(uint16_t), "m up");
+    uint16_t* d_inj = dev_pool.alloc<uint16_t>(q_inject.size() * sizeof(uint16_t), "m inj");
+    float* d_mixed = dev_pool.alloc<float>((size_t) n_embd * sizeof(float), "m mixed");
+    float* d_inject = dev_pool.alloc<float>((size_t) hc * sizeof(float), "m inject");
     check(cudaMemcpy(d_R, R.data(), R.size() * sizeof(float), cudaMemcpyHostToDevice), "c R");
     check(cudaMemcpy(d_norm, w_norm.data(), w_norm.size() * sizeof(float), cudaMemcpyHostToDevice), "c norm");
     check(cudaMemcpy(d_down, q_down.data(), q_down.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c down");
@@ -813,8 +826,7 @@ int main(int argc, char** argv) {
 
     const strata::kernels::GrShapes sh{n_embd, hc, hc_lr};
     // DEVICE memory: the workspace is written by the kernel.
-    void* d_ws_raw = nullptr;
-    check(cudaMalloc(&d_ws_raw, strata::kernels::gr_workspace_bytes(sh)), "m ws");
+    void* d_ws_raw = dev_pool.alloc<void>(strata::kernels::gr_workspace_bytes(sh), "m ws");
     strata::kernels::GrWorkspace ws;
     strata::kernels::gr_workspace_init(sh, d_ws_raw, ws);
     strata::kernels::gr_read(d_R, d_norm, d_down, d_up, d_inj, eps, sh, ws, d_mixed, d_inject, nullptr);
@@ -947,11 +959,10 @@ int main(int argc, char** argv) {
     std::vector<float> block_out((size_t) n_embd);
     for (auto& x : block_out) x = gauss(rng);
     std::vector<float> zero_inj((size_t) hc, 0.0f);
-    float *d_Rw = nullptr, *d_bo = nullptr, *d_zi = nullptr, *d_outw = nullptr;
-    check(cudaMalloc(&d_Rw, R.size() * sizeof(float)), "m Rw");
-    check(cudaMalloc(&d_bo, block_out.size() * sizeof(float)), "m bo");
-    check(cudaMalloc(&d_zi, zero_inj.size() * sizeof(float)), "m zi");
-    check(cudaMalloc(&d_outw, R.size() * sizeof(float)), "m outw");
+    float* d_Rw = dev_pool.alloc<float>(R.size() * sizeof(float), "m Rw");
+    float* d_bo = dev_pool.alloc<float>(block_out.size() * sizeof(float), "m bo");
+    float* d_zi = dev_pool.alloc<float>(zero_inj.size() * sizeof(float), "m zi");
+    float* d_outw = dev_pool.alloc<float>(R.size() * sizeof(float), "m outw");
     check(cudaMemcpy(d_Rw, R.data(), R.size() * sizeof(float), cudaMemcpyHostToDevice), "c Rw");
     check(cudaMemcpy(d_bo, block_out.data(), block_out.size() * sizeof(float), cudaMemcpyHostToDevice), "c bo");
     check(cudaMemcpy(d_zi, zero_inj.data(), zero_inj.size() * sizeof(float), cudaMemcpyHostToDevice), "c zi");
@@ -961,14 +972,16 @@ int main(int argc, char** argv) {
     check(cudaMemcpy(got_write.data(), d_outw, got_write.size() * sizeof(float), cudaMemcpyDeviceToHost), "c outw");
 
     double worst_plain = 0;
+    bool plain_finite = true;
     for (long long c = 0; c < hc; ++c)
         for (long long d = 0; d < n_embd; ++d) {
             const size_t i = (size_t) (c * n_embd + d);
             const double want = (double) R[i] + (double) block_out[(size_t) d];
-            worst_plain = std::fmax(worst_plain, rel_terms(want, (double) got_write[i], (double) R[i],
-                                                           (double) block_out[(size_t) d]));
+            const double err = rel_terms(want, (double) got_write[i], (double) R[i], (double) block_out[(size_t) d]);
+            if (!std::isfinite(err)) plain_finite = false;
+            else worst_plain = std::max(worst_plain, err);
         }
-    const bool plain = worst_plain < 1e-6;
+    const bool plain = plain_finite && worst_plain < 1e-6;
     std::printf("  %-40s %s (worst rel %.3e)\n", "zero injection -> plain residual add",
                 plain ? "yes" : "*** NO ***", worst_plain);
     if (!plain) ++bad;
@@ -1003,16 +1016,18 @@ int main(int argc, char** argv) {
     strata::kernels::gr_write(d_Rw, d_bo, d_zi, sh, d_outw, nullptr);
     check(cudaMemcpy(got_write.data(), d_outw, got_write.size() * sizeof(float), cudaMemcpyDeviceToHost), "c outw2");
     double worst_stream = 0;
+    bool stream_finite = true;
     for (long long c = 0; c < hc; ++c) {
         const double w = 2.0 / (1.0 + std::exp(-(double) inj[(size_t) c] / (double) hc));
         for (long long d = 0; d < n_embd; ++d) {
             const size_t i = (size_t) (c * n_embd + d);
             const double want = (double) R[i] + (double) block_out[(size_t) d] * w;
-            worst_stream = std::fmax(worst_stream, rel_terms(want, (double) got_write[i], (double) R[i],
-                                                             (double) block_out[(size_t) d] * w));
+            const double err = rel_terms(want, (double) got_write[i], (double) R[i], (double) block_out[(size_t) d] * w);
+            if (!std::isfinite(err)) stream_finite = false;
+            else worst_stream = std::max(worst_stream, err);
         }
     }
-    const bool streams_ok = worst_stream < 1e-6;
+    const bool streams_ok = stream_finite && worst_stream < 1e-6;
     std::printf("  %-40s %s (worst rel %.3e)\n", "every stream adds the same block output",
                 streams_ok ? "yes" : "*** NO ***", worst_stream);
     if (!streams_ok) ++bad;

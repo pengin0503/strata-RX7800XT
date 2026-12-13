@@ -22,7 +22,7 @@
 #
 # Opt-in RDNA3 / Wave X + Wave AA Speed Toggle:
 #   - --tuned / --fast        : Enable verified RDNA3/Wave X + Wave AA (Delta-KLD=0.0)
-#                               opt-in flags (Wave X + STRATA_MOE_SHEXP_EARLY,
+#                               opt-in flags (Wave X + Wave AA:
 #                               STRATA_SCORES_DX_NQ16, STRATA_QSA_PATTN_W32,
 #                               STRATA_QSA_DECODE_PERMLANE, STRATA_RDNA3_WMMA_SWIZZLE,
 #                               STRATA_Q4_BF16_ROUTER, STRATA_Q4_ELASTIC_MTP,
@@ -55,7 +55,9 @@ DRY_RUN=0
 ENABLE_WAVE_X=0
 BASELINE_FLAG=0
 PIN_ZEN5_CORES=0
+PLE_Q8_TIERED=0
 
+PLE_IO_MODE="ram"
 PLE_ROW_CACHE=4194304
 VRAM_RESERVE_MIB=512
 HIP_SAFE_CAP_MIB=15616
@@ -93,7 +95,7 @@ Speed / A/B Testing Toggles:
                         (Wave X: STRATA_ROUTE_WIN, STRATA_QSA_ROWS, STRATA_MTP_HIP_PRIO,
                         STRATA_ATTN_PRE75, STRATA_VERIFY_QDEDUP, STRATA_Q4_HC_WAVE32_FUSE,
                         STRATA_Q4_MIXERS_WAVE32, STRATA_Q4_MTP_WAVE32;
-                        Wave AA: STRATA_MOE_SHEXP_EARLY, STRATA_SCORES_DX_NQ16,
+                        Wave AA: STRATA_SCORES_DX_NQ16,
                         STRATA_QSA_PATTN_W32, STRATA_QSA_DECODE_PERMLANE,
                         STRATA_RDNA3_WMMA_SWIZZLE, STRATA_Q4_BF16_ROUTER,
                         STRATA_Q4_ELASTIC_MTP, STRATA_SYSFS_VRAM_ACCOUNTING,
@@ -102,6 +104,10 @@ Speed / A/B Testing Toggles:
   --baseline            Force clean baseline mode (all opt-in flags OFF, Delta-KLD = 0.0)
   --pin-zen5-cores      Pin server/AVX-512 workers to Ryzen 7 9700X physical cores 0-6
                         via `taskset -c 0-6` (eliminates SMT contention)
+  --ple-q8-tiered       Opt-in Wave 21 PLE Q8_0 Hot-RAM (16M rows, ~2.19 GiB) +
+                        Read-Only Cold-NVMe (--ple-io direct, PLE_ROW_CACHE=16777216,
+                        STRATA_PLE_RAM_NOPIN=0, STRATA_STRICT_ZERO_SSD=0,
+                        STRATA_LINUX_PLE_MLOCK=0, STRATA_MIX_PF_ASYNC_PLE=1)
 
 Model & Artifact Paths:
   --model PATH          Model GGUF shard 1 path (default: $STRATA_MODEL_SHARD1 or
@@ -191,6 +197,8 @@ while [[ $# -gt 0 ]]; do
       BASELINE_FLAG=1; PROFILE="baseline"; shift ;;
     --pin-zen5-cores)
       PIN_ZEN5_CORES=1; shift ;;
+    --ple-q8-tiered)
+      PLE_Q8_TIERED=1; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
     -h|--help)
@@ -220,8 +228,12 @@ if [[ ${BASELINE_FLAG} -eq 1 || "${PROFILE}" == "baseline" ]]; then
   if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
     echo -e "${C_YELLOW}Warning: --tuned/--fast/--wave-x ignored in baseline mode to preserve strict default-OFF (Delta-KLD = 0.0).${C_RESET}" >&2
   fi
+  if [[ ${PLE_Q8_TIERED} -eq 1 ]]; then
+    echo -e "${C_YELLOW}Warning: --ple-q8-tiered ignored in baseline mode to preserve strict default-OFF (Delta-KLD = 0.0).${C_RESET}" >&2
+  fi
   PROFILE="baseline"
   ENABLE_WAVE_X=0
+  PLE_Q8_TIERED=0
 fi
 
 if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
@@ -269,10 +281,15 @@ ALL_OPT_IN_VARS=(
   STRATA_ROUTE_WIN STRATA_QSA_ROWS STRATA_MTP_HIP_PRIO STRATA_ATTN_PRE75
   STRATA_VERIFY_QDEDUP STRATA_Q4_HC_WAVE32_FUSE STRATA_Q4_MIXERS_WAVE32
   STRATA_Q4_MTP_WAVE32
-  STRATA_MOE_SHEXP_EARLY STRATA_SCORES_DX_NQ16 STRATA_QSA_PATTN_W32
+  STRATA_SCORES_DX_NQ16 STRATA_QSA_PATTN_W32
   STRATA_QSA_DECODE_PERMLANE STRATA_RDNA3_WMMA_SWIZZLE STRATA_GDN_VGPR_VERIFY
   STRATA_Q4_BF16_ROUTER STRATA_Q4_ELASTIC_MTP STRATA_SYSFS_VRAM_ACCOUNTING
   STRATA_EXPERT_CACHE_PER_LAYER
+  STRATA_ZEN5_FAST_POOL STRATA_ZERO_SYNC_DECODE STRATA_ZERO_COPY_MOE_MAILBOX
+  STRATA_DECODE_MEGA_FUSE
+  STRATA_Q4_CONV_TILE STRATA_Q4_ROUTER_N STRATA_Q4_EAGER_VERIFY_OPT
+  STRATA_MIX_MOE_DEDUP_VGPR128 STRATA_MIX_BM64_TEMPLATE_SPLIT STRATA_MIX_PF_GPU_ROUTE_PLAN
+  STRATA_Q4_GDN_CONV_FOLD STRATA_SPEC_PROB STRATA_MIX_L2_PF STRATA_MIX_PF_ASYNC_PLE
 )
 for v in "${ALL_OPT_IN_VARS[@]}"; do
   unset "${v}" || true
@@ -302,15 +319,16 @@ detect_gfx1101_hip_device() {
   if command -v rocminfo >/dev/null 2>&1; then
     local idx
     idx="$(rocminfo 2>/dev/null | awk '
-      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { in_agent=1; is_gpu=0; arch="" }
-      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
-      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ {
-        arch=$2
-        if (is_gpu) {
-          if (arch == "gfx1101") { print gpu_idx; exit 0 }
+      function flush_agent() {
+        if (in_agent && is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; found=1; exit 0 }
           gpu_idx++
         }
       }
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { flush_agent(); in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ { arch=$2 }
+      END { if (!found) flush_agent() }
     ' || true)"
     if [[ "${idx}" =~ ^[0-9]+$ ]]; then
       printf '%s' "${idx}"
@@ -322,11 +340,15 @@ detect_gfx1101_hip_device() {
 
 # Common Linux ROCm base invariants (hardware-safe across all profiles)
 add_env "HIP_VISIBLE_DEVICES" "$(detect_gfx1101_hip_device)"
+add_env "HIP_FORCE_DEV_KERNARG" "${HIP_FORCE_DEV_KERNARG:-1}"
+add_env "HSA_NO_SCRATCH_RECLAIM" "${HSA_NO_SCRATCH_RECLAIM:-1}"
 add_env "STRATA_HIP_SAFE_CAP_MIB" "${HIP_SAFE_CAP_MIB}"
 add_env "STRATA_PREFILL_CPU_SHARE" "0"
 add_env "STRATA_PLE_AUTO_RAM" "0"
 add_env "STRATA_ARENA_RAM_FALLBACK" "0"
 add_env "STRATA_SSD_KEEPALIVE" "0"
+add_env "STRATA_HC_Q8" "0"
+add_env "STRATA_KV_FP8" "0"
 
 apply_wave_stu_flags() {
   # Adopted Step 17 + Wave L Zero-KLD Invariants
@@ -335,7 +357,7 @@ apply_wave_stu_flags() {
   add_env "STRATA_PF_KQ_OCC" "1"
   add_env "STRATA_DP4A_K_USE_DSY" "1"
   add_env "STRATA_Q8_WAVE" "1"
-  add_env "STRATA_ATTN_RDNA3_DPP" "1"
+  add_env "STRATA_ATTN_RDNA3_DPP" "0"  # Confirmed real-HW dead end (-6.1%)
   add_env "STRATA_AVG_BLOB_SIZING" "1"
   add_env "STRATA_KV_GROW_COLD_VICTIM" "1"
   add_env "STRATA_SHADOW_SAM" "1"
@@ -365,9 +387,19 @@ apply_wave_stu_flags() {
   add_env "STRATA_LINUX_PLE_MLOCK" "1"
   add_env "STRATA_PF_VRAM_CAP_MIB" "${PF_VRAM_CAP_MIB}"
 
-  # Strict 0-SSD RAM-resident Q5_1 PLE
-  add_env "STRATA_PLE_RAM_NOPIN" "1"
-  add_env "STRATA_STRICT_ZERO_SSD" "1"
+  if [[ ${PLE_Q8_TIERED} -eq 1 ]]; then
+    # Wave 21: Hot-RAM (16M rows, ~2.19 GiB) + Read-Only Cold-NVMe Direct-IO PLE
+    PLE_IO_MODE="direct"
+    PLE_ROW_CACHE=16777216
+    add_env "STRATA_LINUX_PLE_MLOCK" "0"
+    add_env "STRATA_PLE_RAM_NOPIN" "0"
+    add_env "STRATA_STRICT_ZERO_SSD" "0"
+    add_env "STRATA_MIX_PF_ASYNC_PLE" "1"
+  else
+    # Strict 0-SSD RAM-resident Q5_1 PLE
+    add_env "STRATA_PLE_RAM_NOPIN" "1"
+    add_env "STRATA_STRICT_ZERO_SSD" "1"
+  fi
 }
 
 apply_wave_x_flags() {
@@ -382,7 +414,6 @@ apply_wave_x_flags() {
   add_env "STRATA_Q4_MTP_WAVE32" "1"
 
   # Wave AA Opt-In Speed/Runtime Flags (verified Delta-KLD=0.0; diagnostic VGPR_VERIFY stays 0)
-  add_env "STRATA_MOE_SHEXP_EARLY" "1"
   add_env "STRATA_SCORES_DX_NQ16" "1"
   add_env "STRATA_QSA_PATTN_W32" "1"
   add_env "STRATA_QSA_DECODE_PERMLANE" "1"
@@ -392,6 +423,21 @@ apply_wave_x_flags() {
   add_env "STRATA_Q4_ELASTIC_MTP" "1"
   add_env "STRATA_SYSFS_VRAM_ACCOUNTING" "1"
   add_env "STRATA_EXPERT_CACHE_PER_LAYER" "1"
+  # Wave 17 Windows->Linux parity (bit-exact, Delta-KLD=0.0): Linux SYS_futex fast pool + zero-sync/mailbox/mega-fuse
+  add_env "STRATA_ZEN5_FAST_POOL" "1"
+  add_env "STRATA_ZERO_SYNC_DECODE" "1"
+  add_env "STRATA_ZERO_COPY_MOE_MAILBOX" "1"
+  add_env "STRATA_DECODE_MEGA_FUSE" "1"
+  # Waves 11-16 bit-exact opt-in RDNA3/gfx1101 compute & launch-reduction flags
+  add_env "STRATA_Q4_CONV_TILE" "1"
+  add_env "STRATA_Q4_ROUTER_N" "1"
+  add_env "STRATA_Q4_EAGER_VERIFY_OPT" "1"
+  add_env "STRATA_MIX_MOE_DEDUP_VGPR128" "0"  # Confirmed real-HW dead end (-11.4%)
+  add_env "STRATA_MIX_BM64_TEMPLATE_SPLIT" "1"
+  add_env "STRATA_MIX_PF_GPU_ROUTE_PLAN" "1"
+  # Wave 18 Muse Windows->Linux parity: GDN conv-fold (H16, ~+1.7% prefill) + lossless SPEC_PROB sampling
+  add_env "STRATA_Q4_GDN_CONV_FOLD" "1"
+  add_env "STRATA_SPEC_PROB" "1"
 }
 
 case "${PROFILE}" in
@@ -405,7 +451,7 @@ case "${PROFILE}" in
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
-      --ple-io ram
+      --ple-io "${PLE_IO_MODE}"
       --ple-row-cache "${PLE_ROW_CACHE}"
       --ple-inflight 256
       --kv k8v4
@@ -437,7 +483,7 @@ case "${PROFILE}" in
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
-      --ple-io ram
+      --ple-io "${PLE_IO_MODE}"
       --ple-row-cache "${PLE_ROW_CACHE}"
       --ple-inflight 256
       --kv k8v4
@@ -466,7 +512,7 @@ case "${PROFILE}" in
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
-      --ple-io ram
+      --ple-io "${PLE_IO_MODE}"
       --ple-row-cache "${PLE_ROW_CACHE}"
       --ple-inflight 256
       --kv k8v4
@@ -520,7 +566,6 @@ case "${PROFILE}" in
     add_env "STRATA_Q4_HC_WAVE32_FUSE" "0"
     add_env "STRATA_Q4_MIXERS_WAVE32" "0"
     add_env "STRATA_Q4_MTP_WAVE32" "0"
-    add_env "STRATA_MOE_SHEXP_EARLY" "0"
     add_env "STRATA_SCORES_DX_NQ16" "0"
     add_env "STRATA_QSA_PATTN_W32" "0"
     add_env "STRATA_QSA_DECODE_PERMLANE" "0"
@@ -530,6 +575,19 @@ case "${PROFILE}" in
     add_env "STRATA_Q4_ELASTIC_MTP" "0"
     add_env "STRATA_SYSFS_VRAM_ACCOUNTING" "0"
     add_env "STRATA_EXPERT_CACHE_PER_LAYER" "0"
+    add_env "STRATA_ZEN5_FAST_POOL" "0"
+    add_env "STRATA_ZERO_SYNC_DECODE" "0"
+    add_env "STRATA_ZERO_COPY_MOE_MAILBOX" "0"
+    add_env "STRATA_DECODE_MEGA_FUSE" "0"
+    add_env "STRATA_Q4_CONV_TILE" "0"
+    add_env "STRATA_Q4_ROUTER_N" "0"
+    add_env "STRATA_Q4_EAGER_VERIFY_OPT" "0"
+    add_env "STRATA_MIX_MOE_DEDUP_VGPR128" "0"
+    add_env "STRATA_MIX_BM64_TEMPLATE_SPLIT" "0"
+    add_env "STRATA_MIX_PF_GPU_ROUTE_PLAN" "0"
+    add_env "STRATA_Q4_GDN_CONV_FOLD" "0"
+    add_env "STRATA_SPEC_PROB" "0"
+    add_env "STRATA_MIX_L2_PF" "0"
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
@@ -558,7 +616,7 @@ preflight_check() {
   [[ -r /dev/kfd ]] || echo -e "${C_YELLOW}[Preflight] Warning: /dev/kfd not readable (add user to render & video groups).${C_RESET}" >&2
   local memlock_kib
   memlock_kib="$(ulimit -l 2>/dev/null || echo unknown)"
-  if [[ "${memlock_kib}" != "unlimited" ]] && [[ "${PROFILE}" != "baseline" ]]; then
+  if [[ "${memlock_kib}" != "unlimited" ]] && [[ "${PROFILE}" != "baseline" ]] && [[ ${PLE_Q8_TIERED} -eq 0 ]]; then
     echo -e "${C_YELLOW}[Preflight] Warning: ulimit -l is '${memlock_kib}' (recommend 'unlimited' for STRATA_LINUX_PLE_MLOCK=1).${C_RESET}" >&2
   fi
 }
@@ -617,6 +675,9 @@ if [[ ${PIN_ZEN5_CORES} -eq 1 ]]; then
   echo -e "  CPU Pinning : ${C_GREEN}ON (--pin-zen5-cores: taskset -c 0-6 physical Zen 5 cores)${C_RESET}"
 else
   echo -e "  CPU Pinning : ${C_GRAY}OFF (opt-in via --pin-zen5-cores for taskset -c 0-6)${C_RESET}"
+fi
+if [[ ${PLE_Q8_TIERED} -eq 1 ]]; then
+  echo -e "  PLE Tiering : ${C_GREEN}ON (--ple-q8-tiered: Hot-RAM 16M rows ~2.19 GiB + RO Cold-NVMe direct)${C_RESET}"
 fi
 echo -e "  Endpoint    : http://${HOST}:${PORT}/v1"
 echo -e "  Engine Bin  : ${STRATA_BIN}"

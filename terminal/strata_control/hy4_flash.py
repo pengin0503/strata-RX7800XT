@@ -5,6 +5,7 @@ import math
 import mmap
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -36,8 +37,12 @@ def runtime_capabilities(exe: str) -> set[str]:
         st = os.stat(exe)
     except OSError:
         return set()
+    if st.st_size <= 0:
+        return set()
     key = (os.path.abspath(exe), st.st_size, st.st_mtime_ns)
     if key not in _CAPABILITY_CACHE:
+        if len(_CAPABILITY_CACHE) >= 64:
+            _CAPABILITY_CACHE.clear()
         _CAPABILITY_CACHE[key] = frozenset(_read_capabilities(exe))
     return set(_CAPABILITY_CACHE[key])
 
@@ -119,14 +124,18 @@ def mtp_model_layout(path: str) -> tuple[bool, int]:
     from tools.gguf_reader import GGUFFile
     model = GGUFFile(model_file(path))
     meta = model.metadata
-    prefix = f"blk.{int(meta.get('hy_v4_flash.block_count', 0))-1}."
+    block_count = int(meta.get("hy_v4_flash.block_count", 0) or 0)
+    expert_count = int(meta.get("hy_v4_flash.expert_count", 0) or 0)
+    if block_count <= 0:
+        return False, expert_count
+    prefix = f"blk.{block_count - 1}."
     types = {t.name: t.type_id for t in model.tensors}
     supported = (meta.get("hy_v4_flash.nextn_predict_layers") == 1
             and meta.get("hy_v4_flash.attention.indexer.kpool") == 4
             and meta.get("hy_v4_flash.expert_used_count") == 16
             and types.get("token_embd.weight") == 8
             and types.get(prefix + "ffn_gate_exps.weight") == 8)
-    return supported, int(meta.get("hy_v4_flash.expert_count", 0))
+    return supported, expert_count
 
 
 def is_48g_4090(card: dict) -> bool:
@@ -291,15 +300,48 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
 def available_vram_gib(card: dict) -> float:
     # The catalog rounds the physical capacity to 0.1 GiB. NVML free memory
     # already excludes the driver reservation included in the 4090 fit.
-    capacity = float(card.get("vram_gb") or 0)
+    raw_cap = card.get("vram_gb")
+    capacity = float(raw_cap) if isinstance(raw_cap, (int, float)) and not isinstance(raw_cap, bool) and math.isfinite(raw_cap) else 0.0
     available = max(0.0, capacity - 0.62)
-    if card.get("uma") or not card.get("driver"):
+    if card.get("uma") or not card.get("driver") or "index" not in card:
         return available
+    cmd = ["nvidia-smi", "-i", str(card["index"]), "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+    popen_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     try:
-        measured = subprocess.check_output(
-            ["nvidia-smi", "-i", str(card["index"]), "--query-gpu=memory.free",
-             "--format=csv,noheader,nounits"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-        return min(available, int(measured.strip()) / 1024)
+        with subprocess.Popen(cmd, **popen_kwargs) as proc:
+            try:
+                measured, _ = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        if os.name != "nt":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                return available
+            if proc.returncode != 0:
+                return available
+            free_mib = float(measured.strip())
+            if not math.isfinite(free_mib) or free_mib < 0:
+                return available
+            return min(available, free_mib / 1024)
     except (OSError, ValueError, subprocess.SubprocessError):
         return available
 
@@ -428,8 +470,12 @@ def defaults(s, computer, src: Path | None = None):
         s.drafting = "dfly"
     ada_draft = mtp and is_48g_4090(card) and supported
     if mtp and s.draft_tokens is None:
-        cpu_window = (int(s.extra.get("STRATA_HY4_FLASH_CPU_MISS_MAX", environment()["STRATA_HY4_FLASH_CPU_MISS_MAX"]) or 0) > 0
-                      and str(s.extra.get("STRATA_HY4_FLASH_WINDOW", "1")) != "0")
+        raw_miss = s.extra.get("STRATA_HY4_FLASH_CPU_MISS_MAX", environment()["STRATA_HY4_FLASH_CPU_MISS_MAX"])
+        try:
+            miss_max = int(raw_miss or 0)
+        except (TypeError, ValueError):
+            miss_max = 0
+        cpu_window = miss_max > 0 and str(s.extra.get("STRATA_HY4_FLASH_WINDOW", "1")) != "0"
         s.draft_tokens = 1 if reap25 or (ada_draft and not cpu_window) else 3
     if s.expert_vram is None:
         # Assign the memory left after the estimated working peak to the expert pool.
@@ -541,8 +587,7 @@ def model_file(path: str) -> Path:
         candidates = sorted(p.glob("*.gguf"))
         candidates = [f for f in candidates if not f.name.startswith("mmproj")]
         from strata_control.models import SHARD
-        candidates = [f for f in candidates if not SHARD.fullmatch(f.name) or
-                      int(SHARD.fullmatch(f.name).group(2)) == 1]
+        candidates = [f for f in candidates if (m := SHARD.fullmatch(f.name)) is None or int(m.group(2)) == 1]
         if len(candidates) != 1:
             raise ValueError("For hy4-flash, pass --model-path to one GGUF file when the folder contains several models.")
         p = candidates[0]
@@ -578,7 +623,8 @@ def missing_pack(pack: Path) -> list[str]:
 
 def mtp_host_experts(s) -> bool:
     key = "STRATA_HY4_FLASH_MTP_HOST_EXPERTS"
-    value = s.extra.get(key, os.environ.get(key, "0")).lower()
+    raw = s.extra.get(key, os.environ.get(key, "0"))
+    value = str("0" if raw is None else raw).strip().lower()
     if value in ("off", "unset", "none", "0"):
         return False
     if value != "1":
@@ -595,12 +641,14 @@ def mtp_weight_bytes(path: Path, *, host_experts: bool = False) -> int:
     count = first.metadata.get("hy_v4_flash.nextn_predict_layers", 0)
     if count != 1:
         raise ValueError("hy4-flash MTP requires one nextn layer in the GGUF")
+    if not isinstance(blocks, int) or isinstance(blocks, bool) or blocks < count:
+        raise ValueError("hy4-flash MTP GGUF has an invalid block_count")
     match = SHARD.fullmatch(path.name)
     files = [path] if not match else [path.with_name(f"{match.group(1)}-{i:05d}-of-{int(match.group(3)):05d}.gguf")
                                     for i in range(1, int(match.group(3))+1)]
     prefix = f"blk.{blocks-count}."
     mapped = {prefix + f"ffn_{role}_exps.weight" for role in ("gate", "up", "down")} if host_experts else set()
-    return sum(t.expected_bytes() for p in files for t in (first if p == path else GGUFFile(p)).tensors
+    return sum((t.expected_bytes() or 0) for p in files for t in (first if p == path else GGUFFile(p)).tensors
                if t.name.startswith(prefix) and t.name not in mapped)
 
 
@@ -642,7 +690,8 @@ def preferred_prefill_chunk(available_gib: float) -> int:
 
 
 def trunk_reserve_gib(context: int, kv: str) -> float:
-    return VRAM_MARGIN_GIB + 9.65 + context * (54e3 - KV_SAVED_PER_TOKEN[kv]) / 2**30
+    ctx = max(0, int(context))
+    return VRAM_MARGIN_GIB + 9.65 + ctx * (54e3 - KV_SAVED_PER_TOKEN.get(kv, 0)) / 2**30
 
 
 def dfly_reserve_gib(s) -> float:
@@ -650,11 +699,16 @@ def dfly_reserve_gib(s) -> float:
     # and one int32 key-position table spanning the requested context.
     if not s.dfly_model:
         return 0.0
-    return (Path(s.dfly_model).stat().st_size + 4 * (s.context or DEFAULT_CONTEXT)) / 2**30 + 0.125
+    try:
+        weight_size = Path(s.dfly_model).stat().st_size
+    except OSError:
+        weight_size = 0
+    return (weight_size + 4 * max(0, int(s.context or DEFAULT_CONTEXT))) / 2**30 + 0.125
 
 
 def draft_workspace_gib(context: int, kv: str) -> float:
-    return 0.12 + context * (20e3 - KV_SAVED_PER_DRAFT_TOKEN[kv]) / 2**30
+    ctx = max(0, int(context))
+    return 0.12 + ctx * (20e3 - KV_SAVED_PER_DRAFT_TOKEN.get(kv, 0)) / 2**30
 
 
 def environment() -> dict[str, str]:
@@ -705,7 +759,13 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     that reads as a budget while having no effect is worse than its absence. --draft-tokens is left out too,
     so the engine's own default stands unless a person names one.
     """
-    chunk = int(s.extra.get("HY4_FLASH_PREFILL_CHUNK", METAL_PREFILL_CHUNK))
+    raw_chunk = s.extra.get("HY4_FLASH_PREFILL_CHUNK", METAL_PREFILL_CHUNK)
+    try:
+        chunk = int(raw_chunk)
+    except (TypeError, ValueError):
+        chunk = METAL_PREFILL_CHUNK
+    if chunk <= 0:
+        chunk = METAL_PREFILL_CHUNK
     args = ["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
             "--prefill-chunk", str(chunk), "--serve"]
     # terminal/serve/server.py selects Hy4FlashPictures on `--vision-shard` being in these args, so this is also what
@@ -749,7 +809,7 @@ def config(s, src: Path) -> dict:
                     (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
                     (["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens)] if s.dfly_model else []),
             "env": {**env, "HY4_FLASH_DIRECT_CONTEXT": str(s.context or DEFAULT_CONTEXT),
-                    "STRATA_HY4_FLASH_KV": KV_FORMATS[s.kv or "fp16"]},
+                    "STRATA_HY4_FLASH_KV": KV_FORMATS.get(s.kv or "fp16", "f16")},
             "kv": s.kv or "fp16",
             "gpu": s.gpus or [0], "parallel": 1, "mtp": mtp, "mtp_resident_bytes": draft_bytes,
             "drafting": "dfly" if s.dfly_model else "mtp" if mtp else "off", "split_engine": "off"}

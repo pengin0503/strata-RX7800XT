@@ -6,9 +6,15 @@
  * verification, deduplication, and post-turn procedural/episodic auto-consolidation.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  DatabaseSync = null;
+}
 
 const VECTOR_DIM = 256;
 const RRF_K = 60;
@@ -36,7 +42,7 @@ SYNONYM_CONCEPTS.forEach((group, idx) => {
 });
 
 export function normalizeWorkspaceKey(workspacePath) {
-  if (!workspacePath || typeof workspacePath !== 'string' || !workspacePath.trim()) return '';
+  if (!workspacePath || typeof workspacePath !== 'string' || workspacePath.includes('\0') || !workspacePath.trim()) return '';
   const resolved = resolve(workspacePath.trim()).replace(/\\/g, '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
@@ -125,10 +131,30 @@ function toFtsQuery(query) {
   return terms.map(t => `"${t}"*`).join(' OR ');
 }
 
+function resolveCitationPath(raw, workspacePath) {
+  if (!raw || raw.includes('\0')) return null;
+  if (isAbsolute(raw)) return resolve(raw);
+  if (!workspacePath || String(workspacePath).includes('\0')) return null;
+  const root = resolve(workspacePath);
+  const full = resolve(root, raw);
+  const rel = relative(root, full);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+  if (existsSync(full)) {
+    try {
+      const realRoot = realpathSync(root);
+      const realFull = realpathSync(full);
+      const realRel = relative(realRoot, realFull);
+      if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) return null;
+      return realFull;
+    } catch { return null; }
+  }
+  return full;
+}
+
 function snapshotFileCitation(filePath, workspacePath) {
   const raw = String(filePath ?? '').trim();
-  if (!raw) return null;
-  const full = isAbsolute(raw) ? raw : workspacePath ? resolve(workspacePath, raw) : null;
+  if (!raw || raw.includes('\0')) return null;
+  const full = resolveCitationPath(raw, workspacePath);
   if (!full || !existsSync(full)) return { path: raw, mtimeMs: null, size: null, hash: null };
   try {
     const st = statSync(full);
@@ -146,8 +172,8 @@ function verifyCitations(citedFiles, workspacePath) {
   if (!Array.isArray(citedFiles) || !citedFiles.length) return { stale: false, staleFiles: [] };
   const staleFiles = [];
   for (const cite of citedFiles) {
-    if (!cite?.path) continue;
-    const full = isAbsolute(cite.path) ? cite.path : workspacePath ? resolve(workspacePath, cite.path) : null;
+    if (!cite?.path || typeof cite.path !== 'string' || cite.path.includes('\0')) continue;
+    const full = resolveCitationPath(cite.path, workspacePath);
     if (!full) continue;
     try {
       if (!existsSync(full)) {
@@ -167,11 +193,52 @@ function verifyCitations(citedFiles, workspacePath) {
   return { stale: staleFiles.length > 0, staleFiles };
 }
 
-export function createCognitiveMemoryStore({ dataDir }) {
+export function createCognitiveMemoryStore({ dataDir } = {}) {
+  if (!dataDir || typeof dataDir !== 'string' || dataDir.includes('\0')) {
+    throw new Error('Invalid cognitive memory dataDir.');
+  }
   const memoryDir = join(dataDir, 'memory');
-  const dbPath = join(memoryDir, 'cognitive.db');
+  const dbPath = join(memoryDir, DatabaseSync ? 'cognitive.db' : 'cognitive.json');
   let db = null;
   let stmts = null;
+  let memRows = null;
+
+  function loadJsonRows() {
+    if (memRows) return memRows;
+    memRows = new Map();
+    if (!existsSync(dbPath)) return memRows;
+    try {
+      const parsed = JSON.parse(readFileSync(dbPath, 'utf8'));
+      if (Array.isArray(parsed)) {
+        for (const r of parsed) {
+          if (!r || typeof r !== 'object' || typeof r.id !== 'string') continue;
+          const emb = typeof r.embedding_b64 === 'string'
+            ? Buffer.from(r.embedding_b64, 'base64')
+            : Buffer.alloc(VECTOR_DIM);
+          memRows.set(r.id, { ...r, embedding: emb });
+        }
+      }
+    } catch { /* corrupt json: start fresh */ }
+    return memRows;
+  }
+
+  function saveJsonRows() {
+    if (!memRows) return;
+    mkdirSync(memoryDir, { recursive: true });
+    const serialized = [...memRows.values()].map(r => {
+      const { embedding, ...rest } = r;
+      const buf = Buffer.isBuffer(embedding) ? embedding : Buffer.alloc(VECTOR_DIM);
+      return { ...rest, embedding_b64: buf.toString('base64') };
+    });
+    const tmp = `${dbPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmp, JSON.stringify(serialized), 'utf8');
+    renameSync(tmp, dbPath);
+  }
+
+  function safeRowVec(embedding) {
+    if (!embedding || !embedding.buffer || embedding.byteLength < VECTOR_DIM) return null;
+    return new Int8Array(embedding.buffer, embedding.byteOffset, VECTOR_DIM);
+  }
 
   function ensureDb() {
     if (db && stmts) return stmts;
@@ -235,13 +302,13 @@ export function createCognitiveMemoryStore({ dataDir }) {
     return stmts;
   }
 
-  const hasDb = () => Boolean(db) || existsSync(dbPath);
+  const hasDb = () => Boolean(db) || Boolean(memRows?.size) || existsSync(dbPath);
 
   function hydrateRow(row, workspacePath = null) {
     if (!row) return null;
     let tags = [], citedFiles = [];
-    try { tags = JSON.parse(row.tags_json); } catch { tags = []; }
-    try { citedFiles = JSON.parse(row.citations_json); } catch { citedFiles = []; }
+    try { const parsed = JSON.parse(row.tags_json); tags = Array.isArray(parsed) ? parsed : []; } catch { tags = []; }
+    try { const parsed = JSON.parse(row.citations_json); citedFiles = Array.isArray(parsed) ? parsed.filter(c => c && typeof c === 'object' && typeof c.path === 'string') : []; } catch { citedFiles = []; }
     const check = verifyCitations(citedFiles, workspacePath || row.workspace_path);
     return {
       id: row.id,
@@ -262,6 +329,19 @@ export function createCognitiveMemoryStore({ dataDir }) {
   }
 
   function enforceCap(scope, wsKey) {
+    if (!DatabaseSync) {
+      const storeMap = loadJsonRows();
+      const rows = [...storeMap.values()]
+        .filter(r => r.scope === scope && r.workspace_key === wsKey)
+        .sort((a, b) => (a.source === 'auto' ? 0 : 1) - (b.source === 'auto' ? 0 : 1)
+          || (a.use_count ?? 0) - (b.use_count ?? 0)
+          || String(a.updated_at ?? '').localeCompare(String(b.updated_at ?? '')));
+      if (rows.length <= MAX_MEMORIES_PER_SCOPE) return;
+      const excess = rows.length - MAX_MEMORIES_PER_SCOPE;
+      for (let i = 0; i < excess; i++) storeMap.delete(rows[i].id);
+      saveJsonRows();
+      return;
+    }
     const { stmtScopeRows, stmtDelete, stmtDeleteFts } = ensureDb();
     const rows = stmtScopeRows.all(scope, wsKey);
     if (rows.length <= MAX_MEMORIES_PER_SCOPE) return;
@@ -284,7 +364,6 @@ export function createCognitiveMemoryStore({ dataDir }) {
   }) {
     const cleanContent = String(content ?? '').trim().slice(0, 4000);
     if (!cleanContent) throw new Error('Memory content cannot be empty.');
-    const { stmtCandidates, stmtUpdate, stmtDeleteFts, stmtInsertFts, stmtById, stmtInsert } = ensureDb();
     const cleanTitle = String(title ?? cleanContent.split(/\r?\n/)[0] ?? 'Note').trim().slice(0, 160) || 'Note';
     const normScope = VALID_SCOPES.has(scope) ? scope : (workspacePath ? 'workspace' : 'global');
     const wsKey = normScope === 'workspace' ? normalizeWorkspaceKey(workspacePath) : '';
@@ -300,13 +379,66 @@ export function createCognitiveMemoryStore({ dataDir }) {
     const vecBuf = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
     const now = new Date().toISOString();
 
+    if (!DatabaseSync) {
+      const storeMap = loadJsonRows();
+      const existing = [...storeMap.values()].filter(r => r.scope === finalScope && r.workspace_key === wsKey);
+      let duplicate = null;
+      for (const row of existing) {
+        if (String(row.title ?? '').toLowerCase() === cleanTitle.toLowerCase()) { duplicate = row; break; }
+        const rowVec = safeRowVec(row.embedding);
+        if (String(row.content ?? '').trim().toLowerCase() === cleanContent.toLowerCase() || (rowVec && cosineInt8(vec, rowVec) >= 0.94)) {
+          duplicate = row;
+          break;
+        }
+      }
+      if (duplicate) {
+        const mergedSource = duplicate.source === 'user' || source === 'user' ? 'user' : source === 'tool' ? 'tool' : duplicate.source;
+        const updated = {
+          ...duplicate,
+          kind: normKind,
+          title: cleanTitle,
+          content: cleanContent,
+          tags_json: JSON.stringify(cleanTags),
+          citations_json: JSON.stringify(citations),
+          source: mergedSource,
+          embedding: vecBuf,
+          updated_at: now,
+        };
+        storeMap.set(duplicate.id, updated);
+        saveJsonRows();
+        return { action: 'updated', memory: hydrateRow(updated, workspacePath) };
+      }
+      const id = `mem_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const created = {
+        id,
+        scope: finalScope,
+        workspace_key: wsKey,
+        workspace_path: finalScope === 'workspace' ? String(workspacePath ?? '').trim() : '',
+        kind: normKind,
+        title: cleanTitle,
+        content: cleanContent,
+        tags_json: JSON.stringify(cleanTags),
+        citations_json: JSON.stringify(citations),
+        source,
+        embedding: vecBuf,
+        use_count: 0,
+        created_at: now,
+        updated_at: now,
+      };
+      storeMap.set(id, created);
+      saveJsonRows();
+      enforceCap(finalScope, wsKey);
+      return { action: 'created', memory: hydrateRow(created, workspacePath) };
+    }
+
+    const { stmtCandidates, stmtUpdate, stmtDeleteFts, stmtInsertFts, stmtById, stmtInsert } = ensureDb();
     // Deduplicate identical title or near-identical vector in the same scope+workspace
     const existing = stmtCandidates.all(wsKey).filter(r => r.scope === finalScope && r.workspace_key === wsKey);
     let duplicate = null;
     for (const row of existing) {
       if (row.title.toLowerCase() === cleanTitle.toLowerCase()) { duplicate = row; break; }
-      const rowVec = new Int8Array(row.embedding.buffer, row.embedding.byteOffset, Math.min(VECTOR_DIM, row.embedding.byteLength));
-      if (row.content.trim().toLowerCase() === cleanContent.toLowerCase() || (rowVec.length === VECTOR_DIM && cosineInt8(vec, rowVec) >= 0.94)) {
+      const rowVec = safeRowVec(row.embedding);
+      if (row.content.trim().toLowerCase() === cleanContent.toLowerCase() || (rowVec && cosineInt8(vec, rowVec) >= 0.94)) {
         duplicate = row;
         break;
       }
@@ -343,10 +475,14 @@ export function createCognitiveMemoryStore({ dataDir }) {
 
   function recall({ query = '', workspacePath = '', kind = null, limit = 6, touch = true } = {}) {
     if (!hasDb()) return [];
-    const { stmtCandidates, stmtBumpUse } = ensureDb();
     const wsKey = normalizeWorkspaceKey(workspacePath);
-    const maxOut = Math.max(1, Math.min(25, Number(limit) || 6));
-    const candidates = stmtCandidates.all(wsKey).filter(r => !kind || r.kind === kind);
+    const rawLimit = typeof limit === 'boolean' ? NaN : Number(limit);
+    const maxOut = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.max(1, Math.min(25, Math.floor(rawLimit))) : 6;
+    const candidates = DatabaseSync
+      ? ensureDb().stmtCandidates.all(wsKey).filter(r => !kind || r.kind === kind)
+      : [...loadJsonRows().values()]
+          .filter(r => (r.scope === 'global' || (r.scope === 'workspace' && r.workspace_key === wsKey)) && (!kind || r.kind === kind))
+          .sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
     if (!candidates.length) return [];
 
     const trimmedQuery = String(query ?? '').trim();
@@ -354,7 +490,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
       // Standing recall (e.g., conventions/preferences first, then most recently updated)
       const priorityKind = { convention: 0, preference: 1, architecture: 2, decision: 3, bugfix: 4, fact: 5 };
       const ranked = [...candidates]
-        .sort((a, b) => (priorityKind[a.kind] ?? 9) - (priorityKind[b.kind] ?? 9) || b.updated_at.localeCompare(a.updated_at))
+        .sort((a, b) => (priorityKind[a.kind] ?? 9) - (priorityKind[b.kind] ?? 9) || String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')))
         .slice(0, maxOut);
       return ranked.map(r => hydrateRow(r, workspacePath));
     }
@@ -366,27 +502,52 @@ export function createCognitiveMemoryStore({ dataDir }) {
       rrf.set(id, (rrf.get(id) ?? 0) + weight / (RRF_K + rank));
     };
 
-    // 1. Lexical FTS5 BM25 ranking
-    const ftsQuery = toFtsQuery(trimmedQuery);
-    if (ftsQuery) {
-      try {
-        const bm25Rows = db.prepare(`
-          SELECT id, bm25(memories_fts, 0.0, 3.0, 1.5, 2.0, 1.0) AS score
-          FROM memories_fts
-          WHERE memories_fts MATCH ?
-          ORDER BY score ASC
-          LIMIT 40
-        `).all(ftsQuery);
-        bm25Rows.forEach((r, idx) => addRank(r.id, idx + 1, 1.35));
-      } catch { /* fallback to vector + substring */ }
+    // 1. Lexical FTS5 BM25 ranking (or in-memory lexical scoring on Node 18 fallback)
+    if (DatabaseSync) {
+      const ftsQuery = toFtsQuery(trimmedQuery);
+      if (ftsQuery) {
+        try {
+          const bm25Rows = db.prepare(`
+            SELECT id, bm25(memories_fts, 0.0, 3.0, 1.5, 2.0, 1.0) AS score
+            FROM memories_fts
+            WHERE memories_fts MATCH ?
+            ORDER BY score ASC
+            LIMIT 40
+          `).all(ftsQuery);
+          bm25Rows.forEach((r, idx) => addRank(r.id, idx + 1, 1.35));
+        } catch { /* fallback to vector + substring */ }
+      }
+    } else {
+      const terms = [...new Set(tokenize(trimmedQuery).map(t => t.replace(/[^a-z0-9_]/gi, '')).filter(t => t.length >= 2))].slice(0, 16);
+      if (terms.length) {
+        const lexScored = candidates
+          .map(row => {
+            const titleL = String(row.title ?? '').toLowerCase();
+            const contentL = String(row.content ?? '').toLowerCase();
+            const tagsL = String(row.tags_json ?? '').toLowerCase();
+            const kindL = String(row.kind ?? '').toLowerCase();
+            let score = 0;
+            for (const term of terms) {
+              if (titleL.includes(term)) score += 3.0;
+              if (contentL.includes(term)) score += 1.5;
+              if (tagsL.includes(term)) score += 2.0;
+              if (kindL.includes(term)) score += 1.0;
+            }
+            return { id: row.id, score };
+          })
+          .filter(x => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 40);
+        lexScored.forEach((r, idx) => addRank(r.id, idx + 1, 1.35));
+      }
     }
 
     // 2. Dense Int8 Semantic Vector ranking
     const qVec = embedTextInt8(trimmedQuery);
     const vecScored = candidates
       .map(row => {
-        const rowVec = new Int8Array(row.embedding.buffer, row.embedding.byteOffset, Math.min(VECTOR_DIM, row.embedding.byteLength));
-        const sim = rowVec.length === VECTOR_DIM ? cosineInt8(qVec, rowVec) : 0;
+        const rowVec = safeRowVec(row.embedding);
+        const sim = rowVec ? cosineInt8(qVec, rowVec) : 0;
         return { id: row.id, sim };
       })
       .filter(x => x.sim > 0.08)
@@ -397,27 +558,43 @@ export function createCognitiveMemoryStore({ dataDir }) {
     // 3. Always surface standing project conventions/preferences with a mild baseline boost if relevant or workspace-scoped
     const qLower = trimmedQuery.toLowerCase();
     candidates.forEach((row, idx) => {
-      if (row.title.toLowerCase().includes(qLower) || qLower.includes(row.title.toLowerCase())) {
+      if (String(row.title ?? '').toLowerCase().includes(qLower) || qLower.includes(String(row.title ?? '').toLowerCase())) {
         addRank(row.id, 1, 0.9);
       } else if (row.kind === 'convention' || row.kind === 'preference') {
         addRank(row.id, 25 + idx, 0.25);
       }
     });
 
+    let touchedJson = false;
     const selected = [...rrf.entries()]
       .sort((a, b) => b[1] - a[1])
       .slice(0, maxOut)
       .map(([id, score]) => {
-        if (touch) { try { stmtBumpUse.run(id); } catch { /* ignore */ } }
+        if (touch) {
+          if (DatabaseSync) {
+            try { ensureDb().stmtBumpUse.run(id); } catch { /* ignore */ }
+          } else {
+            const row = candidateById.get(id);
+            if (row) { row.use_count = (row.use_count ?? 0) + 1; touchedJson = true; }
+          }
+        }
         return { ...hydrateRow(candidateById.get(id), workspacePath), score: Number(score.toFixed(4)) };
       });
+    if (touchedJson) { try { saveJsonRows(); } catch { /* ignore */ } }
     return selected;
   }
 
   function list({ workspacePath = '', includeAllWorkspaces = false, limit = 50 } = {}) {
     if (!hasDb()) return [];
+    const rawLimit = typeof limit === 'boolean' ? NaN : Number(limit);
+    const cap = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    if (!DatabaseSync) {
+      const all = [...loadJsonRows().values()].sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
+      if (includeAllWorkspaces) return all.slice(0, cap).map(r => hydrateRow(r, workspacePath));
+      const wsKey = normalizeWorkspaceKey(workspacePath);
+      return all.filter(r => r.scope === 'global' || (r.scope === 'workspace' && r.workspace_key === wsKey)).slice(0, cap).map(r => hydrateRow(r, workspacePath));
+    }
     const { stmtAll, stmtCandidates } = ensureDb();
-    const cap = Math.max(1, Math.min(200, Number(limit) || 50));
     if (includeAllWorkspaces) return stmtAll.all(cap).map(r => hydrateRow(r, workspacePath));
     const wsKey = normalizeWorkspaceKey(workspacePath);
     return stmtCandidates.all(wsKey).slice(0, cap).map(r => hydrateRow(r, workspacePath));
@@ -425,6 +602,24 @@ export function createCognitiveMemoryStore({ dataDir }) {
 
   function forget({ id = null, query = null, workspacePath = '' } = {}) {
     if (!hasDb()) return { removed: 0, ids: [] };
+    if (!DatabaseSync) {
+      const storeMap = loadJsonRows();
+      if (id) {
+        const key = String(id);
+        if (!storeMap.has(key)) return { removed: 0, ids: [] };
+        storeMap.delete(key);
+        saveJsonRows();
+        return { removed: 1, ids: [key] };
+      }
+      if (query && String(query).trim()) {
+        const hits = recall({ query, workspacePath, limit: 1, touch: false });
+        if (!hits.length) return { removed: 0, ids: [] };
+        storeMap.delete(hits[0].id);
+        saveJsonRows();
+        return { removed: 1, ids: [hits[0].id] };
+      }
+      return { removed: 0, ids: [] };
+    }
     const { stmtById, stmtDelete, stmtDeleteFts } = ensureDb();
     if (id) {
       const existing = stmtById.get(String(id));
@@ -448,6 +643,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
    * leaving the root `<|im_start|>system` prompt byte-identical across sessions.
    */
   function recallForFirstTurn({ message = '', workspacePath = '', maxChars = 2200 } = {}) {
+    const capChars = typeof maxChars === 'number' && Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 2200;
     const standing = recall({ query: '', workspacePath, limit: 4, touch: false })
       .filter(m => m.kind === 'convention' || m.kind === 'preference' || m.kind === 'architecture');
     const queryHits = String(message ?? '').trim()
@@ -467,7 +663,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
     for (const m of merged) {
       const staleTag = m.stale ? ` [Verify: ${m.staleFiles.join(', ')}]` : '';
       const entry = `- (${m.kind}) ${m.title}: ${m.content.replace(/\s+/g, ' ').trim()}${staleTag}`;
-      if (lines.join('\n').length + entry.length + 1 > maxChars) break;
+      if (lines.join('\n').length + entry.length + 1 > capChars) break;
       lines.push(entry);
       used.push({ id: m.id, title: m.title, kind: m.kind, stale: m.stale });
     }
@@ -541,6 +737,14 @@ export function createCognitiveMemoryStore({ dataDir }) {
     if (!hasDb()) return { removed: 0 };
     const wsKey = normalizeWorkspaceKey(workspacePath);
     if (!wsKey) return { removed: 0 };
+    if (!DatabaseSync) {
+      const storeMap = loadJsonRows();
+      const ids = [...storeMap.values()].filter(r => r.scope === 'workspace' && r.workspace_key === wsKey).map(r => r.id);
+      if (!ids.length) return { removed: 0 };
+      for (const id of ids) storeMap.delete(id);
+      saveJsonRows();
+      return { removed: ids.length };
+    }
     const { stmtDelete, stmtDeleteFts } = ensureDb();
     const rows = db.prepare(`SELECT id FROM memories WHERE scope = 'workspace' AND workspace_key = ?`).all(wsKey);
     if (!rows.length) return { removed: 0 };
@@ -562,6 +766,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
     try { db?.close(); } catch { /* ignore */ }
     db = null;
     stmts = null;
+    memRows = null;
   }
 
   return { remember, recall, list, forget, forgetWorkspace, recallForFirstTurn, consolidateTurn, close, dbPath };

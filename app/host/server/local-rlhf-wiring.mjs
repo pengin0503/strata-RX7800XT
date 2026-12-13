@@ -32,8 +32,11 @@ export const DEFAULT_AB_CANDIDATE_PARAMS = Object.freeze({
 });
 
 const ROUTE_PREFIX = '/api/local-rlhf/';
+const MAX_JSON_BODY_BYTES = 1024 * 1024;
+const MAX_RSD_SEGMENTS = 1024;
 
 function sendJson(res, statusCode, payload) {
+  if (!res || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
@@ -44,38 +47,99 @@ function sendJson(res, statusCode, payload) {
 
 function readJsonBody(req) {
   if (req && req.body !== undefined) {
+    if (req.body === null || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return Promise.reject(Object.assign(new Error('JSON body must be an object'), { statusCode: 400, code: 'invalid_json' }));
+    }
     return Promise.resolve(req.body);
   }
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on('data', (chunk) => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-    });
-    req.on('end', () => {
+    let totalBytes = 0;
+    let settled = false;
+    const cleanup = () => {
+      if (typeof req.off === 'function') {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('aborted', onAborted);
+        req.off('close', onClose);
+      } else if (typeof req.removeListener === 'function') {
+        req.removeListener('data', onData);
+        req.removeListener('end', onEnd);
+        req.removeListener('error', onError);
+        req.removeListener('aborted', onAborted);
+        req.removeListener('close', onClose);
+      }
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      totalBytes += buf.length;
+      if (totalBytes > MAX_JSON_BODY_BYTES) {
+        req.pause?.();
+        fail(Object.assign(new Error('Payload too large'), { statusCode: 413, code: 'payload_too_large' }));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) {
         resolve({});
         return;
       }
       try {
-        resolve(JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(Object.assign(new Error('JSON body must be an object'), { statusCode: 400, code: 'invalid_json' }));
+          return;
+        }
+        resolve(parsed);
       } catch (err) {
-        reject(err);
+        reject(Object.assign(err instanceof Error ? err : new Error('Invalid JSON'), { statusCode: 400, code: 'invalid_json' }));
       }
-    });
-    req.on('error', reject);
+    };
+    const onError = (err) => fail(err);
+    const onAborted = () => fail(Object.assign(new Error('Request aborted'), { statusCode: 400, code: 'request_aborted' }));
+    const onClose = () => {
+      if (!settled && !req.complete) onAborted();
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
 }
 
+async function readJsonOrSendError(req, res) {
+  try {
+    return await readJsonBody(req);
+  } catch (err) {
+    const status = err?.statusCode === 413 ? 413 : 400;
+    sendJson(res, status, { ok: false, reason: status === 413 ? 'payload_too_large' : 'invalid_json' });
+    return null;
+  }
+}
+
 function normalizeUiSettingsPatch(patch) {
-  if (!patch || typeof patch !== 'object') {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
     return patch;
   }
   const normalized = { ...patch };
   if (typeof normalized.rlvrEnabled === 'boolean' && normalized.autoTest === undefined) {
     normalized.autoTest = normalized.rlvrEnabled;
   }
-  if (typeof normalized.hybridAlpha === 'number' && normalized.alphaRlvr === undefined) {
+  if (typeof normalized.hybridAlpha === 'number' && Number.isFinite(normalized.hybridAlpha) && normalized.alphaRlvr === undefined) {
     normalized.alphaRlvr = normalized.hybridAlpha;
   }
   return normalized;
@@ -304,13 +368,8 @@ export function mountLocalRlhfMiddleware({
       }
 
       if (method === 'POST' && urlPath === '/api/local-rlhf/bon/plan') {
-        let body = {};
-        try {
-          body = await readJsonBody(req);
-        } catch {
-          sendJson(res, 400, { ok: false, reason: 'invalid_json' });
-          return true;
-        }
+        const body = await readJsonOrSendError(req, res);
+        if (body === null) return true;
         const status = store.getStatus();
         const plan = buildAbTurnPlan(status, {
           turnIndex: body?.turnIndex,
@@ -342,20 +401,15 @@ export function mountLocalRlhfMiddleware({
           sendJson(res, 409, { ok: false, reason: 'disabled', deltaKld: 0.0 });
           return true;
         }
-        let body = {};
-        try {
-          body = await readJsonBody(req);
-        } catch {
-          sendJson(res, 400, { ok: false, reason: 'invalid_json' });
-          return true;
-        }
-        const draftSegments = Array.isArray(body?.draftSegments) ? body.draftSegments : [];
+        const body = await readJsonOrSendError(req, res);
+        if (body === null) return true;
+        const draftSegments = Array.isArray(body?.draftSegments) ? body.draftSegments.slice(0, MAX_RSD_SEGMENTS) : [];
         const scores = Array.isArray(body?.scores) ? body.scores : [];
         const rsdResult = await orchestrateRsdDraftStep({
           status,
           draftSegments,
-          acceptThreshold: body?.acceptThreshold,
-          draftFlopsRatio: body?.draftFlopsRatio,
+          acceptThreshold: typeof body?.acceptThreshold === 'number' && Number.isFinite(body.acceptThreshold) ? body.acceptThreshold : undefined,
+          draftFlopsRatio: typeof body?.draftFlopsRatio === 'number' && Number.isFinite(body.draftFlopsRatio) ? body.draftFlopsRatio : undefined,
           rewardModel: async (_seg, { index }) => {
             const val = Number(scores[index]);
             return Number.isFinite(val) ? val : 0;
@@ -377,18 +431,19 @@ export function mountLocalRlhfMiddleware({
           sendJson(res, 409, { ok: false, reason: 'disabled', deltaKld: 0.0 });
           return true;
         }
-        let body = {};
-        try {
-          body = await readJsonBody(req);
-        } catch {
-          sendJson(res, 400, { ok: false, reason: 'invalid_json' });
-          return true;
-        }
-        const candidateKld = Number(body?.candidateKld);
-        const fixedBaselineKld = Number(body?.fixedBaselineKld);
+        const body = await readJsonOrSendError(req, res);
+        if (body === null) return true;
+        const candidateKld = typeof body?.candidateKld === 'number' ? body.candidateKld : NaN;
+        const fixedBaselineKld = typeof body?.fixedBaselineKld === 'number' ? body.fixedBaselineKld : NaN;
+        const rawAdapterId = typeof body?.adapterId === 'string' ? body.adapterId.trim() : '';
         const adapterId =
-          typeof body?.adapterId === 'string' && body.adapterId.trim().length > 0
-            ? body.adapterId.trim()
+          rawAdapterId.length > 0 &&
+          rawAdapterId.length <= 200 &&
+          !rawAdapterId.includes('\0') &&
+          !rawAdapterId.includes('/') &&
+          !rawAdapterId.includes('\\') &&
+          !rawAdapterId.includes('..')
+            ? rawAdapterId
             : '';
         if (!Number.isFinite(candidateKld) || !Number.isFinite(fixedBaselineKld) || !adapterId) {
           sendJson(res, 400, {
@@ -415,14 +470,9 @@ export function mountLocalRlhfMiddleware({
       }
 
       if (method === 'POST' && urlPath === '/api/local-rlhf/vote') {
-        let body = {};
-        try {
-          body = await readJsonBody(req);
-        } catch {
-          sendJson(res, 400, { ok: false, reason: 'invalid_json' });
-          return true;
-        }
-        if (body && typeof body === 'object' && body.vote === undefined && typeof body.choice === 'string') {
+        let body = await readJsonOrSendError(req, res);
+        if (body === null) return true;
+        if (body.vote === undefined && typeof body.choice === 'string') {
           body = { ...body, vote: body.choice };
         }
         req.body = body;
@@ -443,28 +493,32 @@ export function mountLocalRlhfMiddleware({
     }
   }
 
-  async function orchestrateTurn(opts = {}) {
+  async function orchestrateTurn(opts) {
+    const safeOpts = opts && typeof opts === 'object' ? opts : {};
+    const currentStatus = store.getStatus();
     return orchestrateRlhfTurn({
-      status: store.getStatus(),
-      pairCount: store.getStatus().pairCount,
+      status: currentStatus,
+      pairCount: currentStatus.pairCount,
       telemetry,
-      ...opts,
+      ...safeOpts,
     });
   }
 
-  async function orchestrateRsd(opts = {}) {
+  async function orchestrateRsd(opts) {
+    const safeOpts = opts && typeof opts === 'object' ? opts : {};
     return orchestrateRsdDraftStep({
       status: store.getStatus(),
       telemetry,
-      ...opts,
+      ...safeOpts,
     });
   }
 
-  function evaluatePromotion(opts = {}) {
+  function evaluatePromotion(opts) {
+    const safeOpts = opts && typeof opts === 'object' ? opts : {};
     return evaluateAdapterPromotion({
       store,
       telemetry,
-      ...opts,
+      ...safeOpts,
     });
   }
 

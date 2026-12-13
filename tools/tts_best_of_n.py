@@ -26,12 +26,14 @@ import os
 import re
 import shlex
 import socketserver
+import shlex
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -245,6 +247,9 @@ def sample_one(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    scheme = urllib.parse.urlsplit(str(base_url)).scheme.lower()
+    if scheme not in ("http", "https"):
+        return Candidate(index=index, content="", latency_s=0.0, error=f"unsupported URL scheme: {scheme!r}")
     req = urllib.request.Request(
         base_url,
         data=json.dumps(payload).encode("utf-8"),
@@ -253,9 +258,12 @@ def sample_one(
     )
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
+        req_timeout = max(0.1, float(timeout)) if math.isfinite(timeout) else 120.0
+        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
         data = json.loads(raw)
+        if not isinstance(data, dict):
+            return Candidate(index=index, content="", latency_s=time.monotonic() - t0, error="invalid JSON response")
         choices = data.get("choices") or []
         if not choices:
             return Candidate(index=index, content="", latency_s=time.monotonic() - t0, error="empty choices")
@@ -293,6 +301,8 @@ def sample_parallel(
     request_logprobs: bool = True,
 ) -> List[Candidate]:
     """Sample N candidates concurrently via ThreadPoolExecutor."""
+    if n <= 0:
+        return []
     workers = max(1, min(n, concurrency))
     results: List[Optional[Candidate]] = [None] * n
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -344,14 +354,14 @@ def select_math_qa(candidates: List[Candidate], voting: str = "logprob") -> Sele
             candidates=candidates,
         )
 
-    have_lps = [c.mean_logprob for c in valid if c.mean_logprob is not None]
+    have_lps = [c.mean_logprob for c in valid if c.mean_logprob is not None and math.isfinite(c.mean_logprob)]
     max_lp = max(have_lps) if have_lps else 0.0
 
     buckets: Dict[str, Dict[str, Any]] = {}
     for c in valid:
         raw_ans = extract_final_answer(c.content)
         norm = normalize_answer(raw_ans)
-        if voting == "logprob" and c.mean_logprob is not None:
+        if voting == "logprob" and c.mean_logprob is not None and math.isfinite(c.mean_logprob):
             weight = math.exp(max(-50.0, c.mean_logprob - max_lp))
         else:
             weight = 1.0
@@ -370,8 +380,8 @@ def select_math_qa(candidates: List[Candidate], voting: str = "logprob") -> Sele
         b["weight"] += weight
         b["indices"].append(c.index)
         cur_best: Candidate = b["best_cand"]
-        c_lp = c.mean_logprob if c.mean_logprob is not None else float("-inf")
-        b_lp = cur_best.mean_logprob if cur_best.mean_logprob is not None else float("-inf")
+        c_lp = c.mean_logprob if (c.mean_logprob is not None and math.isfinite(c.mean_logprob)) else float("-inf")
+        b_lp = cur_best.mean_logprob if (cur_best.mean_logprob is not None and math.isfinite(cur_best.mean_logprob)) else float("-inf")
         if c_lp > b_lp:
             b["best_cand"] = c
             b["display"] = raw_ans
@@ -405,7 +415,7 @@ def select_math_qa(candidates: List[Candidate], voting: str = "logprob") -> Sele
         "total_valid": len(valid),
         "winner_normalized": winner_norm,
         "winner_votes": winner["count"],
-        "winner_weight_share": (winner["weight"] / total_weight) if total_weight > 0 else 0.0,
+        "winner_weight_share": (winner["weight"] / total_weight) if (math.isfinite(total_weight) and total_weight > 0) else 0.0,
         "tally": {
             k: {"display": v["display"], "count": v["count"], "weight": round(v["weight"], 6), "indices": v["indices"]}
             for k, v in sorted(buckets.items(), key=lambda kv: (-kv[1]["weight"], -kv[1]["count"]))
@@ -434,11 +444,15 @@ def verify_code_candidate(
 ) -> VerifyResult:
     """Write extracted code to an isolated temp dir and run verify_cmd."""
     t0 = time.monotonic()
+    v_timeout = max(0.1, float(verify_timeout)) if math.isfinite(verify_timeout) else 15.0
+    safe_name = Path(code_filename).name or "solution.py"
+    if safe_name in ("", ".", ".."):
+        safe_name = "solution.py"
     with tempfile.TemporaryDirectory(prefix="tts_verify_") as tmpdir:
-        code_path = Path(tmpdir) / code_filename
+        code_path = Path(tmpdir) / safe_name
         code_path.write_text(code, encoding="utf-8")
 
-        cmd_str = verify_cmd.replace("{file}", str(code_path)).replace("{dir}", tmpdir)
+        cmd_str = verify_cmd.replace("{file}", shlex.quote(str(code_path))).replace("{dir}", shlex.quote(tmpdir))
         env = os.environ.copy()
         env["TTS_CODE_FILE"] = str(code_path)
         env["TTS_WORK_DIR"] = tmpdir
@@ -452,7 +466,9 @@ def verify_code_candidate(
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=verify_timeout,
+                encoding="utf-8",
+                errors="replace",
+                timeout=v_timeout,
             )
             return VerifyResult(
                 passed=(proc.returncode == 0),
@@ -467,7 +483,16 @@ def verify_code_candidate(
                 passed=False,
                 returncode=124,
                 stdout=(exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
-                stderr=f"verification timed out after {verify_timeout:.1f}s",
+                stderr=f"verification timed out after {v_timeout:.1f}s",
+                extracted_code=code,
+                elapsed_s=time.monotonic() - t0,
+            )
+        except OSError as exc:
+            return VerifyResult(
+                passed=False,
+                returncode=-1,
+                stdout="",
+                stderr=f"verification command failed to launch: {exc}",
                 extracted_code=code,
                 elapsed_s=time.monotonic() - t0,
             )

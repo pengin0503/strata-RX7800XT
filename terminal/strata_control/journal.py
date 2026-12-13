@@ -8,6 +8,7 @@ crash has unknown completion; it is not proof that a worker is still running.
 from __future__ import annotations
 
 from strata_control.private_files import private_mkdir as _private_mkdir
+import hashlib
 import json
 import math
 import os
@@ -42,6 +43,11 @@ DIRECT_RECORD_KEYS = (RECORD_KEYS - {"recipe", "recipe_revision"}) | {"origin"}
 DIRECT_KINDS = frozenset({"runtime.start", "runtime.stop", "runtime.restart", "runtime.verify",
                           "bench.run",
                           "engine.calibrate.measure", "engine.calibrate.apply", "engine.calibrate.rollback"})
+_RUNTIME_RESULT_KEYS = ("ok", "state", "instance_id", "previous_instance_id",
+                        "restarted", "rolled_back", "source_switched",
+                        "source_migrated", "rollback_source_config",
+                        "rollback_snapshot_cleanup_pending", "launch_attested",
+                        "error", "exit_code")
 
 
 def _directory(profile: str, *, create: bool = False) -> Path:
@@ -71,8 +77,24 @@ def _bytes(record: dict) -> bytes:
 
 
 def _lock_name(profile: str) -> str:
-    import hashlib
     return "job" + hashlib.sha256(profile.encode("utf-8")).hexdigest()[:24]
+
+
+def _is_finite_ts(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _sorted_record_paths(directory: Path, *, reverse: bool = False) -> list[Path]:
+    entries: list[tuple[float, Path]] = []
+    for path in directory.glob("*.json"):
+        if not ID.fullmatch(path.stem):
+            continue
+        try:
+            entries.append((path.lstat().st_mtime, path))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0], reverse=reverse)
+    return [path for _, path in entries]
 
 
 def _validate_direct_intent(kind: str, intent: object) -> dict:
@@ -210,14 +232,12 @@ def _load_file(path: Path, profile: str) -> dict:
             not re.fullmatch(r"[0-9a-f]{16}", record["profile_revision"]) or \
             not isinstance(record.get("state"), str) or record["state"] not in {"running", *TERMINAL} or \
             type(record.get("owner_pid")) is not int or record["owner_pid"] < 1 or \
-            not isinstance(record.get("started_at"), (int, float)) or \
-            not math.isfinite(record["started_at"]) or \
+            not _is_finite_ts(record.get("started_at")) or \
             record.get("cancellation_policy") != "caller_interrupt_may_leave_remote_work_running" or \
             not isinstance(record.get("events"), list) or not 1 <= len(record["events"]) <= 16 or \
             (record["state"] == "running" and record.get("finished_at") is not None) or \
             (record["state"] == "running" and record.get("result") is not None) or \
-            (record["state"] in TERMINAL and not isinstance(record.get("finished_at"), (int, float))) or \
-            (record["state"] in TERMINAL and not math.isfinite(record["finished_at"])) or \
+            (record["state"] in TERMINAL and not _is_finite_ts(record.get("finished_at"))) or \
             (record["state"] in TERMINAL and not isinstance(record.get("result"), dict)):
         raise ProfileError("operation record has an unsupported shape", 5)
     try:
@@ -238,7 +258,7 @@ def _load_file(path: Path, profile: str) -> dict:
         raise ProfileError("operation record has an unsupported intent", 5) from None
     if not all(isinstance(event, dict) and set(event) == {"seq", "at", "state"} and
                type(event["seq"]) is int and event["seq"] == index and
-               isinstance(event["at"], (int, float)) and math.isfinite(event["at"]) and
+               _is_finite_ts(event["at"]) and
                isinstance(event["state"], str) and event["state"] in {"running", *TERMINAL}
                for index, event in enumerate(record["events"], 1)):
         raise ProfileError("operation record has invalid events", 5)
@@ -257,13 +277,12 @@ def load(profile: str, operation_id: str) -> dict:
 
 
 def list_runs(profile: str, *, limit: int = 20) -> list[dict]:
-    if not 1 <= limit <= 100:
+    if type(limit) is not int or not 1 <= limit <= 100:
         raise ProfileError("operation list limit must be 1..100")
     directory = _directory(profile)
     if not directory.exists():
         return []
-    paths = sorted((path for path in directory.glob("*.json") if ID.fullmatch(path.stem)),
-                   key=lambda path: path.lstat().st_mtime, reverse=True)
+    paths = _sorted_record_paths(directory, reverse=True)
     items = []
     for path in paths[:limit]:
         try:
@@ -279,8 +298,7 @@ def list_runs(profile: str, *, limit: int = 20) -> list[dict]:
 
 
 def _prune(directory: Path, profile: str) -> None:
-    paths = sorted((path for path in directory.glob("*.json") if ID.fullmatch(path.stem)),
-                   key=lambda path: path.lstat().st_mtime)
+    paths = _sorted_record_paths(directory, reverse=False)
     count = len(paths)
     for path in paths:
         if count < MAX_RECORDS:
@@ -290,7 +308,7 @@ def _prune(directory: Path, profile: str) -> None:
         except ProfileError:
             continue
         if record["state"] in TERMINAL:
-            path.unlink()
+            path.unlink(missing_ok=True)
             (directory / f"{path.stem}.progress.json").unlink(missing_ok=True)
             (directory / f"{path.stem}.cancel").unlink(missing_ok=True)
             count -= 1
@@ -299,6 +317,7 @@ def _prune(directory: Path, profile: str) -> None:
 
 
 def _save_new(profile: str, record: dict) -> dict:
+    payload = _bytes(record)
     directory = _directory(profile, create=True)
     path = _path(profile, record["operation_id"])
     with profiles._lock(_lock_name(profile)):
@@ -307,12 +326,17 @@ def _save_new(profile: str, record: dict) -> dict:
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         descriptor = os.open(path, flags, 0o600)
+        fd_owned = True
         try:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(_bytes(record))
+            stream = os.fdopen(descriptor, "wb")
+            fd_owned = False
+            with stream:
+                stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
         except BaseException:
+            if fd_owned:
+                os.close(descriptor)
             path.unlink(missing_ok=True)
             raise
     return record
@@ -409,11 +433,7 @@ def compact_direct_result(kind: str, result: dict) -> dict:
                                                   "api_identity_verified", "launch_attested", "generation_ready",
                                                   "readiness_state", "verified_now")}
     if kind.startswith("runtime."):
-        return {key: result.get(key) for key in ("ok", "state", "instance_id", "previous_instance_id",
-                                                  "restarted", "rolled_back", "source_switched",
-                                                  "source_migrated", "rollback_source_config",
-                                                  "rollback_snapshot_cleanup_pending", "launch_attested",
-                                                  "error", "exit_code")}
+        return {key: result.get(key) for key in _RUNTIME_RESULT_KEYS}
     if kind == "engine.calibrate.measure":
         report = result.get("report") or {}
         return {"ok": result.get("ok", True), "report_path": result.get("report_path"),
@@ -432,11 +452,7 @@ def compact_direct_result(kind: str, result: dict) -> dict:
 def compact_result(kind: str, result: dict) -> dict:
     """Only reviewed, bounded fields reach the persistent journal."""
     if kind == "runtime.restart":
-        return {key: result.get(key) for key in ("ok", "state", "instance_id", "previous_instance_id",
-                                                  "restarted", "rolled_back", "source_switched",
-                                                  "source_migrated", "rollback_source_config",
-                                                  "rollback_snapshot_cleanup_pending", "launch_attested",
-                                                  "error", "exit_code")}
+        return {key: result.get(key) for key in _RUNTIME_RESULT_KEYS}
     if kind == "engine.calibrate.measure":
         report = result.get("report") or {}
         return {"ok": result.get("ok"), "report_path": result.get("report_path"),

@@ -146,9 +146,14 @@ def to_s4_q4_k(raw: bytes):
 
     scales = np.empty((n, 8), dtype=np.float32)
     offsets = np.empty((n, 8), dtype=np.float32)
+    scb_i = scb.astype(np.int32)
     for g in range(8):
-        sc = np.array([get_scale_min_k4(scb[i], g)[0] for i in range(n)], dtype=np.float32)
-        m = np.array([get_scale_min_k4(scb[i], g)[1] for i in range(n)], dtype=np.float32)
+        if g < 4:
+            sc = (scb_i[:, g] & 63).astype(np.float32)
+            m = (scb_i[:, g + 4] & 63).astype(np.float32)
+        else:
+            sc = ((scb_i[:, g + 4] & 0xF) | ((scb_i[:, g - 4] >> 6) << 4)).astype(np.float32)
+            m = ((scb_i[:, g + 4] >> 4) | ((scb_i[:, g] >> 6) << 4)).astype(np.float32)
         scales[:, g] = d * sc                          # f32 product of the same two factors ggml uses
         offsets[:, g] = -(dmin * m)                    # negation is exact, so adding it is bit-identical
 
@@ -395,9 +400,14 @@ def to_s8_q5_k(raw: bytes):
 
     scales = np.empty((n, 8), dtype=np.float32)
     offsets = np.empty((n, 8), dtype=np.float32)
+    scb_i = scb.astype(np.int32)
     for g in range(8):
-        sc = np.array([get_scale_min_k4(scb[i], g)[0] for i in range(n)], dtype=np.float32)
-        m = np.array([get_scale_min_k4(scb[i], g)[1] for i in range(n)], dtype=np.float32)
+        if g < 4:
+            sc = (scb_i[:, g] & 63).astype(np.float32)
+            m = (scb_i[:, g + 4] & 63).astype(np.float32)
+        else:
+            sc = ((scb_i[:, g + 4] & 0xF) | ((scb_i[:, g - 4] >> 6) << 4)).astype(np.float32)
+            m = ((scb_i[:, g + 4] >> 4) | ((scb_i[:, g] >> 6) << 4)).astype(np.float32)
         scales[:, g] = d * sc
         offsets[:, g] = -(dmin * m)
 
@@ -611,8 +621,8 @@ def open_shard(path):
     it was worth removing: a tool that only survives because the machine has 64 GB is not a tool that reports
     its own limits, and it would have gone unnoticed until a machine with less memory ran it.
     """
-    fh = open(path, "rb")
-    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+    with open(path, "rb") as fh:
+        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
     return mm, mm.size()
 
 
@@ -622,6 +632,8 @@ def data_section_offset(f, filelen: int) -> int:
     `filelen - max(offset + expected_bytes)` needs no header parsing and no dependency on ref/load.py's
     private accessors.
     """
+    if not f.tensors:
+        return 0
     return filelen - max(x.offset + (x.expected_bytes() or 0) for x in f.tensors)
 
 
@@ -636,16 +648,23 @@ def run_full(args) -> int:
     set never tests `Q3_K`'s second-half mask.
     """
     f = G.GGUFFile(pathlib.Path(args.gguf))
+    si, sn = (int(x) for x in args.split.split("/"))
+    if not 0 <= si < sn:
+        print("--split %s: need 0 <= I < N" % args.split)
+        return 2
     head, filelen = open_shard(args.gguf)
+    try:
+        return _run_full_mapped(args, f, head, filelen, si, sn)
+    finally:
+        head.close()
+
+
+def _run_full_mapped(args, f, head, filelen: int, si: int, sn: int) -> int:
     data_off = data_section_offset(f, filelen)
     print("shard %s: %d tensors, data at byte %d" % (args.gguf, len(f.tensors), data_off))
 
     by_type = collections.defaultdict(list)
     want = {s.strip() for s in args.types.split(",")}
-    si, sn = (int(x) for x in args.split.split("/"))
-    if not 0 <= si < sn:
-        print("--split %s: need 0 <= I < N" % args.split)
-        return 2
     # One index over ALL tensors, not per type: a per-type split would put the whole of a 202-tensor type
     # in one process and leave the others idle.
     for idx, t in enumerate(f.tensors):
@@ -686,7 +705,8 @@ def run_full(args) -> int:
                     ok = False
                     break
                 ref = reference_values(tname, raw)
-                got = m.dec(m.enc(raw))
+                parts = m.enc(raw)
+                got = m.dec(parts)
                 if ref.shape != got.shape:
                     print("  %-34s SHAPE %s vs %s - instrument error" % (t.name, ref.shape, got.shape))
                     ok = False
@@ -698,7 +718,7 @@ def run_full(args) -> int:
                     if first_bad is None:
                         first_bad = (s + int(ne[0]) // m.block_elems, int(ne[0]))
                 if args.branches:
-                    codes = m.enc(raw)[0]
+                    codes = parts[0]
                     seen["code_hi=%d" % int(codes.max())] += 1
                     seen["code_lo=%d" % int(codes.min())] += 1
             n_t += 1
@@ -742,57 +762,61 @@ def main() -> int:
     f = G.GGUFFile(pathlib.Path(args.gguf))
     print("shard: %d tensors" % len(f.tensors))
     head, filelen = open_shard(args.gguf)
-    data_off = data_section_offset(f, filelen)
-    print("data section starts at byte %d (file %d bytes)" % (data_off, filelen))
+    try:
+        data_off = data_section_offset(f, filelen)
+        print("data section starts at byte %d (file %d bytes)" % (data_off, filelen))
 
-    ok = True
-    covered = 0
-    for tname in args.types.split(","):
-        tname = tname.strip()
-        if tname not in MAPPINGS:
-            print("  %s: NO MAPPING in this tool yet" % tname)
-            continue
-        m = MAPPINGS[tname]
-        tensors = [t for t in f.tensors if t.type_name == tname]
-        covered += len(tensors)
+        ok = True
+        covered = 0
+        for tname in args.types.split(","):
+            tname = tname.strip()
+            if tname not in MAPPINGS:
+                print("  %s: NO MAPPING in this tool yet" % tname)
+                continue
+            m = MAPPINGS[tname]
+            tensors = [t for t in f.tensors if t.type_name == tname]
+            covered += len(tensors)
+            print()
+            print("--- %s -> %s  codebook=%s bias=%d offset=%s  group=%d  (%d tensors in the shard) ---"
+                  % (tname, m.form, m.codebook or "affine", m.code_bias, m.has_offset,
+                     m.group_elems, len(tensors)))
+            for t in tensors[: args.tensors]:
+                if t.elements % m.block_elems:
+                    print("  %-34s %d elements is not a whole number of %d-element blocks - SKIPPED"
+                          % (t.name, t.elements, m.block_elems))
+                    continue
+                want = max(0, min(args.blocks, t.elements // m.block_elems)) * m.block_bytes
+                byte_off = data_off + t.offset
+                raw = head[byte_off: byte_off + want]
+                if len(raw) < want:
+                    print("  %-34s SHORT READ (%d of %d) - instrument error" % (t.name, len(raw), want))
+                    ok = False
+                    continue
+                ref = reference_values(tname, raw)
+                parts = m.enc(raw)
+                got = m.dec(parts)
+                if ref.shape != got.shape:
+                    print("  %-34s SHAPE %s ref vs %s got - instrument error" % (t.name, ref.shape, got.shape))
+                    ok = False
+                    continue
+                same = np.array_equal(ref, got)
+                d = np.abs(ref.astype(np.float64) - got.astype(np.float64))
+                max_d = float(d.max()) if d.size else 0.0
+                print("  %-34s %6d blocks  %s   max|d| %.3e"
+                      % (t.name, want // m.block_bytes, "BIT-EXACT" if same else "*** MISMATCH ***", max_d))
+                if not same:
+                    bad = np.nonzero(ref != got)[0]
+                    print("      first differing element %d: ref %r got %r" % (bad[0], ref[bad[0]], got[bad[0]]))
+                    ok = False
+                if m.block_elems <= 256:      # a value set is informative for a quantized block, noise for f32
+                    vals = np.unique(got[: m.block_elems])
+                    print("      first block's value set: %s" % np.array2string(vals, precision=6))
         print()
-        print("--- %s -> %s  codebook=%s bias=%d offset=%s  group=%d  (%d tensors in the shard) ---"
-              % (tname, m.form, m.codebook or "affine", m.code_bias, m.has_offset,
-                 m.group_elems, len(tensors)))
-        for t in tensors[: args.tensors]:
-            if t.elements % m.block_elems:
-                print("  %-34s %d elements is not a whole number of %d-element blocks - SKIPPED"
-                      % (t.name, t.elements, m.block_elems))
-                continue
-            want = min(args.blocks, t.elements // m.block_elems) * m.block_bytes
-            byte_off = data_off + t.offset
-            raw = head[byte_off: byte_off + want]
-            if len(raw) < want:
-                print("  %-34s SHORT READ (%d of %d) - instrument error" % (t.name, len(raw), want))
-                ok = False
-                continue
-            ref = reference_values(tname, raw)
-            parts = m.enc(raw)
-            got = m.dec(parts)
-            if ref.shape != got.shape:
-                print("  %-34s SHAPE %s ref vs %s got - instrument error" % (t.name, ref.shape, got.shape))
-                ok = False
-                continue
-            same = np.array_equal(ref, got)
-            d = np.abs(ref.astype(np.float64) - got.astype(np.float64))
-            print("  %-34s %6d blocks  %s   max|d| %.3e"
-                  % (t.name, want // m.block_bytes, "BIT-EXACT" if same else "*** MISMATCH ***", d.max()))
-            if not same:
-                bad = np.nonzero(ref != got)[0]
-                print("      first differing element %d: ref %r got %r" % (bad[0], ref[bad[0]], got[bad[0]]))
-                ok = False
-            if m.block_elems <= 256:      # a value set is informative for a quantized block, noise for f32
-                vals = np.unique(got[: m.block_elems])
-                print("      first block's value set: %s" % np.array2string(vals, precision=6))
-    print()
-    print("mapped types cover %d of %d tensors in this shard" % (covered, len(f.tensors)))
-    print("tools/canonical_xcheck.py " + ("PASS" if ok else "FAIL"))
-    return 0 if ok else 1
+        print("mapped types cover %d of %d tensors in this shard" % (covered, len(f.tensors)))
+        print("tools/canonical_xcheck.py " + ("PASS" if ok else "FAIL"))
+        return 0 if ok else 1
+    finally:
+        head.close()
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
  * - Zero external dependencies (pure Node.js ESM).
  * - OS numeric profiles are strictly separated (no shared base object / no merge).
  * - All profile tables, profile entries, and returned summaries are frozen via Object.freeze.
+ * - Multi-GPU coexistence: never forbids NVIDIA/CUDA environment variables (e.g. CUDA_VISIBLE_DEVICES).
  */
 
 export const OS_RUNTIME_PROFILES = Object.freeze({
@@ -108,25 +109,22 @@ const FORBIDDEN_TRUTHY_WIN11_WDDM_FLAGS = Object.freeze([
   }),
 ]);
 
-function isTruthyFlag(value) {
-  if (value === undefined || value === null) {
-    return false;
-  }
-  const normalized = String(value).trim().toLowerCase();
-  return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on';
+const TRUTHY_FLAGS = new Set(['1', 'true', 'yes', 'on']);
+const FALSY_FLAGS = new Set(['0', 'false', 'no', 'off']);
+
+function safeString(value) {
+  if (value === undefined || value === null) return '';
+  return typeof value === 'symbol' ? value.toString() : String(value);
 }
 
-function isFalsyFlag(value) {
-  if (value === undefined || value === null) {
-    return false;
-  }
-  const normalized = String(value).trim().toLowerCase();
-  return normalized === '0' || normalized === 'false' || normalized === 'no' || normalized === 'off';
+function normalizeFlag(value) {
+  if (value === undefined || value === null || typeof value === 'symbol') return '';
+  return String(value).trim().toLowerCase();
 }
 
-function hasNonEmptyValue(value) {
-  return value !== undefined && value !== null && String(value).trim().length > 0;
-}
+const isTruthyFlag = (value) => TRUTHY_FLAGS.has(normalizeFlag(value));
+const isFalsyFlag = (value) => FALSY_FLAGS.has(normalizeFlag(value));
+const hasNonEmptyValue = (value) => value !== undefined && value !== null && typeof value !== 'symbol' && String(value).trim().length > 0;
 
 function resolveProfile(profileOrId) {
   const id = typeof profileOrId === 'string'
@@ -134,7 +132,7 @@ function resolveProfile(profileOrId) {
     : (profileOrId && typeof profileOrId === 'object' ? profileOrId.id : null);
 
   if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(OS_RUNTIME_PROFILES, id)) {
-    throw new RangeError(`Unknown OS runtime profile: ${String(id)}`);
+    throw new RangeError(`Unknown OS runtime profile: ${safeString(id)}`);
   }
   return OS_RUNTIME_PROFILES[id];
 }
@@ -156,16 +154,17 @@ export function getOsRuntimeProfile(profileId) {
  * @param {Record<string, string | undefined>} [options.env=process.env] - Environment variables map.
  * @returns {Readonly<object>} Frozen OS runtime profile.
  */
-export function detectOsRuntimeProfile({
-  platform = process.platform,
-  displayAttachedOnDgpu,
-  env = process.env,
-} = {}) {
+export function detectOsRuntimeProfile(options = {}) {
+  const {
+    platform = process.platform,
+    displayAttachedOnDgpu,
+    env = process.env,
+  } = options && typeof options === 'object' ? options : {};
   const safeEnv = env && typeof env === 'object' ? env : {};
   const normalizedPlatform = typeof platform === 'string' ? platform.trim().toLowerCase() : '';
 
   if (normalizedPlatform !== 'win32' && normalizedPlatform !== 'linux') {
-    throw new RangeError(`Unsupported platform for RX 7800 XT runtime profile: ${String(platform)}`);
+    throw new RangeError(`Unsupported platform for RX 7800 XT runtime profile: ${safeString(platform)}`);
   }
 
   const explicitProfile = hasNonEmptyValue(safeEnv.STRATA_OS_PROFILE)
@@ -218,48 +217,26 @@ export function validateRuntimeEnvForProfile(profileId, env = {}) {
   const safeEnv = env && typeof env === 'object' ? env : {};
   const violations = [];
 
-  for (const rule of FORBIDDEN_TRUTHY_ALL_OS_FLAGS) {
-    const rawValue = safeEnv[rule.key];
-    if (isTruthyFlag(rawValue)) {
-      violations.push(Object.freeze({
-        key: rule.key,
-        value: String(rawValue),
-        scope: 'all_os',
-        code: 'FORBIDDEN_FLAG_ALL_OS',
-        reasonJa: rule.reasonJa,
-        reasonEn: rule.reasonEn,
-      }));
-    }
-  }
-
-  for (const rule of FORBIDDEN_PRESENT_ALL_OS_VARS) {
-    const rawValue = safeEnv[rule.key];
-    if (hasNonEmptyValue(rawValue)) {
-      violations.push(Object.freeze({
-        key: rule.key,
-        value: String(rawValue),
-        scope: 'all_os',
-        code: 'FORBIDDEN_VAR_ALL_OS',
-        reasonJa: rule.reasonJa,
-        reasonEn: rule.reasonEn,
-      }));
-    }
-  }
-
-  if (profile.id === 'win11_wddm') {
-    for (const rule of FORBIDDEN_TRUTHY_WIN11_WDDM_FLAGS) {
+  const collectViolations = (rules, predicate, scope, code) => {
+    for (const rule of rules) {
       const rawValue = safeEnv[rule.key];
-      if (isTruthyFlag(rawValue)) {
+      if (predicate(rawValue)) {
         violations.push(Object.freeze({
           key: rule.key,
-          value: String(rawValue),
-          scope: 'win11_wddm_only',
-          code: 'FORBIDDEN_FLAG_WIN11_WDDM',
+          value: safeString(rawValue),
+          scope,
+          code,
           reasonJa: rule.reasonJa,
           reasonEn: rule.reasonEn,
         }));
       }
     }
+  };
+
+  collectViolations(FORBIDDEN_TRUTHY_ALL_OS_FLAGS, isTruthyFlag, 'all_os', 'FORBIDDEN_FLAG_ALL_OS');
+  collectViolations(FORBIDDEN_PRESENT_ALL_OS_VARS, hasNonEmptyValue, 'all_os', 'FORBIDDEN_VAR_ALL_OS');
+  if (profile.id === 'win11_wddm') {
+    collectViolations(FORBIDDEN_TRUTHY_WIN11_WDDM_FLAGS, isTruthyFlag, 'win11_wddm_only', 'FORBIDDEN_FLAG_WIN11_WDDM');
   }
 
   return Object.freeze({

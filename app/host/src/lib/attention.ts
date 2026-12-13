@@ -20,18 +20,26 @@ export interface DoneContext { enabled: boolean; durationMs: number; focused: bo
 /** Whether the finished-work sound should play now: only when asked for, only for work that took a while or when the window is not in front. */
 export function shouldPlayDone({ enabled, durationMs, focused, now = Date.now() }: DoneContext): boolean {
   if (!enabled) return false;
-  if (now - lastPlayed < MIN_GAP_MS) return false;
-  return !focused || durationMs >= QUICK_MS;
+  const ts = Number.isFinite(now) ? now : Date.now();
+  if (ts >= lastPlayed && ts - lastPlayed < MIN_GAP_MS) return false;
+  return !focused || (Number.isFinite(durationMs) && durationMs >= QUICK_MS);
 }
 
-export const windowInFront = (): boolean => typeof document !== 'undefined' && document.visibilityState === 'visible' && document.hasFocus();
+export const windowInFront = (): boolean => {
+  try {
+    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return false;
+    return typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+  } catch {
+    return false;
+  }
+};
 
 export function playDoneSound(make: (url: string) => { volume: number; play(): Promise<void> | void } = url => new Audio(url)): boolean {
   try {
     const audio = make(SOUND_URL);
     audio.volume = 0.6;
-    lastPlayed = Date.now();
     const started = audio.play();
+    lastPlayed = Date.now();
     if (started && typeof (started as Promise<void>).catch === 'function') (started as Promise<void>).catch(() => { /* the browser asked for a click first: no sound this time */ });
     return true;
   } catch {
@@ -74,8 +82,9 @@ export async function showNotice(notice: Notice, deps: { post?: (body: Notice) =
 
 function pageNotification(notice: Notice): boolean {
   try {
-    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
-    new Notification(notice.title, { body: notice.body, tag: 'strata-approval' });
+    if (typeof Notification !== 'function' || Notification.permission !== 'granted') return false;
+    const opts: NotificationOptions = notice.body ? { body: notice.body, tag: 'strata-approval' } : { tag: 'strata-approval' };
+    new Notification(notice.title, opts);
     return true;
   } catch {
     return false;
@@ -91,6 +100,8 @@ export function approvalNeeded(enabled: boolean, tool: string, focused = windowI
 /** Turning approval notifications on in a browser asks the page's permission once; the desktop shell needs none. */
 export async function askNotificationPermission(): Promise<void> {
   try {
-    if (typeof Notification !== 'undefined' && Notification.permission === 'default') await Notification.requestPermission();
+    if (typeof Notification === 'function' && Notification.permission === 'default' && typeof Notification.requestPermission === 'function') {
+      await Promise.resolve(Notification.requestPermission());
+    }
   } catch { /* some web views have none */ }
 }

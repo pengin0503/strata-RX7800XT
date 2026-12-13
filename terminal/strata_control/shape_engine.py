@@ -168,8 +168,24 @@ def installed_shapes(components: Path | None = None) -> list[str]:
     return [name for name in names if installed(name, components)]
 
 
-def newest_version(shape: str, components: Path | None = None) -> str | None:
+def _norm_backend(backend: str | None) -> str:
+    base = ec.split_backend(str(backend or ""))[0].strip().lower()
+    if base.startswith(("hip", "rocm", "amd")):
+        return "hip"
+    if base.startswith(("cuda", "nvidia")):
+        return "cuda"
+    if base.startswith(("sycl", "intel")):
+        return "sycl"
+    if base.startswith(("metal", "apple")):
+        return "metal"
+    return base
+
+
+def newest_version(shape: str, components: Path | None = None, *, backend: str | None = None) -> str | None:
     found = installed(shape, components)
+    if backend:
+        want = _norm_backend(backend)
+        found = [item for item in found if _norm_backend(item.backend) == want]
     return found[-1].version if found else None
 
 
@@ -203,8 +219,15 @@ def status(components: Path | None = None) -> list[dict]:
     """The shape engines installed here, for `strata components engine` and the app: one row per shape with its packages. Empty when there are none (a PC that
     never had a model of another shape reports exactly what it did before)."""
     rows = []
-    for shape in installed_shapes(components):
-        row = {"shape": shape, "component": component_id(shape), "installed": [item.to_dict() for item in installed(shape, components)], "usable": False, "engine": None}
+    try:
+        names = sorted(d.name for d in shapes_dir(components).iterdir() if d.is_dir() and valid(d.name))
+    except OSError:
+        names = []
+    for shape in names:
+        pkgs = installed(shape, components)
+        if not pkgs:
+            continue
+        row = {"shape": shape, "component": component_id(shape), "installed": [item.to_dict() for item in pkgs], "usable": False, "engine": None}
         try:
             chosen = find(shape, components)
             row["engine"], row["usable"] = chosen.to_dict(), True
@@ -227,7 +250,7 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     if dirs:
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     try:
-        done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
+        done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"it could not be started ({exc})"
     first = ((done.stdout or "").strip().splitlines() or [""])[0]
@@ -254,7 +277,7 @@ def check_geometry(exe: Path, shape: str, env: dict | None = None, timeout: floa
     after the flag existed (0.2.13, and the Intel engine since 0.2.14), so one that cannot say its shape is refused (owner, 11-09). The Strata engine is never asked."""
     import subprocess
     try:
-        done = subprocess.run([str(exe), "--geometry"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
+        done = subprocess.run([str(exe), "--geometry"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
     except (OSError, subprocess.SubprocessError):
         return False, NO_SHAPE_ANSWER
     named = ((done.stdout or "").strip().splitlines() or [""])[0].strip()
@@ -275,16 +298,20 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
 
 
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
-    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them."""
+    """Keep the newest `KEEP_VERSIONS` packages of the shape per backend (preserving heterogeneous ROCm + CUDA installs); remove older ones unless in use."""
     from strata_control import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
-    ordered = sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    by_backend: dict[str, list[ec.EngineComponent]] = {}
+    for item in found:
+        by_backend.setdefault(_norm_backend(item.backend), []).append(item)
     removed = []
-    for item in ordered[KEEP_VERSIONS:]:
-        if item.root.name == keep_name or folder_use.in_use(item.root):
-            continue
-        shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
-        removed.append(item.root.name)
+    for group in by_backend.values():
+        ordered = sorted(group, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+        for item in ordered[KEEP_VERSIONS:]:
+            if item.root.name == keep_name or folder_use.in_use(item.root):
+                continue
+            shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
+            removed.append(item.root.name)
     return removed
 
 
@@ -304,7 +331,9 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    have_backend = newest_version(shape, ctx.components, backend=pkg.backend)
+    result["installed_before"] = have_backend
+    if have_backend and feedmod.version_key(pkg.version) <= feedmod.version_key(have_backend):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
@@ -324,8 +353,9 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
         if target.exists():
             shutil.rmtree(longpath.long_path(target), ignore_errors=True)
         updater._move_dir(folder, target)
-        if os.name != "nt":
-            (target / exe_name(shape)).chmod(0o755)
+        exe_path = target / exe_name(shape)
+        if os.name != "nt" and exe_path.is_file():
+            exe_path.chmod(0o755)
         ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
         ok, why = _test_start(target / exe_name(shape), shape=shape)
         if not ok:
@@ -335,8 +365,9 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
             raise refused
         removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
-        result.update(status="updated" if have else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
-                      note=(WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
+        prev = have_backend
+        result.update(status="updated" if prev else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
+                      note=(WORDS["updated"].format(model=name, old=prev, new=pkg.version) if prev
                             else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
         return result
     finally:
@@ -396,7 +427,7 @@ LOCK_POLL_S = 1.0
 
 
 def ensure(shape: str, source: str, *, components: Path | None = None, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None,
-           quiet_when_current: bool = True, title: str | None = None, automatic: bool = False) -> Path | None:
+           quiet_when_current: bool = True, title: str | None = None, automatic: bool = False, backend: str | None = None) -> Path | None:
     """The engine of `shape` is installed and up to date, from the signed feed at `source` (a URL or a folder). Returns its program, or None with one plain line through `emit` when
     there is none (not in the feed, nothing for this PC, the feed cannot be read). A newer package is fetched only when the feed can be read; an installed one keeps running when it
     cannot. This is what setup and `strata launch` call when a model of that shape is chosen.  `automatic` (`strata launch`): with an engine installed,
@@ -405,7 +436,18 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
-    have = newest_version(shape, components)
+    if backend and isinstance(hw, dict):
+        hw = {**hw, "backend": backend}
+    want_backend = backend or (hw.get("backend") if isinstance(hw, dict) and isinstance(hw.get("backend"), str) else None)
+    have = newest_version(shape, components, backend=want_backend) or (None if backend else newest_version(shape, components))
+
+    def _find_installed() -> ec.EngineComponent:
+        try:
+            return find(shape, components, backend=want_backend, full=False, title=title)
+        except ec.EngineMissing:
+            if backend is not None:
+                raise
+            return find(shape, components, full=False, title=title)
     name = shown(shape, title)
     if not have:
         emit(WORDS["fetching"].format(model=name))
@@ -423,7 +465,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
                         feed = updater.open_feed(ctx, state)
                     except feedmod.FeedError as exc:
                         if have:                                          # offline with an engine installed: the engine runs, nothing to say
-                            return find(shape, components, full=False, title=title).exe
+                            return _find_installed().exe
                         emit(WORDS["fetch_failed"].format(model=name, why=exc))
                         return None
                     state.save()
@@ -443,7 +485,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
             if isinstance(exc, (updater.UpdateError, signing.SignatureError)):         # the feed was read and the newer package was refused or did not start: said, the old one runs
                 emit(WORDS["newer_failed"].format(model=name, why=getattr(exc, "refused_why", None) or str(exc).rstrip("."), have=have))
             try:
-                return find(shape, components, full=False, title=title).exe
+                return _find_installed().exe
             except ec.EngineMissing:
                 pass
         emit(str(exc) if getattr(exc, "refused_why", None) else WORDS["fetch_failed"].format(model=name, why=str(exc).rstrip(".")))
@@ -452,9 +494,10 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
         emit(result["note"])
         return None
     if result.get("changed") or not quiet_when_current:
-        emit(result.get("note") or WORDS["ready"].format(model=name, version=newest_version(shape, components), backend=""))
+        ready_ver = newest_version(shape, components, backend=want_backend) or newest_version(shape, components)
+        emit(result.get("note") or WORDS["ready"].format(model=name, version=ready_ver, backend=want_backend or ""))
     try:
-        return find(shape, components, full=False, title=title).exe
+        return _find_installed().exe
     except ec.EngineMissing as exc:
         emit(str(exc))
         return None

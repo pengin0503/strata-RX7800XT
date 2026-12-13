@@ -17,13 +17,14 @@ __device__ __forceinline__ int signed_byte(uint32_t word, int lane) {
 // CUDA's signed __dp4a: four signed byte products accumulated modulo 2^32.
 __device__ __forceinline__ int dp4a(int a, int b, int c) {
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
-     defined(__gfx1151__) || defined(__gfx1200__) || \
-     defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_sudot4)
+     defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1170__) || defined(__gfx1171__) || \
+     defined(__gfx1172__) || defined(__gfx1200__) || defined(__gfx1201__) || \
+     defined(__gfx1250__)) && __has_builtin(__builtin_amdgcn_sudot4)
     // RDNA3 and RDNA4 expose the signed/unsigned dot4 form (v_dot4_i32_iu8). Mark
     // both packed operands signed to preserve CUDA __dp4a semantics; keep the
     // portable path for other HIP compilers/targets.
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
+#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__)) && __has_builtin(__builtin_amdgcn_sdot4)
     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
     // signed x signed byte products accumulated modulo 2^32, no clamp.
     return __builtin_amdgcn_sdot4(a, b, c, false);
@@ -175,12 +176,13 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
 // WGP-safe LDS-only barrier for ROCm 10.2 clang on gfx11/gfx12 (prevents dropped lgkmcnt(0)/s_wait_dscnt).
 __device__ __forceinline__ void lds_barrier() {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__)
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
+    defined(__gfx1170__) || defined(__gfx1171__) || defined(__gfx1172__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif defined(__gfx1200__) || defined(__gfx1201__)
+#elif defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
     __builtin_amdgcn_s_barrier();

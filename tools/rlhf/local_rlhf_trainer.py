@@ -64,7 +64,31 @@ def is_rlhf_enabled(force_enable: bool = False, env: Optional[Dict[str, str]] = 
     return source.get(ENV_ENABLE_KEY, "") == "1"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _sigmoid(x: float) -> float:
+    if not math.isfinite(x):
+        raise ValueError(f"Non-finite input to _sigmoid: {x!r}")
     if x >= 0.0:
         z = math.exp(-x)
         return 1.0 / (1.0 + z)
@@ -73,6 +97,8 @@ def _sigmoid(x: float) -> float:
 
 
 def _neg_log_sigmoid(x: float) -> float:
+    if not math.isfinite(x):
+        raise ValueError(f"Non-finite input to _neg_log_sigmoid: {x!r}")
     if x >= 0.0:
         return math.log1p(math.exp(-x))
     return -x + math.log1p(math.exp(x))
@@ -98,9 +124,13 @@ def simpo_margin_loss_and_grad(
 
 
 def fuse_hybrid_reward(rlvr_score: float, rlhf_rm_score: float, alpha_rlvr: float = 0.65) -> float:
-    if not (0.0 <= alpha_rlvr <= 1.0):
-        raise ValueError(f"alpha_rlvr must be in [0.0, 1.0], got {alpha_rlvr}")
-    return alpha_rlvr * float(rlvr_score) + (1.0 - alpha_rlvr) * float(rlhf_rm_score)
+    if not math.isfinite(alpha_rlvr) or not (0.0 <= alpha_rlvr <= 1.0):
+        raise ValueError(f"alpha_rlvr must be finite and in [0.0, 1.0], got {alpha_rlvr}")
+    r_val = float(rlvr_score)
+    rm_val = float(rlhf_rm_score)
+    if not math.isfinite(r_val) or not math.isfinite(rm_val):
+        raise ValueError(f"Reward inputs must be finite: rlvr_score={rlvr_score!r}, rlhf_rm_score={rlhf_rm_score!r}")
+    return alpha_rlvr * r_val + (1.0 - alpha_rlvr) * rm_val
 
 
 @dataclasses.dataclass(frozen=True)
@@ -111,6 +141,12 @@ class PreferencePair:
     chosen_rlvr: float = 0.5
     rejected_rlvr: float = 0.5
     domain: str = "general"
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.chosen_rlvr) or not math.isfinite(self.rejected_rlvr):
+            raise ValueError(
+                f"RLVR scores must be finite: chosen_rlvr={self.chosen_rlvr!r}, rejected_rlvr={self.rejected_rlvr!r}"
+            )
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "PreferencePair":
@@ -141,6 +177,8 @@ def load_preferences_jsonl(path: Path) -> List[PreferencePair]:
                 obj = json.loads(stripped)
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Invalid JSON on line {line_no} of {path}: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise ValueError(f"Expected JSON object on line {line_no} of {path}, got {type(obj).__name__}")
             pairs.append(PreferencePair.from_dict(obj))
     return pairs
 
@@ -292,7 +330,10 @@ class LightweightRewardModel:
             1.0 if (prompt_is_jp and kana >= 4 and cn_leakage_ratio < 0.05) else 0.0
         )
 
-        rlvr_clamped = max(0.0, min(1.0, float(rlvr_score)))
+        rlvr_val = float(rlvr_score)
+        if not math.isfinite(rlvr_val):
+            raise ValueError(f"rlvr_score must be finite, got {rlvr_score!r}")
+        rlvr_clamped = max(0.0, min(1.0, rlvr_val))
         rlvr_centered = 2.0 * rlvr_clamped - 1.0
 
         dense_values = (
@@ -387,6 +428,16 @@ class LightweightRewardModel:
             raise ValueError(f"Unsupported objective: {objective}")
         if optimizer not in ("adam", "sgd"):
             raise ValueError(f"Unsupported optimizer: {optimizer}")
+        if epochs < 1:
+            raise ValueError(f"epochs must be >= 1, got {epochs}")
+        if not math.isfinite(lr) or lr <= 0.0:
+            raise ValueError(f"lr must be finite and > 0, got {lr!r}")
+        if not math.isfinite(l2_reg) or l2_reg < 0.0:
+            raise ValueError(f"l2_reg must be finite and >= 0, got {l2_reg!r}")
+        if not math.isfinite(beta) or beta <= 0.0:
+            raise ValueError(f"beta must be finite and > 0, got {beta!r}")
+        if not math.isfinite(gamma):
+            raise ValueError(f"gamma must be finite, got {gamma!r}")
 
         t0 = time.perf_counter()
 
@@ -522,8 +573,13 @@ class LightweightRewardModel:
         weights = [float(x) for x in data["weights"]]
         if len(weights) != model.dim:
             raise ValueError(f"Expected {model.dim} weights, got {len(weights)}")
+        if any(not math.isfinite(w) for w in weights):
+            raise ValueError("All loaded model weights must be finite")
+        bias = float(data.get("bias", 0.0))
+        if not math.isfinite(bias):
+            raise ValueError(f"Loaded model bias must be finite, got {bias!r}")
         model.weights = weights
-        model.bias = float(data.get("bias", 0.0))
+        model.bias = bias
         return model
 
 
@@ -570,6 +626,14 @@ def export_lm_head_lora_adapter(
     vocab_size: int = 151936,
     hidden_size: int = 2048,
 ) -> Dict[str, Any]:
+    if rank <= 0:
+        raise ValueError(f"rank must be > 0, got {rank}")
+    if not math.isfinite(lora_alpha) or lora_alpha <= 0.0:
+        raise ValueError(f"lora_alpha must be finite and > 0, got {lora_alpha!r}")
+    if vocab_size <= 0 or hidden_size <= 0:
+        raise ValueError(f"vocab_size ({vocab_size}) and hidden_size ({hidden_size}) must be > 0")
+    if not math.isfinite(alpha_rlvr) or not (0.0 <= alpha_rlvr <= 1.0):
+        raise ValueError(f"alpha_rlvr must be finite and in [0.0, 1.0], got {alpha_rlvr!r}")
     estimated_vram_bytes = (vocab_size * rank + rank * hidden_size) * 2
     estimated_vram_mib = round(estimated_vram_bytes / (1024 * 1024), 4)
     if estimated_vram_mib > LORA_CONTRACT_BUDGET_MIB:
@@ -614,8 +678,7 @@ def export_lm_head_lora_adapter(
     ).hexdigest()
     payload_core["sha256"] = digest
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload_core, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_text(output_path, json.dumps(payload_core, indent=2, ensure_ascii=False) + "\n")
     return payload_core
 
 
@@ -634,7 +697,7 @@ def rollback_lm_head_lora_adapter(adapter_path: Path) -> Dict[str, Any]:
     manifest["effective_scale"] = 0.0
     manifest["delta_kld"] = 0.0
     manifest["rolled_back_at_epoch"] = int(time.time())
-    adapter_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_text(adapter_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     return {
         "status": "rolled_back",
         "adapter_path": str(adapter_path),

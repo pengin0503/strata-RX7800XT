@@ -52,6 +52,19 @@ INIT_FREE_OBJECTS = WIDE_OBJECTS + ("nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cp
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).
 WIDE_MNEMONIC = re.compile(r"^(vpdp|vgf2p8|vaes|vpclmul|sha(1|256)|vp2intersect|vpmadd52|vcvtne|vbcstnebf16|vsha512|vsm[34]|tdp|ldtilecfg)")
 WIDE_OPERAND = re.compile(r"\bzmm|\bk[0-7]\b|[xy]mm(1[6-9]|2\d|3[01])\b|\{k[0-7]\}")
+_MSVC_NAME_RE = re.compile(r"\?+(?:\$)?([^@$?]+)")
+_ELF_ARGS_RE = re.compile(r"\(.*$")
+_ELF_TMPL_RE = re.compile(r"<.*$")
+_NM_OBJ_RE = re.compile(r"^(\S+\.o):$")
+_NM_SYM_RE = re.compile(r"^[0-9a-f]+ ([A-Za-z]) (.*)$")
+_DIS_OBJ_RE = re.compile(r"^(\S+\.o):\s+file format")
+_DIS_FUNC_RE = re.compile(r"^(?:[0-9a-f]+ )?<(.*)>:$")
+_CLONE_SUFFIX_RE = re.compile(r"( \[clone [^\]]*\])+$")
+_PE_MAP_SYM_RE = re.compile(r"\s*0001:[0-9a-f]+\s+(\S+)\s+([0-9a-f]{16})\s+(?:f i|f)?\s*(\S+)\s*$")
+_PE_MAP_ISA_RE = re.compile(r"\s*0003:[0-9a-f]+\s+__isa_available\s+([0-9a-f]{16})")
+_PE_RIP_DISP_RE = re.compile(r"\[rip ([+-]) 0x([0-9a-f]+)\]")
+_PE_STD_TMPL_RE = re.compile(r"std@@|\?\$")
+SUBPROCESS_TIMEOUT_S = 300
 
 
 def is_wide(raw0, mnemonic, ops):
@@ -63,10 +76,11 @@ def judge(name, obj, wide_text, guarded, weak, is_elf):
     if guarded:
         return None
     if name.startswith("?"):                            # MSVC decorated: ?name@scope@...
-        base = re.match(r"\?+(?:\$)?([^@$?]+)", name).group(1) if re.match(r"\?+(?:\$)?([^@$?]+)", name) else name
+        m = _MSVC_NAME_RE.match(name)
+        base = m.group(1) if m else name
     else:                                               # demangled ELF names carry the argument list
-        base = re.sub(r"\(.*$", "", name)
-        base = re.sub(r"<.*$", "", base).split("::")[-1]
+        base = _ELF_ARGS_RE.sub("", name)
+        base = _ELF_TMPL_RE.sub("", base).split("::")[-1]
     anon = ("(anonymous namespace)" in name) or ("?A0x" in name)
     if weak:
         return "weak / COMDAT symbol: the linker may pick this wide copy for every caller (ODR)"
@@ -85,25 +99,54 @@ def run_elf(path):
         if shutil.which(tool) is None:
             print("check_isa_guard: %s not found" % tool)
             return 77
-    nm = subprocess.run(["nm", "-C", "--defined-only", path], capture_output=True, text=True, check=True).stdout
+    try:
+        nm = subprocess.run(
+            ["nm", "-C", "--defined-only", path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SUBPROCESS_TIMEOUT_S,
+            check=True,
+        ).stdout
+    except subprocess.TimeoutExpired:
+        print("check_isa_guard: nm timed out after %ds on %s" % (SUBPROCESS_TIMEOUT_S, path), file=sys.stderr)
+        return 1
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print("check_isa_guard: nm failed on %s: %s" % (path, exc), file=sys.stderr)
+        return 1
     weak, obj = set(), None
     for line in nm.splitlines():
-        m = re.match(r"^(\S+\.o):$", line)
+        m = _NM_OBJ_RE.match(line)
         if m:
             obj = m.group(1)
             continue
-        m = re.match(r"^[0-9a-f]+ ([A-Za-z]) (.*)$", line)
+        m = _NM_SYM_RE.match(line)
         if m and m.group(2) and m.group(1) in "WVwu":
             weak.add((obj, m.group(2)))
-    dis = subprocess.run(["objdump", "-d", "-C", "-w", "--no-addresses", path], capture_output=True, text=True,
-                         check=True).stdout
+    try:
+        dis = subprocess.run(
+            ["objdump", "-d", "-C", "-w", "--no-addresses", path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SUBPROCESS_TIMEOUT_S,
+            check=True,
+        ).stdout
+    except subprocess.TimeoutExpired:
+        print("check_isa_guard: objdump timed out after %ds on %s" % (SUBPROCESS_TIMEOUT_S, path), file=sys.stderr)
+        return 1
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print("check_isa_guard: objdump failed on %s: %s" % (path, exc), file=sys.stderr)
+        return 1
     obj, cur, wide, funcs, inits = None, None, {}, 0, {}
     for line in dis.splitlines():
-        m = re.match(r"^(\S+\.o):\s+file format", line)
+        m = _DIS_OBJ_RE.match(line)
         if m:
             obj = m.group(1)
             continue
-        m = re.match(r"^(?:[0-9a-f]+ )?<(.*)>:$", line.strip())
+        m = _DIS_FUNC_RE.match(line.strip())
         if m:
             cur = m.group(1)
             funcs += 1
@@ -117,19 +160,25 @@ def run_elf(path):
         text = parts[2].strip().split(None, 1)
         if not raw or not text:
             continue
+        try:
+            raw0 = int(raw[0], 16)
+        except ValueError:
+            continue
         ops = text[1] if len(text) > 1 else ""
-        if is_wide(int(raw[0], 16), text[0], ops):
+        if is_wide(raw0, text[0], ops):
             e = wide.setdefault((obj, cur), [0, text[0]])
             e[0] += 1
         # a static initialiser of a wide-ISA / older-CPU object: any VEX / EVEX encoding is an illegal instruction on a
         # CPU without AVX (or FMA, AVX2), and the initialiser runs before main
-        if cur.startswith("_GLOBAL__sub_I_") and obj and any(obj.endswith(o + ".o") for o in INIT_FREE_OBJECTS) and                 (int(raw[0], 16) in (0xC4, 0xC5, 0x62) or (text[0].startswith("v") and text[0] not in ("verr", "verw"))):
+        if cur.startswith("_GLOBAL__sub_I_") and obj and any(obj.endswith(o + ".o") for o in INIT_FREE_OBJECTS) and (
+            raw0 in (0xC4, 0xC5, 0x62) or (text[0].startswith("v") and text[0] not in ("verr", "verw"))
+        ):
             e = inits.setdefault((obj, cur), [0, text[0]])
             e[0] += 1
     bad = []
     for (obj, name), (n, first) in sorted(wide.items(), key=lambda kv: (kv[0][0] or "", kv[0][1])):
         # .isra / .part / .cold clones belong to the function they were split from
-        root = re.sub(r"( \[clone [^\]]*\])+$", "", name)
+        root = _CLONE_SUFFIX_RE.sub("", name)
         is_weak = (obj, name) in weak or (obj, root) in weak
         why = judge(root, obj, "", False, is_weak, True)
         if why:
@@ -149,47 +198,65 @@ def run_pe(path, mapf):
         print("check_isa_guard: pip install capstone pefile to check a PE binary")
         return 77
     base_sym, isa_rva = {}, None
-    pe = pefile.PE(path)
-    image_base = pe.OPTIONAL_HEADER.ImageBase
-    for line in open(mapf, errors="replace"):
-        m = re.match(r"\s*0001:[0-9a-f]+\s+(\S+)\s+([0-9a-f]{16})\s+(?:f i|f)?\s*(\S+)\s*$", line)
-        if m:
-            rva = int(m.group(2), 16) - image_base
-            base_sym[rva] = (m.group(1), m.group(3))
-    for line in open(mapf, errors="replace"):
-        m = re.match(r"\s*0003:[0-9a-f]+\s+__isa_available\s+([0-9a-f]{16})", line)
-        if m:
-            isa_rva = int(m.group(1), 16) - image_base
-    starts = sorted(base_sym)
-    text = [s for s in pe.sections if s.Name.startswith(b".text")][0]
-    funcs = sorted((e.struct.BeginAddress, e.struct.EndAddress) for e in pe.DIRECTORY_ENTRY_EXCEPTION)
-    md = Cs(CS_ARCH_X86, CS_MODE_64)
-    wide, nfun = {}, 0
-    for b, e in funcs:
-        if not (text.VirtualAddress <= b < text.VirtualAddress + text.Misc_VirtualSize):
-            continue
-        nfun += 1
-        n, first, guarded = 0, None, False
-        for ins in md.disasm(pe.get_data(b, e - b), b):
-            if isa_rva is not None and "[rip" in ins.op_str:
-                m = re.search(r"\[rip ([+-]) 0x([0-9a-f]+)\]", ins.op_str)
-                if m:                    # the function reads __isa_available: MSVC's own run-time guard for its vectorizer
-                    disp = int(m.group(2), 16) * (1 if m.group(1) == "+" else -1)
-                    guarded = guarded or ins.address + ins.size + disp == isa_rva
-            if is_wide(ins.bytes[0], ins.mnemonic, ins.op_str):
-                n += 1
-                first = first or ins.mnemonic
-        if n:
-            # a cold chunk or funclet has no map entry: it belongs to the nearest symbol before it
-            i = bisect.bisect_right(starts, b) - 1
-            sym, obj = base_sym[starts[i]] if i >= 0 else ("?", "?")
-            wide[(b, sym, obj)] = (n, first, guarded)
+    try:
+        pe = pefile.PE(path)
+    except (OSError, pefile.PEFormatError) as exc:
+        print("check_isa_guard: failed to open PE %s: %s" % (path, exc), file=sys.stderr)
+        return 1
+    try:
+        image_base = pe.OPTIONAL_HEADER.ImageBase
+        try:
+            with open(mapf, "r", encoding="utf-8", errors="replace") as mf:
+                map_lines = list(mf)
+        except OSError as exc:
+            print("check_isa_guard: failed to read map file %s: %s" % (mapf, exc), file=sys.stderr)
+            return 1
+        for line in map_lines:
+                m = _PE_MAP_SYM_RE.match(line)
+                if m:
+                    rva = int(m.group(2), 16) - image_base
+                    base_sym[rva] = (m.group(1), m.group(3))
+                    continue
+                m = _PE_MAP_ISA_RE.match(line)
+                if m:
+                    isa_rva = int(m.group(1), 16) - image_base
+        starts = sorted(base_sym)
+        text_sections = [s for s in pe.sections if s.Name.startswith(b".text")]
+        if not text_sections:
+            print("check_isa_guard: no .text section in PE binary %s" % path, file=sys.stderr)
+            return 77
+        text = text_sections[0]
+        exc_entries = getattr(pe, "DIRECTORY_ENTRY_EXCEPTION", None) or []
+        funcs = sorted((e.struct.BeginAddress, e.struct.EndAddress) for e in exc_entries)
+        md = Cs(CS_ARCH_X86, CS_MODE_64)
+        wide, nfun = {}, 0
+        for b, e in funcs:
+            if not (text.VirtualAddress <= b < text.VirtualAddress + text.Misc_VirtualSize):
+                continue
+            nfun += 1
+            n, first, guarded = 0, None, False
+            for ins in md.disasm(pe.get_data(b, e - b), b):
+                if isa_rva is not None and "[rip" in ins.op_str:
+                    m = _PE_RIP_DISP_RE.search(ins.op_str)
+                    if m:                    # the function reads __isa_available: MSVC's own run-time guard for its vectorizer
+                        disp = int(m.group(2), 16) * (1 if m.group(1) == "+" else -1)
+                        guarded = guarded or ins.address + ins.size + disp == isa_rva
+                if is_wide(ins.bytes[0], ins.mnemonic, ins.op_str):
+                    n += 1
+                    first = first or ins.mnemonic
+            if n:
+                # a cold chunk or funclet has no map entry: it belongs to the nearest symbol before it
+                i = bisect.bisect_right(starts, b) - 1
+                sym, obj = base_sym[starts[i]] if i >= 0 else ("?", "?")
+                wide[(b, sym, obj)] = (n, first, guarded)
+    finally:
+        pe.close()
     bad = []
     for (b, sym, obj), (n, first, guarded) in sorted(wide.items()):
         why = judge(sym, obj.split(":")[-1], "", guarded, False, False)
         # an inline function defined in a header comes out of the map as `f i`; the wide-ISA files must have none
         in_wide_obj = any(o in obj for o in WIDE_OBJECTS)
-        if why is None and in_wide_obj and not guarded and re.search(r"std@@|\?\$", sym) and not ("?A0x" in sym):
+        if why is None and in_wide_obj and not guarded and _PE_STD_TMPL_RE.search(sym) and not ("?A0x" in sym):
             why = "template / std:: instantiation inside a wide-ISA object (COMDAT: the linker may share it)"
         if why:
             bad.append((sym, n, first, why + " [rva %x, %s]" % (b, obj)))
@@ -209,8 +276,12 @@ def main():
     ap.add_argument("binary")
     ap.add_argument("--map", help="MSVC linker map (PE)")
     a = ap.parse_args()
-    with open(a.binary, "rb") as f:
-        magic = f.read(4)
+    try:
+        with open(a.binary, "rb") as f:
+            magic = f.read(4)
+    except OSError as exc:
+        print("check_isa_guard: cannot read %s: %s" % (a.binary, exc), file=sys.stderr)
+        return 1
     if magic[:2] == b"MZ":
         if not a.map:
             print("check_isa_guard: a PE binary needs --map (link with /MAP)")

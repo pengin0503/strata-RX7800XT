@@ -22,12 +22,13 @@ export const PREVIEW_RENDER_LIMIT = 200_000;
 
 /** 32-bit FNV-1a over the UTF-16 units, in base 36; with the length it is the revision key of a text. Not a security hash. */
 export function textRevision(text: string): string {
+    const s = typeof text === 'string' ? text : '';
     let h = 0x811c9dc5;
-    for (let i = 0; i < text.length; i++) {
-        h ^= text.charCodeAt(i);
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
         h = Math.imul(h, 0x01000193) >>> 0;
     }
-    return `${text.length.toString(36)}-${h.toString(36)}`;
+    return `${s.length.toString(36)}-${h.toString(36)}`;
 }
 
 export interface PreviewSlice {
@@ -40,6 +41,7 @@ export interface PreviewSlice {
 
 /** The longest run of lines a `$$` or `\[` block may span; lib/math.ts displayBlock reads at most this many. */
 const MATH_LINES = 60;
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})(.*)$/;
 
 /**
  * Cut Markdown into slices of about `target` characters, only at a blank line that is outside a fenced code block and outside a
@@ -47,9 +49,10 @@ const MATH_LINES = 60;
  * after the other are the same elements as the whole text drawn once.
  */
 export function splitPreview(text: string, target = PREVIEW_SLICE_CHARS): PreviewSlice[] {
-    const lines = text.split(/\r\n|\r|\n/);
+    const safeTarget = Number.isFinite(target) && target > 0 ? target : PREVIEW_SLICE_CHARS;
+    const lines = (typeof text === 'string' ? text : '').split(/\r\n|\r|\n/);
     const slices: PreviewSlice[] = [];
-    let start = 0, size = 0, fenced = false, mathEnd = -1;
+    let start = 0, size = 0, fenceChar = '', fenceLen = 0, mathEnd = -1, mathClose = '';
     const emit = (end: number) => {
         const body = lines.slice(start, end).join('\n');
         if (body.trim()) {
@@ -62,22 +65,41 @@ export function splitPreview(text: string, target = PREVIEW_SLICE_CHARS): Previe
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         size += line.length + 1;
-        if (/^\s*```/.test(line)) {
-            fenced = !fenced;
-            continue;
+        const fenceMatch = FENCE_OPEN_RE.exec(line);
+        if (fenceMatch) {
+            const marker = fenceMatch[1];
+            const rest = fenceMatch[2];
+            if (!fenceChar) {
+                // CommonMark: backtick info strings cannot contain backticks.
+                if (marker[0] !== '`' || !rest.includes('`')) {
+                    fenceChar = marker[0];
+                    fenceLen = marker.length;
+                    continue;
+                }
+            } else if (marker[0] === fenceChar && marker.length >= fenceLen && rest.trim() === '') {
+                fenceChar = '';
+                fenceLen = 0;
+                continue;
+            }
         }
-        if (fenced)
+        if (fenceChar)
             continue;
         const t = line.trim();
         if (i > mathEnd) {
+            mathClose = '';
             const opens = t.startsWith('$$') ? '$$' : t.startsWith('\\[') ? '\\[' : '';
-            if (opens && !t.slice(2).includes(opens === '$$' ? '$$' : '\\]'))
+            const expectedClose = opens === '$$' ? '$$' : '\\]';
+            if (opens && !t.slice(2).includes(expectedClose)) {
                 mathEnd = i + MATH_LINES;
+                mathClose = expectedClose;
+            }
         }
-        else if (t.includes('$$') || t.includes('\\]'))
+        else if (mathClose && t.includes(mathClose)) {
             mathEnd = -1;
+            mathClose = '';
+        }
         // a blank line outside code and math, once the slice is big enough, ends it (the blank line goes with the slice before)
-        if (!t && i > mathEnd && size >= target && i + 1 < lines.length)
+        if (!t && i > mathEnd && size >= safeTarget && i + 1 < lines.length)
             emit(i + 1);
     }
     emit(lines.length);
@@ -86,7 +108,7 @@ export function splitPreview(text: string, target = PREVIEW_SLICE_CHARS): Previe
 
 /** How a file is shown: drawn as Markdown in slices, or as plain text when it is above the limit. */
 export function previewTier(text: string): 'markdown' | 'plain' {
-    return text.length > PREVIEW_RENDER_LIMIT ? 'plain' : 'markdown';
+    return (typeof text === 'string' ? text.length : 0) > PREVIEW_RENDER_LIMIT ? 'plain' : 'markdown';
 }
 
 /**
@@ -94,12 +116,17 @@ export function previewTier(text: string): 'markdown' | 'plain' {
  * in the file never takes back slices already on screen (the page would jump), it only adds what is still missing.
  */
 export function slicesAfter(shown: number, total: number, step = PREVIEW_STEP_SLICES): number {
-    return Math.min(total, Math.max(shown, 0) + step);
+    const safeTotal = Number.isFinite(total) && total > 0 ? Math.floor(total) : 0;
+    const safeShown = Number.isFinite(shown) && shown > 0 ? Math.floor(shown) : 0;
+    const safeStep = Number.isFinite(step) && step > 0 ? Math.floor(step) : PREVIEW_STEP_SLICES;
+    return Math.min(safeTotal, safeShown + safeStep);
 }
 
 /** The count to draw before any step has run for this text: the ones already shown, or the first few. */
 export function slicesAtStart(shown: number, total: number): number {
-    return Math.min(total, Math.max(shown, PREVIEW_FIRST_SLICES));
+    const safeTotal = Number.isFinite(total) && total > 0 ? Math.floor(total) : 0;
+    const safeShown = Number.isFinite(shown) && shown > 0 ? Math.floor(shown) : 0;
+    return Math.min(safeTotal, Math.max(safeShown, PREVIEW_FIRST_SLICES));
 }
 
 /**

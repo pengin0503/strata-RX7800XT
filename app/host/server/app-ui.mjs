@@ -26,11 +26,21 @@ import { APP_UPDATER_NOT_READY } from './update-messages.mjs';
 
 export const APP_UPDATE_UNAVAILABLE = 'app-update-unavailable';
 export const BROWSER_UPDATE_MESSAGE = "The Strata app itself can't be updated in browser mode. Start Strata from its icon, without --browser, to update it.";
-const BRIDGE_URL = /^http:\/\/127\.0\.0\.1:\d+$/;
+const BRIDGE_URL = /^http:\/\/127\.0\.0\.1:(\d+)$/;
 const MODES = new Set(['window', 'browser']);
 
 /** Browsers and openers to try, in order, when the address of the page is opened for the person. */
 export const OPENERS = [['xdg-open'], ['gio', 'open'], ['sensible-browser'], ['x-www-browser'], ['firefox'], ['chromium'], ['google-chrome']];
+
+function isSafeHttpUrl(url) {
+  if (typeof url !== 'string' || !url || url.startsWith('-')) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Start one opener and say whether it took the address: false when the program is missing or ends with an error within a couple of
@@ -39,16 +49,26 @@ export const OPENERS = [['xdg-open'], ['gio', 'open'], ['sensible-browser'], ['x
 export function startOpener(command, args, { spawnProcess = spawn, env = externalEnvironment(), settleMs = 2500 } = {}) {
   return new Promise(resolve => {
     let child;
-    try { child = spawnProcess(command, args, { detached: true, stdio: 'ignore', env }); } catch { return resolve(false); }
+    try { child = spawnProcess(command, args, { detached: true, stdio: 'ignore', env, windowsHide: true }); } catch { return resolve(false); }
     let done = false;
-    const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
+    const onError = () => finish(false);
+    const onExit = code => finish(code === 0);
+    const finish = value => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      child.off?.('error', onError);
+      child.off?.('exit', onExit);
+      resolve(value);
+    };
     const timer = setTimeout(() => { try { child.unref?.(); } catch { /* ignore */ } finish(true); }, settleMs);
-    child.on('error', () => finish(false));
-    child.on('exit', code => finish(code === 0));
+    child.once('error', onError);
+    child.once('exit', onExit);
   });
 }
 
 export async function openInBrowser(url, { openers = OPENERS, start = startOpener } = {}) {
+  if (!isSafeHttpUrl(url)) return false;
   for (const [command, ...rest] of openers) if (await start(command, [...rest, url])) return true;
   return false;
 }
@@ -56,7 +76,7 @@ export async function openInBrowser(url, { openers = OPENERS, start = startOpene
 /** One desktop notification (notify-send), best effort: no notification daemon or no notify-send is not an error. */
 export function sendNotification(message, { run = execFile, env = externalEnvironment() } = {}) {
   return new Promise(resolve => {
-    try { run('notify-send', ['--app-name=Strata', '--icon=dialog-information', 'Strata', message], { env, timeout: 5000 }, error => resolve(!error)); }
+    try { run('notify-send', ['--app-name=Strata', '--icon=dialog-information', '--', 'Strata', String(message ?? '')], { env, timeout: 5000, windowsHide: true }, error => resolve(!error)); }
     catch { resolve(false); }
   });
 }
@@ -65,6 +85,7 @@ export function createAppUi({ env = process.env, shutdown = () => {}, open = ope
   let mode = MODES.has(env.STRATA_UI_MODE) ? env.STRATA_UI_MODE : null;
   let reason = mode === 'browser' ? (env.STRATA_UI_REASON || 'chosen') : null;
   let bridge = null;
+  let quitting = false;
   const originalBridge = createUpdater({ env });   // the older way: the shell passed the bridge in the environment
 
   /** The shell's updater as the rest of the host sees it, or null when no app started this host. */
@@ -90,7 +111,9 @@ export function createAppUi({ env = process.env, shutdown = () => {}, open = ope
     },
     /** The window process hands over its updater bridge (a loopback address and a token). */
     setBridge({ url, token } = {}) {
-      if (typeof url !== 'string' || !BRIDGE_URL.test(url) || typeof token !== 'string' || token.length < 16) throw new Error('That is not a bridge address.');
+      const match = typeof url === 'string' ? BRIDGE_URL.exec(url) : null;
+      const port = match ? Number(match[1]) : 0;
+      if (!match || !Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== 'string' || token.length < 16) throw new Error('That is not a bridge address.');
       bridge = createUpdater({ env: { STRATA_SHELL_BRIDGE: url, STRATA_SHELL_TOKEN: token } });
       return true;
     },
@@ -100,13 +123,16 @@ export function createAppUi({ env = process.env, shutdown = () => {}, open = ope
     async switchToBrowser({ url, reason: why = 'window-failed', notice = '', openPage = true } = {}) {
       mode = 'browser'; reason = String(why).slice(0, 40); bridge = null;
       const opened = openPage && url ? await open(url) : false;
-      if (notice) void notify(notice);
+      if (notice) void Promise.resolve().then(() => notify(notice)).catch(() => {});
       return { mode, reason, opened };
     },
     /** The "Quit Strata" menu entry: only in browser mode, where closing the tab leaves the engine running. */
     quit() {
       if (mode !== 'browser') return { ok: false, status: 409, error: 'Close the Strata window to quit.' };
-      setImmediate(() => void shutdown());
+      if (!quitting) {
+        quitting = true;
+        setImmediate(() => { void Promise.resolve().then(() => shutdown()).catch(() => {}); });
+      }
       return { ok: true, status: 202 };
     },
   };

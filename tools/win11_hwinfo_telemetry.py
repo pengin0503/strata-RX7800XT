@@ -11,7 +11,9 @@ import csv
 import ctypes
 import datetime as dt
 import json
+import math
 import mmap
+import os
 import re
 import statistics
 import struct
@@ -73,9 +75,9 @@ class PowerSample:
 
     @property
     def gpu_effective_w(self) -> float:
-        if self.tbp_w is not None and self.tbp_w > 0:
+        if self.tbp_w is not None and math.isfinite(self.tbp_w) and self.tbp_w > 0:
             return self.tbp_w
-        if self.ppt_w is not None and self.ppt_w > 0:
+        if self.ppt_w is not None and math.isfinite(self.ppt_w) and self.ppt_w > 0:
             return self.ppt_w
         return 0.0
 
@@ -92,10 +94,13 @@ class CostConfig:
 
 
 def _cstr(raw: bytes) -> str:
-    return raw.split(b"\x00", 1)[0].decode("mbcs", errors="replace").strip()
+    enc = "mbcs" if sys.platform == "win32" else "utf-8"
+    return raw.split(b"\x00", 1)[0].decode(enc, errors="replace").strip()
 
 
-def _normalize_unit(metric: str, val: float, unit: str) -> float:
+def _normalize_unit(metric: str, val: float, unit: str) -> Optional[float]:
+    if not math.isfinite(val):
+        return None
     u = unit.strip().lower()
     if metric == "voltage_mv" and u == "v":
         return round(val * 1000.0, 2)
@@ -125,9 +130,8 @@ class HWiNFOSharedMemoryReader:
     def _detect_sm_name(self) -> str:
         for name in HWINFO_SM2_NAMES:
             try:
-                mm = mmap.mmap(-1, _HDR_SIZE, tagname=name, access=mmap.ACCESS_READ)
-                sig = mm[:4]
-                mm.close()
+                with mmap.mmap(-1, _HDR_SIZE, tagname=name, access=mmap.ACCESS_READ) as mm:
+                    sig = mm[:4]
                 if sig in (b"HWiS", b"SiWH"):
                     return name
             except OSError:
@@ -151,17 +155,14 @@ class HWiNFOSharedMemoryReader:
             rc = self._k32.WaitForSingleObject(self._mutex, 100)
             locked = (rc == 0)
         try:
-            mm_h = mmap.mmap(-1, _HDR_SIZE, tagname=self._sm_name, access=mmap.ACCESS_READ)
-            hdr = mm_h.read(_HDR_SIZE)
-            mm_h.close()
+            with mmap.mmap(-1, _HDR_SIZE, tagname=self._sm_name, access=mmap.ACCESS_READ) as mm_h:
+                hdr = mm_h.read(_HDR_SIZE)
             sig, _v, _r, _pt, off_s, sz_s, num_s, off_r, sz_r, num_r = struct.unpack(_HDR_FMT, hdr)
             if sig not in (b"HWiS", b"SiWH"):
                 raise RuntimeError(f"HWiNFO Shared Memory inactive (signature={sig!r}).")
-            total = max(off_s + sz_s * num_s, off_r + sz_r * num_r)
-            mm_all = mmap.mmap(-1, total, tagname=self._sm_name, access=mmap.ACCESS_READ)
-            buf = mm_all.read(total)
-            mm_all.close()
-            return buf
+            total = max(_HDR_SIZE, off_s + sz_s * num_s, off_r + sz_r * num_r)
+            with mmap.mmap(-1, total, tagname=self._sm_name, access=mmap.ACCESS_READ) as mm_all:
+                return mm_all.read(total)
         finally:
             if locked and self._mutex:
                 self._k32.ReleaseMutex(self._mutex)
@@ -334,9 +335,11 @@ def summarize_telemetry_and_cost(
     idle_sys_ac_w: float = 0.0,
     cfg: CostConfig = CostConfig(),
 ) -> Dict[str, Any]:
+    psu_eff = cfg.psu_efficiency if (math.isfinite(cfg.psu_efficiency) and cfg.psu_efficiency > 0) else 0.90
+
     def sys_ac_w(s: PowerSample) -> float:
-        cpu_w = s.cpu_pkg_w if (s.cpu_pkg_w is not None and s.cpu_pkg_w > 0) else 45.0
-        return (s.gpu_effective_w + cpu_w + cfg.sys_base_w) / cfg.psu_efficiency
+        cpu_w = s.cpu_pkg_w if (s.cpu_pkg_w is not None and math.isfinite(s.cpu_pkg_w) and s.cpu_pkg_w > 0) else 45.0
+        return (s.gpu_effective_w + cpu_w + cfg.sys_base_w) / psu_eff
 
     e_gpu_j = integrate_trapezoid_j(samples, lambda s: s.gpu_effective_w)
     e_sys_j = integrate_trapezoid_j(samples, sys_ac_w)
@@ -363,7 +366,7 @@ def summarize_telemetry_and_cost(
     neon_yen = neon_usd * cfg.usd_jpy
 
     def _stats(attr: str) -> Dict[str, Optional[float]]:
-        xs = [getattr(s, attr) for s in samples if getattr(s, attr) is not None]
+        xs = [v for s in samples if (v := getattr(s, attr)) is not None and math.isfinite(v)]
         if not xs:
             return {"avg": None, "min": None, "max": None}
         return {"avg": round(statistics.mean(xs), 2), "min": round(min(xs), 2), "max": round(max(xs), 2)}
@@ -452,10 +455,13 @@ def main() -> int:
     elif args.watch_sec > 0:
         reader = HWiNFOSharedMemoryReader()
         sampler = PowerSamplerThread(reader, interval_s=max(0.05, args.interval_ms / 1000.0))
-        sampler.start()
-        time.sleep(args.watch_sec)
-        samples = sampler.stop()
-        reader.close()
+        try:
+            sampler.start()
+            time.sleep(args.watch_sec)
+            samples = sampler.stop()
+        finally:
+            sampler.stop()
+            reader.close()
     else:
         ap.print_help()
         return 1
@@ -469,7 +475,13 @@ def main() -> int:
     )
     if args.out_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path = args.out_json.with_name(f".{args.out_json.name}.tmp.{os.getpid()}")
+        try:
+            tmp_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, args.out_json)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

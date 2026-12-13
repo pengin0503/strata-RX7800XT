@@ -58,7 +58,10 @@ inline bool pcie_auto_hip_default(const char* gcn_arch, bool discrete, bool v026
 
 /// The ceiling.  STRATA_PCIE_SHARE_MAX (nullptr unset) wins (clamped 0.10..1.0); unset: 0.95 on a discrete card, 0.60 otherwise.
 inline double pcie_share_ceiling(bool discrete, bool v026, const char* env) {
-    if (env != nullptr && env[0] != 0) return std::min(1.0, std::max(0.10, std::atof(env)));
+    if (env != nullptr && env[0] != 0) {
+        const double parsed = std::atof(env);
+        if (std::isfinite(parsed)) return std::min(1.0, std::max(0.10, parsed));
+    }
     return discrete && !v026 ? kPcieCeilingFollow : kPcieCeilingShipped;
 }
 

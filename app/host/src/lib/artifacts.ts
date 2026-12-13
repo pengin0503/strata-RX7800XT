@@ -11,9 +11,18 @@ export const PREVIEW_EXAMPLES: PreviewArtifact[] = [
   { id:'sample-table', kind:'table', title:'release-plan.csv', url:'/examples/release-plan.csv', demo:true },
   { id:'sample-pdf', kind:'pdf', title:'project-brief.pdf', url:'/examples/project-brief.pdf', demo:true },
 ];
+function previewOrigin(): string | undefined {
+  if (typeof location === 'undefined') return undefined;
+  return location.origin && location.origin !== 'null' ? location.origin : undefined;
+}
 export function safePreviewUrl(value: string) {
-  try { const u = new URL(value, location.origin); return ['http:','https:','blob:'].includes(u.protocol) ? u.href : null; }
-  catch { return null; }
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) return null;
+  try {
+    const base = previewOrigin();
+    const u = base ? new URL(trimmed, base) : new URL(trimmed);
+    return ['http:','https:','blob:'].includes(u.protocol) ? u.href : null;
+  } catch { return null; }
 }
 export function artifactFromUrl(url: string): PreviewArtifact | null {
   const safe = safePreviewUrl(url); if (!safe) return null;
@@ -27,7 +36,8 @@ export function artifactFromUrl(url: string): PreviewArtifact | null {
 export const artifactLabel=(kind:PreviewArtifact['kind'])=>({website:'Website',markdown:'Markdown',pdf:'PDF',image:'Image',code:'Code',table:'Table'}[kind]);
 
 export function artifactFilename(a:PreviewArtifact) {
-  if(a.url&&!a.url.startsWith('blob:')){try{const u=new URL(a.url,location.origin);const file=decodeURIComponent(u.pathname.split('/').filter(Boolean).at(-1)??'');return /\.[a-z0-9]{1,8}$/i.test(file)?file:a.kind==='website'?u.hostname:a.title;}catch{/* Use the supplied title. */}}
+  const rawUrl=typeof a.url==='string'?a.url.trim():'';
+  if(rawUrl&&!/^blob:/i.test(rawUrl)){try{const base=previewOrigin();const u=base?new URL(rawUrl,base):new URL(rawUrl);const file=decodeURIComponent(u.pathname.split('/').filter(Boolean).at(-1)??'');return /\.[a-z0-9]{1,8}$/i.test(file)?file:a.kind==='website'?u.hostname:a.title;}catch{/* Use the supplied title. */}}
   return a.title;
 }
 export const artifactIcon=(a:PreviewArtifact)=>a.kind==='website'?'link' as const:a.kind==='image'?'image' as const:'file' as const;

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -339,7 +340,8 @@ def server_root(url: str) -> str:
 
 
 def target(url: str, key: str | None, model: str, context: int | None = None) -> Target:
-    return Target(url=server_root(url), key=key or PLACEHOLDER_KEY, model=model or "strata", context=int(context or 32768))
+    ctx = int(context) if (context is not None and int(context) > 0) else 32768
+    return Target(url=server_root(url), key=key or PLACEHOLDER_KEY, model=model or "strata", context=ctx)
 
 
 def render(h: Harness, t: Target) -> dict:
@@ -393,11 +395,35 @@ def write_file(spec: dict, *, backup: bool = True, if_unchanged: bool = False, d
     path.parent.mkdir(parents=True, exist_ok=True)
     if bak is not None:
         shutil.copy2(path, bak)
-    path.write_text(final, encoding="utf-8")
+        try:
+            os.chmod(bak, 0o600)
+        except OSError:
+            pass
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
+    fd_owned = True
     try:
-        os.chmod(path, 0o600)                       # it can hold the API key
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd_owned = False
+            f.write(final)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, 0o600)                    # it can hold the API key
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return {"path": str(path), "backup": str(bak) if bak else None, "action": action}
 
 

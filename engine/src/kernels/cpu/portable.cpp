@@ -24,6 +24,10 @@
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#define STRATA_PORTABLE_ZEN5 1
 #endif
 
 namespace strata::kernels::cpu {
@@ -46,6 +50,85 @@ inline float bf16f(uint16_t h) {
     return f;
 }
 
+#if defined(STRATA_PORTABLE_ZEN5)
+inline bool portable_avx512_ok() noexcept {
+    static const bool ok = [] {
+        if (__get_cpuid_max(0, nullptr) < 7u) return false;
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        if ((ecx & (1u << 27)) == 0u) return false;  // OSXSAVE
+        uint32_t xlo = 0, xhi = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        if ((((uint64_t) xhi << 32) | xlo) != ((((uint64_t) xhi << 32) | xlo) | 0xE6ull)) return false;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        constexpr unsigned int kNeed = (1u << 16) | (1u << 30) | (1u << 31);  // AVX512F | BW | VL
+        return (ebx & kNeed) == kNeed;
+    }();
+    return ok;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+void act_quant_q8_1_zen5(const float* x, ActQ& a) noexcept {
+    const __m512i absmask = _mm512_set1_epi32(0x7fffffff);
+    const __m512 half = _mm512_set1_ps(0.5f), mhalf = _mm512_set1_ps(-0.5f), zero = _mm512_setzero_ps();
+    const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
+    for (int k = 0; k < a.nchunks; ++k) {
+        const float* xb = x + k * QKA;
+        if (k + 2 < a.nchunks) _mm_prefetch(reinterpret_cast<const char*>(xb + 2 * QKA), _MM_HINT_T0);
+        const __m512 v0 = _mm512_loadu_ps(xb);
+        const __m512 v1 = _mm512_loadu_ps(xb + 16);
+        const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), absmask));
+        const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), absmask));
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+        const float s = amax > 0.f ? amax / 127.f : 0.f;
+        const float inv = s > 0.f ? 1.f / s : 0.f;
+        const __m512 vinv = _mm512_set1_ps(inv);
+        const __m512 t0 = _mm512_mul_ps(v0, vinv);
+        const __m512 t1 = _mm512_mul_ps(v1, vinv);
+        const __m512 r0 = _mm512_add_ps(t0, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t0, zero, _CMP_GE_OQ), mhalf, half));
+        const __m512 r1 = _mm512_add_ps(t1, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t1, zero, _CMP_GE_OQ), mhalf, half));
+        const __m512i q0 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvttps_epi32(r0), lo), hi);
+        const __m512i q1 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvttps_epi32(r1), lo), hi);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(a.q + k * QKA),      _mm512_cvtepi32_epi8(q0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(a.q + k * QKA + 16), _mm512_cvtepi32_epi8(q1));
+        const int32_t total = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+        a.scale[k] = s;
+        a.sum[k] = total;
+        a.hx[k] = s * (float) total;
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+void bf16_rows_dot_multi_zen5(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) noexcept {
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t* wr = w + (size_t) r * (size_t) cols;
+        if (r + 1 < rows) _mm_prefetch(reinterpret_cast<const char*>(w + (size_t) (r + 1) * (size_t) cols), _MM_HINT_T1);
+        for (int t = 0; t < nt; ++t) {
+            const float* xt = x + (size_t) t * (size_t) cols;
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            int c = 0;
+            for (; c + 32 <= cols; c += 32) {
+                if (c + 96 <= cols) {
+                    _mm_prefetch(reinterpret_cast<const char*>(wr + c + 64), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(xt + c + 64), _MM_HINT_T0);
+                }
+                const __m512 w0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + c))), 16));
+                const __m512 w1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + c + 16))), 16));
+                acc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xt + c), acc0);
+                acc1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xt + c + 16), acc1);
+            }
+            for (; c + 16 <= cols; c += 16) {
+                const __m512 w0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + c))), 16));
+                acc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xt + c), acc0);
+            }
+            float s = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+            for (; c < cols; ++c) s += bf16f(wr[c]) * xt[c];
+            out[(size_t) t * (size_t) rows + (size_t) r] = s;
+        }
+    }
+}
+#endif
+
 }  // namespace
 
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
@@ -58,6 +141,12 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
     }
     // expert.cpp's scalar loop: round half away from zero, clamp to +-127.
     a.nchunks = n / QKA;
+#if defined(STRATA_PORTABLE_ZEN5)
+    if (portable_avx512_ok()) {
+        act_quant_q8_1_zen5(x, a);
+        return;
+    }
+#endif
     for (int k = 0; k < a.nchunks; ++k) {
         const float* xb = x + k * QKA;
         float amax = 0.f;
@@ -88,6 +177,12 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
     if (!w || !x || !out || rows <= 0 || cols <= 0 || nt <= 0) return;
+#if defined(STRATA_PORTABLE_ZEN5)
+    if (portable_avx512_ok()) {
+        bf16_rows_dot_multi_zen5(w, rows, cols, x, nt, out);
+        return;
+    }
+#endif
     for (int r = 0; r < rows; ++r) {
         const uint16_t* wr = w + (size_t) r * (size_t) cols;
         for (int t = 0; t < nt; ++t) {

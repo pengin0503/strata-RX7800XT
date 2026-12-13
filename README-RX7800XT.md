@@ -6,7 +6,7 @@ AMD Radeon RX 7800 XT (`gfx1101`, 16 GB GDDR6) + Ryzen 7 9700X + 32 GB DDR5-5600
 
 - **結合成果物および独自追加コード**: **GNU LGPL v3 or later**（詳細は [`NOTICE`](NOTICE)）。
 - **公式ライセンス全文の同期**: 初回クローン後に `python3 tools/sync_lgplv3_licenses.py` を実行すると、`gnu.org` 公式の `COPYING.LESSER` / `COPYING` がルートへ配置される。
-- **上流 MIT の維持**: upstream Strata および `ggml`/`llama.cpp` 由来のコードは元の MIT ライセンス（[`LICENSE`](LICENSE)）を保持する。
+- **上流 MIT の維持**: upstream Strata および `ggml`/`llama.cpp` 由来のコードは元の MIT ライセンス（[`LICENSES/MIT.txt`](LICENSES/MIT.txt)）を保持する。
 - **ベンダーライブラリ例外**: AMD ROCm / HIP / rocBLAS / hipBLASLt および OS C/C++ ランタイムとのリンク許可を [`NOTICE`](NOTICE)（GPL v3 Section 7）に記載。
 
 ## 推奨量子化：`mix-s`（12.44 GiB）

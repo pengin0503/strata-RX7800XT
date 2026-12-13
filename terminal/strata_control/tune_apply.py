@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -62,15 +64,25 @@ def _sha256(payload: bytes) -> str:
 def _atomic_write(path: Path, payload: bytes) -> None:
     """Replace a file's contents in one step, so a crash cannot leave it half-written."""
     descriptor, temp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
+    fd_owned = True
     try:
         with os.fdopen(descriptor, "wb") as stream:
+            fd_owned = False
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         _atomic_mod.replace(temp, path)
     finally:
+        if fd_owned:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         if os.path.exists(temp):
-            os.unlink(temp)
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------- args and configs
@@ -107,8 +119,11 @@ def find_config_files(root: Path, *, limit: int = 200) -> list[Path]:
         if len(out) >= limit:
             break
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            details = path.lstat()
+            if not stat.S_ISREG(details.st_mode) or details.st_size > 4 * 1024 * 1024:
+                continue
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
             continue
         if isinstance(data, dict) and isinstance(data.get("args"), list):
             out.append(path)
@@ -132,22 +147,30 @@ def apply_args_to_config(config: dict[str, Any], argv: Sequence[str]) -> dict[st
     candidate = json.loads(json.dumps(config))          # deep copy, values are JSON
     existing = list(candidate.get("args") or [])
 
-    # The recommendation's flags, paired.
+    # The recommendation's flags, paired (normalizing --flag=value into ["--flag", "value"]).
     wanted: dict[str, list[str]] = {}
     i = 0
     while i < len(argv):
-        flag = argv[i]
-        value = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else None
-        wanted[flag] = [flag] if value is None else [flag, value]
+        flag = str(argv[i])
+        if flag.startswith("--") and "=" in flag:
+            k, v = flag.split("=", 1)
+            wanted[k] = [k, v]
+            i += 1
+            continue
+        value = argv[i + 1] if i + 1 < len(argv) and not str(argv[i + 1]).startswith("--") else None
+        wanted[flag] = [flag] if value is None else [flag, str(value)]
         i += 2 if value is not None else 1
 
-    # Strip every occurrence of each recommended flag, then append the recommendation once.
+    # Strip every occurrence of each recommended flag (both --flag val and --flag=val), then append once.
     stripped: list[str] = []
     i = 0
     while i < len(existing):
         item = str(existing[i])
         if item in wanted:
             i += 2 if (i + 1 < len(existing) and not str(existing[i + 1]).startswith("--")) else 1
+            continue
+        if item.startswith("--") and "=" in item and item.split("=", 1)[0] in wanted:
+            i += 1
             continue
         stripped.append(existing[i])
         i += 1
@@ -243,15 +266,31 @@ def review_apply(*, job: dict[str, Any], config_path: Path,
         reasons.append("the sweep recommended no change: " + str(report.get("reason") or "no reason recorded"))
     if report.get("drift_material"):
         drift = report.get("drift") or {}
+        raw_rel = drift.get("relative", 0) if isinstance(drift, dict) else 0
+        if isinstance(raw_rel, bool):
+            rel = float("nan")
+        else:
+            try:
+                rel = float(raw_rel)
+            except (TypeError, ValueError):
+                rel = float("nan")
+        pct = f"{rel * 100:+.1f}%" if math.isfinite(rel) else "an unmeasured amount"
         reasons.append(
-            f"the machine drifted by {float(drift.get('relative', 0)) * 100:+.1f}% during the sweep, "
+            f"the machine drifted by {pct} during the sweep, "
             "so the comparison does not support a change")
     if not config_path.exists():
         reasons.append(f"no run configuration at {config_path}")
         return ApplyPlan(job_id, config_path, [], [], [], [], "", "", "", reasons)
 
-    source = config_path.read_bytes()
-    before = json.loads(source.decode("utf-8"))
+    try:
+        source = config_path.read_bytes()
+        before = json.loads(source.decode("utf-8-sig"))
+        if not isinstance(before, dict):
+            raise ValueError("run configuration must be a JSON object")
+        json.dumps(before, allow_nan=False)
+    except (OSError, ValueError) as exc:
+        reasons.append(f"cannot read run configuration at {config_path} ({type(exc).__name__})")
+        return ApplyPlan(job_id, config_path, [], [], [], [], "", "", "", reasons)
     before_args = [str(x) for x in (before.get("args") or [])]
 
     rec = report.get("recommendation") or {}
@@ -282,7 +321,7 @@ def review_apply(*, job: dict[str, Any], config_path: Path,
                 reasons.append("the sweep was measured against a different configuration: "
                                + ", ".join(differences))
 
-    after_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    after_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     return ApplyPlan(
         job_id=job_id, config_path=config_path, before_args=before_args, after_args=after_args,
         added=added, removed=removed, before_sha256=_sha256(source), after_sha256=_sha256(after_bytes),
@@ -319,7 +358,7 @@ def apply_recommendation(*, job: dict[str, Any], config_path: Path,
     if not plan.applicable:
         raise ApplyError("; ".join(plan.reasons))
 
-    before = json.loads(config_path.read_text(encoding="utf-8"))
+    before = json.loads(config_path.read_text(encoding="utf-8-sig"))
     candidate = apply_args_to_config(before, args_to_argv(
         (job.get("report") or {}).get("recommendation", {}).get("args") or {}))
 
@@ -345,11 +384,11 @@ def apply_recommendation(*, job: dict[str, Any], config_path: Path,
     if directory.exists():
         raise ApplyError(f"an application record already exists at {directory}")
     directory.mkdir(parents=True)
+    candidate_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     shutil.copy2(config_path, directory / "before.json")
-    (directory / "candidate.json").write_bytes(
-        (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+    _atomic_write(directory / "candidate.json", candidate_bytes)
 
-    _atomic_write(config_path, (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+    _atomic_write(config_path, candidate_bytes)
 
     record = {
         "schema_version": SCHEMA_VERSION,
@@ -366,7 +405,7 @@ def apply_recommendation(*, job: dict[str, Any], config_path: Path,
         "verified_tokens": verified_tokens,
         "rolled_back": False,
     }
-    (directory / "application.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    _atomic_write(directory / "application.json", (json.dumps(record, indent=2, allow_nan=False) + "\n").encode("utf-8"))
     return {"application": record, "directory": str(directory), "plan": plan.to_dict()}
 
 
@@ -376,11 +415,20 @@ def rollback(*, application_id: str, state_dir: Path) -> dict[str, Any]:
     Refuses if the configuration has been edited since the apply, because restoring would then
     discard a deliberate change: the user's edit wins, and the conflict is reported.
     """
+    if (not isinstance(application_id, str) or not application_id or
+            application_id != Path(application_id).name or application_id.startswith(".") or
+            "/" in application_id or "\\" in application_id or "\x00" in application_id):
+        raise ApplyError(f"invalid application_id: {application_id!r}", 400)
     directory = _application_dir(state_dir) / application_id
     record_path = directory / "application.json"
     if not record_path.exists():
         raise ApplyError(f"no application record at {record_path}", 404)
-    record = json.loads(record_path.read_text(encoding="utf-8"))
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(record, dict):
+            raise ValueError("application record must be a JSON object")
+    except (OSError, ValueError) as exc:
+        raise ApplyError(f"cannot read application record ({type(exc).__name__})") from None
     if record.get("rolled_back"):
         raise ApplyError("this application has already been rolled back")
     before = directory / "before.json"
@@ -397,5 +445,5 @@ def rollback(*, application_id: str, state_dir: Path) -> dict[str, Any]:
     _atomic_write(target, before.read_bytes())
     record["rolled_back"] = True
     record["rolled_back_at"] = time.time()
-    record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    _atomic_write(record_path, (json.dumps(record, indent=2, allow_nan=False) + "\n").encode("utf-8"))
     return {"application": record, "restored": str(target)}

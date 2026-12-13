@@ -24,19 +24,33 @@ export interface Segment { text: string; changed: boolean }
 const WORK_LIMIT = 6_000_000;
 
 function lcsPairs(a: string[], b: string[]): [number, number][] | null {
-  if (a.length * b.length > WORK_LIMIT) return null;
-  const w = b.length + 1;
-  const table = new Uint32Array((a.length + 1) * w);
-  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) {
-    table[i * w + j] = a[i] === b[j] ? table[(i + 1) * w + j + 1] + 1 : Math.max(table[(i + 1) * w + j], table[i * w + j + 1]);
-  }
+  let start = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (start < minLen && a[start] === b[start]) start++;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) { endA--; endB--; }
+  const lenA = endA - start + 1;
+  const lenB = endB - start + 1;
+  if (lenA * lenB > WORK_LIMIT) return null;
   const pairs: [number, number][] = [];
-  let i = 0, j = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) { pairs.push([i, j]); i++; j++; }
-    else if (table[(i + 1) * w + j] >= table[i * w + j + 1]) i++;
-    else j++;
+  for (let k = 0; k < start; k++) pairs.push([k, k]);
+  if (lenA > 0 && lenB > 0) {
+    const w = lenB + 1;
+    const table = new Uint32Array((lenA + 1) * w);
+    for (let i = lenA - 1; i >= 0; i--) for (let j = lenB - 1; j >= 0; j--) {
+      table[i * w + j] = a[start + i] === b[start + j]
+        ? table[(i + 1) * w + j + 1] + 1
+        : Math.max(table[(i + 1) * w + j], table[i * w + j + 1]);
+    }
+    let i = 0, j = 0;
+    while (i < lenA && j < lenB) {
+      if (a[start + i] === b[start + j]) { pairs.push([start + i, start + j]); i++; j++; }
+      else if (table[(i + 1) * w + j] >= table[i * w + j + 1]) i++;
+      else j++;
+    }
   }
+  for (let k = 1; endA + k < a.length; k++) pairs.push([endA + k, endB + k]);
   return pairs;
 }
 
@@ -56,9 +70,13 @@ function joinSegments(parts: string[], keep: Set<number>): Segment[] {
 
 /** The words of both versions with the changed ones marked. Unchanged text is identical on both sides. */
 export function wordDiff(original: string, updated: string): { original: Segment[]; updated: Segment[] } {
+  if (original === updated) {
+    const seg = original ? [{ text: original, changed: false }] : [];
+    return { original: seg, updated: seg.map(s => ({ ...s })) };
+  }
   const a = tokens(original), b = tokens(updated);
   const pairs = lcsPairs(a, b);
-  if (!pairs) return { original: [{ text: original, changed: original !== updated }], updated: [{ text: updated, changed: original !== updated }] };
+  if (!pairs) return { original: [{ text: original, changed: true }], updated: [{ text: updated, changed: true }] };
   const keepA = new Set(pairs.map(p => p[0])), keepB = new Set(pairs.map(p => p[1]));
   return { original: joinSegments(a, keepA), updated: joinSegments(b, keepB) };
 }
@@ -82,6 +100,7 @@ export type DiffRow =
 
 /** A line diff for code and other text, with unchanged stretches folded to one "n unchanged lines" row so it stays short. */
 export function lineDiff(original: string, updated: string, context = 2): DiffRow[] {
+  const ctx = Number.isFinite(context) && context >= 0 ? Math.floor(context) : 2;
   const a = original === '' ? [] : original.split(/\r?\n/), b = updated === '' ? [] : updated.split(/\r?\n/);
   const pairs = lcsPairs(a, b);
   const rows: DiffRow[] = [];
@@ -105,7 +124,7 @@ export function lineDiff(original: string, updated: string, context = 2): DiffRo
     let end = k;
     while (end < rows.length && rows[end].t === 'same') end++;
     const run = rows.slice(k, end);
-    const head = k === 0 ? 0 : context, tail = end === rows.length ? 0 : context;
+    const head = k === 0 ? 0 : ctx, tail = end === rows.length ? 0 : ctx;
     if (run.length > head + tail + 1) {
       out.push(...run.slice(0, head), { t: 'gap', n: run.length - head - tail }, ...run.slice(run.length - tail));
     } else out.push(...run);
@@ -114,7 +133,14 @@ export function lineDiff(original: string, updated: string, context = 2): DiffRo
   return out;
 }
 
-export const diffStats = (rows: DiffRow[]) => ({ added: rows.filter(r => r.t === 'add').length, removed: rows.filter(r => r.t === 'del').length });
+export const diffStats = (rows: DiffRow[]) => {
+  let added = 0, removed = 0;
+  for (const r of rows) {
+    if (r.t === 'add') added++;
+    else if (r.t === 'del') removed++;
+  }
+  return { added, removed };
+};
 
 /**
  * A page for the preview frame. The frame is sandboxed without a same-origin right, forms, navigation or pop-ups; it may run the page's own
@@ -125,7 +151,7 @@ export const HTML_PREVIEW_SANDBOX = 'allow-scripts';
 export function htmlPreviewDocument(html: string): string {
   const policy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'; img-src data: blob:; style-src \'unsafe-inline\'; font-src data:; media-src data: blob:">';
   const base = '<base target="_blank">';
-  const head = /<head[^>]*>/i.exec(html);
+  const head = /<head\b[^>]*>/i.exec(html);
   if (head) return html.slice(0, head.index + head[0].length) + policy + base + html.slice(head.index + head[0].length);
   return `<!doctype html><html><head><meta charset="utf-8">${policy}${base}</head><body>${html}</body></html>`;
 }

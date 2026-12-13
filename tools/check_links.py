@@ -78,7 +78,8 @@ def anchors(path):
         return _anchor_cache[path]
     seen, out = {}, set()
     try:
-        text = open(path, encoding="utf-8", errors="replace").read()
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
     except OSError:
         text = ""
     for line in strip_code(text, inline=False):

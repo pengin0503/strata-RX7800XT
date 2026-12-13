@@ -25,12 +25,16 @@ function put(value:NativeState){if(state&&JSON.stringify(state)===JSON.stringify
 /** The host pushes its whole native state (jobs included) at every progress step: the page shows it at once, without waiting for the next poll. */
 export function applyNativeEvent(value:unknown){if(value&&typeof value==='object'&&'available' in value&&'jobs' in value)put(value as NativeState);}
 const READ_LIMIT_MS=60000;
+const activeLightControllers=new Set<AbortController>();
 function read(force:boolean):Promise<void>{
- const request=api.get<NativeState>(`/api/native${force?'?refresh=1':''}`);
+ const controller=new AbortController();
+ if(!force)activeLightControllers.add(controller);
+ const request=api.get<NativeState>(`/api/native${force?'?refresh=1':''}`,controller.signal);
  // A read that never answers must not freeze the page: after the limit the next poll starts a fresh one.
  let stop:ReturnType<typeof setTimeout>|undefined;
- const limit=new Promise<never>((_,reject)=>{stop=setTimeout(()=>reject(new Error('The host did not answer in time.')),READ_LIMIT_MS);});
- return Promise.race([request,limit]).then(put).catch(error=>{if(state){state={...state,error:error.message,instances:state.instances.map(i=>({...i,metrics:null,phase:'unavailable'}))};listeners.forEach(fn=>fn());}}).finally(()=>{clearTimeout(stop);if(!settled){settled=true;listeners.forEach(fn=>fn());}});
+ let timedOut=false;
+ const limit=new Promise<never>((_,reject)=>{stop=setTimeout(()=>{timedOut=true;controller.abort();reject(new Error('The host did not answer in time.'));},READ_LIMIT_MS);});
+ return Promise.race([request,limit]).then(put).catch(error=>{if(!timedOut&&controller.signal.aborted)return;if(state){state={...state,error:error instanceof Error?error.message:String(error),instances:(state.instances??[]).map(i=>({...i,metrics:null,phase:'unavailable'}))};listeners.forEach(fn=>fn());}}).finally(()=>{clearTimeout(stop);activeLightControllers.delete(controller);if(!settled){settled=true;listeners.forEach(fn=>fn());}});
 }
 /* Two kinds of read that never wait for each other: the light poll (the host answers at once with the jobs it holds) and the forced read after an action (the host
    re-reads the installation, which can take many seconds while a download is writing). A slow forced read used to hold every later poll, so a running download looked stuck. */
@@ -62,7 +66,7 @@ export function useNative<T=NativeState|null>(selector:(s:NativeState|null)=>T=i
  useEffect(()=>{
   users++;if(!hidden())void refreshNative().finally(schedule);
   if(!watching&&typeof document!=='undefined'){watching=true;document.addEventListener('visibilitychange',onVisibility);window.addEventListener('focus',shown);}
-  return()=>{users--;if(!users){if(timeout){clearTimeout(timeout);timeout=null;}if(watching&&typeof document!=='undefined'){watching=false;document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('focus',shown);}}};
+  return()=>{users=Math.max(0,users-1);if(!users){if(timeout){clearTimeout(timeout);timeout=null;}activeLightControllers.forEach(c=>c.abort());activeLightControllers.clear();if(watching&&typeof document!=='undefined'){watching=false;document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('focus',shown);}}};
  },[]);
  // a new job (or its end) changes how fast the next poll should come
  useEffect(()=>{schedule();},[running]);
@@ -76,14 +80,15 @@ export const installedListPending=(value:Pick<NativeState,'available'|'installed
  *  after the reads, or an error) is not loading. */
 export const catalogLoading=(value:Pick<NativeState,'available'|'catalog'|'error'|'checking'>|null|undefined):boolean=>!value||value.checking===true||(value.available===true&&!value.catalog&&!value.error);
 /** Connection-list projection only; memory reservations are not inferred. */
+const finNum=(v:unknown)=>typeof v==='number'&&Number.isFinite(v)?v:0;
 export function nativeRouting(native:NativeState|null,hardware:Hardware|null):RuntimeModels|null{
- if(!native?.instances.length)return null;
- return {revision:Date.now(),mode:'real',capabilities:{multipleModels:true,deviceAssignment:true},defaultId:native.defaultId,instances:native.instances.filter(i=>i.status==='ready').map(i=>({id:i.id,apiModelId:i.apiModelId,variantId:i.model,family:i.label,name:i.model,quant:i.model,loadedAt:i.loadedAt,status:'ready',phase:i.phase as RuntimeModels['instances'][number]['phase'],active:i.metrics?.live?.running??0,queued:i.metrics?.live?.queued??0,prompt:{done:0,total:0,pct:0},outputTps:i.metrics?.live?.tok_s??0,promptTps:i.metrics?.live?.prefill_tok_s_mean??0,context:{usedTokens:0,maxTokens:i.metrics?.engine?.max_context??i.context??0,pct:0},gpuIds:/* Automatic placement names no card in the config: the cards the engine reports (or the only card) are the ones it runs on. */(i.gpus.length?i.gpus:(i.metrics?.hardware?.gpus??[]).map((g:{index:number})=>g.index).filter((n:unknown)=>typeof n==='number')).map((index:number)=>{const g=hardware?.gpus.find(g=>g.index===index);return g?.id??`${g?.vendor??'native'}:${index}`;}),memory:{context:i.metrics?.engine?.max_context??i.context??0,ramGb:0,gpuGb:0,spillGb:0,reserveGb:0,totalGb:0,devices:[]}})),memory:{ramGb:0,budgetGb:0,reserveGb:0,totalGb:0,fits:true,devices:[]}};
+ if(!native?.instances?.length)return null;
+ return {revision:Date.now(),mode:'real',capabilities:{multipleModels:true,deviceAssignment:true},defaultId:native.defaultId,instances:native.instances.filter(i=>i.status==='ready').map(i=>{const maxCtx=finNum(i.metrics?.engine?.max_context??i.context);const rawGpus=Array.isArray(i.gpus)&&i.gpus.length?i.gpus:(i.metrics?.hardware?.gpus??[]).map((g:{index:number})=>g.index);return {id:i.id,apiModelId:i.apiModelId,variantId:i.model,family:i.label,name:i.model,quant:i.model,loadedAt:i.loadedAt,status:'ready',phase:i.phase as RuntimeModels['instances'][number]['phase'],active:finNum(i.metrics?.live?.running),queued:finNum(i.metrics?.live?.queued),prompt:{done:0,total:0,pct:0},outputTps:finNum(i.metrics?.live?.tok_s),promptTps:finNum(i.metrics?.live?.prefill_tok_s_mean),context:{usedTokens:0,maxTokens:maxCtx,pct:0},gpuIds:/* Automatic placement names no card in the config: the cards the engine reports (or the only card) are the ones it runs on. */rawGpus.filter((n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n)).map((index:number)=>{const g=hardware?.gpus?.find(g=>g.index===index);return g?.id??`${g?.vendor??'native'}:${index}`;}),memory:{context:maxCtx,ramGb:0,gpuGb:0,spillGb:0,reserveGb:0,totalGb:0,devices:[]}}; }),memory:{ramGb:0,budgetGb:0,reserveGb:0,totalGb:0,fits:true,devices:[]}};
 }
 export async function nativeAction<T=unknown>(path:string,body:unknown={}){const result=await api.post<T>(`/api/native/${path}`,body);
  // A started operation is a job: show it at once instead of waiting for the next read (the owner saw download progress only after switching tabs).
  const job=result as unknown as NativeJob|undefined;
- if(state&&job&&typeof job.id==='string'&&path==='operations'&&!state.jobs.some(j=>j.id===job.id)){state={...state,jobs:[...state.jobs,job]};listeners.forEach(fn=>fn());}
+ if(state&&job&&typeof job.id==='string'&&path==='operations'&&!(state.jobs??[]).some(j=>j.id===job.id)){state={...state,jobs:[...(state.jobs??[]),job]};listeners.forEach(fn=>fn());}
  await refreshNative(true);return result;}
 
 export {nativeVersionLabel} from './native-catalog';

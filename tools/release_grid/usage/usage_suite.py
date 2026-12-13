@@ -72,10 +72,10 @@ class Client:
         if tools:
             body["tools"] = tools
         body.update(extra)
-        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(), headers=self._headers())
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"), headers=self._headers())
         out = {"text": "", "reasoning": "", "tool_calls": [], "finish": None, "ttft": None, "usage": {}, "timings": {}, "error": None}
         calls = {}
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 for raw in r:
@@ -112,14 +112,18 @@ class Client:
                             slot["arguments"] += fn.get("arguments") or ""
                             got = True
                         if got and out["ttft"] is None:
-                            out["ttft"] = time.time() - t0
+                            out["ttft"] = time.monotonic() - t0
                         if ch.get("finish_reason"):
                             out["finish"] = ch["finish_reason"]
         except urllib.error.HTTPError as e:
-            out["error"] = "HTTP %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:300])
+            try:
+                err_body = e.read().decode("utf-8", "replace")[:300]
+            finally:
+                e.close()
+            out["error"] = "HTTP %s: %s" % (e.code, err_body)
         except Exception as e:  # noqa: BLE001 (a dead or stalled server shows up as many exceptions)
             out["error"] = "%s: %s" % (type(e).__name__, str(e)[:200])
-        out["wall"] = time.time() - t0
+        out["wall"] = time.monotonic() - t0
         out["tool_calls"] = [{"id": c["id"] or "call_%d" % i, "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
                              for i, c in sorted(calls.items())]
         u, t = out["usage"], out["timings"]
@@ -129,7 +133,7 @@ class Client:
         out["cached"] = cached if cached is not None else t.get("cache_n")
         out["prefill_tps"] = t.get("prompt_per_second")
         out["decode_tps"] = t.get("predicted_per_second")
-        if not out["decode_tps"] and out["completion_tokens"] and out["ttft"] is not None and out["wall"] > out["ttft"] and out["completion_tokens"] > 3:
+        if not out["decode_tps"] and out["completion_tokens"] and out["ttft"] is not None and (out["wall"] - out["ttft"]) > 1e-9 and out["completion_tokens"] > 3:
             out["decode_tps"] = (out["completion_tokens"] - 1) / (out["wall"] - out["ttft"])
         return out
 
@@ -205,7 +209,7 @@ def run_python(code, timeout=20):
         with open(path, "w", encoding="utf-8") as f:
             f.write(code)
         try:
-            p = subprocess.run([sys.executable, "-I", path], cwd=d, capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run([sys.executable, "-I", path], cwd=d, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
             return p.returncode == 0, (p.stdout + p.stderr)[-400:]
         except subprocess.TimeoutExpired:
             return False, "timeout"
@@ -347,7 +351,7 @@ class Repo:
                 with open(full, "w", encoding="utf-8") as f:
                     f.write(t)
             try:
-                pr = subprocess.run([sys.executable, "-I", "tests/test_all.py"], cwd=d, capture_output=True, text=True, timeout=30)
+                pr = subprocess.run([sys.executable, "-I", "tests/test_all.py"], cwd=d, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
                 return pr.returncode == 0, (pr.stdout + pr.stderr)[-1500:]
             except subprocess.TimeoutExpired:
                 return False, "tests timed out"
@@ -611,8 +615,8 @@ def case_longdoc(c, a):
         q = "Answer from the report above in two short lines. 1) Who is the harbour master? 2) What is the call sign of the relay station?"
         r = c.chat([{"role": "user", "content": doc + "\n\n" + q}], temperature=0, max_tokens=120, reasoning_effort="none")
         rec.add(r)
-        if r.get("prompt_tokens"):
-            cpt = len(doc) / r["prompt_tokens"]
+        if r.get("prompt_tokens") and r["prompt_tokens"] > 0:
+            cpt = max(0.5, min(20.0, len(doc) / r["prompt_tokens"]))
         t = r["text"].lower()
         good = "moreau" in t and "kelvin" in t and not r.get("error")
         notes.append("%dK-class: %s (%s tokens, prefill %s tok/s, first token %.0f s)" % (tokens // 1024, "right" if good else "FAIL: " + (r.get("error") or r["text"][:60]).replace("\n", " "),
@@ -650,6 +654,7 @@ def case_parallel(c, a):
     for n in [int(x) for x in a.parallel_levels.split(",") if x]:
         recs = [Recorder() for _ in range(n)]
         cross, errors = [], []
+        shared_lock = threading.Lock()
 
         def client(i):
             w = words[i % len(words)] + str(i)
@@ -663,22 +668,25 @@ def case_parallel(c, a):
                 r = c.chat([{"role": "user", "content": prompt}], temperature=0, max_tokens=cap, reasoning_effort="none", timeout=min(c.timeout, 1200))
                 recs[i].add(r)
                 if r.get("error"):
-                    errors.append("client %d: %s" % (i, r["error"][:80]))
+                    with shared_lock:
+                        errors.append("client %d: %s" % (i, r["error"][:80]))
                     continue
                 t = r["text"].lower()
                 if w not in t:
-                    cross.append("client %d (job %d): its secret word %s is missing; reply starts: %r" % (i, (i + k) % 3, w, r["text"][:80]))
+                    with shared_lock:
+                        cross.append("client %d (job %d): its secret word %s is missing; reply starts: %r" % (i, (i + k) % 3, w, r["text"][:80]))
                 for other in words:
                     o = other + str((i + 1) % 8)
                     if o != w and re.search(r"\b%s\b" % re.escape(o), t):
-                        cross.append("client %d: the reply names another client's word %s" % (i, o))
-        t0 = time.time()
+                        with shared_lock:
+                            cross.append("client %d: the reply names another client's word %s" % (i, o))
+        t0 = time.monotonic()
         th = [threading.Thread(target=client, args=(i,)) for i in range(n)]
         for t in th:
             t.start()
         for t in th:
             t.join()
-        wall = time.time() - t0
+        wall = time.monotonic() - t0
         allr = [r for rc in recs for r in rc.reqs if not r.get("error")]
         toks = sum(r.get("completion_tokens") or 0 for r in allr)
         dec = [r["decode_tps"] for r in allr if r.get("decode_tps")]
@@ -692,14 +700,16 @@ def case_parallel(c, a):
         bres = []
 
         def burst(i):
-            bres.append(c.chat([{"role": "user", "content": SPEED_PROMPT_P}], temperature=0, max_tokens=200, reasoning_effort="none", timeout=min(c.timeout, 1200)))
-        bt0 = time.time()
+            res_b = c.chat([{"role": "user", "content": SPEED_PROMPT_P}], temperature=0, max_tokens=200, reasoning_effort="none", timeout=min(c.timeout, 1200))
+            with shared_lock:
+                bres.append(res_b)
+        bt0 = time.monotonic()
         bth = [threading.Thread(target=burst, args=(i,)) for i in range(n)]
         for t in bth:
             t.start()
         for t in bth:
             t.join()
-        bwall = time.time() - bt0
+        bwall = time.monotonic() - bt0
         btoks = sum(r.get("completion_tokens") or 0 for r in bres if not r.get("error"))
         lvl["burst_tps"] = round(btoks / bwall, 1) if bwall else None
         lvl["burst_errors"] = sum(1 for r in bres if r.get("error"))
@@ -777,13 +787,26 @@ def main(argv=None):
     key = os.environ.get(a.key_env) or None
     res = run_suite(a.url, a.model, key, [x for x in a.cases.split(",") if x], long=a.long, agent_turns=a.agent_turns,
                     parallel_levels=a.parallel_levels, timeout=a.timeout)
+    def _atomic_write(path_str, content):
+        parent = os.path.dirname(os.path.abspath(path_str))
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.replace(tmp_path, path_str)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
     if a.out:
-        with open(a.out, "w", encoding="utf-8") as f:
-            json.dump(res, f, indent=1, sort_keys=True)
+        _atomic_write(a.out, json.dumps(res, indent=1, sort_keys=True))
     md = markdown(res)
     if a.md:
-        with open(a.md, "w", encoding="utf-8") as f:
-            f.write(md)
+        _atomic_write(a.md, md)
     print(md)
     return 0 if res["verdict"] == PASS else 1
 

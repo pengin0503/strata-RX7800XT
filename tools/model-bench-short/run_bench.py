@@ -15,9 +15,29 @@ Code-execution tasks (HumanEval/MBPP) run generated code in a local
 subprocess with a 10 s timeout. Run this only on the bench PC.
 """
 import argparse, json, math, os, re, statistics, subprocess, sys, tempfile, time
-import urllib.request, urllib.error
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# ---------------------------------------------------------------- helpers
+def _atomic_write_text(path, text):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=parent, delete=False) as f:
+            tmp_path = f.name
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 # ---------------------------------------------------------------- prompts
 def build_prompt(t):
@@ -70,7 +90,11 @@ def score_numeric(t, out):
     tail = out.split("####")[-1] if "####" in out else out
     got = _last_number(tail) or _last_number(out)
     if got is None: return False
-    try: return math.isclose(float(got), float(t["expected"]), rel_tol=1e-6, abs_tol=1e-9)
+    try:
+        g, e = float(got), float(t["expected"])
+        if not (math.isfinite(g) and math.isfinite(e)):
+            return False
+        return math.isclose(g, e, rel_tol=1e-6, abs_tol=1e-9)
     except ValueError: return got == t["expected"]
 
 def _boxed(s):
@@ -83,6 +107,8 @@ def _boxed(s):
             if s[k] == "{": depth += 1
             elif s[k] == "}": depth -= 1
             k += 1
+        if depth != 0:
+            break
         out.append(s[j + len("\\boxed{"):k - 1]); i = k
     return out[-1] if out else None
 
@@ -96,7 +122,11 @@ def score_math(t, out):
     got, exp = _boxed(out), _boxed(t["expected"])
     if got is None: return False
     if _norm_math(got) == _norm_math(exp): return True
-    try: return math.isclose(float(got), float(exp), rel_tol=1e-6)
+    try:
+        g, e = float(got), float(exp)
+        if not (math.isfinite(g) and math.isfinite(e)):
+            return False
+        return math.isclose(g, e, rel_tol=1e-6)
     except (TypeError, ValueError): return False
 
 def extract_code(out):
@@ -112,15 +142,21 @@ def score_code(t, out, no_exec=False):
         program = code + "\n\n" + t["test_code"] + f"\ncheck({t['entry_point']})\n"
     else:  # mbpp
         program = (t.get("test_setup_code") or "") + "\n" + code + "\n\n" + t["test_code"] + "\n"
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
-        f.write(program); path = f.name
+    path = None
     try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".py", delete=False) as f:
+            path = f.name
+            f.write(program)
         r = subprocess.run([sys.executable, path], capture_output=True, timeout=10)
         return r.returncode == 0
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return False
     finally:
-        os.unlink(path)
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
 def score_ifeval(t, out):
     ok = True
@@ -176,10 +212,10 @@ def score_task(t, out, no_exec=False):
 def stream_chat(base_url, model, prompt, max_tokens, timeout):
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
                        "temperature": 0, "max_tokens": max_tokens, "stream": True,
-                       "stream_options": {"include_usage": True}}).encode()
+                       "stream_options": {"include_usage": True}}).encode("utf-8")
     req = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", data=body,
                                  headers={"Content-Type": "application/json"})
-    t0 = time.time(); ttft = None; chunks = 0; usage_tokens = None; text = []
+    t0 = time.perf_counter(); ttft = None; chunks = 0; usage_tokens = None; text = []
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
@@ -188,22 +224,27 @@ def stream_chat(base_url, model, prompt, max_tokens, timeout):
             if data == "[DONE]": break
             try: obj = json.loads(data)
             except json.JSONDecodeError: continue
-            if obj.get("usage"): usage_tokens = obj["usage"].get("completion_tokens")
+            if not isinstance(obj, dict): continue
+            if isinstance(obj.get("usage"), dict): usage_tokens = obj["usage"].get("completion_tokens")
             for ch in obj.get("choices") or []:
-                piece = (ch.get("delta") or {}).get("content") or ""
+                if not isinstance(ch, dict): continue
+                delta = ch.get("delta")
+                piece = (delta.get("content") if isinstance(delta, dict) else None) or ""
                 if piece:
-                    if ttft is None: ttft = time.time() - t0
+                    if ttft is None: ttft = time.perf_counter() - t0
                     chunks += 1; text.append(piece)
-    total = time.time() - t0
+    total = max(0.0, time.perf_counter() - t0)
     comp = usage_tokens if usage_tokens is not None else chunks
-    decode_tps = comp / max(total - (ttft or total), 1e-9) if comp else 0.0
+    decode_s = (total - ttft) if (ttft is not None and total > ttft) else total
+    decode_tps = (comp / decode_s) if (comp and decode_s > 0.0 and math.isfinite(decode_s)) else 0.0
     return {"output": "".join(text), "ttft_s": ttft, "total_s": total,
             "completion_tokens": comp, "tokens_from_usage": usage_tokens is not None,
             "decode_tok_s": decode_tps}
 
 # ---------------------------------------------------------------- main
 def load_tasks(path):
-    return [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
 
 def dry_run(tasks):
     from collections import Counter
@@ -265,16 +306,15 @@ def main():
     cat_summary = {}
     for c, rs in cats.items():
         scored = [r for r in rs if r.get("passed") is not None]
-        ttfts = [r["ttft_s"] for r in rs if r.get("ttft_s")]
-        decs = [r["decode_tok_s"] for r in rs if r.get("decode_tok_s")]
+        ttfts = [r["ttft_s"] for r in rs if isinstance(r.get("ttft_s"), (int, float)) and not isinstance(r.get("ttft_s"), bool) and math.isfinite(r["ttft_s"])]
+        decs = [r["decode_tok_s"] for r in rs if isinstance(r.get("decode_tok_s"), (int, float)) and not isinstance(r.get("decode_tok_s"), bool) and math.isfinite(r["decode_tok_s"]) and r["decode_tok_s"] > 0]
         cat_summary[c] = {"n": len(rs),
                           "score": f"{sum(1 for r in scored if r['passed'])}/{len(scored)}" if scored else "eyeball only",
                           "ttft_median_s": round(statistics.median(ttfts), 3) if ttfts else None,
                           "decode_median_tok_s": round(statistics.median(decs), 1) if decs else None}
     result = {"label": args.label, "model": args.model, "base_url": args.base_url,
               "settings_snapshot": args.settings, "categories": cat_summary, "records": records}
-    with open(os.path.join(args.out_dir, "results.json"), "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=1)
+    _atomic_write_text(os.path.join(args.out_dir, "results.json"), json.dumps(result, ensure_ascii=False, indent=1))
     lines = [f"# model-bench-short results — {args.label}", "",
              f"Model: `{args.model}`  Endpoint: `{args.base_url}`", "",
              "Settings snapshot (verbatim):", "", "```", args.settings or "(not recorded)", "```", "",
@@ -283,8 +323,7 @@ def main():
     for c, s in cat_summary.items():
         lines.append(f"| {c} | {s['score']} | {s['ttft_median_s']} | {s['decode_median_tok_s']} |")
     lines += ["", "jp_chat outputs are NOT auto-scored — see results.json records for pen's eyeball review.", ""]
-    with open(os.path.join(args.out_dir, "summary.md"), "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    _atomic_write_text(os.path.join(args.out_dir, "summary.md"), "\n".join(lines))
     print(json.dumps(cat_summary, ensure_ascii=False, indent=1))
     print("wrote", args.out_dir + "/results.json", "and summary.md")
 

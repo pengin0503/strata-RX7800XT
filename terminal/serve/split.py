@@ -28,6 +28,7 @@ with pictures goes to the decode engine alone).
 """
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import tempfile
@@ -99,10 +100,11 @@ def check_cfg(cfg: dict, spec: dict) -> None:
         raise SplitConfigError('"split_serve" and "replicas" cannot be used together: both start engines on the cards')
     args = [str(a) for a in cfg.get("args") or []] + spec["prefill_args"] + spec["decode_args"]
     for flag, why in FORBIDDEN_ARGS.items():
-        if flag in args:
+        if any(a == flag or a.startswith(flag + "=") for a in args):
             raise SplitConfigError(f'"split_serve" cannot be used with {flag} in the engine arguments: {why}')
     for i, a in enumerate(args):
-        if a == "--prompt-cache" and i + 1 < len(args) and args[i + 1].strip() == "0":
+        if ((a == "--prompt-cache" and i + 1 < len(args) and args[i + 1].strip() == "0") or
+                (a.startswith("--prompt-cache=") and a.split("=", 1)[1].strip() == "0")):
             raise SplitConfigError('"split_serve" needs the conversation cache (--prompt-cache 1 or more): the session '
                                    "file is made from it")
     if cfg.get("batch") or cfg.get("parallel"):
@@ -118,6 +120,8 @@ def _suffixed(path, tag: str):
 
 def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     """The config of one engine of the split: its own card, log and learned-profile file; its role's extra arguments."""
+    if role not in ("prefill", "decode"):
+        raise SplitConfigError(f"unknown split role {role!r}")
     import copy
     c = copy.deepcopy(cfg)
     c.pop("split_serve", None)
@@ -129,14 +133,17 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], role)
     extra = spec[f"{role}_args"]
     if extra:
-        c["args"] = list(c["args"]) + extra
+        c["args"] = list(c.get("args") or []) + extra
     return c
 
 
 def _arg_value(args: list, flag: str):
+    prefix = flag + "="
     for i, a in enumerate(args):
         if a == flag and i + 1 < len(args):
             return args[i + 1]
+        if isinstance(a, str) and a.startswith(prefix):
+            return a[len(prefix):]
     return None
 
 
@@ -144,7 +151,7 @@ def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
     """(file for --shared-expert-arena or None, a line for the log).  Only Linux can share the arena; the experts
     file must fit /dev/shm (a tmpfs is half of the RAM by default) unless the config names another file."""
     args = [str(a) for a in cfg.get("args") or []]
-    if "--shared-expert-arena" in args:
+    if any(a == "--shared-expert-arena" or a.startswith("--shared-expert-arena=") for a in args):
         return None, "the config already names a shared expert arena"
     sa = spec["shared_arena"]
     if sa is False:
@@ -159,7 +166,12 @@ def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
     if not experts or not os.path.isfile(experts):
         return None, ("no experts.bin to size a shared arena from (a pack that reads the GGUF in place): each engine "
                       "keeps its own copy of the experts; name a file in \"shared_arena\" to share one")
-    need = os.path.getsize(experts)
+    try:
+        need = os.path.getsize(experts)
+    except OSError:
+        return None, ("cannot size experts.bin for a shared arena: each engine keeps its own copy of the experts")
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        return None, ("/dev/shm is not writable: each engine keeps its own copy of the experts in RAM")
     try:
         free = shutil.disk_usage("/dev/shm").free
     except OSError:
@@ -168,14 +180,15 @@ def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
         return None, (f"/dev/shm has {free / 2**30:.1f} GiB free and the experts are {need / 2**30:.1f} GiB: each engine "
                       "keeps its own copy of the experts in RAM (two copies). To share one copy name a file in "
                       "\"shared_arena\" (a file on disk works, it is written once) or make /dev/shm bigger")
-    return "/dev/shm/strata-split-arena.bin", f"one shared expert arena in /dev/shm ({need / 2**30:.1f} GiB)"
+    return f"/dev/shm/strata-split-arena-{os.getpid()}.bin", f"one shared expert arena in /dev/shm ({need / 2**30:.1f} GiB)"
 
 
 def session_dir(spec: dict) -> str:
     d = spec.get("dir")
     if d:
+        d = d.strip()
         os.makedirs(d, exist_ok=True)
-        return d
+        return tempfile.mkdtemp(prefix="strata-split-", dir=d)
     shm = "/dev/shm"
     try:
         if os.name != "nt" and os.path.isdir(shm) and os.access(shm, os.W_OK) and shutil.disk_usage(shm).free > (6 << 30):
@@ -336,11 +349,12 @@ class SplitEngine:
     def heal(self) -> None:
         """Start a prefill engine that died again, in the background (the decode engine serves meanwhile)."""
         e = self.prefill
-        now = time.monotonic()
-        if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing or now < self.heal_at:
-            return
-        self.__dict__["heal_at"] = now + HEAL_COOLDOWN_S
-        self.__dict__["healing"] = True
+        with self.lock:
+            now = time.monotonic()
+            if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing or now < self.heal_at:
+                return
+            self.__dict__["heal_at"] = now + HEAL_COOLDOWN_S
+            self.__dict__["healing"] = True
 
         def run():
             try:
@@ -350,7 +364,8 @@ class SplitEngine:
             except BaseException as x:           # noqa: BLE001
                 self.say(f"[strata] split: the prefill engine did not start again: {x}")
             finally:
-                self.__dict__["healing"] = False
+                with self.lock:
+                    self.__dict__["healing"] = False
         threading.Thread(target=run, daemon=True).start()
 
     # ---- the request
@@ -419,12 +434,21 @@ class SplitEngine:
                          "itself")
                 self.heal()
                 return
-            rec.update(save_ms=float(saved["ms"]), restore_ms=float(restored["ms"]), bytes=int(saved["bytes"]),
-                       tokens=int(restored["tokens"]), ok=restored["tokens"] == n - 1)
+            if not isinstance(saved, dict) or not isinstance(restored, dict):
+                self.say("[strata] split: the session file step returned no metadata; the decode engine reads the prompt itself")
+                return
+            save_ms = float(saved.get("ms") or 0.0)
+            restore_ms = float(restored.get("ms") or 0.0)
+            save_ms = save_ms if math.isfinite(save_ms) and save_ms >= 0.0 else 0.0
+            restore_ms = restore_ms if math.isfinite(restore_ms) and restore_ms >= 0.0 else 0.0
+            saved_bytes = int(saved.get("bytes") or 0)
+            restored_tokens = int(restored.get("tokens") or 0)
+            rec.update(save_ms=save_ms, restore_ms=restore_ms, bytes=saved_bytes,
+                       tokens=restored_tokens, ok=restored_tokens == n - 1)
             if not rec["ok"]:
-                self.say(f"[strata] split: the decode engine restored {restored['tokens']} tokens, not the {n - 1} the "
+                self.say(f"[strata] split: the decode engine restored {restored_tokens} tokens, not the {n - 1} the "
                          "prompt needs; it reads the rest itself")
-                rec["ok"] = restored["tokens"] > 0
+                rec["ok"] = restored_tokens > 0
         finally:
             self.__dict__["cur"] = D
             try:
@@ -440,7 +464,10 @@ class SplitEngine:
         rec: dict = {}
         use, need = (False, 0) if embeddings is not None else self.wants_handover(ids)
         if not use:
-            st["short"] += 1
+            if embeddings is None and need >= max(1, self.min_tokens) and not self.prefill.alive():
+                self.heal()
+            else:
+                st["short"] += 1
         if use:
             if not self.prefill.alive():
                 self.heal()
@@ -479,7 +506,10 @@ class SplitEngine:
         D = self.decode
         last = dict(D.last or {})
         p = rec.get("p_last") or {}
-        total_prompt_ms = rec["prefill_ms"] + rec["save_ms"] + rec["restore_ms"] + float(last.get("prompt_ms") or 0.0)
+        base_prompt_ms = float(last.get("prompt_ms") or 0.0)
+        if not math.isfinite(base_prompt_ms):
+            base_prompt_ms = 0.0
+        total_prompt_ms = rec["prefill_ms"] + rec["save_ms"] + rec["restore_ms"] + base_prompt_ms
         p_read = p.get("prompt_read")
         if p_read is None:
             p_read = len(ids) - int(p.get("reused") or 0)

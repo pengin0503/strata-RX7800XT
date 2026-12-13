@@ -10,27 +10,34 @@ const BEAT_LINE = `${JSON.stringify({ type: 'beat' })}\n`;
 
 /** The interval (a tester may shorten it: STRATA_STREAM_BEAT_MS); anything that is not a sensible number is the default. */
 export function beatInterval(env = process.env) {
-  const n = Number(env.STRATA_STREAM_BEAT_MS);
+  const raw = env && typeof env === 'object' ? env.STRATA_STREAM_BEAT_MS : undefined;
+  const n = Number(raw);
   return Number.isFinite(n) && n >= 20 && n <= 60_000 ? n : BEAT_MS;
 }
 
 /** Start beating on `res`. Returns stop(), which is safe to call more than once. */
 export function keepStreamAlive(res, { ms = beatInterval() } = {}) {
+  if (!res || res.writableEnded || res.destroyed) return () => {};
+  const intervalMs = Number.isFinite(ms) && ms >= 20 && ms <= 60_000 ? Math.floor(ms) : BEAT_MS;
   let timer = setInterval(() => {
     if (res.writableEnded || res.destroyed) { stop(); return; }
     try { res.write(BEAT_LINE); } catch { stop(); }
-  }, ms);
+  }, intervalMs);
   timer.unref?.();
+  const detach = (event, fn) => {
+    if (typeof res.off === 'function') res.off(event, fn);
+    else if (typeof res.removeListener === 'function') res.removeListener(event, fn);
+  };
   function stop() {
     if (timer === null) return;
     clearInterval(timer);
     timer = null;
-    res.off?.('finish', stop);
-    res.off?.('close', stop);
-    res.off?.('error', stop);
+    detach('finish', stop);
+    detach('close', stop);
+    detach('error', stop);
   }
-  res.once('finish', stop);
-  res.once('close', stop);
-  res.once('error', stop);
+  res.once?.('finish', stop);
+  res.once?.('close', stop);
+  res.once?.('error', stop);
   return stop;
 }

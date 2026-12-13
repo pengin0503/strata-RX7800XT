@@ -6,6 +6,7 @@ presentation layer: they never inspect prompt bodies or query the engine.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from rich.console import Group
@@ -45,8 +46,9 @@ def _panel(lines: list[Text], title: str, accent: str, color: bool, height: int)
 
 
 def _window(rows: list[Any], selected: int, capacity: int) -> tuple[int, list[Any]]:
-    start = min(max(0, selected - capacity // 2), max(0, len(rows) - capacity))
-    return start, rows[start:start + capacity]
+    cap = max(1, capacity)
+    start = min(max(0, selected - cap // 2), max(0, len(rows) - cap))
+    return start, rows[start:start + cap]
 
 
 def _route(row: dict) -> str:
@@ -131,7 +133,8 @@ def _serving(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int
              live: bool, glyphs: str, color: bool, palette: dict[str, str],
              width: int) -> Group:
     work, rates = snapshot.get("work") or {}, snapshot.get("rates") or {}
-    topology, devices = snapshot.get("topology") or {}, snapshot.get("devices") or []
+    topology = snapshot.get("topology") or {}
+    devices = [d for d in (snapshot.get("devices") or []) if isinstance(d, dict)]
     slots = complete_slots(work)
     top_h, mid_h, low_h = heights
     focus = f"PANE {pane.upper()}  ·  Tab: devices / requests / groups"
@@ -194,7 +197,7 @@ def _serving(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int
                                 ("idle", "IDLE", "dim")):
         count = sum(row.get("state") == state for row in slots or [])
         queue.append(_txt(f"{label:<8} {number(count) if slots is not None else '--':>3}  "
-                          f"{_meter(count if slots is not None else None, len(slots or []), 20, glyphs)}",
+                          f"{_meter(count if slots is not None else None, len(slots) if slots else None, 20, glyphs)}",
                           shade if color else ""))
     queue.append(_txt("Groups are pipeline batch groups, not GPU assignments.", "dim"))
     slot_rows = work.get("slots") or []
@@ -236,9 +239,9 @@ def _serving(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int
                                   f"of {len(devices)} · Hardware shows all", "dim"))
     if detail:
         rows = devices if pane == "devices" else requests if pane == "requests" else slot_rows
-        if rows and selected < len(rows):
+        if rows and 0 <= selected < len(rows):
             kind = "device" if pane == "devices" else "live" if pane == "requests" else "slot"
-            device_lines.extend(_detail_lines(kind, rows[selected], snapshot, width - 70, live)[-3:])
+            device_lines.extend(_detail_lines(kind, rows[selected], snapshot, max(20, width - 70), live)[-3:])
     return Group(_visual_pair(_panel(top_left, "SERVING / REQUEST PRESSURE", palette["cyan"], color, top_h),
                               _panel(top_right, "BATCHING / ADMISSION", palette["violet"], color, top_h), 1, 1),
                  _visual_pair(_panel(flow, f"REQUEST FLOW · {len(requests)} visible", palette["cyan"], color, mid_h),
@@ -301,7 +304,7 @@ def _requests(snapshot: dict, *, heights: tuple[int, int, int], selected: int,
         detail_lines.append(_txt(f"{safe(row.get('id'), 28)}  ·  {kind.upper()}",
                                  palette["green"] if color else ""))
         if detail:
-            detail_lines.extend(_detail_lines(kind, row, snapshot, width // 2, live))
+            detail_lines.extend(_detail_lines(kind, row, snapshot, max(20, width // 2), live))
         elif kind == "live":
             detail_lines.extend([_txt(f"{safe(row.get('state'), 12)}  ·  {_route(row)}  ·  "
                                       f"{number(row.get('prompt_tokens'))} prompt tokens"),
@@ -427,32 +430,47 @@ def _engine(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int,
 def _hardware(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int, int],
               selected: int, detail: bool, live: bool, glyphs: str,
               color: bool, palette: dict[str, str], width: int) -> Group:
-    devices, topology = snapshot.get("devices") or [], snapshot.get("topology") or {}
+    devices = [d for d in (snapshot.get("devices") or []) if isinstance(d, dict)]
+    topology = snapshot.get("topology") or {}
     ram = snapshot.get("ram") or {}
     top_h, mid_h, low_h = heights
     count = len(devices)
+    sel = min(max(0, selected), max(0, count - 1))
     watts = [row.get("power") for row in devices]
-    total_watts = sum(watts) if watts and all(isinstance(w, (int, float)) and not isinstance(w, bool) for w in watts) else None
+    total_watts = (sum(float(w) for w in watts)
+                   if watts and all(isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(float(w)) for w in watts)
+                   else None)
+    vram_used_vals = [row.get("mem_used") for row in devices]
+    vram_total_vals = [row.get("mem_total") for row in devices]
+    fleet_vram_used = (sum(float(v) for v in vram_used_vals)
+                       if vram_used_vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vram_used_vals)
+                       else None)
+    fleet_vram_total = (sum(float(v) for v in vram_total_vals)
+                        if vram_total_vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vram_total_vals)
+                        else None)
+    vram_summary = (f"   VRAM {_gib(fleet_vram_used if live else None)}/{_gib(fleet_vram_total if live else None)} GiB"
+                    if fleet_vram_total else "")
     top_left = [_txt(f"{count} GPU DEVICES     "
-                     f"{number(total_watts if live else None, ' W', 0)} TOTAL BOARD POWER",
+                     f"{number(total_watts if live else None, ' W', 0)} TOTAL BOARD POWER{vram_summary}",
                      palette["green"] if color else ""),
                 _txt(f"{safe(topology.get('mode'), 34)}   "
                      f"selected {number(len(topology.get('selected_devices') or []))}", "dim"),
                 _txt("Per-card values come from device sensors.", "dim")]
     used, total = ram.get("used") if live else None, ram.get("total") if live else None
+    first_idx = devices[0].get("index") if devices else None
     top_right = [_txt(f"HOST RAM {_gib(used)}/{_gib(total)} GiB  "
                       f"{_meter(used, total, 20, glyphs)}",
                       palette["violet"] if color else ""),
-                 _txt(f"GPU load history  {_rate_spark(history.device_util.get(devices[0].get('index')) if devices and live else (), glyphs)}",
+                 _txt(f"GPU load history  {_rate_spark(history.device_util.get(first_idx) if first_idx is not None and live else (), glyphs)}",
                       "dim"),
                  _txt("↑↓ select GPU  ·  Enter placement details", "dim")]
     # Two cards per column; selection scrolls in four-card pages.
-    page = min(max(0, selected // 4 * 4), max(0, count - 4))
+    page = min(max(0, sel // 4 * 4), max(0, count - 4))
     shown = devices[page:page + 4]
     columns: list[list[Text]] = [[], []]
     for offset, row in enumerate(shown):
         column = columns[offset // 2]
-        column.extend(_device_lines(row, selected=page + offset == selected,
+        column.extend(_device_lines(row, selected=page + offset == sel,
                                     topology=topology, history=history,
                                     glyphs=glyphs, live=live, palette=palette,
                                     color=color))
@@ -475,7 +493,7 @@ def _hardware(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, in
     focus: list[Text] = []
     if devices:
         row = devices[min(max(0, selected), len(devices) - 1)]
-        selected_lines = _detail_lines("device", row, snapshot, width // 2, live)
+        selected_lines = _detail_lines("device", row, snapshot, max(20, width // 2), live)
         focus.extend(selected_lines if detail else selected_lines[:3])
     else:
         focus.append(_txt("Select a GPU when sensors become available", "dim"))
@@ -515,14 +533,15 @@ def _logs(snapshot: dict, *, heights: tuple[int, int, int], filter_text: str,
         timeline.append(_txt("No transitions retained" if not filter_text else
                              "No events match the filter", "dim"))
     else:
-        for row in events[-max(1, mid_h - 4):]:
+        limit = max(1, mid_h - 4)
+        for row in events[-limit:]:
             event = safe(row.get("event"), 16)
             tint = (palette["red"] if event in ("cancelled", "error", "rejected") else
                     palette["green"] if event in ("finished", "first_token") else
                     palette["amber"] if event in ("queued", "reading") else palette["cyan"])
             timeline.append(_txt(activity_label(row, 95), tint if color else ""))
-        if len(events) > mid_h - 4:
-            timeline.append(_txt(f"Newest {mid_h - 4} of {len(events)} events shown", "dim"))
+        if len(events) > limit:
+            timeline.append(_txt(f"Newest {limit} of {len(events)} events shown", "dim"))
     by_request: dict[str, list[str]] = {}
     for row in events:
         ident = safe(row.get("request_id"), 12)
@@ -556,6 +575,8 @@ def render_detail_dashboard(snapshot: dict, view: str, *, width: int, height: in
                             color: bool = True, theme: str = "dark", selected: int = 0,
                             detail: bool = False, serving_pane: str = "devices", connect: bool = False) -> Group:
     """Render the five wide pages with the visual Overview's panel language."""
+    if view not in ("serving", "requests", "engine", "hardware", "logs"):
+        raise ValueError("visual detail view must be serving, requests, engine, hardware or logs")
     set_ascii_boxes(glyphs == "ascii")
     palette = _palette(color, theme)
     state, live = _state(snapshot, connection_state, frozen)
@@ -573,9 +594,9 @@ def render_detail_dashboard(snapshot: dict, view: str, *, width: int, height: in
     footer.append("   ")
     footer.append(hints, style="dim")
     top_h = 6 if height >= 40 else 5
-    room = max(0, height - 4 - top_h)
-    mid_h = room // 2 + (3 if view in ("serving", "requests", "logs") else 1)
-    low_h = room - mid_h
+    room = max(2, height - 4 - top_h)
+    mid_h = max(1, min(room - 1, room // 2 + (3 if view in ("serving", "requests", "logs") else 1)))
+    low_h = max(1, room - mid_h)
     shared = dict(heights=(top_h, mid_h, low_h), live=live, glyphs=glyphs,
                   color=color, palette=palette)
     if view == "serving":

@@ -18,7 +18,18 @@ function formatAddress(view: BrowserViewState): { icon: 'search' | 'file' | 'shi
     const path = parsed.pathname === '/' ? '' : parsed.pathname;
     return { icon: 'shield', text: `${cleanHost}${path}`.slice(0, 64) };
   } catch {
-    return { icon: 'shield', text: raw.slice(0, 64) || view.title };
+    return { icon: 'shield', text: raw.slice(0, 64) || view.title || '' };
+  }
+}
+
+function prefersReducedMotion(): boolean {
+  try {
+    return (
+      (typeof matchMedia === 'function' && !!matchMedia('(prefers-reduced-motion: reduce)')?.matches) ||
+      document.documentElement.dataset.motion === 'reduced'
+    );
+  } catch {
+    return document.documentElement.dataset.motion === 'reduced';
   }
 }
 
@@ -34,25 +45,38 @@ export function LiveBrowserPanel({
   onClose: () => void;
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const switchingVpRef = useRef(false);
   const [box, setBox] = useState({ width: 0, height: 0 });
   const [stepsOpen, setStepsOpen] = useState(false);
   const [switchingVp, setSwitchingVp] = useState(false);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
     const el = stageRef.current;
-    if (!el) return;
+    if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(entries => {
       const r = entries[0]?.contentRect;
-      if (r) setBox({ width: r.width, height: r.height });
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height)) {
+        setBox({ width: r.width, height: r.height });
+      }
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, [inline, view.sessionId]);
 
   const geometry = useMemo(() => {
-    const vw = Math.max(1, view.viewport.width || 1280);
-    const vh = Math.max(1, view.viewport.height || 800);
-    if (!box.width || !box.height) return { scale: 1, ox: 0, oy: 0, rw: vw, rh: vh };
+    const rawVw = view.viewport?.width;
+    const rawVh = view.viewport?.height;
+    const vw = typeof rawVw === 'number' && Number.isFinite(rawVw) && rawVw > 0 ? rawVw : 1280;
+    const vh = typeof rawVh === 'number' && Number.isFinite(rawVh) && rawVh > 0 ? rawVh : 800;
+    if (!Number.isFinite(box.width) || !Number.isFinite(box.height) || box.width <= 0 || box.height <= 0) {
+      return { scale: 1, ox: 0, oy: 0, rw: vw, rh: vh };
+    }
     const pad = 20;
     const availW = Math.max(120, box.width - pad * 2);
     const availH = Math.max(120, box.height - pad * 2);
@@ -62,7 +86,7 @@ export function LiveBrowserPanel({
     const ox = Math.round((box.width - rw) / 2);
     const oy = Math.round((box.height - rh) / 2);
     return { scale, ox, oy, rw, rh };
-  }, [box.width, box.height, view.viewport.width, view.viewport.height]);
+  }, [box.width, box.height, view.viewport?.width, view.viewport?.height]);
 
   const addr = formatAddress(view);
   const statusText = view.status === 'inspecting'
@@ -71,8 +95,10 @@ export function LiveBrowserPanel({
       ? tr('Updating')
       : tr('Browsing');
 
-  const cursorX = Math.round(view.cursor.x * geometry.scale);
-  const cursorY = Math.round(view.cursor.y * geometry.scale);
+  const rawCursorX = Number.isFinite(view.cursor?.x) ? view.cursor.x : 0;
+  const rawCursorY = Number.isFinite(view.cursor?.y) ? view.cursor.y : 0;
+  const cursorX = Math.round(rawCursorX * geometry.scale);
+  const cursorY = Math.round(rawCursorY * geometry.scale);
   const flipTagLeft = cursorX > geometry.rw * 0.62;
   const flipTagUp = cursorY > geometry.rh * 0.76;
 
@@ -98,10 +124,8 @@ export function LiveBrowserPanel({
 
   useEffect(() => {
     const el = cursorElRef.current;
-    if (!el || !view.cursor.visible) return;
-    const reduced =
-      (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) ||
-      document.documentElement.dataset.motion === 'reduced';
+    if (!el || !view.cursor?.visible) return;
+    const reduced = prefersReducedMotion();
     const m = motionRef.current;
     if (!m.ready) {
       m.rx = Math.max(16, Math.round(geometry.rw * 0.16));
@@ -119,7 +143,7 @@ export function LiveBrowserPanel({
     const dx = cursorX - m.rx;
     const dy = cursorY - m.ry;
     const dist = Math.hypot(dx, dy);
-    if (dist < 1.5) {
+    if (!Number.isFinite(dist) || dist < 1.5) {
       m.rx = cursorX;
       m.ry = cursorY;
       el.style.transform = `translate3d(${cursorX}px, ${cursorY}px, 0)`;
@@ -137,47 +161,67 @@ export function LiveBrowserPanel({
     m.startAt = performance.now();
 
     let raf = 0;
+    let cancelled = false;
     const step = (now: number) => {
-      const rawT = Math.min(1, Math.max(0, (now - m.startAt) / m.duration));
+      if (cancelled) return;
+      const duration = Number.isFinite(m.duration) && m.duration > 0 ? m.duration : 520;
+      const rawT = Math.min(1, Math.max(0, (now - m.startAt) / duration));
       const t = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
       const inv = 1 - t;
       const nx = inv * inv * m.fromX + 2 * inv * t * m.ctrlX + t * t * m.toX;
       const ny = inv * inv * m.fromY + 2 * inv * t * m.ctrlY + t * t * m.toY;
       m.rx = nx;
       m.ry = ny;
-      if (cursorElRef.current) {
+      if (cursorElRef.current && Number.isFinite(nx) && Number.isFinite(ny)) {
         cursorElRef.current.style.transform = `translate3d(${nx.toFixed(1)}px, ${ny.toFixed(1)}px, 0)`;
       }
-      if (rawT < 1) {
+      if (rawT < 1 && !cancelled) {
         raf = requestAnimationFrame(step);
       }
     };
     el.style.transform = `translate3d(${m.rx.toFixed(1)}px, ${m.ry.toFixed(1)}px, 0)`;
     raf = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(raf);
-  }, [cursorX, cursorY, view.cursor.visible, geometry.rw, geometry.rh]);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [cursorX, cursorY, view.cursor?.visible, geometry.rw, geometry.rh]);
 
-  const latestStep = view.steps.at(-1) ?? null;
+  const steps = Array.isArray(view.steps) ? view.steps : [];
+  const latestStep = steps.at(-1) ?? null;
 
   const switchPreset = async (preset: 'desktop' | 'mobile') => {
-    if (switchingVp || view.viewport.preset === preset) return;
+    if (switchingVpRef.current || view.viewport?.preset === preset) return;
+    switchingVpRef.current = true;
     setSwitchingVp(true);
     try {
       await setBrowserViewport(view.sessionId, preset);
+    } catch {
+      // Viewport switch failure is non-fatal; ignore rejected host call.
     } finally {
-      setSwitchingVp(false);
+      switchingVpRef.current = false;
+      if (mountedRef.current) setSwitchingVp(false);
     }
   };
 
   const openInCodePreview = () => {
     if (!view.stageHtml) return;
+    const title = view.title || 'Design';
     onOpenHtmlPreview({
       id: `visual-html:${view.sessionId}`,
-      title: view.title.endsWith('.html') ? view.title : `${view.title || 'Design'}.html`,
+      title: title.endsWith('.html') ? title : `${title}.html`,
       kind: 'website',
       content: view.stageHtml,
     });
   };
+
+  const highlight = view.highlight &&
+    Number.isFinite(view.highlight.x) &&
+    Number.isFinite(view.highlight.y) &&
+    Number.isFinite(view.highlight.width) &&
+    Number.isFinite(view.highlight.height)
+    ? view.highlight
+    : null;
 
   const body = (
     <div id="browser-content" className="vb-panel">
@@ -195,7 +239,7 @@ export function LiveBrowserPanel({
             <button
               type="button"
               className="vb-vp-btn"
-              data-active={view.viewport.preset !== 'mobile' || undefined}
+              data-active={view.viewport?.preset !== 'mobile' || undefined}
               disabled={switchingVp}
               onClick={() => void switchPreset('desktop')}
               title={`${tr('Desktop')} (1280×800)`}
@@ -205,7 +249,7 @@ export function LiveBrowserPanel({
             <button
               type="button"
               className="vb-vp-btn"
-              data-active={view.viewport.preset === 'mobile' || undefined}
+              data-active={view.viewport?.preset === 'mobile' || undefined}
               disabled={switchingVp}
               onClick={() => void switchPreset('mobile')}
               title={`${tr('Mobile')} (390×844)`}
@@ -226,11 +270,11 @@ export function LiveBrowserPanel({
       <div className="vb-stage" ref={stageRef}>
         <div
           className="vb-viewport"
-          data-mobile={view.viewport.preset === 'mobile' || undefined}
+          data-mobile={view.viewport?.preset === 'mobile' || undefined}
           style={{ width: geometry.rw, height: geometry.rh, left: geometry.ox, top: geometry.oy }}
         >
           {view.frame ? (
-            <img className="vb-frame" src={view.frame} alt={view.title} draggable={false}/>
+            <img className="vb-frame" src={view.frame} alt={view.title || ''} draggable={false}/>
           ) : (
             <div className="vb-empty">
               <Icon name="computer" size={22}/>
@@ -238,19 +282,19 @@ export function LiveBrowserPanel({
             </div>
           )}
 
-          {view.highlight ? (
+          {highlight ? (
             <div
               className="vb-highlight"
-              data-tone={view.highlight.tone ?? 'inspect'}
+              data-tone={highlight.tone ?? 'inspect'}
               style={{
-                transform: `translate3d(${Math.round(view.highlight.x * geometry.scale)}px, ${Math.round(view.highlight.y * geometry.scale)}px, 0)`,
-                width: Math.max(12, Math.round(view.highlight.width * geometry.scale)),
-                height: Math.max(12, Math.round(view.highlight.height * geometry.scale)),
+                transform: `translate3d(${Math.round(highlight.x * geometry.scale)}px, ${Math.round(highlight.y * geometry.scale)}px, 0)`,
+                width: Math.max(12, Math.round(highlight.width * geometry.scale)),
+                height: Math.max(12, Math.round(highlight.height * geometry.scale)),
               }}
             />
           ) : null}
 
-          {view.cursor.visible ? (
+          {view.cursor?.visible ? (
             <div
               ref={cursorElRef}
               className="vb-cursor"
@@ -290,12 +334,12 @@ export function LiveBrowserPanel({
           >
             <Icon name="activity" size={13}/>
             <span className="vb-footer__latest">{latestStep.label}</span>
-            <span className="vb-footer__count">{view.steps.length}</span>
+            <span className="vb-footer__count">{steps.length}</span>
             <Icon name="chevron" size={13} className={stepsOpen ? 'vb-footer__chev is-open' : 'vb-footer__chev'}/>
           </button>
           {stepsOpen ? (
             <ol className="vb-steps" aria-label={tr('Recent steps')}>
-              {view.steps.map(step => (
+              {steps.map(step => (
                 <li key={step.id} className="vb-steps__item">
                   <span className="vb-steps__label">{step.label}</span>
                   {step.detail ? <span className="vb-steps__detail">{step.detail}</span> : null}

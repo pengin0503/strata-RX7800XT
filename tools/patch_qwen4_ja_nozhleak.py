@@ -26,6 +26,7 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -53,6 +54,25 @@ PURE_ZH_FUNCTION_WORDS = {
     "没有", "不是", "可以", "我们", "你们", "他们", "她们", "它们", "自己", "一个",
     "如果", "虽然", "而且", "或者", "已经", "非常", "真的", "应该", "需要", "还是",
 }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as f:
+            tmp_path = f.name
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def is_hangul(ch: str) -> bool:
@@ -97,17 +117,24 @@ def classify_token(tok: str) -> Optional[str]:
     return None
 
 
+def _read_exact(f, n: int) -> bytes:
+    buf = f.read(n)
+    if len(buf) != n:
+        raise EOFError(f"Unexpected EOF: expected {n} bytes, got {len(buf)}")
+    return buf
+
+
 def _read_u32(f) -> int:
-    return struct.unpack("<I", f.read(4))[0]
+    return struct.unpack("<I", _read_exact(f, 4))[0]
 
 
 def _read_u64(f) -> int:
-    return struct.unpack("<Q", f.read(8))[0]
+    return struct.unpack("<Q", _read_exact(f, 8))[0]
 
 
 def _read_str(f) -> str:
     n = _read_u64(f)
-    return f.read(n).decode("utf-8", errors="replace")
+    return _read_exact(f, n).decode("utf-8", errors="replace")
 
 
 def _skip_value(f, vtype: int) -> None:
@@ -149,6 +176,8 @@ def inspect_gguf(path: Path) -> Tuple[List[str], Dict[str, dict], int]:
             vtype = _read_u32(f)
             if key == "general.alignment" and vtype == 4:
                 alignment = _read_u32(f)
+                if alignment == 0:
+                    raise ValueError("general.alignment must be > 0")
             elif key == "tokenizer.ggml.tokens" and vtype == 9:
                 elem_type = _read_u32(f)
                 count = _read_u64(f)
@@ -192,6 +221,8 @@ def main() -> int:
     if len(dims) != 2:
         raise RuntimeError(f"Expected 2D output.weight, got dims={dims}")
     n_embd, n_vocab = int(dims[0]), int(dims[1])
+    if n_embd <= 0 or n_vocab <= 0:
+        raise ValueError(f"Invalid output.weight dims: n_embd={n_embd}, n_vocab={n_vocab}")
     if n_vocab != len(tokens):
         print(f"Warning: output.weight vocab ({n_vocab}) != tokenizer tokens ({len(tokens)})", file=sys.stderr)
 
@@ -215,9 +246,9 @@ def main() -> int:
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
     if args.report:
-        args.report.write_text(
+        _atomic_write_text(
+            args.report,
             json.dumps({**summary, "sample_zero_ids": zero_ids[:64]}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
         )
 
     if not args.apply:
@@ -234,14 +265,34 @@ def main() -> int:
         raise ValueError(f"n_embd ({n_embd}) not divisible by block size ({blk_elems})")
     row_bytes = (n_embd // blk_elems) * blk_bytes
     base_offset = data_offset + int(out_meta["offset"])
+    required_end = base_offset + n_vocab * row_bytes
+    input_size = args.input.stat().st_size
+    if required_end > input_size:
+        raise ValueError(f"output.weight range ({required_end}) exceeds file size ({input_size})")
     zero_row = bytes(row_bytes)
 
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     print(f"Copying {args.input} -> {args.output} ...")
-    shutil.copy2(args.input, args.output)
-    with args.output.open("r+b") as f:
-        for row_id in zero_ids:
-            f.seek(base_offset + row_id * row_bytes)
-            f.write(zero_row)
+    tmp_path: Optional[str] = None
+    try:
+        # Use copyfile into a fresh writable temp file so read-only NVMe source bits do not block r+b patching.
+        with tempfile.NamedTemporaryFile(dir=str(args.output.parent), prefix=".nozhleak_", suffix=".gguf.tmp", delete=False) as tf:
+            tmp_path = tf.name
+        shutil.copyfile(args.input, tmp_path)
+        with open(tmp_path, "r+b") as f:
+            for row_id in zero_ids:
+                f.seek(base_offset + row_id * row_bytes)
+                f.write(zero_row)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, args.output)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     print(f"Patched {len(zero_ids)} rows ({len(zero_ids) * row_bytes / (1024*1024):.2f} MiB) to exact 0x00.")
     return 0
 

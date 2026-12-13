@@ -23,10 +23,11 @@ A file of ours that is an exact or renamed copy of reference code scores near 1.
 Short copies (under about 12 tokens, a one-line expression) are below what the method can see; a reordered or rewritten body is not a match.
 """
 import argparse
+import math
 import os
 import re
-import subprocess
 import sys
+import tempfile
 
 import numpy as np
 
@@ -62,6 +63,34 @@ uint2 uint4 uchar4 char4 dim3 nullptr_t
 define include ifdef ifndef endif else elif if undef pragma defined error warning
 def lambda import from as in not and or is None True False pass yield with raise del global assert elif except finally self
 """.split())
+
+
+def _atomic_write_text(path, text):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix="." + os.path.basename(path) + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(text)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def tokenize(text, py=False):
@@ -103,6 +132,8 @@ _P = np.uint64(0x9E3779B97F4A7C15)
 
 
 def kgram_hashes(a, k):
+    if k <= 0:
+        raise ValueError("k must be > 0, got %r" % (k,))
     n = len(a) - k + 1
     if n <= 0:
         return np.zeros(0, dtype=np.uint64)
@@ -133,6 +164,8 @@ class Ref:
     """Hashes of every window of the reference trees, both views, with the file each came from."""
 
     def __init__(self, dirs, k_exact, k_norm, vocab):
+        if k_exact <= 0 or k_norm <= 0:
+            raise ValueError("k_exact and k_norm must be > 0")
         self.k = {"exact": k_exact, "norm": k_norm}
         self.files = []
         hs = {"exact": [], "norm": []}
@@ -167,6 +200,13 @@ class Ref:
         i[i >= len(r)] = len(r) - 1
         hit = r[i] == h
         return hit, self.f[name][i]
+
+
+def _safe_mean(arr, n):
+    if n <= 0:
+        return 0.0
+    v = float(arr.mean())
+    return v if math.isfinite(v) else 0.0
 
 
 def scan(ref_dirs, files, k_exact=12, k_norm=20, df_max=12, progress=None, min_run=60):
@@ -208,20 +248,23 @@ def scan(ref_dirs, files, k_exact=12, k_norm=20, df_max=12, progress=None, min_r
                 covs[name] = 0.0
                 continue
             hit, fidx = ref.lookup(name, h)
-            if df_max:
+            if df_max and df_max > 0:
                 uh, cnt = dfa[name]
-                dfv = cnt[np.searchsorted(uh, h)]
-                hit &= dfv <= df_max
+                if len(uh) > 0:
+                    idx = np.searchsorted(uh, h)
+                    idx[idx >= len(uh)] = len(uh) - 1
+                    dfv = cnt[idx]
+                    hit &= dfv <= df_max
             c = np.zeros(n + 1, dtype=np.int32)
             starts = np.nonzero(hit)[0]
             np.add.at(c, starts, 1)
             np.add.at(c, starts + k, -1)
             cv = np.cumsum(c[:n]) > 0
             cov |= cv
-            covs[name] = float(cv.mean()) if n else 0.0
+            covs[name] = _safe_mean(cv, n)
             for fi in fidx[hit]:
                 best[fi] = best.get(fi, 0) + 1
-        if min_run and n:
+        if min_run and min_run > 0 and n:
             # idiom noise is short: keep only covered runs of at least min_run tokens (a copied function is hundreds)
             d = np.diff(np.concatenate(([0], cov.astype(np.int8), [0])))
             s, e = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
@@ -240,12 +283,14 @@ def scan(ref_dirs, files, k_exact=12, k_norm=20, df_max=12, progress=None, min_r
             dl = [int(i) for i in np.nonzero(mask)[0]]
         top = max(best.items(), key=lambda kv: kv[1])[0] if best else None
         out[p] = {"tokens": n, "lines": rec["nlines"], "cov_exact": covs.get("exact", 0.0), "cov_norm": covs.get("norm", 0.0),
-                  "cov": float(cov.mean()) if n else 0.0, "derived_lines": derived, "derived_line_numbers": dl,
+                  "cov": _safe_mean(cov, n), "derived_lines": derived, "derived_line_numbers": dl,
                   "best": ref.files[top] if top is not None else "", "marker": rec["text_marker"]}
     return out
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ref", action="append", required=True, help="a reference tree (llama.cpp checkout, or a vendored copy); repeatable")
     ap.add_argument("--root", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -260,7 +305,8 @@ def main():
     a = ap.parse_args()
     root = os.path.abspath(a.root)
     if a.files_from:
-        files = [os.path.join(root, ln.strip()) for ln in open(a.files_from) if ln.strip()]
+        with open(a.files_from, encoding="utf-8-sig") as fh:
+            files = [os.path.join(root, ln.strip()) for ln in fh if ln.strip()]
     else:
         files = walk(root, top=a.top or ["engine", "terminal", "tools", "app"])
     res = scan(a.ref, files, a.k_exact, a.k_norm, a.df_max, progress=lambda s: print(s, file=sys.stderr), min_run=a.min_run)
@@ -273,8 +319,7 @@ def main():
                                                                     r["cov_norm"], r["cov"], r["derived_lines"], "Y" if r["marker"] else "-", r["best"]))
     text = "\n".join(lines) + "\n"
     if a.out:
-        with open(a.out, "w", encoding="utf-8") as f:
-            f.write(text)
+        _atomic_write_text(a.out, text)
     print(text)
     print("%d files scanned, %d with derived lines, %d of those without a provenance marker"
           % (len(res), sum(1 for r in res.values() if r["derived_lines"] >= a.min_derived),

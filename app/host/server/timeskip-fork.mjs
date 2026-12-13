@@ -14,7 +14,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { diffRun, runImagePath, isNoisePath } from './timeskip.mjs';
 import { isViewStep } from './agent/plan.mjs';
 
@@ -46,10 +46,12 @@ export function leverPrompt(request, steps) {
 
 /** The model's answer as { step, why }, or null. The step is 1-based and must be inside the plan and not the first. */
 export function parseLever(text, total) {
+  if (!Number.isInteger(total) || total < 2) return null;
   const m = /\{[^{}]*"step"[^{}]*\}/s.exec(String(text ?? ''));
   if (!m) return null;
   try {
     const j = JSON.parse(m[0]);
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
     const step = Number(j.step);
     if (!Number.isInteger(step) || step < 2 || step > total) return null;
     const why = String(j.why ?? '').replace(/\s+/g, ' ').trim().slice(0, 220);
@@ -59,7 +61,9 @@ export function parseLever(text, total) {
 
 /** A fixed rule for the lever when the model's answer cannot be used: the step after the first step that makes something. */
 export function defaultLever(steps) {
-  const n = steps.length;
+  const list = Array.isArray(steps) ? steps : [];
+  const n = Math.max(2, list.length);
+  steps = list;
   const making = steps.findIndex((s, i) => i >= 1 && /\b(write|create|build|draw|implement|generate|make|design|code|add)\b/i.test(s.text));
   let step = making >= 0 ? Math.min(n, making + 2) : Math.ceil(n / 2) + 1;
   step = Math.max(2, Math.min(n, step));
@@ -87,10 +91,12 @@ const ROLLBACK_MAX_AGE_MS = 48 * 3600_000;
 
 export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.now, stepTimeoutMs = 15 * 60_000, rollbackMaxRuns = ROLLBACK_MAX_RUNS, rollbackMaxAgeMs = ROLLBACK_MAX_AGE_MS }) {
   mkdirSync(dir, { recursive: true });
+  const safeStepTimeoutMs = Number.isFinite(stepTimeoutMs) && stepTimeoutMs > 0 ? stepTimeoutMs : 15 * 60_000;
   const runs = new Map();     // id -> internal run
+  let lastSent = new Map();
 
   const pub = r => ({
-    id: r.id, kind: 'fork', phase: r.phase, workspace: r.workspace, prompt: r.prompt, startedAt: r.startedAt / 1000, finishedAt: r.finishedAt ? r.finishedAt / 1000 : null,
+    id: r.id, kind: 'fork', phase: r.phase, workspace: r.workspace, prompt: r.prompt, startedAt: Number.isFinite(r.startedAt) ? r.startedAt / 1000 : null, finishedAt: Number.isFinite(r.finishedAt) ? r.finishedAt / 1000 : null,
     attempts: [], checkpoints: [], selectedCheckpoint: null, decision: r.decision ?? null, needsUserReview: r.phase === 'completed' && !!r.b?.root && !r.decision,
     error: r.error, plan: r.plan, lever: r.lever, a: r.a, b: r.b, labels: { original: 'A', updated: 'B' }, activity: r.activity,
   });
@@ -114,6 +120,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         if (!existsSync(join(runDir, 'A')) && !existsSync(join(runDir, 'B'))) {
           try { rmSync(runDir, { recursive: true, force: true }); } catch { /* ignore */ }
           runs.delete(entry.name);
+          lastSent.delete(entry.name);
         }
       } else {
         found.push({ id: entry.name, runDir, back, mtimeMs });
@@ -125,6 +132,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       if (!existsSync(join(old.runDir, 'A')) && !existsSync(join(old.runDir, 'B'))) {
         try { rmSync(old.runDir, { recursive: true, force: true }); } catch { /* ignore */ }
         runs.delete(old.id);
+        lastSent.delete(old.id);
       }
     }
   }
@@ -141,7 +149,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       try {
         if (existsSync(metaFile)) parsed = JSON.parse(readFileSync(metaFile, 'utf8'));
       } catch { parsed = null; }
-      if (!parsed || typeof parsed !== 'object' || parsed.phase !== 'completed' || !parsed.id || !parsed.workspace) {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.phase !== 'completed' || !parsed.id || typeof parsed.workspace !== 'string' || !parsed.workspace) {
         // Dead-session in-progress, failed, cancelled, or corrupt run directory: remove orphaned A/ & B/ copies.
         try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ }
         continue;
@@ -168,8 +176,8 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         prompt: String(parsed.prompt ?? ''),
         workspace: resolve(parsed.workspace),
         phase: 'completed',
-        startedAt: Number(parsed.startedAt ?? 0) * 1000,
-        finishedAt: parsed.finishedAt ? Number(parsed.finishedAt) * 1000 : tsMs,
+        startedAt: Number.isFinite(Number(parsed.startedAt)) ? Number(parsed.startedAt) * 1000 : 0,
+        finishedAt: Number.isFinite(Number(parsed.finishedAt)) ? Number(parsed.finishedAt) * 1000 : tsMs,
         decision: parsed.decision ?? null,
         error: parsed.error ?? null,
         plan: parsed.plan ?? null,
@@ -184,12 +192,13 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
     pruneRollbacks();
   }
   sweepAndReloadOnStartup();
-  let lastSent = new Map();
   const announce = r => {
     persist(r);
-    const view = { id: r.id, phase: r.phase, activity: r.activity, plan: r.plan, lever: r.lever, a: r.a, b: r.b };
-    const key = JSON.stringify(view);
-    if (lastSent.get(r.id) !== key) { lastSent.set(r.id, key); notify('timeskip', JSON.parse(key)); }
+    try {
+      const view = { id: r.id, phase: r.phase, activity: r.activity, plan: r.plan, lever: r.lever, a: r.a, b: r.b };
+      const key = JSON.stringify(view);
+      if (lastSent.get(r.id) !== key) { lastSent.set(r.id, key); notify('timeskip', JSON.parse(key)); }
+    } catch { /* ignore unserializable notification */ }
   };
   const say = (r, code, text, args = {}) => { r.activity = { code, text, args }; announce(r); };
   // The page's older phase names keep working (queued/checkpointing/generating/checking/completed); the new fields say the rest.
@@ -214,8 +223,12 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       agent.resetSession(chat);
       const turn = agent.planGoal({ chatId: chat, planId, once: true, workspacePath: root, mode: 'bypass', choice, thinking, onFrame });
       let timer;
-      const raced = await Promise.race([turn.then(() => 'ended'), new Promise(res => { timer = setTimeout(() => res('timeout'), stepTimeoutMs); timer.unref?.(); })]);
-      clearTimeout(timer);
+      let raced;
+      try {
+        raced = await Promise.race([turn.then(() => 'ended'), new Promise(res => { timer = setTimeout(() => res('timeout'), safeStepTimeoutMs); timer.unref?.(); })]);
+      } finally {
+        clearTimeout(timer);
+      }
       if (raced === 'timeout') { timedOut = true; try { await agent.stop(chat, { waitMs: 15_000 }); } catch { /* ending anyway */ } await turn.catch(() => {}); }
       if (r.stopping) return 'stopped';
       finished = agent.planState(chat)?.steps[at]?.state === 'done';
@@ -298,7 +311,15 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         r.b = { ...r.b, root: r.b.root, state: 'waiting', waiting: slots < 2, step: 0, total: 0 };
         doneSummaries.push(...r.a.summaries);
         announce(r);
-        if (slots >= 2) bDone = startB();
+        if (slots >= 2) {
+          bDone = startB().catch(e => {
+            if (!stopped()) {
+              r.b.state = 'failed';
+              r.b.note = 'B stopped: ' + String(e?.message ?? e).slice(0, 160);
+              announce(r);
+            }
+          });
+        }
       };
       r.b ??= {};
       if (r.lever) { r.b = { state: 'pending', root: join(dir, r.id, 'B'), waiting: slots < 2 }; }
@@ -327,7 +348,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       if (r.a.state !== 'done') throw new Error('A did not finish the plan' + (r.a.note ? ' (' + r.a.note + ')' : r.a.goal?.blocked ? ' (' + r.a.goal.blocked + ')' : '') + ', so there is nothing to compare. Your files were not changed.');
       if (r.lever && !forked) { forkNow(); }
       if (r.lever && slots < 2 && r.b.state === 'waiting') { say(r, 'b-waiting', 'A is done. B starts now (one model slot: B waited for A).'); bDone = startB(); }
-      if (bDone) await bDone.catch(e => { r.b.state = 'failed'; r.b.note = 'B stopped: ' + String(e.message ?? e).slice(0, 160); });
+      if (bDone) await bDone.catch(e => { r.b.state = 'failed'; r.b.note = 'B stopped: ' + String(e?.message ?? e).slice(0, 160); });
       if (stopped()) return;
       setPhase(r, 'checking'); say(r, 'comparing', 'Comparing A and B…');
       r.finishedAt = now();
@@ -337,6 +358,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       if (stopped()) return;
       r.error = String(e.message ?? e).slice(0, 400); r.finishedAt = now(); r.activity = null; setPhase(r, 'failed');
     } finally {
+      if (bDone) { void bDone.catch(() => {}); }
       for (const c of r.chats) { try { agent.forget?.(c); } catch { /* best effort */ } }
     }
   }
@@ -349,7 +371,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         a: { state: 'pending', root: join(dir, id, 'A'), step: 0, total: 0, summaries: [] }, chats: [] };
       runs.set(id, r);
       announce(r);
-      r.done = runFlow(r, { choice, thinking, slots });
+      r.done = runFlow(r, { choice, thinking, slots }).catch(() => {});
       return pub(r);
     },
     has: id => runs.has(String(id)),
@@ -364,6 +386,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       r.finishedAt = now(); r.activity = null; r.phase = 'cancelled'; if (r.a) r.a.state = r.a.state === 'done' ? 'done' : 'stopped'; if (r.b?.state && r.b.state !== 'done') r.b.state = 'stopped';
       announce(r);
       try { await r.done; } catch { /* ended */ }
+      lastSent.delete(r.id);
       try { rmSync(join(dir, r.id), { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ }
       return true;
     },
@@ -381,7 +404,14 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       if (restore) {
         if (!existsSync(back)) throw new Error('There is nothing to put back.');
         cpSync(back, r.workspace, { recursive: true, force: true });
-        for (const rel of readIndex(back).created) { try { rmSync(join(r.workspace, rel), { force: true }); } catch { /* gone */ } }
+        const wsRoot = resolve(r.workspace);
+        for (const rel of readIndex(back).created) {
+          if (typeof rel !== 'string' || !rel || rel.includes('\0')) continue;
+          const target = resolve(wsRoot, rel);
+          const inside = relative(wsRoot, target);
+          if (!inside || inside.startsWith('..') || isAbsolute(inside)) continue;
+          try { rmSync(target, { force: true }); } catch { /* gone */ }
+        }
         rmSync(back, { recursive: true, force: true });
         r.decision = null;
         persist(r);
@@ -400,7 +430,16 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       for (const rel of walk(from)) {
         if (isNoisePath(rel)) continue;
         const src = join(from, rel), dst = join(r.workspace, rel);
-        if (existsSync(dst) && Buffer.compare(readFileSync(src), readFileSync(dst)) === 0) continue;
+        if (existsSync(dst)) {
+          let same = false;
+          try {
+            const stSrc = statSync(src), stDst = statSync(dst);
+            if (stSrc.size === stDst.size && stSrc.size <= 64 * 1024 * 1024) {
+              same = Buffer.compare(readFileSync(src), readFileSync(dst)) === 0;
+            }
+          } catch { same = false; }
+          if (same) continue;
+        }
         if (existsSync(dst)) { mkdirSync(dirname(join(back, rel)), { recursive: true }); cpSync(dst, join(back, rel)); } else created.push(rel);
         mkdirSync(dirname(dst), { recursive: true }); cpSync(src, dst); copied += 1;
       }
@@ -430,5 +469,10 @@ function* walkGen(root, base = root) {
   }
 }
 const walk = root => [...walkGen(root)];
-function readIndex(back) { try { return JSON.parse(readFileSync(join(back, '.index.json'), 'utf8')); } catch { return { created: [] }; } }
+function readIndex(back) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(back, '.index.json'), 'utf8'));
+    return parsed && typeof parsed === 'object' && Array.isArray(parsed.created) ? { created: parsed.created } : { created: [] };
+  } catch { return { created: [] }; }
+}
 void stepObjectiveBriefing; void statSync;

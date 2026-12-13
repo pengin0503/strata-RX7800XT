@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,55 +14,77 @@
 
 using namespace strata::kernels;
 
-static float* dev(size_t n, float v = 0.5f) {
-    float* p;
-    cudaMalloc((void**) &p, n * 4);
-    std::vector<float> h(n);
-    for (size_t i = 0; i < n; ++i) h[i] = v * (float) ((i * 2654435761u >> 12) % 1000) / 1000.0f + 0.01f;
-    cudaMemcpy(p, h.data(), n * 4, cudaMemcpyHostToDevice);
-    return p;
+namespace {
+void ck(cudaError_t err, const char* what) {
+    if (err == cudaSuccess) return;
+    std::fprintf(stderr, "CUDA error at %s: %s\n", what, cudaGetErrorString(err));
+    std::exit(1);
 }
 
+struct DevPool {
+    std::vector<void*> ptrs;
+    ~DevPool() {
+        for (void* p : ptrs) {
+            if (p) (void) cudaFree(p);
+        }
+    }
+    template <typename T>
+    T* alloc_bytes(size_t bytes, int init_byte = -1) {
+        void* p = nullptr;
+        ck(cudaMalloc(&p, bytes), "cudaMalloc");
+        ptrs.push_back(p);
+        if (init_byte >= 0) ck(cudaMemset(p, init_byte, bytes), "cudaMemset");
+        return static_cast<T*>(p);
+    }
+    float* alloc_f32(size_t n, float v = 0.5f) {
+        float* p = alloc_bytes<float>(n * sizeof(float));
+        std::vector<float> h(n);
+        for (size_t i = 0; i < n; ++i) h[i] = v * (float) ((i * 2654435761u >> 12) % 1000) / 1000.0f + 0.01f;
+        ck(cudaMemcpy(p, h.data(), n * sizeof(float), cudaMemcpyHostToDevice), "cudaMemcpy(f32)");
+        return p;
+    }
+};
+
+struct EventGuard {
+    cudaEvent_t ev = nullptr;
+    ~EventGuard() { if (ev) (void) cudaEventDestroy(ev); }
+};
+}   // namespace
+
 int main(int argc, char** argv) {
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
+    const int iters = std::max(1, argc > 1 ? std::atoi(argv[1]) : 200);
     const int N = 2560, B = 8, I = 7680;
-    float *h = dev(B * N), *xn = dev(B * N), *o = dev(B * N), *dyn = dev(B * 640), *base = dev(4 * N), *gamma = dev(I), *gate = dev(B * I), *up = dev(B * I);
-    float *q = dev(B * 4096), *k = dev(B * 1024), *qn = dev(B * 4096), *kb = dev(B * 1024), *tab = dev(B * 128), *xd = dev(5 * N / 32 * 8);
-    float *kr = dev((size_t) 2064 * 1024), *vr = dev((size_t) 2064 * 1024), *lg = dev((size_t) 7 * 106299), *tv = dev(7 * 16), *scr = dev(7 * 64 * 32), *hp = dev(7 * 256);
-    uint8_t* xq;
-    cudaMalloc((void**) &xq, 5 * N * 8 + 4096);
-    cudaMemset(xq, 1, 5 * N * 8);
-    int32_t *pos, *tok, *outt;
-    float* outp;
-    cudaMalloc((void**) &pos, 64);
-    cudaMalloc((void**) &tok, 7 * 16 * 4);
-    cudaMalloc((void**) &outt, 64);
-    cudaMalloc((void**) &outp, 64);
+    DevPool pool;
+    float *h = pool.alloc_f32(B * N), *xn = pool.alloc_f32(B * N), *o = pool.alloc_f32(B * N), *dyn = pool.alloc_f32(B * 640),
+          *base = pool.alloc_f32(4 * N), *gamma = pool.alloc_f32(I), *gate = pool.alloc_f32(B * I), *up = pool.alloc_f32(B * I);
+    float *q = pool.alloc_f32(B * 4096), *k = pool.alloc_f32(B * 1024), *qn = pool.alloc_f32(B * 4096), *kb = pool.alloc_f32(B * 1024),
+          *tab = pool.alloc_f32(B * 128), *xd = pool.alloc_f32(5 * N / 32 * 8);
+    float *kr = pool.alloc_f32((size_t) 2064 * 1024), *vr = pool.alloc_f32((size_t) 2064 * 1024), *lg = pool.alloc_f32((size_t) 7 * 106299),
+          *tv = pool.alloc_f32(7 * 16), *scr = pool.alloc_f32(7 * 64 * 32), *hp = pool.alloc_f32(7 * 256);
+    uint8_t* xq = pool.alloc_bytes<uint8_t>((size_t) 5 * N * 8 + 4096);
+    ck(cudaMemset(xq, 1, (size_t) 5 * N * 8), "cudaMemset(xq)");
+    int32_t* pos = pool.alloc_bytes<int32_t>(64);
+    int32_t* tok = pool.alloc_bytes<int32_t>(7 * 16 * 4, 0);
+    int32_t* outt = pool.alloc_bytes<int32_t>(64);
+    float* outp = pool.alloc_bytes<float>(64);
     int32_t hpos[16] = {100, 101, 102, 103, 104, 105, 106, 107};
-    cudaMemcpy(pos, hpos, 64, cudaMemcpyHostToDevice);
-    cudaMemset(tok, 0, 7 * 16 * 4);
-    uint16_t* cb;
-    cudaMalloc((void**) &cb, (size_t) 1000 * 256 * 2);
-    cudaMemset(cb, 0, (size_t) 1000 * 256 * 2);
-    float* part;
-    cudaMalloc((void**) &part, (size_t) kDf2MaxChunks * 8 * 32 * 130 * 4);
-    cudaMemset(part, 0, (size_t) kDf2MaxChunks * 8 * 32 * 130 * 4);
-    uint8_t* w;
-    cudaMalloc((void**) &w, (size_t) 640 * N * 34 / 32);
-    cudaMemset(w, 1, (size_t) 640 * N * 34 / 32);
-    float* y = dev(8 * 640);
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
+    ck(cudaMemcpy(pos, hpos, 64, cudaMemcpyHostToDevice), "cudaMemcpy(pos)");
+    uint16_t* cb = pool.alloc_bytes<uint16_t>((size_t) 1000 * 256 * 2, 0);
+    float* part = pool.alloc_bytes<float>((size_t) kDf2MaxChunks * 8 * 32 * 130 * 4, 0);
+    uint8_t* w = pool.alloc_bytes<uint8_t>((size_t) 640 * N * 34 / 32, 1);
+    float* y = pool.alloc_f32(8 * 640);
+    EventGuard a, b;
+    ck(cudaEventCreate(&a.ev), "cudaEventCreate(a)");
+    ck(cudaEventCreate(&b.ev), "cudaEventCreate(b)");
     auto time = [&](const char* name, const std::function<void()>& f) {
         f();
-        cudaDeviceSynchronize();
-        cudaEventRecord(a);
+        ck(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+        ck(cudaEventRecord(a.ev), "cudaEventRecord(a)");
         for (int i = 0; i < iters; ++i) f();
-        cudaEventRecord(b);
-        cudaEventSynchronize(b);
-        float ms;
-        cudaEventElapsedTime(&ms, a, b);
+        ck(cudaEventRecord(b.ev), "cudaEventRecord(b)");
+        ck(cudaEventSynchronize(b.ev), "cudaEventSynchronize(b)");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, a.ev, b.ev), "cudaEventElapsedTime");
         std::printf("%-28s %7.2f us\n", name, 1000.0 * ms / iters);
     };
     time("rms_quant (8 x 2560)", [&] { df2_rms_quant(h, gamma, xn, B, N, 1e-6f, xq, xd, nullptr); });

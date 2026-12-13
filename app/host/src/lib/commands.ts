@@ -10,7 +10,7 @@ import {
 } from './store';
 import { recentChats } from './recent-chats';
 
-export const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
+export const MOD = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform ?? '') ? '⌘' : 'Ctrl';
 interface AppCommand {
   id: string;
   label: string;
@@ -41,10 +41,10 @@ export const DESTINATIONS: { route: Route; label: string; icon: IconName; keywor
 export const APP_COMMANDS: AppCommand[] = [
   { id: 'new', label: 'New chat', hint: 'Start a new conversation; keep this one', group: 'Session', key: 'n', icon: 'new-chat', slash: ['new'], run: () => { const s = newSession(); go('chat', s.id); } },
   { id: 'palette', label: 'Command palette', group: 'Session', key: 'k', icon: 'search', palette: false, run: () => setPalette(!getState().paletteOpen) },
-  { id: 'sidebar', label: 'Show or hide sidebar', group: 'Session', key: 'b', icon: 'panel', run: () => window.innerWidth < 1280 ? setNavOpen(!getState().navOpen) : toggleRail() },
+  { id: 'sidebar', label: 'Show or hide sidebar', group: 'Session', key: 'b', icon: 'panel', run: () => (typeof window !== 'undefined' && window.innerWidth < 1280) ? setNavOpen(!getState().navOpen) : toggleRail() },
   { id: 'settings', label: 'Settings', group: 'Session', key: ',', icon: 'settings', palette: false, run: () => go('settings') },
   { id: 'shortcuts', label: 'Keyboard shortcuts', keywords: 'keys bindings help', group: 'Session', key: '/', icon: 'bolt', run: () => setShortcuts(!getState().shortcutsOpen) },
-  { id: 'dictation', label: 'Start or stop dictation', hint: 'Speak into the message box without sending', keywords: 'speech microphone voice transcribe', group: 'Session', key: 'd', shift: true, icon: 'mic', available: () => window.location.hash.startsWith('#/chat') && !getState().streaming, unavailable: 'Open a chat and wait for the current response to finish.', run: () => window.dispatchEvent(new Event('strata:dictation')) },
+  { id: 'dictation', label: 'Start or stop dictation', hint: 'Speak into the message box without sending', keywords: 'speech microphone voice transcribe', group: 'Session', key: 'd', shift: true, icon: 'mic', available: () => typeof window !== 'undefined' && window.location.hash.startsWith('#/chat') && !getState().streaming, unavailable: 'Open a chat and wait for the current response to finish.', run: () => typeof window !== 'undefined' && window.dispatchEvent(new Event('strata:dictation')) },
   { id: 'restart', label: 'Restart engine', hint: 'Reloads the model into memory', keywords: 'reboot refresh', group: 'Engine', key: 'r', shift: true, icon: 'refresh', danger: true, run: () => void restartEngine() },
   { id: 'unload', label: 'Unload model', hint: 'Frees model memory', keywords: 'eject stop vram', group: 'Engine', key: 'u', shift: true, icon: 'stop', danger: true, available: () => !!getState().library?.loaded, unavailable: 'No model is loaded.', run: () => void unloadModel() },
   { id: 'go:tuning', label: 'Model settings', group: 'Navigation', icon: 'engine', key: '5', alt: true, palette: false, slash: ['tune'], run: () => go('models') },
@@ -57,15 +57,15 @@ export const APP_COMMANDS: AppCommand[] = [
 /** All model version changes happen on the Model screen. */
 export function getCommands(): AppCommand[] {
   const state = getState();
-  const dark = state.theme === 'dark' || (state.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  const dark = state.theme === 'dark' || (state.theme === 'system' && typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches);
+  const recent = recentChats(state.sessions, state.activeSession);
   const commands: AppCommand[] = [
     ...APP_COMMANDS,
-    ...Array.from({ length: 6 }, (_, index) => ({ id: `chat:slot:${index + 1}`, label: `Chat ${index + 1}`, icon: 'chat' as const, group: 'Chat' as const, key: String(index + 1), hint: recentChats(state.sessions, state.activeSession)[index]?.title, available: () => !!recentChats(getState().sessions, getState().activeSession)[index], unavailable: 'No saved chat in this position.', run: () => { const session = recentChats(getState().sessions, getState().activeSession)[index]; if (session) { selectSession(session.id); go('chat', session.id); } } })),
+    ...Array.from({ length: 6 }, (_, index) => ({ id: `chat:slot:${index + 1}`, label: `Chat ${index + 1}`, icon: 'chat' as const, group: 'Chat' as const, key: String(index + 1), hint: recent[index]?.title, available: () => !!recentChats(getState().sessions, getState().activeSession)[index], unavailable: 'No saved chat in this position.', run: () => { const session = recentChats(getState().sessions, getState().activeSession)[index]; if (session) { selectSession(session.id); go('chat', session.id); } } })),
     ...DESTINATIONS.map(d => ({ id: `go:${d.route}`, label: d.label, icon: d.icon, keywords: d.keywords, key: d.key, alt: true, group: 'Navigation' as const, slash: d.slash ? [d.slash] : undefined, run: () => go(d.route) })),
     { id: 'theme', label: dark ? 'Switch to light theme' : 'Switch to dark theme', keywords: 'appearance colours', icon: dark ? 'sun' : 'moon', group: 'Session', run: () => setTheme(dark ? 'light' : 'dark') },
-
   ];
-  return commands.map(c=>({...c,binding:bindingFor(c.id,c.key?{key:c.key,mod:true,shift:!!c.shift,alt:!!c.alt}:null)}));
+  return commands.map(c => ({ ...c, binding: bindingFor(c.id, c.key ? { key: c.key, mod: true, shift: !!c.shift, alt: !!c.alt } : null) }));
 }
 export function runCommand(command: AppCommand | string) {
   const action = typeof command === 'string' ? getCommands().find(c => c.id === command) : command;
@@ -79,15 +79,14 @@ export function getSlashCommands() {
   })));
 }
 export function handleAppShortcut(e: KeyboardEvent) {
-  if (e.defaultPrevented || e.isComposing || getState().shortcutsOpen) return;
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.key === 'Process' || getState().shortcutsOpen) return;
   const meta = e.metaKey || e.ctrlKey;
-  const typing = (e.target as HTMLElement)?.matches('input, textarea, [contenteditable="true"]');
+  const typing = typeof Element !== 'undefined' && e.target instanceof Element && e.target.matches('input, textarea, [contenteditable="true"]');
   if (!meta) {
     if (e.key === '?' && !typing) { e.preventDefault(); setShortcuts(true); }
     if (e.key === 'Escape') {
       const state = getState();
       if (state.paletteOpen) setPalette(false);
-      else if (state.shortcutsOpen) setShortcuts(false);
       else if (state.navOpen) setNavOpen(false);
       else if (state.focus) setFocus(false);
     }
@@ -95,6 +94,6 @@ export function handleAppShortcut(e: KeyboardEvent) {
   }
   // Never override native text undo/redo while focused inside an input or composer (#7390).
   if (typing && (e.key === 'z' || e.key === 'Z' || e.key === 'y' || e.key === 'Y') && !e.altKey) return;
-  const command = getCommands().find(c => bindingEqual(c.binding??null,eventBinding(e)));
+  const command = getCommands().find(c => bindingEqual(c.binding ?? null, eventBinding(e)));
   if (command) { e.preventDefault(); runCommand(command); }
 }

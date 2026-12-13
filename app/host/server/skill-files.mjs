@@ -6,12 +6,24 @@
  * list (bundled, written, added, edited, switched on or off) into one folder the Harness is told to scan (`materializeSkills`), every time
  * anything changes. The Harness watches that folder, so a skill saved in the app is there for the next message without a restart.
  */
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 /** The note a skill's agent folder keeps of the files it copied from the skill's own folder, so a file taken out there is taken out here too (#6245). */
 const COPIED = '.strata-copied.json';
 export const SKILL_EXTRAS_LIMITS = { files: 500, bytes: 64 * 1024 * 1024, depth: 6, file: 16 * 1024 * 1024 };
+let atomicSeq = 0;
+
+function atomicWriteFileSync(filePath, content) {
+  const tmp = `${filePath}.tmp-${process.pid}-${++atomicSeq}`;
+  try {
+    writeFileSync(tmp, content, 'utf8');
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore cleanup error */ }
+    throw err;
+  }
+}
 
 /**
  * A skill's instructions refer to its own files ("run scripts/build.py", "use the template in assets/"). The agent reads `<agent skills>/<name>/`, so those
@@ -21,20 +33,32 @@ export const SKILL_EXTRAS_LIMITS = { files: 500, bytes: 64 * 1024 * 1024, depth:
  * @returns {string[]} the relative paths now copied
  */
 export function copySkillExtras(from, to, limits = SKILL_EXTRAS_LIMITS) {
+  if (typeof from !== 'string' || typeof to !== 'string' || from.includes('\0') || to.includes('\0')) return [];
+  const rawLimits = limits && typeof limits === 'object' ? limits : {};
+  const lim = {
+    files: Number.isFinite(rawLimits.files) && rawLimits.files >= 0 ? rawLimits.files : SKILL_EXTRAS_LIMITS.files,
+    bytes: Number.isFinite(rawLimits.bytes) && rawLimits.bytes >= 0 ? rawLimits.bytes : SKILL_EXTRAS_LIMITS.bytes,
+    depth: Number.isFinite(rawLimits.depth) && rawLimits.depth >= 0 ? rawLimits.depth : SKILL_EXTRAS_LIMITS.depth,
+    file: Number.isFinite(rawLimits.file) && rawLimits.file >= 0 ? rawLimits.file : SKILL_EXTRAS_LIMITS.file,
+  };
+  const toRoot = resolve(to);
   const found = [];
   let bytes = 0;
   const walk = (dir, rel, depth) => {
-    if (depth > limits.depth) return;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (found.length >= limits.files) return;
+    if (depth > lim.depth) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (found.length >= lim.files) return;
       const name = entry.name, relative = rel ? `${rel}/${name}` : name;
       if (!rel && name.toLowerCase() === 'skill.md') continue;
       if (entry.isDirectory()) {
         if (name.startsWith('.') || name === 'node_modules') continue;
         walk(join(dir, name), relative, depth + 1);
       } else if (entry.isFile() && !name.startsWith('.')) {
-        const size = statSync(join(dir, name)).size;
-        if (size > limits.file || bytes + size > limits.bytes) continue;
+        let size;
+        try { size = statSync(join(dir, name)).size; } catch { continue; }
+        if (size > lim.file || bytes + size > lim.bytes) continue;
         bytes += size;
         found.push(relative);
       }
@@ -42,20 +66,30 @@ export function copySkillExtras(from, to, limits = SKILL_EXTRAS_LIMITS) {
   };
   walk(from, '', 0);
   for (const relative of found) {
-    const source = join(from, ...relative.split('/')), target = join(to, ...relative.split('/'));
+    const parts = relative.split('/');
+    const source = join(from, ...parts);
+    const target = resolve(toRoot, ...parts);
+    if (!target.startsWith(toRoot + sep)) continue;
     let current = false;
-    try { const a = statSync(source), b = statSync(target); current = a.size === b.size && b.mtimeMs >= a.mtimeMs; } catch { /* not there yet */ }
+    try {
+      const targetLstat = lstatSync(target);
+      if (targetLstat.isSymbolicLink()) continue;
+      const a = statSync(source);
+      current = a.size === targetLstat.size && targetLstat.mtimeMs >= a.mtimeMs;
+    } catch { /* not there yet */ }
     if (!current) { mkdirSync(dirname(target), { recursive: true }); copyFileSync(source, target); }
   }
   let before = [];
   try { before = JSON.parse(readFileSync(join(to, COPIED), 'utf8')); } catch { /* the first copy */ }
   const now = new Set(found);
   for (const relative of Array.isArray(before) ? before : []) {
-    if (typeof relative === 'string' && !now.has(relative) && !relative.includes('..')) rmSync(join(to, ...relative.split('/')), { force: true });
+    if (typeof relative !== 'string' || !relative || now.has(relative) || relative.includes('\0') || relative.includes('\\')) continue;
+    const target = resolve(toRoot, ...relative.split('/'));
+    if (target.startsWith(toRoot + sep)) rmSync(target, { force: true });
   }
   const note = JSON.stringify(found);
   let same = false; try { same = readFileSync(join(to, COPIED), 'utf8') === note; } catch { /* not there yet */ }
-  if (!same) writeFileSync(join(to, COPIED), note);
+  if (!same) atomicWriteFileSync(join(to, COPIED), note);
   return found;
 }
 
@@ -79,7 +113,15 @@ export function parseSkillFile(text) {
   const field = key => {
     const line = new RegExp(`^${key}:\\s*(.*)$`, 'mi').exec(m[1])?.[1]?.trim();
     if (line === undefined) return null;
-    try { if (/^["']/.test(line)) return typeof JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) === 'string' ? JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) : line; } catch { /* plain scalar */ }
+    if (line.startsWith("'") && line.endsWith("'") && line.length >= 2) {
+      return line.slice(1, -1).replace(/''/g, "'");
+    }
+    try {
+      if (line.startsWith('"')) {
+        const parsed = JSON.parse(line);
+        return typeof parsed === 'string' ? parsed : line;
+      }
+    } catch { /* plain scalar */ }
     return line;
   };
   return { name: field('name'), title: field('title'), description: field('description'), body: raw.slice(m[0].length).trim() };
@@ -92,7 +134,7 @@ export function writeCreatedSkill(root, { name, description, body }) {
   const dir = join(root, id);
   if (existsSync(dir)) throw new Error(`You already have a skill called "${id}". Choose another name, or edit the one you have.`);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'SKILL.md'), skillFileText({ name: id, title: String(name).trim(), description, body }));
+  atomicWriteFileSync(join(dir, 'SKILL.md'), skillFileText({ name: id, title: String(name).trim(), description, body }));
   return id;
 }
 
@@ -111,8 +153,9 @@ export function materializeSkills(root, skills, folders = {}) {
   mkdirSync(root, { recursive: true });
   const manifest = readOwned(root);
   const keep = new Set();
-  for (const s of skills) {
-    const slug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
+  for (const s of Array.isArray(skills) ? skills : []) {
+    if (!s || typeof s !== 'object') continue;
+    const slug = skillSlug(String(s.id ?? '').replace(/^(?:ws|my)-/, '') || s.name);
     if (!slug || !s.body?.trim()) continue;
     let unique = slug, n = 2;
     // A folder the person put here by hand is theirs: a skill with the same name goes under another name instead of over it (#6857).
@@ -122,13 +165,14 @@ export function materializeSkills(root, skills, folders = {}) {
     mkdirSync(dir, { recursive: true });
     const triggerList = Array.isArray(s.triggers) ? s.triggers.map(t => String(t ?? '').trim()).filter(Boolean).slice(0, 6) : [];
     const baseDesc = `${s.name}. ${s.description ?? ''}`.trim();
-    const extraTriggers = triggerList.filter(t => !baseDesc.toLowerCase().includes(t.toLowerCase()));
+    const baseDescLower = baseDesc.toLowerCase();
+    const extraTriggers = triggerList.filter(t => !baseDescLower.includes(t.toLowerCase()));
     const fullDesc = extraTriggers.length ? `${baseDesc} (Triggers: ${extraTriggers.join(', ')})` : baseDesc;
     const text = skillFileText({ name: unique, description: fullDesc, body: s.body, hidden: s.enabled === false });
     const file = join(dir, 'SKILL.md');
     // Only a changed skill is rewritten: the agent watches this folder and treats every write as a change to its list.
     let same = false; try { same = readFileSync(file, 'utf8') === text; } catch { /* not there yet */ }
-    if (!same) writeFileSync(file, text);
+    if (!same) atomicWriteFileSync(file, text);
     const from = folderOf(s.id);
     if (from) { try { copySkillExtras(from, dir); } catch (e) { console.warn(`skills · could not copy the files of "${unique}":`, e.message); } }
   }
@@ -137,8 +181,9 @@ export function materializeSkills(root, skills, folders = {}) {
     if (!entry.isDirectory() || keep.has(entry.name) || !isOwned(root, entry.name, manifest)) continue;
     try { moveAside(root, entry.name); } catch (e) { console.warn(`skills · could not move the folder of the removed skill "${entry.name}" aside; it stays:`, e.message); }
   }
-  writeOwned(root, [...keep]);
-  return [...keep];
+  const kept = [...keep];
+  writeOwned(root, kept);
+  return kept;
 }
 
 /** The note the agent skills folder keeps of the folders Strata wrote in it. Not a folder, so the agent's scan skips it. */
@@ -147,15 +192,16 @@ const OWNED = '.strata-skills.json';
 export const SKILLS_REMOVED = 'skills-removed';
 export const KEEP_ARCHIVED_SKILLS = 40;
 export const MAX_ARCHIVED_SKILLS_BYTES = 128 * 1024 * 1024;
-const KEEP_REMOVED = KEEP_ARCHIVED_SKILLS;
+const LOOKS_WRITTEN_RE = /^---\nname: [^\n]*\n(?:title: "[^\n]*"\n)?description: "[^\n]*"\n(?:disable-model-invocation: true\n)?---\n\n/;
 
-function directoryBytes(root) {
+function directoryBytes(root, depth = 0) {
+  if (depth > 16) return 0;
   let total = 0;
   let entries;
   try { entries = readdirSync(root, { withFileTypes: true }); } catch { return 0; }
   for (const entry of entries) {
     const full = join(root, entry.name);
-    if (entry.isDirectory()) total += directoryBytes(full);
+    if (entry.isDirectory()) total += directoryBytes(full, depth + 1);
     else if (entry.isFile()) {
       try { total += statSync(full).size; } catch { /* ignore */ }
     }
@@ -167,7 +213,9 @@ function directoryBytes(root) {
 function readOwned(root) {
   try {
     const note = JSON.parse(readFileSync(join(root, OWNED), 'utf8'));
-    if (Array.isArray(note?.folders)) return new Set(note.folders.filter(name => typeof name === 'string' && name && !/[\\/]/.test(name) && name !== '..'));
+    if (note && typeof note === 'object' && !Array.isArray(note) && Array.isArray(note.folders)) {
+      return new Set(note.folders.filter(name => typeof name === 'string' && name && !/[\\/\0]/.test(name) && name !== '.' && name !== '..'));
+    }
   } catch { /* no note yet, or one that cannot be read */ }
   return null;
 }
@@ -175,7 +223,7 @@ function readOwned(root) {
 function writeOwned(root, names) {
   const note = JSON.stringify({ folders: [...names].sort() });
   let same = false; try { same = readFileSync(join(root, OWNED), 'utf8') === note; } catch { /* not there yet */ }
-  if (!same) writeFileSync(join(root, OWNED), note);
+  if (!same) atomicWriteFileSync(join(root, OWNED), note);
 }
 
 /** A folder Strata made: named in the note, or holding the copy note of `copySkillExtras` (every folder 0.2.20 wrote for a skill that has a folder of its own). */
@@ -187,7 +235,7 @@ function isOwned(root, name, manifest) {
 function looksWritten(root, name) {
   try {
     const text = readFileSync(join(root, name, 'SKILL.md'), 'utf8');
-    return text.startsWith(`---\nname: ${name}\n`) && /^---\nname: [^\n]*\n(?:title: "[^\n]*"\n)?description: "[^\n]*"\n(?:disable-model-invocation: true\n)?---\n\n/.test(text);
+    return text.startsWith(`---\nname: ${name}\n`) && LOOKS_WRITTEN_RE.test(text);
   } catch { return false; }
 }
 
@@ -199,12 +247,20 @@ function isForeign(root, name, manifest) {
 }
 
 /** Move a user-created or workspace skill folder into `skills-removed/<name>-<time>` (#7209). */
-export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REMOVED, maxBytes = MAX_ARCHIVED_SKILLS_BYTES } = {}) {
-  const cleanName = basename(sourceDir).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'skill';
+export function archiveSkillFolder(sourceDir, removedRoot, opts) {
+  if (typeof sourceDir !== 'string' || typeof removedRoot !== 'string' || sourceDir.includes('\0') || removedRoot.includes('\0')) {
+    throw new TypeError('Invalid skill archive path.');
+  }
+  const { maxCount: rawMaxCount = KEEP_ARCHIVED_SKILLS, maxBytes: rawMaxBytes = MAX_ARCHIVED_SKILLS_BYTES } = opts && typeof opts === 'object' ? opts : {};
+  const parsedMaxCount = Number(rawMaxCount);
+  const parsedMaxBytes = Number(rawMaxBytes);
+  const maxCount = Number.isFinite(parsedMaxCount) && parsedMaxCount >= 0 ? Math.floor(parsedMaxCount) : KEEP_ARCHIVED_SKILLS;
+  const maxBytes = Number.isFinite(parsedMaxBytes) && parsedMaxBytes >= 0 ? parsedMaxBytes : MAX_ARCHIVED_SKILLS_BYTES;
+  const cleanName = basename(sourceDir).replace(/[^\p{L}\p{N}._-]/gu, '-').replace(/^\.+/, '').replace(/^-+|-+$/g, '').slice(0, 64) || 'skill';
   mkdirSync(removedRoot, { recursive: true });
   const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
   try { renameSync(sourceDir, to); } catch {
-    cpSync(sourceDir, to, { recursive: true });
+    cpSync(sourceDir, to, { recursive: true, verbatimSymlinks: true });
     rmSync(sourceDir, { recursive: true, force: true });
   }
   try {
@@ -216,19 +272,17 @@ export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REM
         try { mtimeMs = statSync(full).mtimeMs; } catch { /* ignore */ }
         return { name: e.name, full, mtimeMs };
       })
-      .sort((a, b) => a.name.localeCompare(b.name) || a.mtimeMs - b.mtimeMs);
+      .sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
     while (entries.length > maxCount) {
       const gone = entries.shift();
       rmSync(gone.full, { recursive: true, force: true });
     }
-    if (Number.isFinite(maxBytes) && maxBytes >= 0) {
-      const sized = entries.map(e => ({ ...e, bytes: directoryBytes(e.full) }));
-      let totalBytes = sized.reduce((sum, e) => sum + e.bytes, 0);
-      while (sized.length > 0 && totalBytes > maxBytes) {
-        const oldest = sized.shift();
-        rmSync(oldest.full, { recursive: true, force: true });
-        totalBytes -= oldest.bytes;
-      }
+    const sized = entries.map(e => ({ ...e, bytes: directoryBytes(e.full) }));
+    let totalBytes = sized.reduce((sum, e) => sum + e.bytes, 0);
+    while (sized.length > 0 && totalBytes > maxBytes) {
+      const oldest = sized.shift();
+      rmSync(oldest.full, { recursive: true, force: true });
+      totalBytes -= oldest.bytes;
     }
   } catch { /* the backups are a convenience */ }
   return to;

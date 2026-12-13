@@ -4,6 +4,9 @@
  * `source.rpcId`) and the idle agent opens a turn for it, so nothing was following the session and the reply never reached the page. This watches an idle session and says once when a new turn begins.
  */
 
+const DEFAULT_MAX_MS = 2 * 60 * 60_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 /** The events that open a turn on the session. */
 export const WAKE_EVENTS = new Set(['turn/start', 'user/message', 'step/start']);
 
@@ -18,7 +21,7 @@ export const WAKE_EVENTS = new Set(['turn/start', 'user/message', 'step/start'])
  *                                                    the chat. Without it the first snapshot is taken as the past.
  * @returns {{ close: () => void }}
  */
-export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs = 2 * 60 * 60_000, after }) {
+export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs = DEFAULT_MAX_MS, after }) {
   let cursor = -1;
   let done = false;
   let ready = false;
@@ -28,23 +31,26 @@ export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs 
     if (done) return;
     done = true;
     clearTimeout(timer);
-    try { stream?.close(); } catch { /* already closed */ }
+    timer = null;
+    const activeStream = stream;
+    stream = null;
+    try { activeStream?.close(); } catch { /* already closed */ }
     try { onClose(); } catch { /* best effort */ }
   };
   const see = event => {
-    if (done || !ready || !event || event.seq <= cursor) return;
+    if (done || !ready || !event || !Number.isFinite(event.seq) || event.seq <= cursor) return;
     cursor = event.seq;
     if (WAKE_EVENTS.has(event.type)) { close(); onWake(event.seq); }
   };
-  stream = gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
+  const opened = gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
     onItem: item => {
-      if (done) return;
+      if (done || !item || typeof item !== 'object') return;
       // A re-opened stream (the socket came back) starts with a fresh snapshot: a turn that began while it was away is in its records.
       if (item.type === 'snapshot') {
         if (!ready) {
           ready = true;
           // The gap between the end of our turn and this watch: what the session did after `after` is in the snapshot's records.
-          if (!Number.isInteger(after) || after < 0) { cursor = item.cursor ?? -1; return; }
+          if (!Number.isInteger(after) || after < 0) { cursor = Number.isInteger(item.cursor) ? item.cursor : -1; return; }
           cursor = after;
         }
         for (const r of item.records ?? []) if (r?.type === 'event') see(r.event);
@@ -53,9 +59,16 @@ export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs 
       }
       if (item.type === 'event') see(item.event);
     },
+    onEnd: () => close(),
     onError: () => close(),
   });
-  timer = setTimeout(close, maxMs);
-  timer.unref?.();
+  if (done) {
+    try { opened?.close(); } catch { /* already closed */ }
+  } else {
+    stream = opened;
+    const waitMs = Number.isFinite(maxMs) && maxMs >= 0 ? Math.min(maxMs, MAX_TIMEOUT_MS) : DEFAULT_MAX_MS;
+    timer = setTimeout(close, waitMs);
+    timer.unref?.();
+  }
   return { close, get active() { return !done; } };
 }

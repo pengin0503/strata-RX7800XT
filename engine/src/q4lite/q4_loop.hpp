@@ -47,8 +47,11 @@ private:
     std::vector<Lora> core_;               // [(pass - 1) * core_len + core layer][2]
     std::vector<Lora> coda_;               // [coda layer][2]
     std::vector<float> cd_;                // cd_omega per coda layer
-    float *d_ns_ = nullptr, *d_tmp_ = nullptr, *d_flag_ = nullptr;
+    float *d_ns_ = nullptr, *d_tmp_ = nullptr, *d_flag_ = nullptr, *d_ones_ = nullptr;
     std::vector<float> h_flag_;
+    enum FlagState : int { kFlagMixed = 0, kFlagZero = 1, kFlagOne = 2 };
+    FlagState flag_state_ = kFlagMixed;
+    int flag_valid_n_ = 0;
     int passes_ = 0, D_ = 0, hc_ = 0, n_layers_ = 0, max_tokens_ = 0, device_ = 0, rank_mix_ = 0;
     int core_start_ = 12, core_end_ = 28, coda_n_ = 12;
     int64_t close_pos_ = INT64_MAX;        // position of the first </think> token of the sequence (INT64_MAX: none yet)

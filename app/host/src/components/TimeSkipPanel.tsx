@@ -3,9 +3,8 @@ import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { plainTimeSkipError, replayTimeSkip, setTimeSkipResult, stopTimeSkip } from '../lib/store';
-import { realTimeSkipDocuments, timeSkipCheckOutcomes, timeSkipDocumentMarkdown, timeSkipDocuments, timeSkipExample, timeSkipResultState, type TimeSkipDocument, type TimeSkipRun, type TimeSkipVersion } from '../lib/time-skip';
+import { isForkJob, realTimeSkipDocuments, timeSkipCheckOutcomes, timeSkipDocumentMarkdown, timeSkipDocuments, timeSkipExample, timeSkipResultState, type TimeSkipDocument, type TimeSkipRun, type TimeSkipVersion } from '../lib/time-skip';
 import { TimeSkipWorking } from './TimeSkipWorking';
-import { isForkJob } from '../lib/time-skip';
 import { FloatingMenu } from './FloatingMenu';
 import { TimeSkipCompare } from './TimeSkipCompare';
 import { Btn, Dialog, Icon } from './ui';
@@ -19,6 +18,8 @@ function VersionTabs({ version, onChange, done, fork }: {
     return <div className="ts-version-tabs" role="tablist" aria-label={tr("Result version")} data-version={version}>
     <span className="ts-tab-selection" aria-hidden="true"/>
     {tr(options.map((which, i) => <button key={which} type="button" role="tab" id={`ts-result-tab-${which}`} aria-controls="ts-result" aria-selected={version === which} tabIndex={version === which ? 0 : -1} onClick={() => onChange(which)} onKeyDown={event => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Process')
+                    return;
                 if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
                     return;
                 event.preventDefault();
@@ -43,7 +44,7 @@ function ImageResult({ document, original, compare }: {
       {tr(compare && original?.image ? <>
         <img className="ts-image-original" src={original.image.url} alt={tr(original.image.alt)} style={{ clipPath: `inset(0 ${100 - position}% 0 0)` }}/>
         <span className="ts-image-divider" style={{ left: `${position}%` }} aria-hidden="true"><span><Icon name="chevron" size={11}/><Icon name="chevron" size={11}/></span></span>
-        <input type="range" min="0" max="100" value={position} aria-label={tr("Image comparison divider")} aria-valuetext={`${position}% original, ${100 - position}% updated`} onChange={event => setPosition(Number(event.target.value))}/>
+        <input type="range" min="0" max="100" value={position} aria-label={tr("Image comparison divider")} aria-valuetext={`${position}% original, ${100 - position}% updated`} onChange={event => { const v = Number(event.target.value); if (Number.isFinite(v)) setPosition(Math.min(100, Math.max(0, v))); }} onKeyDown={event => { if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Process') { if (event.key === 'Enter' || event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); } return; } }}/>
       </> : null)}
     </div>
     <figcaption>{tr(compare ? <><Icon name="sliders" size={12}/>{tr("Drag to compare")}</> : 'Sample image · 1200 × 900')}</figcaption>
@@ -57,19 +58,23 @@ function ResultDocument({ document, original, highlight = false, label, imageCom
     imageCompare?: boolean;
 }) {
     const oldLines = new Set(original?.code?.split('\n'));
-    const goal = document.successCheck.match(/^(\d+) of (\d+) testers complete setup\.$/);
-    const total = goal ? Math.min(20, Number(goal[2])) : 0;
+    const goal = (document.successCheck ?? '').match(/^(\d+) of (\d+) testers complete setup\.$/);
+    const total = goal ? Math.min(20, Math.max(0, Number(goal[2]) || 0)) : 0;
+    const steps = Array.isArray(document.steps) ? document.steps : [];
     return <article className="ts-document" data-updated={highlight || undefined}>
     <header><Icon name={document.image ? 'image' : 'file'} size={15}/><h3>{tr(document.title)}</h3><span className="ts-doc-label">{tr(label ?? (imageCompare ? 'Compare' : highlight ? 'Updated' : 'Original'))}</span></header>
     {document.image ? <ImageResult document={document} original={original} compare={imageCompare}/>
             : document.code ? <pre aria-label={`${document.title} · ${tr('code')}`}><code>{document.code.split('\n').map((line, i) => <span key={i} data-changed={highlight && !oldLines.has(line) || undefined}>{line}{'\n'}</span>)}</code></pre>
-                : <ol>{tr(document.steps.map((step, i) => <li key={step} style={{ '--ts-order': i } as React.CSSProperties} data-changed={highlight && original?.steps[i] !== step || undefined}><span className="ts-step-icon"><Icon name={step.startsWith('Invite') ? 'chat' : step.startsWith('Collect') ? 'clock' : 'tool'} size={15}/></span><span>{tr(step)}</span><span className="ts-step-number" aria-hidden="true">{tr(String(i + 1).padStart(2, '0'))}</span></li>))}</ol>}
-    {tr(!document.image && !document.hideCheck ? <section className="ts-success" data-defined={document.successCheck !== 'Not defined' || undefined}><h4><Icon name="shield" size={13}/>{tr("Success check")}{tr(goal ? <span>{tr("Setup goal")}</span> : null)}</h4><p>{tr(document.successCheck)}</p>{tr(goal ? <div className="ts-goal" aria-hidden="true"><div>{tr(Array.from({ length: total }, (_, i) => <i key={i} data-filled={i < Number(goal[1]) || undefined}/>))}</div><span>{tr(goal[1])}<small>/{tr(goal[2])}</small></span></div> : null)}</section> : null)}
+                : <ol>{tr(steps.map((step, i) => <li key={`${i}-${step}`} style={{ '--ts-order': i } as React.CSSProperties} data-changed={highlight && original?.steps?.[i] !== step || undefined}><span className="ts-step-icon"><Icon name={step.startsWith('Invite') ? 'chat' : step.startsWith('Collect') ? 'clock' : 'tool'} size={15}/></span><span>{tr(step)}</span><span className="ts-step-number" aria-hidden="true">{tr(String(i + 1).padStart(2, '0'))}</span></li>))}</ol>}
+    {tr(!document.image && !document.hideCheck ? <section className="ts-success" data-defined={document.successCheck !== 'Not defined' || undefined}><h4><Icon name="shield" size={13}/>{tr("Success check")}{tr(goal ? <span>{tr("Setup goal")}</span> : null)}</h4><p>{tr(document.successCheck)}</p>{tr(goal ? <div className="ts-goal" aria-hidden="true"><div>{tr(Array.from({ length: total }, (_, i) => <i key={i} data-filled={i < (Number(goal[1]) || 0) || undefined}/>))}</div><span>{tr(goal[1])}<small>/{tr(goal[2])}</small></span></div> : null)}</section> : null)}
   </article>;
 }
 function RealDetails({ run }: { run: TimeSkipRun }) {
-    const job = run.job!;
+    const job = run.job;
+    if (!job)
+        return null;
     const outcomes = timeSkipCheckOutcomes(run);
+    const attempts = Array.isArray(job.attempts) ? job.attempts : [];
     return <>
     <h4>{tr("Checks")}</h4>
     {outcomes.length ? <div className="ts-check-table" role="table" aria-label={tr("Checks")}>
@@ -78,7 +83,7 @@ function RealDetails({ run }: { run: TimeSkipRun }) {
     </div> : <p className="ts-prompt">{tr("No checks are set up for this folder, so nothing was judged automatically. Look at the two versions and choose which to keep.")}</p>}
     <h4>{tr("History")}</h4>
     <ol className="ts-history"><li><Icon name="file" size={14}/><span>{tr("Original saved")}<span>{tr("Preserved before any changes.")}</span></span></li>
-      {job.attempts.map(a => <li key={a.index}><Icon name={a.decision === 'reject' ? 'x' : 'check'} size={14}/><span>{tr('Revision {0}', [a.index])}<span>{a.reason}</span></span></li>)}</ol>
+      {attempts.map(a => <li key={a.index}><Icon name={a.decision === 'reject' ? 'x' : 'check'} size={14}/><span>{tr('Revision {0}', [a.index])}<span>{a.reason}</span></span></li>)}</ol>
     {job.error ? <p className="ts-prompt"><strong>{tr("What went wrong")}</strong>{plainTimeSkipError(job.error)}</p> : null}
   </>;
 }
@@ -109,19 +114,23 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
     const workingReal = real && !frame.done;
     const realEmpty = real && frame.done && !compareReal;
     useEffect(() => {
-        if (!panel.current)
+        if (!panel.current || typeof ResizeObserver === 'undefined')
             return;
-        const observer = new ResizeObserver(entries => setWide(entries[0].contentRect.width > 650));
+        const observer = new ResizeObserver(entries => {
+            const width = entries[0]?.contentRect?.width;
+            if (typeof width === 'number' && Number.isFinite(width))
+                setWide(width > 650);
+        });
         observer.observe(panel.current);
         return () => observer.disconnect();
     }, [inline]);
     useEffect(() => {
-        setNow(Date.now());
-        if (run.completedAt)
+        if (run.completedAt || real || frame.done)
             return;
+        setNow(Date.now());
         const timer = setInterval(() => setNow(Date.now()), 250);
         return () => clearInterval(timer);
-    }, [run.id, run.startedAt, run.completedAt]);
+    }, [run.id, run.startedAt, run.completedAt, real, frame.done]);
     useEffect(() => { setVersion(run.retainedVersion ?? 'updated'); setDetails(false); setMenu(false); setImageCompare(false); }, [run.id, run.startedAt, run.retainedVersion]);
     function openResult(which: TimeSkipVersion) {
         const document = documents[which];
@@ -149,7 +158,7 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
       <div className="ts-content">
         <div className="ts-heading"><h2 aria-live="polite"><span className="ts-status-icon">{tr(!frame.done ? <span className="ts-activity"/> : <Icon name={kept === 'original' ? 'file' : 'shield'} size={21}/>)}</span><span>{tr(forkRun && frame.done && (run.job?.files?.length ?? 0) > 0 ? (run.retainedVersion === 'original' ? 'Version A kept' : run.retainedVersion === 'updated' ? 'Version B kept' : 'Two versions to compare') : status)}</span></h2></div>
         <p className="ts-caption">{tr(forkRun && frame.done ? 'A and B each went all the way through. Keep the one you like.' : frame.done ? kept === 'original' ? 'The updated result is still available.' : 'The original is always available.' : frame.pass === 2 ? 'Trying one more revision. Your progress is saved.' : run.job ? 'Working on a copy of your files.' : 'Improving the saved draft.')}</p>
-        {tr(workingReal ? <TimeSkipWorking run={run} sessionId={sessionId}/> : compareReal ? <><TimeSkipCompare jobId={run.job!.id} files={run.job!.files!} more={run.job!.moreFiles ?? 0}/></> : realEmpty ? <p className="ts-empty">{tr(frame.done && run.job?.phase && ['failed', 'cancelled', 'interrupted'].includes(run.job.phase) ? 'Nothing was kept from this run. Your files were not changed.' : 'The assistant did not change anything, so there is nothing to compare. Your files were not changed.')}</p> : <>
+        {tr(workingReal ? <TimeSkipWorking run={run} sessionId={sessionId}/> : compareReal && run.job ? <><TimeSkipCompare jobId={run.job.id} files={run.job.files ?? []} more={run.job.moreFiles ?? 0}/></> : realEmpty ? <p className="ts-empty">{tr(frame.done && run.job?.phase && ['failed', 'cancelled', 'interrupted'].includes(run.job.phase) ? 'Nothing was kept from this run. Your files were not changed.' : 'The assistant did not change anything, so there is nothing to compare. Your files were not changed.')}</p> : <>
         {tr(expanded ? <div className="ts-compare-heading"><h3>{tr("Compare results")}</h3><Btn size="sm" variant="ghost" icon="contract" onClick={() => onCompare(false)}>{tr(inline ? 'Back to chat' : 'Done comparing')}</Btn></div> : null)}
         <div className="ts-switch-row" data-comparing={expanded || undefined}>
           <VersionTabs version={version} onChange={which => { setVersion(which); setImageCompare(false); }} done={frame.done} fork={forkRun}/>
@@ -167,7 +176,7 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
           </section>))}
         </div> : <div id="ts-result" role="tabpanel" aria-labelledby={`ts-result-tab-${version}`} className="ts-selected" key={version}>{tr(result(version))}</div>)}
         </>)}
-        {tr(!compareReal && ready && (!real || documents.changes.length > 0) ? <section className="ts-changes"><h3><Icon name="sliders" size={14}/>{tr("What changed")}<span>{tr(documents.changes.length)}{tr(" updates")}</span></h3><ul>{tr(documents.changes.map((change, i) => <li key={change}><Icon name={i === documents.changes.length - 1 ? 'shield' : 'pencil'} size={14}/><span>{tr(change)}</span><Icon name="check" size={11}/></li>))}</ul></section> : null)}
+        {tr(!compareReal && ready && (!real || documents.changes.length > 0) ? <section className="ts-changes"><h3><Icon name="sliders" size={14}/>{tr("What changed")}<span>{tr(documents.changes.length)}{tr(" updates")}</span></h3><ul>{tr(documents.changes.map((change, i) => <li key={`${i}-${change}`}><Icon name={i === documents.changes.length - 1 ? 'shield' : 'pencil'} size={14}/><span>{tr(change)}</span><Icon name="check" size={11}/></li>))}</ul></section> : null)}
         {tr(!real && kept === 'original' && frame.done ? <div className="ts-restored" role="status"><span>{tr("Original restored in this example.")}</span><button onClick={() => restore('updated')}>{tr("Undo")}</button></div> : null)}
         {real && forkRun && frame.done && (run.job?.files?.length ?? 0) > 0 ? <section className="ts-keep" aria-label={tr('Keep a version')}>
           <p>{tr(run.retainedVersion === 'original' ? 'Version A is in your files.' : run.retainedVersion === 'updated' ? 'Version B is in your files.' : 'Your files are unchanged. Choose the version to put in your folder; you can switch later.')}</p>
@@ -194,7 +203,7 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
       </div>
     </div>
     <footer className="ts-footer"><div>{tr(sideBySide ? <Btn onClick={() => openResult('original')} icon="file">{tr("Open original")}</Btn> : null)}<Btn variant="secondary" className="btn-neutral" block disabled={(sideBySide || version === 'updated') && !ready} onClick={() => openResult(sideBySide ? 'updated' : version)}><Icon name="file" size={15}/>{tr(!sideBySide && version === 'original' ? 'Open original' : 'Open result')}<Icon name="chevron" size={12} className="timeskip-card-arrow"/></Btn><button ref={menuAnchor} className="st-btn st-btn--icon" aria-label={tr("More Time-skip actions")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis" size={17}/></button></div></footer>
-    {tr(menu ? <FloatingMenu anchor={menuAnchor.current} title={tr("Time-skip actions")} onClose={() => setMenu(false)}><button role="menuitem" className="menu__item" disabled={!frame.done} onClick={() => restore(kept === 'original' ? 'updated' : 'original')}><Icon name="branch"/>{tr(kept === 'original' ? 'Keep updated result' : 'Restore original result')}</button>{real ? (!frame.done ? <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); void stopTimeSkip(sessionId, run.id); }}><Icon name="stop"/>{tr("Stop Time-skip")}</button> : null) : <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); onCompare(false); replayTimeSkip(sessionId, run.id); }}><Icon name="refresh"/>{tr("Replay example")}</button>}</FloatingMenu> : null)}
+    {tr(menu ? <FloatingMenu anchor={menuAnchor.current} title={tr("Time-skip actions")} onClose={() => setMenu(false)}><button role="menuitem" className="menu__item" disabled={!frame.done} onClick={() => restore(kept === 'original' ? 'updated' : 'original')}><Icon name="branch"/>{tr(kept === 'original' ? 'Keep updated result' : 'Restore original result')}</button>{real ? (!frame.done ? <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); void Promise.resolve(stopTimeSkip(sessionId, run.id)).catch(() => undefined); }}><Icon name="stop"/>{tr("Stop Time-skip")}</button> : null) : <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); onCompare(false); replayTimeSkip(sessionId, run.id); }}><Icon name="refresh"/>{tr("Replay example")}</button>}</FloatingMenu> : null)}
   </aside>;
     return inline ? content : <Dialog open title={tr("Time-skip")} onClose={onClose} sheet wide={expanded} className="ts-dialog">{tr(content)}</Dialog>;
 }

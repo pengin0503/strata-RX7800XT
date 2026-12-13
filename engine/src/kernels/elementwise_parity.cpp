@@ -99,16 +99,18 @@ int main(int argc, char** argv) {
         if (positive) ++bad;
 
         float *d_a = nullptr, *d_dt = nullptr, *d_sa = nullptr, *d_g = nullptr;
-        check(cudaMalloc(&d_a, n * 4), "a");
-        check(cudaMalloc(&d_dt, n * 4), "dt");
-        check(cudaMalloc(&d_sa, n * 4), "sa");
-        check(cudaMalloc(&d_g, n * 4), "g");
-        check(cudaMemcpy(d_a, alpha.data(), n * 4, cudaMemcpyHostToDevice), "ca");
-        check(cudaMemcpy(d_dt, dt.data(), n * 4, cudaMemcpyHostToDevice), "cd");
-        check(cudaMemcpy(d_sa, a.data(), n * 4, cudaMemcpyHostToDevice), "cs");
+        const size_t nbytes = (size_t) n * sizeof(float);
+        check(cudaMalloc(&d_a, nbytes), "a");
+        check(cudaMalloc(&d_dt, nbytes), "dt");
+        check(cudaMalloc(&d_sa, nbytes), "sa");
+        check(cudaMalloc(&d_g, nbytes), "g");
+        check(cudaMemcpy(d_a, alpha.data(), nbytes, cudaMemcpyHostToDevice), "ca");
+        check(cudaMemcpy(d_dt, dt.data(), nbytes, cudaMemcpyHostToDevice), "cd");
+        check(cudaMemcpy(d_sa, a.data(), nbytes, cudaMemcpyHostToDevice), "cs");
         strata::kernels::gdn_gate(d_a, d_dt, d_sa, d_g, 1, H_V, nullptr);
+        check(cudaGetLastError(), "gdn_gate launch");
         std::vector<float> got((size_t) n);
-        check(cudaMemcpy(got.data(), d_g, n * 4, cudaMemcpyDeviceToHost), "cg");
+        check(cudaMemcpy(got.data(), d_g, nbytes, cudaMemcpyDeviceToHost), "cg");
 
         const double rel = rel_l1(want, got);
         std::printf("  %-44s rel %.3e\n", "gdn_gate vs the reference", rel);
@@ -167,11 +169,13 @@ int main(int argc, char** argv) {
             want[(size_t) i] = (float) (v / (1.0 + std::exp(-v)));
         }
         float* d_x = nullptr;
-        check(cudaMalloc(&d_x, n * 4), "sx");
-        check(cudaMemcpy(d_x, x.data(), n * 4, cudaMemcpyHostToDevice), "csx");
+        const size_t nbytes = (size_t) n * sizeof(float);
+        check(cudaMalloc(&d_x, nbytes), "sx");
+        check(cudaMemcpy(d_x, x.data(), nbytes, cudaMemcpyHostToDevice), "csx");
         strata::kernels::silu_inplace(d_x, n, nullptr);
+        check(cudaGetLastError(), "silu_inplace launch");
         std::vector<float> got((size_t) n);
-        check(cudaMemcpy(got.data(), d_x, n * 4, cudaMemcpyDeviceToHost), "csg");
+        check(cudaMemcpy(got.data(), d_x, nbytes, cudaMemcpyDeviceToHost), "csg");
         const double rel = rel_l1(want, got);
         std::printf("\n  %-44s rel %.3e\n", "silu (double) vs the reference", rel);
         if (!(rel <= 1e-7)) { std::printf("    *** over 1e-7 ***\n"); ++bad; }
@@ -188,20 +192,24 @@ int main(int argc, char** argv) {
 
         float* d_x = nullptr;
         uint16_t* d_h = nullptr;
-        check(cudaMalloc(&d_x, n * 4), "ex");
-        check(cudaMalloc(&d_h, n * 2), "eh");
-        check(cudaMemcpy(d_x, x.data(), n * 4, cudaMemcpyHostToDevice), "cex");
+        const size_t fbytes = (size_t) n * sizeof(float);
+        const size_t hbytes = (size_t) n * sizeof(uint16_t);
+        check(cudaMalloc(&d_x, fbytes), "ex");
+        check(cudaMalloc(&d_h, hbytes), "eh");
+        check(cudaMemcpy(d_x, x.data(), fbytes, cudaMemcpyHostToDevice), "cex");
         strata::kernels::scale_inplace(d_x, n, s, nullptr);
+        check(cudaGetLastError(), "scale_inplace launch");
         std::vector<float> got((size_t) n);
-        check(cudaMemcpy(got.data(), d_x, n * 4, cudaMemcpyDeviceToHost), "ceg");
+        check(cudaMemcpy(got.data(), d_x, fbytes, cudaMemcpyDeviceToHost), "ceg");
         int diff = 0;
         for (int i = 0; i < n; ++i) if (got[(size_t) i] != want[(size_t) i]) ++diff;
         std::printf("  %-44s %d of %d differ\n", "scale_inplace is exact", diff, n);
         if (diff) ++bad;
 
         strata::kernels::f32_to_f16_bulk(d_x, d_h, n, nullptr);
+        check(cudaGetLastError(), "f32_to_f16_bulk launch");
         std::vector<uint16_t> h((size_t) n);
-        check(cudaMemcpy(h.data(), d_h, n * 2, cudaMemcpyDeviceToHost), "ceh");
+        check(cudaMemcpy(h.data(), d_h, hbytes, cudaMemcpyDeviceToHost), "ceh");
         int hbad = 0;
         for (int i = 0; i < n; ++i)
             if (h[(size_t) i] != strata::kernels::f16_from_f32(got[(size_t) i])) ++hbad;
@@ -247,15 +255,7 @@ int main(int argc, char** argv) {
         const std::vector<float> rival_sum = ref(true, false);    // what gdn_l2_norm computes
         const std::vector<float> rival_now = ref(false, false);   // the (1+w)-vs-w / no-weight confusion
 
-        auto rel = [&](const std::vector<float>& a, const std::vector<float>& b) {
-            double d = 0, m = 0;
-            for (size_t i = 0; i < a.size(); ++i) {
-                d += std::fabs((double) a[i] - (double) b[i]);
-                m += std::fabs((double) a[i]);
-            }
-            return d / (m > 1e-30 ? m : 1e-30);
-        };
-        const double r_sum = rel(want, rival_sum), r_now = rel(want, rival_now);
+        const double r_sum = rel_l1(want, rival_sum), r_now = rel_l1(want, rival_now);
         std::printf("  %-44s %.2f%% apart\n", "sum-vs-mean is observable", r_sum * 100);
         std::printf("  %-44s %.2f%% apart\n", "with-w-vs-without-w is observable", r_now * 100);
         // `sqrt(cols)` = 16 for the first and the weight's own spread for the second; a fixture that cannot
@@ -270,10 +270,11 @@ int main(int argc, char** argv) {
         check(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "c rmsx");
         check(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "c rmsw");
         strata::kernels::rms_norm_weighted(d_x, d_w, rows, cols, eps, nullptr);
+        check(cudaGetLastError(), "rms_norm_weighted launch");
         std::vector<float> got((size_t) (rows * cols));
-        check(cudaMemcpy(got.data(), d_x, got.size() * 4, cudaMemcpyDeviceToHost), "c rmsg");
+        check(cudaMemcpy(got.data(), d_x, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "c rmsg");
 
-        const double r_got = rel(want, got);
+        const double r_got = rel_l1(want, got);
         double worst = 0;
         for (size_t i = 0; i < got.size(); ++i) {
             const double m = std::fabs((double) want[i]);
@@ -298,7 +299,8 @@ int main(int argc, char** argv) {
         const std::vector<float> want_null = ref(false, false);
         check(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "c rmsx2");
         strata::kernels::rms_norm_weighted(d_x, nullptr, rows, cols, eps, nullptr);
-        check(cudaMemcpy(got.data(), d_x, got.size() * 4, cudaMemcpyDeviceToHost), "c rmsn");
+        check(cudaGetLastError(), "rms_norm_weighted null-w launch");
+        check(cudaMemcpy(got.data(), d_x, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "c rmsn");
         int null_bad = 0;
         for (size_t i = 0; i < got.size(); ++i)
             if (std::fabs((double) got[i] - (double) want_null[i]) > 1e-6) ++null_bad;
@@ -312,7 +314,7 @@ int main(int argc, char** argv) {
     // row boundary and partial CUDA block. Compare bits with a scalar CPU decoder.
     // Volatile materializes the multiply so this oracle cannot silently use FMA.
     {
-        cudaStream_t stream;
+        cudaStream_t stream = nullptr;
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "embedding stream");
         std::mt19937 rng(77);
         std::uniform_real_distribution<float> values(-2.0f, 2.0f);
@@ -366,6 +368,7 @@ int main(int argc, char** argv) {
                                 ds + (size_t) row * row_groups,
                                 with_offset ? dof + (size_t) row * row_groups : nullptr,
                                 n, bits, bias, group, out + 1, stream);
+                            check(cudaGetLastError(), "embedding_gather launch");
                             check(cudaMemcpyAsync(got.data(), out, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "embedding result");
                             check(cudaStreamSynchronize(stream), "embedding sync");
                             for (int i = 0; i < n; ++i) {
@@ -377,8 +380,8 @@ int main(int argc, char** argv) {
                             // Capturing the gather proves that it has no hidden synchronization.
                             // A following scale also checks that it uses the caller's stream.
                             if (row == 1) {
-                                cudaGraph_t graph;
-                                cudaGraphExec_t exec;
+                                cudaGraph_t graph = nullptr;
+                                cudaGraphExec_t exec = nullptr;
                                 check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "embedding capture");
                                 strata::kernels::embedding_gather(dc + (size_t) row * row_bytes,
                                     ds + (size_t) row * row_groups,
@@ -386,7 +389,11 @@ int main(int argc, char** argv) {
                                     n, bits, bias, group, out + 1, stream);
                                 strata::kernels::scale_inplace(out + 1, n, 2.0f, stream);
                                 check(cudaStreamEndCapture(stream, &graph), "embedding capture end");
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION < 12000
+                                check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "embedding instantiate");
+#else
                                 check(cudaGraphInstantiate(&exec, graph, 0), "embedding instantiate");
+#endif
                                 check(cudaGraphLaunch(exec, stream), "embedding replay");
                                 check(cudaMemcpyAsync(got.data(), out, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "embedding graph result");
                                 check(cudaStreamSynchronize(stream), "embedding graph sync");
@@ -431,6 +438,7 @@ int main(int argc, char** argv) {
         check(cudaMalloc(&dy, n * 2), "bf16 y");
         check(cudaMemcpy(dx, bits.data(), n * 4, cudaMemcpyHostToDevice), "bf16 cx");
         strata::kernels::f32_to_bf16_bulk(dx, dy, (int64_t) n, nullptr);
+        check(cudaGetLastError(), "f32_to_bf16_bulk launch");
         std::vector<uint16_t> got(n);
         check(cudaMemcpy(got.data(), dy, n * 2, cudaMemcpyDeviceToHost), "bf16 cy");
         int wrong = 0;
@@ -451,6 +459,7 @@ int main(int argc, char** argv) {
         check(cudaMalloc(&dq, 64 * 2), "q8 out");
         check(cudaMemcpy(db, blk.data(), blk.size(), cudaMemcpyHostToDevice), "q8 cblk");
         strata::kernels::dequant_bf16(8, db, 0, 2, 32, dq, nullptr);
+        check(cudaGetLastError(), "dequant_bf16 launch");
         check(cudaDeviceSynchronize(), "dequant_bf16");
         std::vector<uint16_t> q(64);
         check(cudaMemcpy(q.data(), dq, 64 * 2, cudaMemcpyDeviceToHost), "q8 cout");

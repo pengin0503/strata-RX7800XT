@@ -76,6 +76,19 @@ class TestAgyDeadEndChecker(unittest.TestCase):
                 self.assertIn("Verdict: CONDITIONAL-GO \u2014 ", out_lin)
                 self.assertIn("Linux KFD", out_lin)
 
+    def test_redesigned_precision_experiment_is_conditional(self) -> None:
+        code, out = self._run_cli("--idea", "STRATA_KV_FP8=1", "--changed-mechanism",
+                                  "Per-head scaling with FP16 outlier fallback")
+        self.assertEqual(code, 0)
+        self.assertIn("CONDITIONAL-GO", out)
+        self.assertIn("Per-head scaling", out)
+
+    def test_changed_mechanism_does_not_override_queue_safety(self) -> None:
+        code, out = self._run_cli("--target", "GPU_MAX_HW_QUEUES=6",
+                                  "--changed-mechanism", "New scheduler")
+        self.assertEqual(code, 2)
+        self.assertIn("NO-GO", out)
+
     def test_new_candidate_is_go(self) -> None:
         code, out = self._run_cli(
             "--target", "STRATA_GDN_FUSE_V2=1", "--os", "linux-headless"

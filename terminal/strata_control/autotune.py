@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import statistics
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -143,43 +144,67 @@ class TuneResult:
 
 # --------------------------------------------------------------------------- pure decision rules
 
+def _pos_finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and f > 0 else None
+
+
 def metric(run: dict[str, Any] | RunResult, use: str) -> float | None:
     """The number a configuration is judged on (6.1): decode speed for chat; for coding the geometric mean of decode
     speed and long-prompt speed (the 4K prompt when no long one was measured)."""
     get = (lambda k: run.get(k)) if isinstance(run, dict) else (lambda k: getattr(run, k, None))
     if use == "prompt":                       # a prompt-only knob (the chunk size): long-prompt speed, the 4K prompt otherwise
-        p = get("pp_long_tok_s") or get("pp_tok_s")
-        return float(p) if p else None
-    d = get("decode_tok_s")
-    if not d:
+        p = _pos_finite(get("pp_long_tok_s")) or _pos_finite(get("pp_tok_s"))
+        return p
+    d = _pos_finite(get("decode_tok_s"))
+    if d is None:
         return None
-    if get("load_tok_s"):                     # #4821: a tune run with --concurrency judges on all the requests' tokens per second
-        return float(get("load_tok_s"))
+    load_s = _pos_finite(get("load_tok_s"))
+    if load_s is not None:                    # #4821: a tune run with --concurrency judges on all the requests' tokens per second
+        return load_s
     if use == "coding":
-        p = get("pp_long_tok_s") or get("pp_tok_s")
-        if p:
+        p = _pos_finite(get("pp_long_tok_s")) or _pos_finite(get("pp_tok_s"))
+        if p is not None:
             return math.sqrt(d * p)
-    return float(d)
+    return d
+
+
+def _finite_list(values: list[float]) -> list[float]:
+    out: list[float] = []
+    for v in values:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            if math.isfinite(fv):
+                out.append(fv)
+    return out
 
 
 def median_ratio(ratios: list[float]) -> float | None:
-    return statistics.median(ratios) if ratios else None
+    clean = _finite_list(ratios)
+    return statistics.median(clean) if clean else None
 
 
 def accept_threshold(margin: float, aa_gap: float, drift: float) -> float:
     """How far above 1.0 a median ratio has to be: the margin, or twice the noise the base runs showed (6.7 rule 3)."""
-    return 1.0 + max(margin, 2.0 * aa_gap, 2.0 * drift)
+    m = float(margin) if isinstance(margin, (int, float)) and not isinstance(margin, bool) and math.isfinite(float(margin)) else 0.0
+    aa = float(aa_gap) if isinstance(aa_gap, (int, float)) and not isinstance(aa_gap, bool) and math.isfinite(float(aa_gap)) else 0.0
+    dr = float(drift) if isinstance(drift, (int, float)) and not isinstance(drift, bool) and math.isfinite(float(drift)) else 0.0
+    return 1.0 + max(m, 2.0 * aa, 2.0 * dr)
 
 
 def is_win(ratios: list[float], pp_ratios: list[float], *, threshold: float, need: int | None = None) -> bool:
     """A win: the median ratio beats the threshold, enough rounds were faster, and the prompt speed lost at most 2%."""
-    if not ratios:
+    clean = _finite_list(ratios)
+    if not clean or not math.isfinite(threshold):
         return False
-    need = len(ratios) if need is None else need
-    faster = sum(1 for r in ratios if r > 1.0)
-    if faster < need or statistics.median(ratios) < threshold:
+    need = len(clean) if need is None else need
+    faster = sum(1 for r in clean if r > 1.0)
+    if faster < need or statistics.median(clean) < threshold:
         return False
-    if pp_ratios and statistics.median(pp_ratios) < 0.98:
+    clean_pp = _finite_list(pp_ratios)
+    if clean_pp and statistics.median(clean_pp) < 0.98:
         return False
     return True
 
@@ -229,7 +254,7 @@ class Tuner:
         return self.clock() - self.started - self.waited_s
 
     def _say(self, stage: str, message: str, **extra: Any) -> None:
-        elapsed = self._elapsed()
+        elapsed = max(0.0, self._elapsed())
         avg = statistics.mean(self.run_times) if self.run_times else 150.0
         remaining = max(0, self.planned_runs - self.done_runs)
         eta = min(max(0.0, self.o.budget_s - elapsed), remaining * avg) if self.planned_runs else None
@@ -377,10 +402,14 @@ class Tuner:
             r.reason_code = r.reason_code or "noisy_but_nothing_better"
         base = (r.base or {}).get("decode_tok_s")
         tuned = (r.chosen or {}).get("decode_tok_s")
+        noise_spread = (r.noise or {}).get("spread")
+        noise_drift = (r.noise or {}).get("drift")
+        spread_val = float(noise_spread) if isinstance(noise_spread, (int, float)) and not isinstance(noise_spread, bool) and math.isfinite(float(noise_spread)) else 0.0
+        drift_val = float(noise_drift) if isinstance(noise_drift, (int, float)) and not isinstance(noise_drift, bool) and math.isfinite(float(noise_drift)) else 0.0
         r.values = {"gain_pct": r.gain_pct, "gain_decode_pct": r.gain_decode_pct, "base_tok_s": base, "tuned_tok_s": tuned,
-                    "noise_pct": round(100 * (r.noise or {}).get("spread", 0.0), 1) if r.noise else None,
-                    "drift_pct": round(100 * (r.noise or {}).get("drift", 0.0), 1) if r.noise else None,
-                    "minutes": round(r.seconds / 60.0 - r.waited_s / 60.0, 1), "pairs": r.pairs, "faster_pairs": r.faster_pairs,
+                    "noise_pct": round(100 * spread_val, 1) if r.noise else None,
+                    "drift_pct": round(100 * drift_val, 1) if r.noise else None,
+                    "minutes": round(max(0.0, r.seconds / 60.0 - r.waited_s / 60.0), 1), "pairs": r.pairs, "faster_pairs": r.faster_pairs,
                     "not_tried": r.not_tried}
 
     def _spec(self) -> RequestSet:
@@ -428,9 +457,13 @@ class Tuner:
         r.base = base1.to_dict()
         r.facts = dict(base1.facts)
         self.ctx.facts = dict(base1.facts)
-        if base1.vram_used_mib is not None and self.total_vram is None:
-            cards = [g for g in self.system().get("gpus", []) if g.get("vram_total_mib")]
-            self.total_vram = sum(g["vram_total_mib"] for g in cards) if cards else None
+        if _pos_finite(base1.vram_used_mib) is not None and self.total_vram is None:
+            all_cards = [g for g in (self.system().get("gpus") or []) if isinstance(g, dict)]
+            expected_vendor = {"hip": "amd", "cuda": "nvidia", "sycl": "intel"}.get(self.ctx.backend)
+            vendor_cards = [g for g in all_cards if g.get("vendor") == expected_vendor] if expected_vendor else []
+            pool = vendor_cards or all_cards
+            vrams = [v for g in pool if (v := _pos_finite(g.get("vram_total_mib"))) is not None]
+            self.total_vram = int(sum(vrams)) if vrams else None
         r.per_request = pr_rows
         r.classes = tune_knobs.machine_classes(self.ctx)
 
@@ -529,7 +562,7 @@ class Tuner:
             end_base = self._run(self.base_args, {}, spec, "base end")
             if end_base.status == "PASS":
                 self.base_runs.append(end_base)
-        mb = [metric(b, o.use) for b in self.base_runs if metric(b, o.use)]
+        mb = [m for b in self.base_runs if (m := metric(b, o.use)) is not None]
         aa = abs(mb[1] / mb[0] - 1.0) if len(mb) >= 2 else 0.0
         drift = abs(mb[-1] / mb[0] - 1.0) if len(mb) >= 3 else (aa if len(mb) == 2 else 0.0)
         spread = (max(mb) / min(mb) - 1.0) if len(mb) >= 2 else 0.0
@@ -553,10 +586,13 @@ class Tuner:
                     ratios.append(mc / mbb)
                 # the other side of the trade: prompt speed for a decode knob, decode speed for a prompt knob
                 if um == "prompt":
-                    if c.decode_tok_s and b.decode_tok_s:
-                        pps.append(c.decode_tok_s / b.decode_tok_s)
-                elif c.pp_tok_s and b.pp_tok_s:
-                    pps.append(c.pp_tok_s / b.pp_tok_s)
+                    cd, bd = _pos_finite(c.decode_tok_s), _pos_finite(b.decode_tok_s)
+                    if cd is not None and bd is not None:
+                        pps.append(cd / bd)
+                else:
+                    cp, bp = _pos_finite(c.pp_tok_s), _pos_finite(b.pp_tok_s)
+                    if cp is not None and bp is not None:
+                        pps.append(cp / bp)
             rep.pairs = len(ratios)
             rep.faster = sum(1 for x in ratios if x > 1.0)
             rep.ratio_decode = round(statistics.median(ratios), 4) if ratios else None
@@ -592,9 +628,9 @@ class Tuner:
                 n = o.confirm_pairs or 2
                 self._say("confirm", "Confirming the combined result against your current settings")
                 final_pairs = self._confirm(chosen_args, chosen_env, spec, n, fu)
-                ratios = [metric(c, fu) / metric(b, fu) for b, c in final_pairs if metric(c, fu) and metric(b, fu)]
-                pps = [c.decode_tok_s / b.decode_tok_s for b, c in final_pairs if c.decode_tok_s and b.decode_tok_s] if fu == "prompt" \
-                    else [c.pp_tok_s / b.pp_tok_s for b, c in final_pairs if c.pp_tok_s and b.pp_tok_s]
+                ratios = [mc / mb_ for b, c in final_pairs if (mc := metric(c, fu)) is not None and (mb_ := metric(b, fu)) is not None]
+                pps = [cd / bd for b, c in final_pairs if (cd := _pos_finite(c.decode_tok_s)) is not None and (bd := _pos_finite(b.decode_tok_s)) is not None] if fu == "prompt" \
+                    else [cp / bp for b, c in final_pairs if (cp := _pos_finite(c.pp_tok_s)) is not None and (bp := _pos_finite(b.pp_tok_s)) is not None]
                 need = max(2, int(math.ceil(0.8 * len(ratios)))) if len(ratios) >= 5 else len(ratios)
                 if not (ratios and is_win(ratios, pps, threshold=threshold, need=need)):
                     # the stack did not hold; fall back to the best single winner, which already won its own pairs
@@ -631,7 +667,8 @@ class Tuner:
 
         # ---- result
         if end_base is not None and end_base.status == "PASS" and drift > 0.03 and winners:
-            gain_guess = statistics.median([metric(c, fu) / metric(b, fu) for b, c in final_pairs]) - 1.0 if final_pairs else 0.0
+            guess_ratios = [mc / mb_ for b, c in final_pairs if (mc := metric(c, fu)) and (mb_ := metric(b, fu))]
+            gain_guess = statistics.median(guess_ratios) - 1.0 if guess_ratios else 0.0
             if gain_guess < 2 * drift:
                 chosen_args, chosen_env, winners, final_pairs = {}, {}, [], []
                 per_request_chosen = {}
@@ -679,27 +716,30 @@ class Tuner:
         r.answers = {"class": cls, "fields": sorted(set(fields)), "default_repeatable": not tune_knobs.default_unsteady(self.ctx)}
         if final_pairs:
             fu = fu_final
-            ratios = [metric(c, fu) / metric(b, fu) for b, c in final_pairs if metric(c, fu) and metric(b, fu)]
-            pps = [c.pp_tok_s / b.pp_tok_s for b, c in final_pairs if c.pp_tok_s and b.pp_tok_s]
+            ratios = [mc / mb_ for b, c in final_pairs if (mc := metric(c, fu)) is not None and (mb_ := metric(b, fu)) is not None]
+            pps = [cp / bp for b, c in final_pairs if (cp := _pos_finite(c.pp_tok_s)) is not None and (bp := _pos_finite(b.pp_tok_s)) is not None]
             r.pairs = len(ratios)
             r.faster_pairs = sum(1 for x in ratios if x > 1.0)
             r.gain_pct = round(100 * (statistics.median(ratios) - 1.0), 1) if ratios else 0.0
             r.gain_pp_pct = round(100 * (statistics.median(pps) - 1.0), 1) if pps else 0.0
-            dec = [c.decode_tok_s / b.decode_tok_s for b, c in final_pairs if c.decode_tok_s and b.decode_tok_s]
+            dec = [cd / bd for b, c in final_pairs if (cd := _pos_finite(c.decode_tok_s)) is not None and (bd := _pos_finite(b.decode_tok_s)) is not None]
             r.gain_decode_pct = round(100 * (statistics.median(dec) - 1.0), 1) if dec else 0.0
             c_runs = [c for _, c in final_pairs]
-            r.chosen = {"decode_tok_s": round(statistics.median([c.decode_tok_s for c in c_runs if c.decode_tok_s]), 2)
-                        if any(c.decode_tok_s for c in c_runs) else None,
+            c_dec = [v for c in c_runs if (v := _pos_finite(c.decode_tok_s)) is not None]
+            c_pp = [v for c in c_runs if (v := _pos_finite(c.pp_tok_s)) is not None]
+            c_ppl = [v for c in c_runs if (v := _pos_finite(c.pp_long_tok_s)) is not None]
+            c_rss = [v for c in c_runs if (v := _pos_finite(c.rss_peak_mib)) is not None]
+            c_vram = [v for c in c_runs if (v := _pos_finite(c.vram_used_mib)) is not None]
+            r.chosen = {"decode_tok_s": round(statistics.median(c_dec), 2) if c_dec else None,
                         # #5324: the 4K prompt's speed is what a recheck measures again, so it is the one kept as pp4k; the long prompt's
                         # (a 96K prompt of the quick tune) is kept apart, never in its place
-                        "pp_tok_s": round(statistics.median([c.pp_tok_s for c in c_runs if c.pp_tok_s]), 1)
-                        if any(c.pp_tok_s for c in c_runs) else None,
-                        "pp_long_tok_s": round(statistics.median([c.pp_long_tok_s for c in c_runs if c.pp_long_tok_s]), 1)
-                        if any(c.pp_long_tok_s for c in c_runs) else None,
-                        "rss_peak_mib": max([c.rss_peak_mib for c in c_runs if c.rss_peak_mib] or [None]) if any(c.rss_peak_mib for c in c_runs) else None,
-                        "vram_used_mib": max([c.vram_used_mib for c in c_runs if c.vram_used_mib] or [None]) if any(c.vram_used_mib for c in c_runs) else None}
+                        "pp_tok_s": round(statistics.median(c_pp), 1) if c_pp else None,
+                        "pp_long_tok_s": round(statistics.median(c_ppl), 1) if c_ppl else None,
+                        "rss_peak_mib": max(c_rss) if c_rss else None,
+                        "vram_used_mib": max(c_vram) if c_vram else None}
         elif r.outcome == "improved" and per_request_chosen:
-            r.gain_pct = r.gain_decode_pct = round(100 * ((r.per_request_confirm or {}).get("ratio", 1.0) - 1.0), 1)
+            pr_ratio = _pos_finite((r.per_request_confirm or {}).get("ratio"))
+            r.gain_pct = r.gain_decode_pct = round(100 * ((pr_ratio if pr_ratio is not None else 1.0) - 1.0), 1)
             r.pairs = len((r.per_request_confirm or {}).get("ratios", []))
             r.faster_pairs = sum(1 for x in (r.per_request_confirm or {}).get("ratios", []) if x > 1.0)
             r.chosen = dict(r.base)
@@ -773,7 +813,14 @@ class Tuner:
         if not points:
             return []
         own = tune_knobs._current(self.ctx.base_args, "--spec-min-p")
-        control = ("control", float(own)) if own not in (None, "") and self.ctx.backend != "metal" else None
+        control = None
+        if own not in (None, "") and self.ctx.backend != "metal":
+            try:
+                own_f = float(own)
+                if math.isfinite(own_f):
+                    control = ("control", own_f)
+            except (TypeError, ValueError):
+                control = None
         rounds = 3
         default: dict[int, list[float]] = {}
         vals: dict[tuple[str, Any], dict[int, float]] = {pt: {} for pt in points + ([control] if control else [])}
@@ -783,13 +830,13 @@ class Tuner:
             for item in order:
                 self._check_cancel()
                 if item is None:
-                    d = eng.decode_once(None, 200)
-                    if d:
+                    d = _pos_finite(eng.decode_once(None, 200))
+                    if d is not None:
                         default.setdefault(rnd, []).append(d)
                 else:
                     key = "spec_min_p" if item[0] == "control" else item[0]
-                    d = eng.decode_once({key: item[1]}, 200)
-                    if d:
+                    d = _pos_finite(eng.decode_once({key: item[1]}, 200))
+                    if d is not None:
                         vals[item][rnd] = d
         ref = {i: statistics.mean(v) for i, v in default.items() if v}
         ctl = [vals[control][i] / ref[i] for i in range(rounds) if control and i in vals[control] and i in ref] if control else []
@@ -820,8 +867,8 @@ class Tuner:
                 got: dict[str, list[float]] = {"d": [], "t": []}
                 for who in (("d", "t") if i % 2 == 0 else ("t", "d")):
                     for _ in range(2):
-                        v = eng.decode_once(chosen if who == "t" else None, 200)
-                        if v:
+                        v = _pos_finite(eng.decode_once(chosen if who == "t" else None, 200))
+                        if v is not None:
                             got[who].append(v)
                 if got["d"] and got["t"]:
                     ratios.append(statistics.mean(got["t"]) / statistics.mean(got["d"]))
@@ -895,27 +942,94 @@ def model_gib_of(args: list[str]) -> float:
             for f in group:
                 if str(f) not in seen:
                     seen.add(str(f))
-                    total += f.stat().st_size
+                    try:
+                        total += f.stat().st_size
+                    except OSError:
+                        pass
     return round(total / 1024 ** 3, 1)
+
+
+def _probe_all_gpus() -> list[dict[str, Any]]:
+    """Discover both NVIDIA and AMD GPUs on heterogeneous Linux hosts (ROCm + CUDA coexistence)."""
+    from pathlib import Path
+    cards = [dict(g) for g in (tune_machine.gpus() or []) if isinstance(g, dict)]
+    if not sys.platform.startswith("linux") or any(g.get("vendor") == "amd" for g in cards):
+        return cards
+    drm = Path("/sys/class/drm")
+    if not drm.is_dir():
+        return cards
+    amd_cards: list[dict[str, Any]] = []
+    for card in sorted(drm.glob("card[0-9]*"), key=lambda p: int(p.name[4:]) if p.name[4:].isdigit() else 999):
+        if "-" in card.name:
+            continue
+        dev = card / "device"
+        try:
+            vendor = (dev / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
+        except OSError:
+            continue
+        if vendor != "0x1002":
+            continue
+        total_p = dev / "mem_info_vram_total"
+        if not total_p.is_file():
+            continue
+        try:
+            total_b = int(total_p.read_text(encoding="utf-8", errors="replace").strip())
+        except (OSError, ValueError):
+            continue
+        if total_b <= 0:
+            continue
+        used_b = 0
+        try:
+            used_b = max(0, int((dev / "mem_info_vram_used").read_text(encoding="utf-8", errors="replace").strip()))
+        except (OSError, ValueError):
+            pass
+        name = "AMD GPU"
+        for label in ("product_name", "uevent"):
+            try:
+                raw = (dev / label).read_text(encoding="utf-8", errors="replace").strip()
+                if label == "product_name" and raw:
+                    name = raw
+                    break
+            except OSError:
+                continue
+        total_mib = total_b // (1024 * 1024)
+        used_mib = used_b // (1024 * 1024)
+        amd_cards.append({
+            "vendor": "amd",
+            "name": name,
+            "vram_total_mib": total_mib,
+            "vram_free_mib": max(0, total_mib - used_mib),
+        })
+    if any(c["vram_total_mib"] > 2048 for c in amd_cards):
+        amd_cards = [c for c in amd_cards if c["vram_total_mib"] > 2048]
+    for amd_idx, c in enumerate(amd_cards):
+        cards.append({"index": amd_idx, **c})
+    return cards
 
 
 def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts: Options,
                         engine_flags: list[str] | None = None, system: dict[str, Any] | None = None,
                         family: str | None = None) -> tune_knobs.Context:
     args = split_args(cfg.get("args") or [])
-    system = system or {"memory": tune_machine.memory(), "gpus": tune_machine.gpus(), "cpu": tune_machine.cpu()}
+    system = system or {"memory": tune_machine.memory(), "gpus": _probe_all_gpus(), "cpu": tune_machine.cpu()}
+    cards = [g for g in (system.get("gpus") or []) if isinstance(g, dict)]
+    cfg_backend = cfg.get("backend") if isinstance(cfg.get("backend"), str) and cfg.get("backend") else None
+    backend = engine_backend or cfg_backend or (
+        "cuda" if any(g.get("vendor") == "nvidia" for g in cards) else
+        "hip" if any(g.get("vendor") == "amd" for g in cards) else "cpu")
+    expected_vendor = {"hip": "amd", "cuda": "nvidia", "sycl": "intel"}.get(backend)
+    pool = [g for g in cards if g.get("vendor") == expected_vendor] if expected_vendor else cards
+    pool = pool or cards
     gpu_cfg = cfg.get("gpu")
-    wanted = gpu_cfg if isinstance(gpu_cfg, list) else ([gpu_cfg] if isinstance(gpu_cfg, int) else None)
-    cards = system.get("gpus") or []
-    used = [g for g in cards if not wanted or g.get("index") in wanted] or cards
+    wanted = gpu_cfg if isinstance(gpu_cfg, list) else (
+        [gpu_cfg] if isinstance(gpu_cfg, int) and not isinstance(gpu_cfg, bool) else None)
+    used = [g for g in pool if not wanted or g.get("index") in wanted] or pool
     ctx_tokens = 32768
     for i, a in enumerate(args):
         if a == "--max-context" and i + 1 < len(args) and str(args[i + 1]).isdigit():
             ctx_tokens = int(args[i + 1])
     mem = system.get("memory") or {}
     cpu = system.get("cpu") or {}
-    backend = engine_backend or ("cuda" if any(g.get("vendor") == "nvidia" for g in cards) else
-                                 "hip" if any(g.get("vendor") == "amd" for g in cards) else "cpu")
     arch = None
     if backend == "hip":
         try:
@@ -923,9 +1037,10 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
             arch = archs[0] if archs else None
         except Exception:  # noqa: BLE001
             arch = None
+    vram_vals = [int(v) for g in used if (v := _pos_finite(g.get("vram_total_mib"))) is not None]
     return tune_knobs.Context(
         backend=backend, family=family or detect_family(args), gpu_count=max(1, len(used)),
-        vram_mib=min((g["vram_total_mib"] for g in used if g.get("vram_total_mib")), default=0),
+        vram_mib=min(vram_vals, default=0),
         ram_gib=int((mem.get("total_mib") or 0) // 1024), model_gib=model_gib_of(args),
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,
@@ -975,34 +1090,37 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
             return out
         out["measured"] = {"decode_tok_s": run.decode_tok_s, "pp4k_tok_s": run.pp_tok_s, "rss_peak_mib": run.rss_peak_mib,
                            "vram_peak_mib": run.vram_used_mib}
-        sd, sp = stored.get("decode_tok_s"), stored.get("pp4k_tok_s")
+        sd, sp = _pos_finite(stored.get("decode_tok_s")), _pos_finite(stored.get("pp4k_tok_s"))
+        run_d, run_p = _pos_finite(run.decode_tok_s), _pos_finite(run.pp_tok_s)
         if "pp_long_tok_s" not in stored:
             # #5324: a preset saved before the long prompt's speed had a key of its own may hold that speed (a 96K prompt) as pp4k: a 4K
             # recheck cannot be compared with it, so its prompt speed is not judged (answers and memory still are); a new tune writes both
             sp = None
         problems: list[str] = []
-        if sd and run.decode_tok_s and run.decode_tok_s < 0.95 * sd:
-            problems.append(f"answers are {100 * (1 - run.decode_tok_s / sd):.0f}% slower than when it was saved")
-        if sp and run.pp_tok_s and run.pp_tok_s < 0.95 * sp:
+        if sd and run_d and run_d < 0.95 * sd:
+            problems.append(f"answers are {100 * (1 - run_d / sd):.0f}% slower than when it was saved")
+        if sp and run_p and run_p < 0.95 * sp:
             again = one(args, env, "Checking prompt speed once more")
-            if again.status == "PASS" and again.pp_tok_s and again.pp_tok_s >= 0.95 * sp:
+            again_p = _pos_finite(again.pp_tok_s)
+            if again.status == "PASS" and again_p and again_p >= 0.95 * sp:
                 out["notes"].append("prompt speed varied between starts; the second start was fine")
             else:
                 problems.append("long prompts are slower than when it was saved")
-        for key, got in (("rss_peak_mib", run.rss_peak_mib), ("vram_peak_mib", run.vram_used_mib)):
-            ref = stored.get(key)
+        for key, got in (("rss_peak_mib", _pos_finite(run.rss_peak_mib)), ("vram_peak_mib", _pos_finite(run.vram_used_mib))):
+            ref = _pos_finite(stored.get(key))
             if ref and got and got > 1.05 * ref:
                 problems.append("it now uses more memory than when it was saved")
                 break
         if engine_changed:
             base = one(base_args, {}, "Checking against the standard settings")
-            if base.status != "PASS" or not base.decode_tok_s or not run.decode_tok_s:
+            base_d = _pos_finite(base.decode_tok_s)
+            if base.status != "PASS" or base_d is None or run_d is None:
                 out.update(verdict="inconclusive", reason="The standard settings could not be measured.",
                            seconds=round(clock() - t0, 1))
                 return out
-            if run.decode_tok_s < base.decode_tok_s:
+            if run_d < base_d:
                 problems.append("the standard settings are now faster than the saved ones")
-            out["baseline"] = {"decode_tok_s": base.decode_tok_s, "pp4k_tok_s": base.pp_tok_s}
+            out["baseline"] = {"decode_tok_s": base_d, "pp4k_tok_s": base.pp_tok_s}
         out["problems"] = problems
         out["verdict"] = "retune" if problems else "keep"
         out["reason"] = ("Still as fast as when it was saved." if not problems else "; ".join(problems))

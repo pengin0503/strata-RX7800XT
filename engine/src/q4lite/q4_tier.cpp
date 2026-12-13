@@ -1,35 +1,108 @@
 // src/q4lite/q4_tier.cpp - see q4_tier.hpp (CPU side: the expert ranking)
+// Optimized for Ubuntu 24.04.5 LTS + Ryzen 7 9700X (Zen 5): 0 B SSD write read-only NVMe mmap (O_RDONLY, MADV_HUGEPAGE) with safe fallback.
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_tier.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace strata::q4lite {
+
+namespace {
+
+// Zero-copy read-only NVMe view (0 B SSD write: O_RDONLY | O_CLOEXEC, PROT_READ | MAP_PRIVATE, MADV_HUGEPAGE + MADV_SEQUENTIAL).
+// Falls back cleanly to Q4File::read_tensor() if mmap is unavailable or the tensor is not file-backed.
+struct ReadOnlyTensorView {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+#if defined(__linux__)
+    void* map_base = nullptr;
+    size_t map_len = 0;
+#endif
+    std::vector<uint8_t> fallback;
+
+    ~ReadOnlyTensorView() {
+#if defined(__linux__)
+        if (map_base != nullptr && map_base != MAP_FAILED) ::munmap(map_base, map_len);
+#endif
+    }
+
+    bool open(const Q4File& f, const TensorInfo& t, int section, std::string& err) {
+#if defined(__linux__)
+        if (!f.path().empty() && t.bytes > 0) {
+            const int fd = ::open(f.path().c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                struct stat st{};
+                const uint64_t file_off = f.section_offset(section) + t.off;
+                const uint64_t end_off = file_off + t.bytes;
+                if (::fstat(fd, &st) == 0 && end_off <= static_cast<uint64_t>(st.st_size)) {
+                    const long ps = ::sysconf(_SC_PAGESIZE);
+                    const uint64_t page = ps > 0 ? static_cast<uint64_t>(ps) : 4096ull;
+                    const uint64_t aligned = file_off & ~(page - 1);
+                    const uint64_t delta = file_off - aligned;
+                    const size_t mlen = static_cast<size_t>(delta + t.bytes);
+                    void* p = ::mmap(nullptr, mlen, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(aligned));
+                    if (p != MAP_FAILED) {
+                        ::madvise(p, mlen, MADV_SEQUENTIAL);
+#if defined(MADV_HUGEPAGE)
+                        if (mlen >= (256u << 10)) ::madvise(p, mlen, MADV_HUGEPAGE);
+#endif
+                        ::madvise(p, mlen, MADV_WILLNEED);
+                        ::close(fd);
+                        map_base = p;
+                        map_len = mlen;
+                        data = static_cast<const uint8_t*>(p) + delta;
+                        size = static_cast<size_t>(t.bytes);
+                        return true;
+                    }
+                }
+                ::close(fd);
+            }
+        }
+#endif
+        if (!f.read_tensor(t, section, fallback, err)) return false;
+        data = fallback.data();
+        size = fallback.size();
+        return true;
+    }
+};
+
+}  // namespace
 
 std::string describe_profile(const Q4File& f) {
     std::string r;
+    r.reserve(2048);
     char b[256];
     for (const char* name : {"sq.expert_profile_strp", "sq.rank_map"}) {
         const TensorInfo* t = f.man().find(name);
         if (!t) { r += std::string(name) + ": absent\n"; continue; }
-        std::vector<uint8_t> v;
+        ReadOnlyTensorView view;
         std::string err;
-        if (!f.read_tensor(*t, 1, v, err)) { r += std::string(name) + ": " + err + "\n"; continue; }
-        std::snprintf(b, sizeof b, "%s: %zu bytes, fmt %s, first 64 bytes:", name, v.size(), t->fmt_str.c_str());
+        if (!view.open(f, *t, 1, err)) { r += std::string(name) + ": " + err + "\n"; continue; }
+        std::snprintf(b, sizeof b, "%s: %zu bytes, fmt %s, first 64 bytes:", name, view.size, t->fmt_str.c_str());
         r += b;
-        for (size_t i = 0; i < std::min<size_t>(64, v.size()); ++i) { std::snprintf(b, sizeof b, " %02x", v[i]); r += b; }
+        for (size_t i = 0; i < std::min<size_t>(64, view.size); ++i) { std::snprintf(b, sizeof b, " %02x", view.data[i]); r += b; }
         r += "\n";
-        if (std::string(name) == "sq.expert_profile_strp" && v.size() >= 8 && std::memcmp(v.data(), "STRP", 4) == 0) {   // the records decoded: which field the order should follow
+        if (std::strcmp(name, "sq.expert_profile_strp") == 0 && view.size >= 8 && std::memcmp(view.data, "STRP", 4) == 0) {   // the records decoded: which field the order should follow
             uint32_t cnt = 0;
-            std::memcpy(&cnt, v.data() + 4, 4);
+            std::memcpy(&cnt, view.data + 4, 4);
             struct Rec { uint16_t il, eid; float p, pb; uint32_t bytes; };
+            const size_t max_rec = std::min<size_t>(cnt, (view.size - 8) / 16);
             std::vector<Rec> rec;
-            for (uint32_t i = 0; i < cnt && 8 + (static_cast<size_t>(i) + 1) * 16 <= v.size(); ++i) {
-                const uint8_t* q = v.data() + 8 + static_cast<size_t>(i) * 16;
+            rec.reserve(max_rec);
+            for (size_t i = 0; i < max_rec; ++i) {
+                const uint8_t* q = view.data + 8 + i * 16;
                 Rec x;
                 std::memcpy(&x.il, q, 2); std::memcpy(&x.eid, q + 2, 2); std::memcpy(&x.p, q + 4, 4); std::memcpy(&x.pb, q + 8, 4); std::memcpy(&x.bytes, q + 12, 4);
                 rec.push_back(x);
@@ -41,14 +114,18 @@ std::string describe_profile(const Q4File& f) {
             double tot_p = 0, tot_b = 0;
             for (const Rec& x : rec) { tot_p += x.p; tot_b += x.bytes; }
             std::vector<uint32_t> by_p(rec.size()), by_pb(rec.size());
-            for (size_t i = 0; i < rec.size(); ++i) by_p[i] = by_pb[i] = static_cast<uint32_t>(i);
+            std::iota(by_p.begin(), by_p.end(), 0u);
+            std::iota(by_pb.begin(), by_pb.end(), 0u);
             std::stable_sort(by_p.begin(), by_p.end(), [&](uint32_t a, uint32_t c) { return rec[a].p > rec[c].p; });
             std::stable_sort(by_pb.begin(), by_pb.end(), [&](uint32_t a, uint32_t c) { return rec[a].pb > rec[c].pb; });
             for (double frac : {0.2, 0.3, 0.4, 0.5, 0.7, 0.9}) {   // the hit mass the card holds when it has this share of the expert bytes, by each order
                 double bp = 0, mp = 0, bpb = 0, mpb = 0;
-                for (uint32_t i : by_p) { if (bp + rec[i].bytes > frac * tot_b) break; bp += rec[i].bytes; mp += rec[i].p; }
-                for (uint32_t i : by_pb) { if (bpb + rec[i].bytes > frac * tot_b) break; bpb += rec[i].bytes; mpb += rec[i].p; }
-                std::snprintf(b, sizeof b, "  strp: card holds %2.0f %% of the bytes: p_hit order captures %.2f %% of the hit mass, per_byte order %.2f %%\n", frac * 100, 100.0 * mp / tot_p, 100.0 * mpb / tot_p);
+                const double cap = frac * tot_b;
+                for (uint32_t i : by_p) { if (bp + rec[i].bytes > cap) break; bp += rec[i].bytes; mp += rec[i].p; }
+                for (uint32_t i : by_pb) { if (bpb + rec[i].bytes > cap) break; bpb += rec[i].bytes; mpb += rec[i].p; }
+                const double pct_p = tot_p > 0.0 ? 100.0 * mp / tot_p : 0.0;
+                const double pct_pb = tot_p > 0.0 ? 100.0 * mpb / tot_p : 0.0;
+                std::snprintf(b, sizeof b, "  strp: card holds %2.0f %% of the bytes: p_hit order captures %.2f %% of the hit mass, per_byte order %.2f %%\n", frac * 100, pct_p, pct_pb);
                 r += b;
             }
         }
@@ -61,33 +138,44 @@ namespace {
 bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
     const TensorInfo* t = f.man().find("sq.expert_profile_strp");
     if (!t) return false;
-    std::vector<uint8_t> v;
+    ReadOnlyTensorView view;
     std::string err;
-    if (!f.read_tensor(*t, 1, v, err) || v.size() < 8 || std::memcmp(v.data(), "STRP", 4) != 0) return false;
-    uint32_t cnt;
-    std::memcpy(&cnt, v.data() + 4, 4);
+    if (!view.open(f, *t, 1, err) || view.size < 8 || std::memcmp(view.data, "STRP", 4) != 0) return false;
+    uint32_t cnt = 0;
+    std::memcpy(&cnt, view.data + 4, 4);
     const int L = f.cfg().n_layers, E = f.cfg().n_exp;
+    if (L <= 0 || E <= 0) return false;
     const size_t n = static_cast<size_t>(L) * E;
-    if (cnt != n || v.size() != 8 + static_cast<size_t>(cnt) * 16) return false;
-    struct Rec { float score; uint32_t k, idx; };
+    if (cnt != n || view.size != 8 + static_cast<size_t>(cnt) * 16) return false;
+    struct Rec { float score; uint32_t bytes; uint32_t k; };
     std::vector<Rec> r(n);
     std::vector<uint8_t> seen(n, 0);
+    const uint8_t* const base = view.data + 8;
     for (size_t i = 0; i < n; ++i) {
-        const uint8_t* p = v.data() + 8 + i * 16;
-        uint16_t il, eid;
-        float sc;
-        uint32_t bytes;
+        const uint8_t* p = base + i * 16;
+        uint16_t il = 0, eid = 0;
+        float p_hit = 0.0f, sc = 0.0f;
+        uint32_t bytes = 0;
         std::memcpy(&il, p, 2);
         std::memcpy(&eid, p + 2, 2);
+        std::memcpy(&p_hit, p + 4, 4);
         std::memcpy(&sc, p + 8, 4);   // the hit rate per byte of the slab (p_hit / bytes), the owner's "STRP marginal hit per byte": a card of fixed size holds the most hits that way (the p_hit order, field 3, captures 0.4 to 0.9 points less of the hit mass at 20 to 30 percent of the bytes: --info)
         std::memcpy(&bytes, p + 12, 4);
-        if (il >= L || eid >= E) return false;
+        if (__builtin_expect(il >= L || eid >= E, 0)) return false;
         const uint32_t k = static_cast<uint32_t>(il) * E + eid;
-        if (seen[k] || bytes != f.expert(il, eid).body_bytes) return false;   // a pair twice, or a record that is not about this file's slab
+        if (__builtin_expect(seen[k] || bytes != f.expert(il, eid).body_bytes, 0)) return false;   // a pair twice, or a record that is not about this file's slab
         seen[k] = 1;
-        r[i] = {sc, k, static_cast<uint32_t>(i)};
+        // Sanitize p_hit_per_byte so NaN/Inf never breaks strict weak ordering; fallback to p_hit / bytes if needed.
+        if (!std::isfinite(sc) || (sc <= 0.0f && std::isfinite(p_hit) && p_hit > 0.0f && bytes > 0))
+            sc = (std::isfinite(p_hit) && p_hit > 0.0f && bytes > 0) ? (p_hit / static_cast<float>(bytes)) : 0.0f;
+        if (!std::isfinite(sc) || sc < 0.0f) sc = 0.0f;
+        r[i] = {sc, bytes, k};
     }
-    std::stable_sort(r.begin(), r.end(), [](const Rec& a, const Rec& b) { return a.score > b.score; });
+    // Primary key: descending p_hit_per_byte; exact tie-breaker: smaller slab bytes first to maximize boundary packing.
+    std::stable_sort(r.begin(), r.end(), [](const Rec& a, const Rec& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.bytes < b.bytes;
+    });
     order.resize(n);
     for (size_t i = 0; i < n; ++i) order[i] = r[i].k;
     return true;
@@ -97,17 +185,24 @@ bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
 bool order_from_rank_map(const Q4File& f, std::vector<uint32_t>& order) {
     const TensorInfo* t = f.man().find("sq.rank_map");
     const int L = f.cfg().n_layers, E = f.cfg().n_exp;
-    if (!t) return false;
-    std::vector<uint8_t> v;
+    if (!t || L <= 0 || E <= 0) return false;
+    const size_t n = static_cast<size_t>(L) * E;
+    ReadOnlyTensorView view;
     std::string err;
-    if (!f.read_tensor(*t, 1, v, err) || v.size() != static_cast<size_t>(L) * E * 2) return false;
-    const uint16_t* m = reinterpret_cast<const uint16_t*>(v.data());
-    order.clear();
+    if (!view.open(f, *t, 1, err) || view.size != n * 2) return false;
+    order.resize(n);
+    std::vector<uint8_t> seen(n, 0);
+    size_t out_idx = 0;
     for (int r = 0; r < E; ++r)
         for (int il = 0; il < L; ++il) {
-            const int eid = m[static_cast<size_t>(il) * E + r];
-            if (eid >= E) return false;
-            order.push_back(static_cast<uint32_t>(il) * E + eid);
+            uint16_t eid_u16 = 0;
+            std::memcpy(&eid_u16, view.data + (static_cast<size_t>(il) * E + r) * 2, 2);
+            const int eid = static_cast<int>(eid_u16);
+            if (__builtin_expect(eid >= E, 0)) return false;
+            const uint32_t k = static_cast<uint32_t>(il) * E + eid;
+            if (__builtin_expect(seen[k], 0)) return false;
+            seen[k] = 1;
+            order[out_idx++] = k;
         }
     return true;
 }

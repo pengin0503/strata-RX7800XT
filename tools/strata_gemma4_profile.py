@@ -90,12 +90,14 @@ GEMMA4_PROFILES: Dict[str, Gemma4Profile] = {
 
 
 def apply_final_logit_softcap(logits: Sequence[float], cap: float = 30.0) -> List[float]:
-    if cap <= 0.0:
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap <= 0.0:
         return list(logits)
     return [cap * math.tanh(x / cap) for x in logits]
 
 
 def compute_gemma4_kv_gib(p: Gemma4Profile, ctx_tokens: int, kv_fmt: str = "q8_0") -> Dict[str, float]:
+    if isinstance(ctx_tokens, bool) or not isinstance(ctx_tokens, int) or ctx_tokens < 0:
+        raise ValueError(f"ctx_tokens must be a non-negative integer, got {ctx_tokens!r}")
     bpe = KV_BYTES_PER_ELEM[kv_fmt]
     g_kv_factor = 1.0 if p.global_k_eq_v else 2.0
     global_bytes = p.n_global * ctx_tokens * p.global_kv_heads * p.global_head_dim * g_kv_factor * bpe
@@ -149,10 +151,11 @@ def plan_gemma4_rx7800xt(model_key: str, quant: str = "q4", ctx_tokens: int = 13
 
 def parse_gemma4_channels(text: str) -> Tuple[str, str]:
     open_tag, close_tag = "<|channel>thought", "<channel|>"
-    if open_tag in text and close_tag in text:
+    if open_tag in text:
         pre, rest = text.split(open_tag, 1)
-        thought, post = rest.split(close_tag, 1)
-        return thought.strip(), (pre + post).strip()
+        if close_tag in rest:
+            thought, post = rest.split(close_tag, 1)
+            return thought.strip(), (pre + post).strip()
     return "", text.strip()
 
 
@@ -178,6 +181,9 @@ def main() -> None:
         assert th == "SWA check" and ans == "回答です。"
         print("strata_gemma4_profile: SELF-TEST PASSED")
         return
+
+    if args.ctx <= 0:
+        parser.error("--ctx must be positive")
 
     print(json.dumps(plan_gemma4_rx7800xt(args.model, args.quant, args.ctx, args.kv), indent=2, ensure_ascii=False))
 

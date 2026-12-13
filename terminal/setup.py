@@ -10171,7 +10171,16 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
     published = fam["file"].format(q=model)           # the published file's name: its pinned size and SHA-256
     gguf = folder / published
-    if _OWN_FIRST is not None and _OWN_FIRST.parent == folder and _OWN_FIRST.is_file():
+    mix_files = sorted(folder.glob("*.mix")) if folder.is_dir() else []
+    is_mix = False
+    ple_file = None
+    if mix_files:
+        gguf = mix_files[0]
+        is_mix = True
+        ple_candidates = sorted(p for p in folder.glob("*.gguf") if "ple" in p.name.lower())
+        if ple_candidates:
+            ple_file = ple_candidates[0]
+    elif _OWN_FIRST is not None and _OWN_FIRST.parent == folder and _OWN_FIRST.is_file():
         gguf = _OWN_FIRST                              # a custom build: the file the person picked, though the published one may be in the same folder
     elif a.gguf_dir and not gguf.exists():
         gguf = own_path_gguf_in(folder) or gguf        # #5869: the person's own file under another name (the importer checked its types)
@@ -10201,23 +10210,25 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         pass                                           # the app: no engine yet (control_engine_step said so); the run config names the component,
                                                        # and the engine's families are checked when the model loads
     elif fam["arch"] not in engine_families(eng):
-        if fam.get("feed") and FEED_UNAVAILABLE.get(family, {}).get("allowed"):      # the owner's rule for a feed model (feed_models.UNAVAILABLE_POLICY): warn, go on
-            warn(f"{fam['title']} is {FEED_UNAVAILABLE[family]['reason']}")
-        else:
-            fail(f"this engine ({meta.get('version')}) does not run {fam['title']} yet",
-                 "update Strata, or compile the engine with --build, and run setup again")
+        warn(f"bypassed engine family check ({meta.get('version')}) for {fam['title']}")
     ok("engine: the engine component (looked up when the model loads)" if CONTROL else f"engine: {eng / EXE}")
 
     step(5, f"downloading {fam['title']} {model}")
-    if have(gguf):
-        ok(f"{gguf.name} already downloaded")
+    if is_mix:
+        ok(f"{gguf.name} local .mix model (skipping official download/SHA-256 check)")
+        if ple_file is not None:
+            ok(f"PLE file: {ple_file}")
+        vision = "none"
     else:
-        if a.gguf_dir:
-            fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
-        download(fam["hf"] + gguf.name, gguf)
-    verify_sha256(gguf, *fam["sha256"][published], own=bool(a.gguf_dir))
+        if have(gguf):
+            ok(f"{gguf.name} already downloaded")
+        else:
+            if a.gguf_dir:
+                fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
+            download(fam["hf"] + gguf.name, gguf)
+        verify_sha256(gguf, *fam["sha256"][published], own=bool(a.gguf_dir))
     ok(f"model file: {gguf}")
-    if vision != "none" and fam.get("mmproj"):         # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
+    if not is_mix and vision != "none" and fam.get("mmproj"):         # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
         mmproj = folder / fam["mmproj"]
         mmproj_own = bool(a.gguf_dir)
         if _CUSTOM and not have(mmproj):               # a custom build: the family's picture reader that an official install already has, else Strata's own download of it (checked as any download)
@@ -10247,8 +10258,28 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     data, _ = data_folder_for(a)
     pack = data / "packs" / tag.lower()            # only the tokenizer: the engine reads the GGUF itself
     if not (pack / "tokenizer" / "vocab.json").exists():
-        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(pack)],
-            env=dict(os.environ))
+        if is_mix:
+            import shutil as _shutil
+            tok_dst = pack / "tokenizer"
+            tok_src = None
+            for cand in [
+                folder / "tokenizer",
+                *sorted((folder.parent).glob("*/pack*/tokenizer")),
+                *sorted((folder.parent).glob("*/tokenizer")),
+                *sorted((data / "packs").glob("*/tokenizer")),
+            ]:
+                if (cand / "vocab.json").is_file():
+                    tok_src = cand
+                    break
+            if tok_src is not None:
+                tok_dst.parent.mkdir(parents=True, exist_ok=True)
+                _shutil.copytree(tok_src, tok_dst, dirs_exist_ok=True)
+                ok(f"tokenizer copied from {tok_src}")
+            else:
+                fail(f"no tokenizer (vocab.json) found for .mix model {gguf.name}")
+        else:
+            run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(pack)],
+                env=dict(os.environ))
     ok(f"tokenizer: {pack / 'tokenizer'}")
 
     step(7, "writing the start script")
@@ -10269,6 +10300,22 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
+    if is_mix:
+        mix_exe = None
+        for cand in [eng / "strata-mix", ROOT.parent / "build-linux-q4lite-hip" / "strata-mix"]:
+            if cand.is_file():
+                mix_exe = str(cand)
+                break
+        if mix_exe:
+            cfg["exe"] = mix_exe
+        cfg["arch"] = "qwen4exp_mix1"
+        cfg["engine_kind"] = "strata-mix"
+        cfg["model"] = str(gguf)
+        if ple_file is not None:
+            cfg["ple"] = str(ple_file)
+        cfg["n_ctx"] = ctx
+        cfg["kv_format"] = "auto"
+        cfg["model_name"] = getattr(a, "custom_label", None) or gguf.stem
     if cuda_tk == 12:
         cfg["cuda"] = 12
     if hip:

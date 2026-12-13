@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { Btn } from './ui';
 
@@ -88,7 +88,9 @@ function CandidatePane({
   selected: boolean;
 }) {
   const badge = candidate.rlvr ? badgeTone(candidate.rlvr.status) : null;
-  const warningCount = candidate.rlvr?.warnings ?? 0;
+  const warningCount = typeof candidate.rlvr?.warnings === 'number' && Number.isFinite(candidate.rlvr.warnings)
+    ? Math.max(0, Math.round(candidate.rlvr.warnings))
+    : 0;
 
   return (
     <article
@@ -139,28 +141,47 @@ function LocalRlhfCompareCardBody({
   candidateB,
   onVoted,
 }: Omit<LocalRlhfCompareCardProps, 'enabled'>) {
+  const mountedRef = useRef(true);
+  const pairIdRef = useRef(pairId);
+  pairIdRef.current = pairId;
   const [busy, setBusy] = useState(false);
   const [voted, setVoted] = useState<LocalRlhfVoteChoice | null>(null);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    setBusy(false);
+    setVoted(null);
+    setError('');
+  }, [pairId]);
+
   const submitVote = async (choice: LocalRlhfVoteChoice) => {
     if (busy || voted !== null) return;
+    const activePairId = pairId;
     setBusy(true);
     setError('');
     try {
       await api.post(VOTE_ROUTE, {
-        pairId,
+        pairId: activePairId,
         choice,
         vote: choice,
         candidateAId: candidateA.id,
         candidateBId: candidateB.id,
       });
+      if (!mountedRef.current || pairIdRef.current !== activePairId) return;
       setVoted(choice);
       onVoted?.(choice);
     } catch (e) {
+      if (!mountedRef.current || pairIdRef.current !== activePairId) return;
       setError(e instanceof Error ? e.message : '評価の送信に失敗しました。');
     } finally {
-      setBusy(false);
+      if (mountedRef.current && pairIdRef.current === activePairId) {
+        setBusy(false);
+      }
     }
   };
 
@@ -172,13 +193,13 @@ function LocalRlhfCompareCardBody({
         <div className="row" style={{ gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
           <strong>A/B 応答比較（ローカル RLHF）</strong>
           <span className="xs muted">A/B: {abMode}</span>
-          {bonMeta && (
+          {bonMeta && Number.isFinite(bonMeta.n) && (
             <span className="xs muted">
               Adaptive BoN N={bonMeta.n}
-              {typeof bonMeta.margin === 'number' ? ` (Δ=${bonMeta.margin.toFixed(3)})` : ''}
+              {typeof bonMeta.margin === 'number' && Number.isFinite(bonMeta.margin) ? ` (Δ=${bonMeta.margin.toFixed(3)})` : ''}
             </span>
           )}
-          {rsdMeta && typeof rsdMeta.acceptRate === 'number' && (
+          {rsdMeta && typeof rsdMeta.acceptRate === 'number' && Number.isFinite(rsdMeta.acceptRate) && (
             <span className="xs muted">
               RSD 採択 {Math.round(rsdMeta.acceptRate * 100)}%
             </span>

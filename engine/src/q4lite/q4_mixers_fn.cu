@@ -13,13 +13,14 @@
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include "q4_env.hpp"
-#include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace strata::q4lite {
@@ -27,25 +28,33 @@ namespace {
 
 #define MX_CK(x, err) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { (err) = std::string(#x) + ": " + cudaGetErrorString(e_); return false; } } while (0)
 
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-#define STRATA_Q4_MIXERS_HIP 1
-#else
-#define STRATA_Q4_MIXERS_HIP 0
-#endif
+inline bool mixers_dev_is_warp32(int dev) {
+    static std::atomic<int> cache[64];
+    const int d = dev < 0 ? 0 : dev;
+    if (d < 64) {
+        const int c = cache[d].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    cudaDeviceProp prop{};
+    const bool ok = cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.warpSize == 32;
+    if (d < 64) cache[d].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+}
 
 // Opt-in gfx1101 Wave32 mixer glue optimizations (default OFF; Delta-KLD = 0.0 when unset or enabled):
 //  1) 1-Wave32-per-block FWHT-128 for small-M mixer outputs (n128 <= 256, e.g. N = 1..8) to spread 32+ blocks
 //     across gfx1101's 60 CUs instead of 8 blocks (4 warps/block) in stock fwht128, with bit-identical math.
 //  2) Extended gemv_f32_pair fusion up to N/B <= 16 in gdn / gdn_batch / gdn_seg.
 inline bool mixers_wave32_enabled() {
-    static const bool on = [] {
-        if (!env_is_one("STRATA_Q4_MIXERS_WAVE32")) return false;
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
-        return true;
-    }();
+    static const bool env_on = env_is_one("STRATA_Q4_MIXERS_WAVE32");
+    if (!env_on) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    return mixers_dev_is_warp32(dev);
+}
+
+inline bool gdn_qkv_legacy_copy_enabled() {
+    static const bool on = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
     return on;
 }
 
@@ -55,7 +64,30 @@ inline bool is_aligned16(const void* p) {
 
 constexpr float kMixerFwhtNorm128 = 0.08838834764831845f;
 
-__global__ void __launch_bounds__(32)
+template <int M>
+__device__ __forceinline__ float fwht_shfl_xor(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+#endif
+}
+
+template <int M>
+__device__ __forceinline__ void fwht_stage(float v[4], int lane) {
+    const bool upper = (lane & M) != 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float p = fwht_shfl_xor<M>(v[i]);
+        v[i] = upper ? (p - v[i]) : (v[i] + p);
+    }
+}
+
+__global__ void __launch_bounds__(32, 8)
 fwht128_wave32_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
     const int blk = blockIdx.x;
     const int lane = threadIdx.x;
@@ -68,15 +100,11 @@ fwht128_wave32_kernel(const float* __restrict__ x, float* __restrict__ y, int n1
     v[1] = a1 + a3;
     v[2] = a0 - a2;
     v[3] = a1 - a3;
-#pragma unroll
-    for (int mask = 1; mask <= 16; mask <<= 1) {
-        const bool upper = (lane & mask) != 0;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float p = __shfl_xor_sync(0xFFFFFFFFu, v[i], mask);
-            v[i] = upper ? (p - v[i]) : (v[i] + p);
-        }
-    }
+    fwht_stage<1>(v, lane);
+    fwht_stage<2>(v, lane);
+    fwht_stage<4>(v, lane);
+    fwht_stage<8>(v, lane);
+    fwht_stage<16>(v, lane);
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] *= kMixerFwhtNorm128;
     *reinterpret_cast<float4*>(y + off) = make_float4(v[0], v[1], v[2], v[3]);
@@ -200,7 +228,7 @@ public:
                 g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                 float* ssm_a = (float*) take((size_t) gs_.hv * 4);
                 const GdnLayer& L = m.layers[il].gdn;
-                gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, 0);
+                gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, own_);
                 g.w = GdnWeights{L.conv, ssm_a, L.dt_bias, L.norm};
                 if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
             } else {
@@ -213,10 +241,10 @@ public:
                 } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
                 const AttnLayer& L = m.layers[il].attn;
-                attn_gamma_1pw(L.q_norm, gam, as_.hd, 0);
-                attn_gamma_1pw(L.k_norm, gam + as_.hd, as_.hd, 0);
-                attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, 0);
-                attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, 0);
+                attn_gamma_1pw(L.q_norm, gam, as_.hd, own_);
+                attn_gamma_1pw(L.k_norm, gam + as_.hd, as_.hd, own_);
+                attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, own_);
+                attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, own_);
                 a.w = AttnWeights{gam, gam + as_.hd, gam + 2 * as_.hd, gam + 2 * as_.hd + as_.ixd};
                 if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
             }
@@ -263,14 +291,16 @@ public:
                 }
             }
         }
-        MX_CK(cudaDeviceSynchronize(), err);
+        MX_CK(cudaStreamSynchronize(own_), err);
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
             int first = -1;
             for (int il = 0; il < nl && first < 0; ++il) if (c.is_full[il]) first = il;
             if (first >= 0) {
-                cudaMemset(pj_q_, 0, (size_t) 2 * c.q_dim() * 4); cudaMemset(pj_k_, 0, (size_t) c.kv_dim() * 4); cudaMemset(pj_v_, 0, (size_t) c.kv_dim() * 4);
-                cudaMemset(pj_ix_, 0, (size_t) as_.ix_width() * 4);
+                cudaMemsetAsync(pj_q_, 0, (size_t) 2 * c.q_dim() * 4, own_);
+                cudaMemsetAsync(pj_k_, 0, (size_t) c.kv_dim() * 4, own_);
+                cudaMemsetAsync(pj_v_, 0, (size_t) c.kv_dim() * 4, own_);
+                cudaMemsetAsync(pj_ix_, 0, (size_t) as_.ix_width() * 4, own_);
                 attn_decode_set_pos(as_, dec_, 0, own_);
                 if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, err)) {
                     std::fprintf(stderr, "q4lite: graph-capturable attention decode unavailable (%s): attention layers stay eager\n", err.c_str());
@@ -278,26 +308,28 @@ public:
                     cudaGetLastError();
                     dec_ok_ = false;
                 } else {
-                    MX_CK(cudaDeviceSynchronize(), err);
+                    MX_CK(cudaStreamSynchronize(own_), err);
                 }
                 // the window kernels (n = 2..4), eagerly once: verify + commit of one GDN and one attention layer
                 int gfirst = -1;
                 for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
                 const int32_t one = 1;
-                cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
-                cudaMemset(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4); cudaMemset(pj_z_, 0, (size_t) 4 * c.val_dim() * 4);
-                cudaMemset(pj_a_, 0, (size_t) 4 * gs_.hv * 4); cudaMemset(pj_b_, 0, (size_t) 4 * gs_.hv * 4);
+                cudaMemcpyAsync(gsc_.keep, &one, 4, cudaMemcpyHostToDevice, own_);
+                cudaMemsetAsync(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4, own_);
+                cudaMemsetAsync(pj_z_, 0, (size_t) 4 * c.val_dim() * 4, own_);
+                cudaMemsetAsync(pj_a_, 0, (size_t) 4 * gs_.hv * 4, own_);
+                cudaMemsetAsync(pj_b_, 0, (size_t) 4 * gs_.hv * 4, own_);
                 for (int n = 2; n <= 4 && win_ok_; ++n) {
                     std::string e2;
                     attn_win_set_pos(as_, win_, 8, n, own_);
-                    bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2);
+                    bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2, /*preserve_tail=*/true);
                     if (ok && gfirst >= 0) {
                         G& g = gdn_[gfirst];
                         ok = gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, own_, e2) &&
                              gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
                     }
-                    if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2);
-                    cudaDeviceSynchronize();
+                    if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2, /*tail_preserved=*/true);
+                    cudaStreamSynchronize(own_);
                     if (!ok || cudaGetLastError() != cudaSuccess) {
                         std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
                         win_ok_ = false;
@@ -306,7 +338,7 @@ public:
             }
         }
         reset();
-        MX_CK(cudaDeviceSynchronize(), err);
+        MX_CK(cudaStreamSynchronize(own_), err);
         return true;
     }
 
@@ -316,7 +348,6 @@ public:
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         pool_stop();
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
-        if (rb_stream_) { cudaStreamDestroy(rb_stream_); rb_stream_ = nullptr; }
         for (cudaStream_t& w : wst_) if (w) { cudaStreamDestroy(w); w = nullptr; }
         for (cudaEvent_t& e : wev_) if (e) { cudaEventDestroy(e); e = nullptr; }
         if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
@@ -326,11 +357,11 @@ public:
     void reset() override {
         if (!m_) return;
         for (size_t il = 0; il < gdn_.size(); ++il) {
-            if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
-            if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
+            if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, own_); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
+            if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, own_); attn_[il].vb.n = 0; }
             pos_[il] = 0;
         }
-        cudaDeviceSynchronize();
+        cudaStreamSynchronize(own_);
         verify_mode_ = false;
         for (KvElastic* k : kes_) if (k) k->shrink_to_initial();   // a new context: the KV chunks above the first cells go back to the experts
     }
@@ -342,11 +373,11 @@ public:
         if (!m_ || k < 0 || k >= S_) return;
         const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
         for (int i = lo; i < hi; ++i) {
-            if (gdn_[i].st.S) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
-            if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, 0); attn_[i].vb.n = 0; }
+            if (gdn_[i].st.S) { gdn_state_reset(gs_, gdn_[i].st, own_); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
+            if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, own_); attn_[i].vb.n = 0; }
             pos_[i] = 0;
         }
-        cudaDeviceSynchronize();
+        cudaStreamSynchronize(own_);
         if (k == 0) verify_mode_ = false;
         if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
     }
@@ -470,16 +501,20 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+        const bool do_verify = verify_mode_ && N <= kGdnVerifyMax;
+        // Wave 10: write QKV directly into g.vb.qkv during verify so gdn_verify skips 30x D2D copies/step.
+        // Kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1 restores the pj_qkv_ -> vb.qkv copy.
+        float* qkv_dst = (do_verify && !gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
+        gemv_dense(W.qkv, xr, N, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
+        const bool eager_verify_opt = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
         if (N <= 4 || ((eager_verify_opt || mixers_wave32_enabled()) && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
         }
-        if (verify_mode_ && N <= kGdnVerifyMax) {
-            if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
+        if (do_verify) {
+            if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, qkv_dst, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             g.pending = true;
             pending_n_[il] = N;
         } else {
@@ -560,11 +595,13 @@ public:
         if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+        // Wave 10: write QKV directly into g.vb.qkv during verify so gdn_verify skips 30x D2D copies/step (kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1).
+        float* qkv_dst = (!gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
+        gemv_dense(W.qkv, xr, n, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
-        if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
+        if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, qkv_dst, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
         mixer_fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, n, y, D_, s);
         return true;
@@ -581,7 +618,7 @@ public:
         gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
-        if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
+        if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err, /*preserve_tail=*/true)) return false;
         mixer_fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, n, y, D_, s);
         return true;
@@ -590,7 +627,7 @@ public:
     bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {   // slot 0 (and its Loop passes) only: the other slots have no verify buffers
         for (int il = 0; il < nl_ * T_; ++il) {
             if (gdn_[il].st.S) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
-            else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
+            else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err, /*tail_preserved=*/true)) return false; }
         }
         return true;
     }
@@ -608,11 +645,14 @@ public:
 
     bool rollback(int pos0, int n_keep, std::string& err) override {
         cudaDeviceSynchronize();   // the engine's stream is not ours: order the commit after its work (rollback has no stream argument)
+        bool gdn_keep_written = false;
         for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
             G& g = gdn_[il];
             if (g.pending) {
                 if (n_keep > g.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
-                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, own_, err)) return false;
+                // Wave 13b: write shared gsc_.keep once for the first pending GDN layer (-29 launches/rollback).
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, own_, err, /*write_keep=*/!gdn_keep_written)) return false;
+                if (n_keep > 0) gdn_keep_written = true;
                 g.pending = false;
                 pos_[il] = pos0 + n_keep;
             }
@@ -624,17 +664,20 @@ public:
                 pos_[il] = pos0 + n_keep;
             }
         }
-        cudaDeviceSynchronize();
+        cudaStreamSynchronize(own_);
         verify_mode_ = false;
         return true;
     }
 
     bool rollback_async(int pos0, int n_keep, cudaStream_t s, std::string& err) override {
+        bool gdn_keep_written = false;
         for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
             G& g = gdn_[il];
             if (g.pending) {
                 if (n_keep > g.vb.n) { err = "rollback_async: n_keep exceeds the window"; return false; }
-                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, s, err)) return false;
+                // Wave 13b: write shared gsc_.keep once for the first pending GDN layer (-29 launches/rollback).
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, s, err, /*write_keep=*/!gdn_keep_written)) return false;
+                if (n_keep > 0) gdn_keep_written = true;
                 g.pending = false;
                 pos_[il] = pos0 + n_keep;
             }
@@ -656,13 +699,6 @@ public:
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
     struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };
-
-    // a non-null stream for the commit / rollback kernels (the native indexer refuses the default stream); synchronised by rollback() itself
-    cudaStream_t rb_stream() {
-        if (!rb_stream_) cudaStreamCreateWithFlags(&rb_stream_, cudaStreamNonBlocking);
-        return rb_stream_;
-    }
-    cudaStream_t rb_stream_ = nullptr;
 
     void gdn_assign_scratch(void* base) { gdn_scratch_assign(gs_, maxn_, base, gsc_); }
 
@@ -698,19 +734,24 @@ private:
         pool_start();
         const int K = std::min(KW_, B);
         fork_workers(B, s);
-        std::vector<std::string> errs(K);
-        std::vector<char> ok(K, 1);
+        // Wave 10: reuse preallocated worker error/status slots + raw thunk (eliminates 80+ heap allocs/token across 40 layers).
+        for (int k = 0; k < K; ++k) {
+            wok_[k] = 1;
+            if (!werrs_[k].empty()) werrs_[k].clear();
+        }
         pool_run(K, [&](int k) {
             for (int r = k; r < B; r += K)
-                if (!fn(r, k, wst_[k], errs[k])) { ok[k] = 0; return; }
+                if (!fn(r, k, wst_[k], werrs_[k])) { wok_[k] = 0; return; }
         });
         join_workers(B, s);
-        for (int k = 0; k < K; ++k) if (!ok[k]) { err = errs[k]; return false; }
+        for (int k = 0; k < K; ++k) if (!wok_[k]) { err = werrs_[k]; return false; }
         return true;
     }
     void pool_start() {
         if (pool_started_) return;
         pool_started_ = true;
+        werrs_.resize(static_cast<size_t>(KW_));
+        wok_.assign(static_cast<size_t>(KW_), 1);
         int dev = 0;
         cudaGetDevice(&dev);
         for (int k = 1; k < KW_; ++k)
@@ -723,18 +764,23 @@ private:
                     if (pstop_) return;
                     seen = pgen_;
                     const int act = pact_;
-                    const std::function<void(int)> job = pjob_;
+                    void (*const fn)(void*, int) = pjob_fn_;
+                    void* const ctx = pjob_ctx_;
                     lk.unlock();
-                    if (k < act) job(k);
+                    if (k < act) fn(ctx, k);
                     lk.lock();
                     if (k < act && --ppend_ == 0) pdone_.notify_all();
                 }
             });
     }
-    void pool_run(int K, const std::function<void(int)>& f) {
+    template <class Fn>
+    void pool_run(int K, Fn&& f) {
+        using Decayed = typename std::remove_reference<Fn>::type;
+        auto thunk = [](void* ctx, int k) { (*static_cast<Decayed*>(ctx))(k); };
         {
             std::lock_guard<std::mutex> lk(pm_);
-            pjob_ = f;
+            pjob_fn_ = thunk;
+            pjob_ctx_ = static_cast<void*>(&f);
             pact_ = K;
             ppend_ = K - 1;
             ++pgen_;
@@ -752,13 +798,18 @@ private:
         pcv_.notify_all();
         for (std::thread& t : pool_th_) if (t.joinable()) t.join();
         pool_th_.clear();
+        werrs_.clear();
+        wok_.clear();
         pool_started_ = false;
         pstop_ = false;
     }
     std::vector<std::thread> pool_th_;
+    std::vector<std::string> werrs_;
+    std::vector<char> wok_;
     std::mutex pm_;
     std::condition_variable pcv_, pdone_;
-    std::function<void(int)> pjob_;
+    void (*pjob_fn_)(void*, int) = nullptr;
+    void* pjob_ctx_ = nullptr;
     int pgen_ = 0, pact_ = 0, ppend_ = 0;
     bool pstop_ = false, pool_started_ = false;
     // fork: the workers wait for everything queued on s so far; join: s waits for the workers

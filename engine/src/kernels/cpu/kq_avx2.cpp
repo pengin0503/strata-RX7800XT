@@ -22,10 +22,12 @@ inline float h2f(ggml_half h) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) u)));
 }
 
-inline float half_at(const void* block, int i) {
-    ggml_half h;
-    std::memcpy(&h, (const uint8_t*) block + 2 * i, 2);
-    return h2f(h);
+inline void half2_at(const void* block, float& f0, float& f1) {
+    uint32_t u32;
+    std::memcpy(&u32, block, 4);
+    const __m128 v = _mm_cvtph_ps(_mm_cvtsi32_si128((int) u32));
+    f0 = _mm_cvtss_f32(v);
+    f1 = _mm_cvtss_f32(_mm_movehdup_ps(v));
 }
 
 inline float bf16_to_f32(uint16_t h) {
@@ -92,7 +94,7 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
     alignas(64) __m128 acc_m[MAXT];
     for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
     for (int i = 0; i < nb; ++i) {
-        const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);
+        float xd, xdmin; half2_at(&x[i], xd, xdmin);
         alignas(64) uint32_t utmp[4];
         std::memcpy(utmp, x[i].scales, 12);
         utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
@@ -148,14 +150,17 @@ struct Q51Dot {
         alignas(64) float summs[NT];
         for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.0f; }
         for (int ib = 0; ib < nb; ++ib) {
-            const __m256 dx = _mm256_set1_ps(half_at(&x[ib], 0));
-            const float xm = half_at(&x[ib], 1);
+            float xdf, xm;
+            half2_at(&x[ib], xdf, xm);
+            const __m256 dx = _mm256_set1_ps(xdf);
             const __m256i bxhi = _mm256_and_si256(bytes_from_bits_32(x[ib].qh), _mm256_set1_epi8(0x10));
             const __m256i qx = _mm256_or_si256(bytes_from_nibbles_32(x[ib].qs), bxhi);
             for (int t = 0; t < NT; ++t) {
                 const block_q8_1* y = (const block_q8_1*) act[t] + ib;
-                summs[t] += xm * half_at(y, 1);
-                const __m256 dy = _mm256_set1_ps(half_at(y, 0));
+                float yd, ys;
+                half2_at(y, yd, ys);
+                summs[t] += xm * ys;
+                const __m256 dy = _mm256_set1_ps(yd);
                 const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
                 acc[t] = _mm256_fmadd_ps(mul_sum_us8_pairs_float(qx, qy), _mm256_mul_ps(dx, dy), acc[t]);
             }
@@ -208,36 +213,54 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 
 }  // namespace
 
+namespace {
+template <int M>
+void bf16_rows_dot_tile(const uint16_t* w, int rows, int cols, const float* x0, int t0, float* out) {
+    const float* x1 = x0 + cols;
+    const float* x2 = x1 + cols;
+    const float* x3 = x2 + cols;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t* wr = w + (size_t) r * (size_t) cols;
+        if (r + 1 < rows) _mm_prefetch((const char*) (wr + cols), _MM_HINT_T0);
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(),
+               a3 = _mm256_setzero_ps();
+        int c = 0;
+        for (; c + 8 <= cols; c += 8) {
+            const __m256 wf = load_bf16x8(wr + c);
+            a0 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x0 + c), a0);
+            if constexpr (M > 1) a1 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x1 + c), a1);
+            if constexpr (M > 2) a2 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x2 + c), a2);
+            if constexpr (M > 3) a3 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x3 + c), a3);
+        }
+        float s0 = hsum_float_8(a0);
+        float s1 = M > 1 ? hsum_float_8(a1) : 0.f;
+        float s2 = M > 2 ? hsum_float_8(a2) : 0.f;
+        float s3 = M > 3 ? hsum_float_8(a3) : 0.f;
+        for (; c < cols; ++c) {
+            const float f = bf16_to_f32(wr[c]);
+            s0 += f * x0[c];
+            if constexpr (M > 1) s1 += f * x1[c];
+            if constexpr (M > 2) s2 += f * x2[c];
+            if constexpr (M > 3) s3 += f * x3[c];
+        }
+        out[(size_t) (t0 + 0) * (size_t) rows + (size_t) r] = s0;
+        if constexpr (M > 1) out[(size_t) (t0 + 1) * (size_t) rows + (size_t) r] = s1;
+        if constexpr (M > 2) out[(size_t) (t0 + 2) * (size_t) rows + (size_t) r] = s2;
+        if constexpr (M > 3) out[(size_t) (t0 + 3) * (size_t) rows + (size_t) r] = s3;
+    }
+}
+}  // namespace
+
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
     if (!w || !x || !out || rows <= 0 || cols <= 0 || nt <= 0) return;
     for (int t0 = 0; t0 < nt; t0 += 4) {
         const int m = nt - t0 < 4 ? nt - t0 : 4;
         const float* x0 = x + (size_t) t0 * (size_t) cols;
-        const float* x1 = x0 + cols;
-        const float* x2 = x1 + cols;
-        const float* x3 = x2 + cols;
-        for (int r = 0; r < rows; ++r) {
-            const uint16_t* wr = w + (size_t) r * (size_t) cols;
-            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(),
-                   a3 = _mm256_setzero_ps();
-            int c = 0;
-            for (; c + 8 <= cols; c += 8) {
-                const __m256 wf = load_bf16x8(wr + c);
-                a0 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x0 + c), a0);
-                if (m > 1) a1 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x1 + c), a1);
-                if (m > 2) a2 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x2 + c), a2);
-                if (m > 3) a3 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x3 + c), a3);
-            }
-            alignas(64) float s[4] = {hsum_float_8(a0), m > 1 ? hsum_float_8(a1) : 0.f,
-                                      m > 2 ? hsum_float_8(a2) : 0.f, m > 3 ? hsum_float_8(a3) : 0.f};
-            for (; c < cols; ++c) {
-                const float f = bf16_to_f32(wr[c]);
-                s[0] += f * x0[c];
-                if (m > 1) s[1] += f * x1[c];
-                if (m > 2) s[2] += f * x2[c];
-                if (m > 3) s[3] += f * x3[c];
-            }
-            for (int k = 0; k < m; ++k) out[(size_t) (t0 + k) * (size_t) rows + (size_t) r] = s[k];
+        switch (m) {
+            case 1: bf16_rows_dot_tile<1>(w, rows, cols, x0, t0, out); break;
+            case 2: bf16_rows_dot_tile<2>(w, rows, cols, x0, t0, out); break;
+            case 3: bf16_rows_dot_tile<3>(w, rows, cols, x0, t0, out); break;
+            default: bf16_rows_dot_tile<4>(w, rows, cols, x0, t0, out); break;
         }
     }
 }

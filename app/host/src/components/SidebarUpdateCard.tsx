@@ -21,28 +21,37 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const [paused, setPaused] = useState(false);
   const [pausing, setPausing] = useState(false);
   const [starting, setStarting] = useState(false);
+  const mountedRef = useRef(true);
   const watchedJobId = useRef<string | null>(null);
   const updateWaiting = useStrataUpdateWaiting();
   const installedVersions = useInstalledVersions();
   const lastCheck = useLastUpdateCheck(installedVersions);
   const hasRelevantJobs = useNative(n => !!n?.jobs?.some(j => j.kind === 'update-strata' || j.id === watchedJobId.current));
   const appUpdateOffer = useNative(n => n?.engine?.updateAvailable?.app ?? '');
-  const native = useNative(n => (hasRelevantJobs ? n : null));
+  const jobs = useNative(n => (hasRelevantJobs ? (n?.jobs ?? null) : null));
 
   useEffect(() => {
-    let alive = true;
-    api.get<{ paused?: boolean }>('/api/agent/status').then(s => { if (alive) setPaused(s.paused === true); }, () => { /* keep default */ });
+    mountedRef.current = true;
+    const controller = new AbortController();
+    api.get<{ paused?: boolean }>('/api/agent/status', controller.signal).then(
+      s => { if (mountedRef.current && !controller.signal.aborted) setPaused(s?.paused === true); },
+      () => { /* keep default */ },
+    );
     const changed = (e: Event) => setPaused((e as CustomEvent<boolean>).detail === true);
     window.addEventListener('strata:agents-paused', changed);
-    return () => { alive = false; window.removeEventListener('strata:agents-paused', changed); };
+    return () => {
+      mountedRef.current = false;
+      controller.abort();
+      window.removeEventListener('strata:agents-paused', changed);
+    };
   }, []);
 
-  const runningJob = native?.jobs?.find(j => j.kind === 'update-strata' && j.state === 'running') ?? null;
+  const runningJob = jobs?.find(j => j.kind === 'update-strata' && j.state === 'running') ?? null;
 
   useEffect(() => {
     const id = watchedJobId.current;
-    if (!id || !native?.jobs) return;
-    const job = native.jobs.find(j => j.id === id);
+    if (!id || !jobs) return;
+    const job = jobs.find(j => j.id === id);
     if (!job || job.state === 'running') return;
     watchedJobId.current = null;
     if (job.state === 'done') {
@@ -55,13 +64,15 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     } else if (job.state === 'error' && job.error) {
       pushToast('error', plainFailureText(job.error).message);
     }
-  }, [native?.jobs, installedVersions]);
+  }, [jobs, installedVersions]);
 
-  if (!paused && !updateWaiting && !runningJob && !starting) return null;
+  // Local RX 7800 XT build: hide official release update button (keep Resume agents when paused).
+  if (!paused && !runningJob && !starting) return null;
 
   const busy = starting || !!runningJob;
-  const pct = typeof runningJob?.result?.install?.download?.percent === 'number'
-    ? Math.max(0, Math.min(100, Math.round(runningJob.result.install.download.percent)))
+  const rawPct = runningJob?.result?.install?.download?.percent;
+  const pct = typeof rawPct === 'number' && Number.isFinite(rawPct)
+    ? Math.max(0, Math.min(100, Math.round(rawPct)))
     : null;
   const applying = runningJob?.step === 'applying' || /pausing|applying|reloading|restart/i.test(runningJob?.summary ?? '');
 
@@ -79,20 +90,23 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
       });
       await flushSessions().catch(() => undefined);
       const job = await nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true } });
-      if (job?.id) watchedJobId.current = job.id;
+      if (mountedRef.current && job?.id) watchedJobId.current = job.id;
     } catch (err) {
-      pushToast('error', plainFailureText(err instanceof Error ? err.message : String(err)).message);
+      if (mountedRef.current) {
+        pushToast('error', plainFailureText(err instanceof Error ? err.message : String(err)).message);
+      }
     } finally {
-      setStarting(false);
+      if (mountedRef.current) setStarting(false);
     }
   };
 
   const handleResume = async () => {
+    if (pausing || busy) return;
     setPausing(true);
     try {
       if (paused) { if (await resumeAfterUpdate()) setPaused(false); }
     } finally {
-      setPausing(false);
+      if (mountedRef.current) setPausing(false);
     }
   };
 

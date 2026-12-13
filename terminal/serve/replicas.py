@@ -70,14 +70,28 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
                                      f'groups ("replicas": [{{"gpus": [0, 1]}}, ...]) or change the count')
         n = len(cards) // spec
         return [cards[i * n:(i + 1) * n] for i in range(spec)]
+    def _backend_key(raw) -> str:
+        b = str(raw or "").strip().lower()
+        if b in ("amd", "rocm", "hip"):
+            return "hip"
+        if b in ("nvidia", "cuda"):
+            return "cuda"
+        if b in ("intel", "sycl"):
+            return "sycl"
+        return b
+
+    default_backend = _backend_key(cfg.get("backend"))
     groups = []
+    tagged = []
     for e in spec:
         g = e.get("gpus") if isinstance(e, dict) else e
-        groups.append(_cards(g))
+        cards_g = _cards(g)
+        groups.append(cards_g)
+        bk = _backend_key(e.get("backend")) if isinstance(e, dict) and e.get("backend") is not None else default_backend
+        tagged.extend((bk, c) for c in cards_g)
     if any(not g for g in groups):
         raise ReplicaConfigError('every replica needs its cards: {"gpus": [0, 1]}')
-    flat = [c for g in groups for c in g]
-    if len(set(flat)) != len(flat):
+    if len(set(tagged)) != len(tagged):
         raise ReplicaConfigError(f"a card is in two replicas: {groups}")
     if len(groups) < 2:
         return []
@@ -149,7 +163,7 @@ def _free(path: str) -> int:
 
 def _mem_available() -> int:
     try:
-        with open("/proc/meminfo") as f:
+        with open("/proc/meminfo", encoding="utf-8", errors="replace") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
                     return int(line.split()[1]) * 1024
@@ -255,17 +269,21 @@ def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     """The config of replica i: its own cards, log and learned-profile file; the entry's "env" and "args" added."""
     c = copy.deepcopy(cfg)
     spec = cfg.get("replicas")
-    entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
+    entry = spec[i] if isinstance(spec, list) and 0 <= i < len(spec) and isinstance(spec[i], dict) else {}
     c.pop("replicas", None)
+    c.pop("gpu_roles", None)                   # parent roles belong to the full machine, not a single replica
     c["gpu"] = gpus if len(gpus) > 1 else gpus[0]
     c.pop("hip_ordinal", None)                 # a one-card config's Windows ordinal: not for a group
+    for key in ("backend", "exe", "gpu_order", "gpu_roles"):
+        if key in entry and entry[key] is not None:
+            c[key] = copy.deepcopy(entry[key])
     c["log"] = _suffixed(cfg.get("log"), i)
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], i)
     if entry.get("env"):
         c["env"] = {**(c.get("env") or {}), **{str(k): str(v) for k, v in entry["env"].items()}}
     if entry.get("args"):
-        c["args"] = list(c["args"]) + [str(x) for x in entry["args"]]
+        c["args"] = list(c.get("args") or []) + [str(x) for x in entry["args"]]
     return c
 
 
@@ -353,7 +371,6 @@ class ReplicaEngine:
         d["healing"] = {}
         d["heal_at"] = [0.0] * len(engines)
         d["routed"] = [0] * len(engines)
-        d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
 
     # ---- attribute plumbing
     @property
@@ -486,7 +503,10 @@ class ReplicaEngine:
 
     def replica_view(self) -> list[dict]:
         """For /metrics: each replica's state, requests running, and requests routed to it so far."""
-        return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
+        with self.lock:
+            inflight = list(self.inflight)
+            routed = list(self.routed)
+        return [{"replica": k, "alive": e.alive(), "running": inflight[k], "routed": routed[k],
                  "batch": int(getattr(e, "batch", 0) or 0)} for k, e in enumerate(self.engines)]
 
     # ---- life cycle
@@ -547,14 +567,17 @@ class ReplicaEngine:
     def heal(self) -> None:
         """Start a replica that died again, in the background (the others keep serving)."""
         now = time.monotonic()
-        for k, e in enumerate(self.engines):
-            if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
-                continue
-            if now < self.heal_at[k]:
-                continue
-            self.heal_at[k] = now + HEAL_COOLDOWN_S
-            self.healing[k] = True
-
+        to_start: list[int] = []
+        with self.lock:
+            for k, e in enumerate(self.engines):
+                if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
+                    continue
+                if now < self.heal_at[k]:
+                    continue
+                self.heal_at[k] = now + HEAL_COOLDOWN_S
+                self.healing[k] = True
+                to_start.append(k)
+        for k in to_start:
             def run(k=k):
                 try:
                     print(f"[strata] replica {k} had stopped; starting it again", flush=True)
@@ -564,7 +587,8 @@ class ReplicaEngine:
                 except BaseException as x:       # noqa: BLE001
                     print(f"[strata] replica {k} did not start again: {x}", flush=True)
                 finally:
-                    self.healing[k] = False
+                    with self.lock:
+                        self.healing[k] = False
             threading.Thread(target=run, daemon=True).start()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -574,14 +598,14 @@ class ReplicaEngine:
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
         e = self.engines[k]
-        self.tl.cur = e
-        _ = self.last                                         # the caller's figures exist before this request (#2892)
         produced: list[int] = []
         held = False
         gen = None
         native_before = None
         nonfinite = False
         try:
+            self.tl.cur = e
+            _ = self.last                                     # the caller's figures exist before this request (#2892)
             selected = getattr(cancel, "_strata_replica_selected", None)
             if selected is not None:
                 selected(k)

@@ -38,7 +38,7 @@ const clean = s => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
 export function correctionText({ rejected = null, unread = null, declared = [] } = {}) {
   const lines = [];
   const seen = new Set();
-  const list = [...new Set((declared ?? []).map(clean).filter(Boolean))];
+  const list = [...new Set((Array.isArray(declared) ? declared : []).map(clean).filter(Boolean))];
   for (const r of Array.isArray(rejected) ? rejected : []) {
     const name = clean(r?.name);
     if (!name || seen.has(name)) continue;
@@ -57,9 +57,10 @@ const norm = s => String(s ?? '').replace(/\r\n/g, '\n').trim();
 
 /** Does a request (its user-role texts) carry one of the texts a turn sent? */
 export function carries(users, texts) {
+  if (!Array.isArray(users) || !texts || typeof texts === 'string' || typeof texts[Symbol.iterator] !== 'function') return false;
   const own = [...texts].map(norm).filter(Boolean);
   if (!own.length) return false;
-  return (users ?? []).some(u => { const t = norm(u); return t && own.some(x => t === x || t.includes(x)); });
+  return users.some(u => { const t = norm(u); return t && own.some(x => t === x || t.includes(x)); });
 }
 
 /**
@@ -70,12 +71,16 @@ export function carries(users, texts) {
  */
 export class MarkerStore {
   constructor({ now = Date.now, kept = MARKERS_KEPT, ttlMs = MARKER_TTL_MS } = {}) {
-    this.now = now; this.kept = kept; this.ttlMs = ttlMs;
+    this.now = typeof now === 'function' ? now : Date.now;
+    this.kept = Number.isFinite(kept) && kept >= 0 ? Math.floor(kept) : MARKERS_KEPT;
+    this.ttlMs = Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : MARKER_TTL_MS;
     this.list = [];
   }
 
   add(marker) {
-    if (!marker || (!marker.rejected && !marker.unread)) return;
+    if (!marker || typeof marker !== 'object') return;
+    const hasRejected = Array.isArray(marker.rejected) ? marker.rejected.length > 0 : Boolean(marker.rejected);
+    if (!hasRejected && !marker.unread) return;
     this.list.push({ ...marker, at: Number.isFinite(marker.at) ? marker.at : this.now() });
     while (this.list.length > this.kept) this.list.shift();
   }
@@ -88,11 +93,14 @@ export class MarkerStore {
    */
   take(turn, others = []) {
     this.#prune();
+    if (!turn || typeof turn !== 'object') return null;
+    const since = Number.isFinite(turn.since) ? turn.since : 0;
+    const otherTurns = Array.isArray(others) ? others : [];
     for (let i = this.list.length - 1; i >= 0; i--) {
       const m = this.list[i];
-      if (m.at < turn.since || !carries(m.users, turn.texts)) continue;
+      if (m.at < since || !carries(m.users, turn.texts)) continue;
       this.list.splice(i, 1);
-      const shared = others.some(o => m.at >= (o.since ?? 0) && carries(m.users, o.texts));
+      const shared = otherTurns.some(o => o && m.at >= (Number.isFinite(o.since) ? o.since : 0) && carries(m.users, o.texts));
       return shared ? { ambiguous: m } : { marker: m };
     }
     return null;

@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import platform
 import sys
@@ -639,7 +640,7 @@ class RunMetrics:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RunMetrics":
-        raw_flags = data.get("active_flags", ())
+        raw_flags = data.get("active_flags") or ()
         if isinstance(raw_flags, str):
             active_flags = (raw_flags,)
         else:
@@ -867,7 +868,7 @@ def check_os_step_compatibility(
 
 def check_mutual_exclusion(
     active_flags: Iterable[str],
-    env_vars: Mapping[str, str] = (),  # type: ignore[assignment]
+    env_vars: Optional[Mapping[str, str]] = None,
 ) -> List[GateViolation]:
     """Detect mutually exclusive prototypes simultaneously active."""
     env_map: Mapping[str, str] = env_vars if isinstance(env_vars, Mapping) else {}
@@ -970,10 +971,24 @@ def compute_economics(
     electricity_rate_jpy_per_kwh: float = ELECTRICITY_RATE_JPY_PER_KWH,
 ) -> EconomicsReport:
     """Compute effective_answer_tok_s delta, tok/s/W, and JPY/20-turn task."""
-    if baseline.effective_answer_tok_s <= 0 or candidate.effective_answer_tok_s <= 0:
-        raise ValueError("effective_answer_tok_s must be > 0 for baseline and candidate.")
-    if baseline.avg_power_w <= 0 or candidate.avg_power_w <= 0:
-        raise ValueError("avg_power_w must be > 0 for baseline and candidate.")
+    if (
+        not math.isfinite(baseline.effective_answer_tok_s)
+        or not math.isfinite(candidate.effective_answer_tok_s)
+        or baseline.effective_answer_tok_s <= 0
+        or candidate.effective_answer_tok_s <= 0
+    ):
+        raise ValueError("effective_answer_tok_s must be finite and > 0 for baseline and candidate.")
+    if (
+        not math.isfinite(baseline.avg_power_w)
+        or not math.isfinite(candidate.avg_power_w)
+        or baseline.avg_power_w <= 0
+        or candidate.avg_power_w <= 0
+    ):
+        raise ValueError("avg_power_w must be finite and > 0 for baseline and candidate.")
+    if not math.isfinite(electricity_rate_jpy_per_kwh) or electricity_rate_jpy_per_kwh < 0:
+        raise ValueError("electricity_rate_jpy_per_kwh must be finite and >= 0.")
+    if turns_per_task < 0 or tokens_per_turn < 0:
+        raise ValueError("turns_per_task and tokens_per_turn must be >= 0.")
 
     tok_delta = candidate.effective_answer_tok_s - baseline.effective_answer_tok_s
     tok_delta_pct = (tok_delta / baseline.effective_answer_tok_s) * 100.0
@@ -981,7 +996,7 @@ def compute_economics(
     tsw_base = baseline.effective_answer_tok_s / baseline.avg_power_w
     tsw_cand = candidate.effective_answer_tok_s / candidate.avg_power_w
     tsw_delta = tsw_cand - tsw_base
-    tsw_delta_pct = (tsw_delta / tsw_base) * 100.0
+    tsw_delta_pct = (tsw_delta / tsw_base) * 100.0 if tsw_base > 0.0 else 0.0
 
     total_tokens = turns_per_task * tokens_per_turn
     base_hours = (total_tokens / baseline.effective_answer_tok_s) / 3600.0
@@ -1066,10 +1081,23 @@ def build_os_commands(
         if rocr_visible_devices is not None
         else (profile.rocr_visible_devices or "0")
     )
+    rocm_root = os.environ.get("ROCM_PATH", "").strip()
+    if not rocm_root:
+        rocm_root = "/opt/rocm"
+        opt_dir = Path("/opt")
+        if opt_dir.is_dir():
+            try:
+                cands = sorted(opt_dir.glob("rocm-10.2*"), reverse=True)
+            except OSError:
+                cands = []
+            found = next((c for c in cands if c.is_dir()), None)
+            if found is not None:
+                rocm_root = str(found)
     cleanup_prefix = (
         f"cd {profile.repo_root} && "
         "unset STRATA_DRIVE_TEMP GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION && "
-        f"export ROCR_VISIBLE_DEVICES={pinned_dev} "
+        f"export ROCM_PATH=\"${{ROCM_PATH:-{rocm_root}}}\" "
+        f"ROCR_VISIBLE_DEVICES={pinned_dev} "
         "STRATA_KV_FP8=0 STRATA_HC_Q8=0 STRATA_HIP_GRAPH=0"
     )
     reset_all_flags = " ".join(f"{s.env_var}=0" for s in active_ladder)
@@ -1117,6 +1145,31 @@ def evaluate_ab_run(
     """Evaluate a candidate A/B run against all-OS and OS-specific hard/soft invariants."""
     hard_violations: List[GateViolation] = []
     soft_violations: List[GateViolation] = []
+
+    # 0. Non-finite metric guard (prevents NaN bypass of hard gates)
+    for _mname, _mval in (
+        ("kld", candidate.kld),
+        ("kld_p99_9", candidate.kld_p99_9),
+        ("top1", candidate.top1),
+        ("vram_mib", candidate.vram_mib),
+        ("ram_gib", candidate.ram_gib),
+        ("pagefile_mib", candidate.pagefile_mib),
+        ("swap_used_mib", candidate.swap_used_mib),
+        ("io_read_mib", candidate.io_read_mib),
+        ("t_mem_c", candidate.t_mem_c),
+        ("avg_power_w", candidate.avg_power_w),
+        ("effective_answer_tok_s", candidate.effective_answer_tok_s),
+    ):
+        if not math.isfinite(_mval):
+            hard_violations.append(
+                GateViolation(
+                    code="NON_FINITE_METRIC",
+                    severity="HARD",
+                    message=f"Candidate metric {_mname} is non-finite ({_mval!r}).",
+                    observed=str(_mval),
+                    limit="finite",
+                )
+            )
 
     # 1. Base_W9 Gold KLD gates (All-OS)
     if candidate.kld > GOLD_KLD_MAX:
@@ -1528,7 +1581,9 @@ def build_hardware_free_simulation(
 
 
 def _load_metrics_json(path: Path) -> RunMetrics:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}")
     return RunMetrics.from_dict(data)
 
 
@@ -1605,7 +1660,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "ladder": [s.to_dict() for s in os_ladder],
         }
         if args.emit_json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
         else:
             print(f"OS Profile: {profile.profile_id} ({profile.display_name})")
             for s in os_ladder:
@@ -1614,6 +1669,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"{s.flag_id} ({s.env_var}) dKLD={s.expected_delta_kld}"
                 )
         return 0
+
+    if (args.baseline_json is None) != (args.candidate_json is None):
+        parser.error("Both --baseline-json and --candidate-json must be provided together.")
 
     if args.baseline_json is not None and args.candidate_json is not None:
         baseline = _load_metrics_json(args.baseline_json)
@@ -1631,7 +1689,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "result": report.to_dict(),
         }
         if args.emit_json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
         else:
             print(
                 f"[{report.verdict}] [{profile.profile_id}] {report.flag_id}: "
@@ -1647,7 +1705,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     result["mode"] = mode_name
 
     if args.emit_json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(
             f"RX 7800 XT Dual-OS First-Boot A/B Runner ({TASK_ID}) — "

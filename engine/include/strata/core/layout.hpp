@@ -50,7 +50,7 @@ public:
 
     int64_t layer() const { return layer_; }
     std::string name(const char* suffix) const;
-    const WeightRef* get(const char* suffix) const { return table_->find(name(suffix)); }
+    const WeightRef* get(const char* suffix) const;
 
 private:
     const WeightTable* table_;

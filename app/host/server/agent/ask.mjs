@@ -18,8 +18,9 @@ const isExecutable = path => /\.(exe|msi|bat|cmd|ps1|com|scr|msix|appx|vbs|jar|s
 
 /** Words of a command line, quotes kept together. */
 function words(text) {
+  const s = String(text ?? '');
   const out = []; const re = /"([^"]*)"|'([^']*)'|(\S+)/g; let m;
-  while ((m = re.exec(text))) out.push(m[1] ?? m[2] ?? m[3]);
+  while ((m = re.exec(s))) out.push(m[1] ?? m[2] ?? m[3]);
   return out;
 }
 
@@ -49,7 +50,7 @@ function shellAsk(command) {
   if (verb === 'start-process' || verb === 'start' || verb === 'saps') {
     const pathAt = rest.findIndex((x, i) => !/^-/.test(x) && !(i > 0 && /^-(argumentlist|args|workingdirectory|verb|wait)$/i.test(rest[i - 1])));
     const nameFlag = rest.findIndex(x => /^-(filepath|path)$/i.test(x));
-    const target = nameFlag >= 0 ? rest[nameFlag + 1] : rest[pathAt] ?? '';
+    const target = (nameFlag >= 0 ? rest[nameFlag + 1] : rest[pathAt]) ?? '';
     const lower = baseName(target).toLowerCase();
     if (/^explorer(\.exe)?$/.test(lower)) {
       const argAt = rest.findIndex(x => /^-(argumentlist|args)$/i.test(x));
@@ -68,7 +69,7 @@ function shellAsk(command) {
   }
   if (verb === 'new-item' || verb === 'mkdir' || verb === 'md' || verb === 'ni') {
     const pathAt = rest.findIndex(x => /^-path$/i.test(x));
-    const target = pathAt >= 0 ? rest[pathAt + 1] : firstPath(rest);
+    const target = (pathAt >= 0 ? rest[pathAt + 1] : firstPath(rest)) ?? '';
     const asFile = rest.some((x, i) => /^-(itemtype|type)$/i.test(x) && /file/i.test(rest[i + 1] ?? '')) || (verb === 'new-item' && hasExtension(target));
     return asFile ? { id: 'create-file', params: [baseName(target)], why: 'replaces-if-exists', detail: clip(unquote(target), 160) } : { id: 'create-folder', params: [baseName(target) || target], detail: clip(unquote(target), 160) };
   }
@@ -77,9 +78,8 @@ function shellAsk(command) {
   if (['rename-item', 'ren', 'rni'].includes(verb)) return { id: 'rename', params: [baseName(firstPath(rest))], detail: clip(rest.filter(x => !/^-/.test(x)).join('  →  '), 160) };
   if (/(set-content|add-content|out-file|tee-object)/i.test(first) || />{1,2}\s*\S+/.test(first)) {
     const redirect = />{1,2}\s*("[^"]+"|'[^']+'|\S+)/.exec(first)?.[1];
-    const all = words(first);
-    const cmdAt = all.findIndex(x => /^(set-content|add-content|out-file|tee-object)$/i.test(x));
-    const after = cmdAt >= 0 ? all.slice(cmdAt + 1) : rest;
+    const cmdAt = w.findIndex(x => /^(set-content|add-content|out-file|tee-object)$/i.test(x));
+    const after = cmdAt >= 0 ? w.slice(cmdAt + 1) : rest;
     const pathAt = after.findIndex(x => /^-(path|filepath|literalpath)$/i.test(x));
     const target = unquote(redirect ?? (pathAt >= 0 ? after[pathAt + 1] : firstPath(after)));
     return { id: 'write-file', params: [baseName(target) || 'a file'], why: 'replaces-if-exists', detail: clip(target, 160) };
@@ -92,7 +92,8 @@ function shellAsk(command) {
     const sub = (rest[0] ?? '').toLowerCase();
     if (/^(install|i|add|update|upgrade|remove|uninstall|restore|publish)$/.test(sub)) return { id: 'install', params: [verb], why: 'install-why', detail: clip(rest.slice(1).filter(x => !/^-/.test(x)).join(' '), 120) };
   }
-  if (isExecutable(w[0] ?? '') || /^[.&]/.test(first) && isExecutable(rest[0] ?? '')) return { id: 'run-program', params: [baseName(isExecutable(w[0]) ? w[0] : rest[0])], why: 'run-program-why' };
+  const execTarget = isExecutable(w[0] ?? '') ? w[0] : (/^[.&]/.test(first) && isExecutable(rest[0] ?? '') ? rest[0] : '');
+  if (execTarget) return { id: 'run-program', params: [baseName(execTarget)], why: 'run-program-why' };
   if (['python', 'python3', 'py', 'node', 'pwsh', 'powershell', 'bash', 'sh', 'cmd'].includes(verb)) {
     const script = rest.find(x => /\.(py|js|mjs|ps1|sh|bat|cmd)$/i.test(x));
     return script ? { id: 'run-script', params: [baseName(script)], why: 'run-program-why' } : { id: 'run-command', params: [], why: 'run-command-why' };
@@ -102,24 +103,27 @@ function shellAsk(command) {
 
 /** @param {string} name tool name @param {object} args @param {string|null} [described] the model's own one-line description */
 export function askFor(name, args = {}, described = null) {
-  const path = args.file_path ?? args.path ?? args.filePath ?? '';
+  const a = args && typeof args === 'object' ? args : {};
+  const path = a.file_path ?? a.path ?? a.filePath ?? '';
   switch (name) {
     case 'write': return { id: 'create-file', params: [baseName(path) || 'a file'], why: 'replaces-if-exists', detail: clip(path, 160) };
     case 'edit': return { id: 'change-file', params: [baseName(path) || 'a file'], detail: clip(path, 160) };
     case 'pwsh': case 'bash': {
-      const ask = shellAsk(args.command);
+      const ask = shellAsk(a.command);
       // A command nothing above could read: the model's own one-line description is better than "Run a command" alone.
       if (ask.id === 'run-command' && described) return { ...ask, detail: clip(described, 140) };
       return ask;
     }
     case 'job_kill': return { id: 'stop-task', params: [] };
     case 'web_fetch': {
-      let host = String(args.url ?? '');
-      try { host = new URL(host).hostname; } catch { /* keep the text */ }
-      return { id: 'open-page', params: [clip(host, 80)], detail: clip(args.url, 160) };
+      let host = String(a.url ?? '');
+      try { const parsed = new URL(host); if (parsed.hostname) host = parsed.hostname; } catch { /* keep the text */ }
+      return { id: 'open-page', params: [clip(host, 80)], detail: clip(a.url, 160) };
     }
-    default:
-      if (String(name).startsWith('mcp__')) return { id: 'use-tool', params: [String(name).split('__').slice(1).join(' / ')], why: 'use-tool-why' };
-      return { id: 'use-other', params: [String(name)] };
+    default: {
+      const toolName = String(name ?? '');
+      if (toolName.startsWith('mcp__')) return { id: 'use-tool', params: [toolName.split('__').slice(1).join(' / ')], why: 'use-tool-why' };
+      return { id: 'use-other', params: [toolName] };
+    }
   }
 }

@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Launch-only AMD gfx1101 (RX 7800 XT) COMPUTE power profile + Ryzen 7 9700X CCD pinning wrapper.
+# - Sets amdgpu pp_power_profile_mode to 5 (COMPUTE) and amd_pstate EPP to performance for process lifetime only.
+# - Pins workload to single-CCD cores (default: 0-7) via taskset and adjusts scheduling priority via nice (default: -10).
+# - Explicitly leaves proven-stable 1050 mV undervolt (pp_od_clk_voltage / power1_cap) completely untouched.
+# - Guarantees EXIT/INT/TERM trap restoration to pp_power_profile_mode=0, power_dpm_force_performance_level=auto,
+#   and original per-CPU energy_performance_preference values.
+
+set -euo pipefail
+
+export STRATA_HC_Q8=0
+export STRATA_KV_FP8=0
+unset STRATA_DRIVE_TEMP || true
+
+DRY_RUN=0
+CARD="card1"
+CORES="0-7"
+NICE_VAL="-10"
+CMD=()
+
+# Restoration state
+STATE_MODIFIED_GPU=0
+STATE_MODIFIED_EPP=0
+ORIG_DPM_LEVEL="auto"
+declare -A ORIG_EPP_MAP=()
+
+usage() {
+  cat <<'EOF'
+Usage: RUN-WITH-GFX1101-COMPUTE-PROFILE.sh [OPTIONS] [--] <command> [args...]
+
+Options:
+  --dry-run            Print planned sysfs transitions, pinning command, and restore actions without modifying system state.
+  --card <cardN>       DRM card name under /sys/class/drm/ (default: card1).
+  --cores <list>       CPU core list for taskset -c (default: 0-7, single Zen 5 CCD).
+  --nice <int>         Priority increment for nice -n (default: -10).
+  -h, --help           Show this help message.
+
+Notes:
+  - Leaves proven-stable 1050 mV undervolt (pp_od_clk_voltage) untouched.
+  - Restores pp_power_profile_mode=0, power_dpm_force_performance_level=auto, and original amd_pstate EPP on EXIT/INT/TERM.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --card)
+      [[ $# -ge 2 ]] || { echo "ERROR: --card requires a value" >&2; exit 2; }
+      CARD="$2"
+      shift 2
+      ;;
+    --cores)
+      [[ $# -ge 2 ]] || { echo "ERROR: --cores requires a value" >&2; exit 2; }
+      CORES="$2"
+      shift 2
+      ;;
+    --nice)
+      [[ $# -ge 2 ]] || { echo "ERROR: --nice requires a value" >&2; exit 2; }
+      NICE_VAL="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      CMD=("$@")
+      break
+      ;;
+    *)
+      CMD=("$@")
+      break
+      ;;
+  esac
+done
+
+if [[ ! "$CARD" =~ ^card[0-9]+$ ]]; then
+  echo "ERROR: Invalid --card '${CARD}'. Expected cardN (e.g., card1)." >&2
+  exit 2
+fi
+if [[ ! "$CORES" =~ ^[0-9]+([-,][0-9]+)*$ ]]; then
+  echo "ERROR: Invalid --cores '${CORES}'. Expected CPU list (e.g., 0-7)." >&2
+  exit 2
+fi
+if [[ ! "$NICE_VAL" =~ ^-?[0-9]+$ ]]; then
+  echo "ERROR: Invalid --nice '${NICE_VAL}'. Expected integer (e.g., -10)." >&2
+  exit 2
+fi
+
+DPM_LEVEL_PATH="/sys/class/drm/${CARD}/device/power_dpm_force_performance_level"
+PROFILE_MODE_PATH="/sys/class/drm/${CARD}/device/pp_power_profile_mode"
+
+write_sysfs() {
+  local path="$1"
+  local value="$2"
+  case "$path" in
+    *pp_od_clk_voltage*|/opt/rocm*)
+      echo "ERROR: Refusing write to protected path: ${path}" >&2
+      return 1
+      ;;
+  esac
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] echo '${value}' > ${path}"
+    return 0
+  fi
+  if [[ -w "$path" ]]; then
+    printf '%s\n' "$value" > "$path"
+  elif command -v sudo >/dev/null 2>&1; then
+    printf '%s\n' "$value" | sudo tee "$path" >/dev/null
+  else
+    echo "ERROR: Cannot write to ${path} (insufficient permissions and sudo unavailable)" >&2
+    return 1
+  fi
+}
+
+restore_state() {
+  local exit_code=$?
+  trap - EXIT INT TERM
+  set +e
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run][trap] Restore ${PROFILE_MODE_PATH} -> 0 (BOOTUP_DEFAULT)"
+    echo "[dry-run][trap] Restore ${DPM_LEVEL_PATH} -> auto"
+    echo "[dry-run][trap] Restore /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference -> original EPP"
+    exit "$exit_code"
+  fi
+
+  if [[ "$STATE_MODIFIED_GPU" -eq 1 ]]; then
+    if [[ -e "$PROFILE_MODE_PATH" ]]; then
+      write_sysfs "$PROFILE_MODE_PATH" "0" || echo "WARN: Failed to restore ${PROFILE_MODE_PATH} to 0" >&2
+    fi
+    if [[ -e "$DPM_LEVEL_PATH" ]]; then
+      write_sysfs "$DPM_LEVEL_PATH" "${ORIG_DPM_LEVEL:-auto}" || echo "WARN: Failed to restore ${DPM_LEVEL_PATH} to ${ORIG_DPM_LEVEL:-auto}" >&2
+    fi
+  fi
+
+  if [[ "$STATE_MODIFIED_EPP" -eq 1 ]]; then
+    local epp_path orig_val
+    for epp_path in "${!ORIG_EPP_MAP[@]}"; do
+      orig_val="${ORIG_EPP_MAP[$epp_path]}"
+      if [[ -e "$epp_path" && -n "$orig_val" ]]; then
+        write_sysfs "$epp_path" "$orig_val" || echo "WARN: Failed to restore ${epp_path} to ${orig_val}" >&2
+      fi
+    done
+  fi
+
+  exit "$exit_code"
+}
+
+trap restore_state EXIT INT TERM
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] Target DRM card: ${CARD} (1050 mV undervolt left untouched; pp_od_clk_voltage NOT modified)"
+  echo "[dry-run] Enable manual DPM + COMPUTE power profile (mode 5):"
+  write_sysfs "$DPM_LEVEL_PATH" "manual"
+  write_sysfs "$PROFILE_MODE_PATH" "5"
+  echo "[dry-run] Switch amd_pstate EPP -> performance on /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"
+  if [[ ${#CMD[@]} -gt 0 ]]; then
+    echo "[dry-run] Launch command: taskset -c ${CORES} nice -n ${NICE_VAL} ${CMD[*]}"
+  else
+    echo "[dry-run] Launch command template: taskset -c ${CORES} nice -n ${NICE_VAL} <command> [args...]"
+  fi
+  exit 0
+fi
+
+if [[ ${#CMD[@]} -eq 0 ]]; then
+  echo "ERROR: No command specified. Pass a command after options or use --dry-run." >&2
+  usage >&2
+  exit 2
+fi
+
+# 1. Switch GPU power profile to COMPUTE (5) without touching 1050 mV undervolt (pp_od_clk_voltage)
+if [[ -e "$DPM_LEVEL_PATH" && -e "$PROFILE_MODE_PATH" ]]; then
+  ORIG_DPM_LEVEL="$(cat "$DPM_LEVEL_PATH" 2>/dev/null || echo "auto")"
+  write_sysfs "$DPM_LEVEL_PATH" "manual"
+  STATE_MODIFIED_GPU=1
+  write_sysfs "$PROFILE_MODE_PATH" "5"
+else
+  echo "WARN: ${DPM_LEVEL_PATH} or ${PROFILE_MODE_PATH} not found; skipping GPU COMPUTE profile switch." >&2
+fi
+
+# 2. Switch amd_pstate EPP to performance (saving original per-CPU EPP)
+shopt -s nullglob
+EPP_PATHS=(/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference)
+shopt -u nullglob
+
+if [[ ${#EPP_PATHS[@]} -gt 0 ]]; then
+  for epp_path in "${EPP_PATHS[@]}"; do
+    orig_epp_val="$(cat "$epp_path" 2>/dev/null || echo "balance_performance")"
+    write_sysfs "$epp_path" "performance"
+    ORIG_EPP_MAP["$epp_path"]="$orig_epp_val"
+    STATE_MODIFIED_EPP=1
+  done
+else
+  echo "WARN: amd_pstate energy_performance_preference sysfs nodes not found; skipping EPP switch." >&2
+fi
+
+# 3. Execute workload pinned to single CCD with nice priority
+if nice -n "$NICE_VAL" true 2>/dev/null; then
+  taskset -c "$CORES" nice -n "$NICE_VAL" -- "${CMD[@]}"
+else
+  echo "WARN: Insufficient privileges for nice -n ${NICE_VAL}; running taskset -c ${CORES} without negative nice." >&2
+  taskset -c "$CORES" -- "${CMD[@]}"
+fi

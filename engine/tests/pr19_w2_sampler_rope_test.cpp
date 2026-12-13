@@ -57,7 +57,7 @@ std::string read_text_file(const std::string& path) {
 }
 
 std::string resolve_repo_file(const std::string& rel_path) {
-    const char* prefixes[] = {"", "../", "../../"};
+    const char* prefixes[] = {"", "../", "../../", "../../../", "../../../../"};
     for (const char* p : prefixes) {
         const std::string candidate = std::string(p) + rel_path;
         std::ifstream ifs(candidate);

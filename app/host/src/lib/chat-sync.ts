@@ -21,26 +21,43 @@ export function createHttpTransport(fetchImpl: typeof fetch = (...args) => fetch
     catch (e) { throw new TransportError(e instanceof Error ? e.message : 'The host did not answer.', 0, 'offline', true); }
     if (res.ok) return res;
     let code: string | undefined, message = `Request failed (${res.status})`;
-    try { const data = await res.json() as { error?: string; code?: string }; code = data.code; if (data.error) message = data.error; } catch { /* no body */ }
+    try { const data = await res.json() as { error?: string; code?: string } | null; if (data && typeof data === 'object' && !Array.isArray(data)) { code = data.code; if (data.error) message = data.error; } } catch { /* no body */ }
     throw new TransportError(message, res.status, code);
   }
   return {
-    async list() { return await (await call('GET', '/api/chats')).json() as { chats: HostChatEntry[]; damaged?: string[]; newer?: string[] }; },
+    async list() {
+      const data = await (await call('GET', '/api/chats')).json().catch(() => null) as { chats?: unknown; damaged?: unknown; newer?: unknown } | null;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return { chats: [], damaged: [], newer: [] };
+      return {
+        chats: Array.isArray(data.chats) ? data.chats as HostChatEntry[] : [],
+        damaged: Array.isArray(data.damaged) ? data.damaged.filter((x): x is string => typeof x === 'string') : [],
+        newer: Array.isArray(data.newer) ? data.newer.filter((x): x is string => typeof x === 'string') : [],
+      };
+    },
     async get(id) {
       try {
-        const data = await (await call('GET', `/api/chats/${encodeURIComponent(id)}`)).json() as { rev: number; session: Session };
-        return { rev: Number(data.rev) || 0, session: data.session };
+        const data = await (await call('GET', `/api/chats/${encodeURIComponent(id)}`)).json() as { rev?: unknown; session?: unknown } | null;
+        if (!data || typeof data !== 'object' || Array.isArray(data) || !data.session || typeof data.session !== 'object' || Array.isArray(data.session)) return null;
+        const revNum = Number(data.rev);
+        return { rev: Number.isFinite(revNum) ? revNum : 0, session: data.session as Session };
       } catch (e) { if (isTransportError(e) && (e as TransportError).status === 404) return null; throw e; }
     },
     async put(id, text, baseRev, opts) {
       const res = await call('PUT', `/api/chats/${encodeURIComponent(id)}`, { body: text, headers: { 'content-type': 'application/json', ...(baseRev !== null ? { 'x-strata-base-rev': String(baseRev) } : {}), ...(opts?.durable === false ? { 'x-strata-save-mode': 'checkpoint' } : {}) } });
-      const data = await res.json() as { rev: number; conflict?: boolean };
-      return { rev: Number(data.rev) || 0, conflict: data.conflict === true };
+      const data = await res.json().catch(() => null) as { rev?: unknown; conflict?: unknown } | null;
+      const revNum = data && typeof data === 'object' && !Array.isArray(data) ? Number(data.rev) : 0;
+      return { rev: Number.isFinite(revNum) ? revNum : 0, conflict: !!(data && typeof data === 'object' && !Array.isArray(data) && data.conflict === true) };
     },
     async remove(id) { await call('DELETE', `/api/chats/${encodeURIComponent(id)}`); },
     async importMany(sessions) {
       const res = await call('POST', '/api/chats/import', { body: JSON.stringify({ sessions }), headers: { 'content-type': 'application/json' } });
-      return await res.json() as { imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] };
+      const data = await res.json().catch(() => null) as { imported?: unknown; skipped?: unknown; failed?: unknown } | null;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return { imported: [], skipped: [], failed: [] };
+      return {
+        imported: Array.isArray(data.imported) ? data.imported as string[] : [],
+        skipped: Array.isArray(data.skipped) ? data.skipped as string[] : [],
+        failed: Array.isArray(data.failed) ? data.failed as { id: string; error: string; code?: string }[] : [],
+      };
     },
   };
 }
@@ -116,13 +133,16 @@ export async function hydrateChats(opts: {
     let list = await transport.list();
     // Read after the list: two windows opened together both see "not moved" before either has finished (#5422).
     let move = claimHandover(browser, owner, now());
-    while (move === 'theirs') {
+    let handoverPolls = 0;
+    const maxHandoverPolls = Math.ceil(HANDOVER_LEASE_MS / HANDOVER_POLL_MS) + 16;
+    while (move === 'theirs' && handoverPolls++ < maxHandoverPolls) {
       // Another window is moving the browser's chats now: wait for it, then read what it moved. A claim it never finishes
       // (the window closed) runs out and this window moves them; one it gave up (the host refused a chat) is taken over at once.
       await sleep(HANDOVER_POLL_MS);
       move = claimHandover(browser, owner, now());
       if (move === 'done') list = await transport.list();
     }
+    if (move === 'theirs') move = 'mine';
     if (move === 'mine') {
       const mine = readFlag(browser);
       try {
@@ -171,7 +191,8 @@ export const HANDOVER_LEASE_MS = 30_000;
 const HANDOVER_POLL_MS = 250;
 const CLAIM = 'claim:';
 
-function readFlag(browser: StorageLike): string | null {
+function readFlag(browser: StorageLike | null | undefined): string | null {
+  if (!browser) return null;
   try { return browser.getItem(HOST_FLAG_KEY); } catch { return null; }
 }
 
@@ -181,7 +202,8 @@ function readFlag(browser: StorageLike): string | null {
  * windows opened together do not both send the whole archive (#5422). Storage that cannot be read or written moves as before
  * (the host skips what it has).
  */
-export function claimHandover(browser: StorageLike, owner: string, now: number): 'done' | 'mine' | 'theirs' {
+export function claimHandover(browser: StorageLike | null | undefined, owner: string, now: number): 'done' | 'mine' | 'theirs' {
+  if (!browser) return 'mine';
   const v = readFlag(browser);
   if (v === '1') return 'done';
   if (v?.startsWith(CLAIM)) {
@@ -202,14 +224,16 @@ export function claimHandover(browser: StorageLike, owner: string, now: number):
 }
 
 /** Gives the move back (a refused chat, the host gone) so it is tried again; never clears another window's claim or a finished move. */
-function releaseHandover(browser: StorageLike, mine: string | null) {
+function releaseHandover(browser: StorageLike | null | undefined, mine: string | null) {
+  if (!browser) return;
   try { if (mine && mine.startsWith(CLAIM) && browser.getItem(HOST_FLAG_KEY) === mine) browser.removeItem(HOST_FLAG_KEY); } catch { /* best effort */ }
 }
 
 /* ---------------------------------------------------------- the last-moment copy */
 
 /** The page is going away with chats the host has not confirmed: keep them (best effort, may not fit) for the next start. */
-export function keepLastMomentCopy(storage: StorageLike, sessions: Session[]): boolean {
+export function keepLastMomentCopy(storage: StorageLike | null | undefined, sessions: Session[]): boolean {
+  if (!storage) return false;
   try {
     if (!sessions.length) { storage.removeItem(PENDING_KEY); return true; }
     storage.setItem(PENDING_KEY, JSON.stringify(sessions));
@@ -218,9 +242,10 @@ export function keepLastMomentCopy(storage: StorageLike, sessions: Session[]): b
 }
 
 /** At start: chats from the last-moment copy that are newer than the host's (or the host lacks) replace the host's version in memory, to be saved. */
-export function takeLastMomentCopy(storage: StorageLike, sessions: Session[], revs: Map<string, number>): { sessions: Session[]; ids: string[] } {
+export function takeLastMomentCopy(storage: StorageLike | null | undefined, sessions: Session[], revs: Map<string, number>): { sessions: Session[]; ids: string[] } {
+  if (!storage) return { sessions, ids: [] };
   let kept: Session[] = [];
-  try { const raw = storage.getItem(PENDING_KEY); if (raw) { const parsed = JSON.parse(raw) as unknown; if (Array.isArray(parsed)) kept = parsed.filter((s): s is Session => !!s && typeof (s as Session).id === 'string'); } } catch { kept = []; }
+  try { const raw = storage.getItem(PENDING_KEY); if (raw) { const parsed = JSON.parse(raw) as unknown; if (Array.isArray(parsed)) kept = parsed.filter((s): s is Session => !!s && typeof s === 'object' && !Array.isArray(s) && typeof (s as Session).id === 'string' && (s as Session).id.length > 0); } } catch { kept = []; }
   if (!kept.length) return { sessions, ids: [] };
   const byId = new Map(sessions.map(s => [s.id, s]));
   const ids: string[] = [];

@@ -1,0 +1,91 @@
+{
+  "schema_version": "1.1.0",
+  "updated_at": "2026-12-10",
+  "purpose": "Machine-readable A/B pass/fail gates and automated failure-triage decision table for agy (Neon).",
+  "hard_gates": {
+    "zero_ssd": "pswpin_delta == 0 && pswpout_delta == 0 && pgmajfault_delta == 0 && env(STRATA_DRIVE_TEMP) is unset",
+    "quant_invariants": "STRATA_HC_Q8 == 0 && STRATA_KV_FP8 == 0",
+    "quality_kld": "delta_kld <= 0.005 (Gold <= 0.001)",
+    "longctx_needle": "needle_score == 3/3",
+    "vram_ceiling_ubuntu_display_mib": 14848,
+    "vram_ceiling_ubuntu_headless_mib": 15360,
+    "vram_ceiling_win11_wddm_mib": 14336,
+    "sustained_10m_thermal_drift_pct_max": 3.0,
+    "protected_paths_untouched": [
+      "engine/src/mix/",
+      "engine/src/kernels/",
+      "engine/src/q4lite/",
+      "engine/src/split/",
+      "engine/src/inkling2/"
+    ]
+  },
+  "triage_rules": [
+    {
+      "symptom": "pswpin_delta > 0 or pswpout_delta > 0 or pgmajfault_delta > 0",
+      "likely_causes": [
+        "STRATA_DRIVE_TEMP inadvertently set",
+        "Host RAM pressure exceeded 32 GB DDR5 budget during load/prefill",
+        "vm.swappiness not tuned via SETUP-LINUX-ZERO-SSD-SYSCTL.sh"
+      ],
+      "next_actions": [
+        "Run bash tools/ZERO-SPILL-AUDIT-LINUX.sh",
+        "Unset STRATA_DRIVE_TEMP and check terminal/serve/oomd_pacer.py thresholds",
+        "Reject candidate until 0-SSD is restored"
+      ]
+    },
+    {
+      "symptom": "peak_vram > safe_ceiling or HIP OOM at 192K/256K prefill",
+      "likely_causes": [
+        "Dynamic ubatch / prefill chunk size too large on top of k8v4 KV (1.44 GiB @ 192K, 1.92 GiB @ 256K)",
+        "Display compositor using ~512 MiB on RX 7800 XT instead of iGPU headless"
+      ],
+      "next_actions": [
+        "Clamp dynamic prefill chunk size so model + KV + workspace <= safe_ceiling",
+        "Check tools/DETECT-GFX1101-HEADLESS-LINUX.sh to confirm display vs headless profile"
+      ]
+    },
+    {
+      "symptom": "delta_kld > 0.005, argmax flip, or missing output tiles after HIP/WMMA edit",
+      "likely_causes": [
+        "FP16 dequant sc/zp not kept in FP32 (hipfire PR #28)",
+        "Large LDS + __launch_bounds__ block omission miscompile (hipfire PR #28)",
+        "__restrict__ miscompile (hipfire PR #28)",
+        "Accumulator not kept in f32 in v_wmma_f32_16x16x16_f16 or BK+8 stride mismatch"
+      ],
+      "next_actions": [
+        "Run full-output parity test against exact/unoptimized profile (gemm_f32_parity.cu / gdn_rec_parity.cu)",
+        "Keep sc/zp in FP32 and test without __restrict__ / launch_bounds to isolate ROCm 10.2 codegen",
+        "Run python3 tools/agy_kld_regression_guard.py and revert if KLD > 0.005"
+      ]
+    },
+    {
+      "symptom": "Throughput flat or regressed despite higher FLOPS kernel",
+      "likely_causes": [
+        "ROCm InstCombine folded away v_dot2_f32_bf16 (JartX/vllm)",
+        "VGPR spill to scratch memory (scratch_store/scratch_load > 0) on gfx1101",
+        "7900 XTX (96 CU / 96 MB IC) tile/launch config used without 60-CU / 64-MB MALL re-sweep",
+        "60-CU tail effect (e.g. 64 WGs on 60 CUs = 1.07 WG/CU -> 2 waves)"
+      ],
+      "next_actions": [
+        "Inspect ISA with llvm-objdump -d --mcpu=gfx1101 (see docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md)",
+        "Apply union + pointer-cast workaround if v_dot2_f32_bf16 is missing",
+        "Re-sweep tile/launch shapes on 60 CU / 30 WGP via tools/audit_rdna3_roofline.py"
+      ]
+    },
+    {
+      "symptom": "HTTP 500 in terminal/serve/server.py when temperature > 0 and seed is None",
+      "likely_causes": ["Missing import random in terminal/serve/server.py"],
+      "next_actions": ["Add import random at top of terminal/serve/server.py and re-run test_internal_error_500.py"]
+    },
+    {
+      "symptom": "STRATA_HIP_GRAPH=1 slows down decode or fails capture on Ubuntu ROCm 10.2",
+      "likely_causes": ["Dynamic host sync or uncapturable allocator call inside decode step"],
+      "next_actions": ["Run bash tools/ROCM-HIPGRAPH-AB-LINUX.sh; keep STRATA_HIP_GRAPH=0 unless A/B gate passes"]
+    },
+    {
+      "symptom": "Multi-turn RESUME n produces corrupted output after prompt edit",
+      "likely_causes": ["KV/state reused when new prompt is not a strict prefix extension of previous turn"],
+      "next_actions": ["Verify strict token-prefix match before issuing RESUME n; fallback to full prefill on divergence"]
+    }
+  ]
+}

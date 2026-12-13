@@ -23,12 +23,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import struct
 import sys
 import tempfile
 from functools import lru_cache
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_PENALTY = -3.5
 MIN_ALLOWED_PENALTY = -50.0  # Soft penalty only; never hard-ban (-100)
@@ -94,6 +95,9 @@ def decode_byte_level_bpe(token: str) -> Optional[str]:
     """
     if not token:
         return ""
+    # Lone surrogates from surrogateescape represent invalid UTF-8 fragments -> exempt.
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in token):
+        return None
     # If all chars exist in GPT-2 byte alphabet, reconstruct raw bytes and decode UTF-8.
     try:
         raw = bytes(_GPT2_UNICODE_TO_BYTE[ch] for ch in token)
@@ -182,6 +186,8 @@ def classify_token(
         if text is None:
             return None
     else:
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_token):
+            return None
         text = raw_token.replace("\u2581", " ")
 
     # Fast path: pure ASCII (English, Python/C++ code symbols, numbers, whitespace)
@@ -216,14 +222,16 @@ def classify_token(
 # -----------------------------------------------------------------------------
 # Pure-Python GGUF v2/v3 vocabulary reader
 # -----------------------------------------------------------------------------
+def _read_exact(f, n: int, what: str) -> bytes:
+    buf = f.read(n)
+    if len(buf) < n:
+        raise ValueError(f"Unexpected EOF reading {what}")
+    return buf
+
+
 def _read_gguf_string(f) -> str:
-    raw_len = f.read(8)
-    if len(raw_len) < 8:
-        raise ValueError("Unexpected EOF reading GGUF string length")
-    (length,) = struct.unpack("<Q", raw_len)
-    data = f.read(length)
-    if len(data) < length:
-        raise ValueError("Unexpected EOF reading GGUF string payload")
+    (length,) = struct.unpack("<Q", _read_exact(f, 8, "GGUF string length"))
+    data = _read_exact(f, length, "GGUF string payload")
     return data.decode("utf-8", errors="surrogateescape")
 
 
@@ -231,10 +239,10 @@ def _skip_gguf_value(f, vtype: int) -> None:
     if vtype in _GGUF_SCALAR_SIZES:
         f.seek(_GGUF_SCALAR_SIZES[vtype], os.SEEK_CUR)
     elif vtype == GGUF_TYPE_STRING:
-        (length,) = struct.unpack("<Q", f.read(8))
+        (length,) = struct.unpack("<Q", _read_exact(f, 8, "GGUF string length"))
         f.seek(length, os.SEEK_CUR)
     elif vtype == GGUF_TYPE_ARRAY:
-        elem_type, count = struct.unpack("<IQ", f.read(12))
+        elem_type, count = struct.unpack("<IQ", _read_exact(f, 12, "GGUF array header"))
         if elem_type in _GGUF_SCALAR_SIZES:
             f.seek(_GGUF_SCALAR_SIZES[elem_type] * count, os.SEEK_CUR)
         else:
@@ -252,17 +260,17 @@ def load_vocab_from_gguf(path: str) -> Tuple[List[str], bool]:
         magic = f.read(4)
         if magic != b"GGUF":
             raise ValueError(f"Not a GGUF file (bad magic {magic!r}): {path}")
-        version, _tensor_count, kv_count = struct.unpack("<IQQ", f.read(20))
+        version, _tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20, "GGUF header"))
         if version not in (2, 3):
             raise ValueError(f"Unsupported GGUF version: {version}")
 
         for _ in range(kv_count):
             key = _read_gguf_string(f)
-            (vtype,) = struct.unpack("<I", f.read(4))
+            (vtype,) = struct.unpack("<I", _read_exact(f, 4, "GGUF value type"))
             if key == "tokenizer.ggml.model" and vtype == GGUF_TYPE_STRING:
                 tok_model = _read_gguf_string(f)
             elif key == "tokenizer.ggml.tokens" and vtype == GGUF_TYPE_ARRAY:
-                elem_type, count = struct.unpack("<IQ", f.read(12))
+                elem_type, count = struct.unpack("<IQ", _read_exact(f, 12, "GGUF token array header"))
                 if elem_type != GGUF_TYPE_STRING:
                     raise ValueError(f"Expected string array for tokenizer.ggml.tokens, got {elem_type}")
                 tokens = [_read_gguf_string(f) for _ in range(count)]
@@ -333,7 +341,7 @@ def load_vocab_from_tokenizer_json(path: str) -> Tuple[List[str], bool]:
 # Builders & Exporters
 # -----------------------------------------------------------------------------
 def sanitize_penalty(penalty: float) -> float:
-    if penalty > 0.0 or penalty <= -100.0:
+    if isinstance(penalty, bool) or not math.isfinite(penalty) or penalty > 0.0 or penalty <= -100.0:
         raise ValueError(
             f"Soft penalty must be in ({MIN_ALLOWED_PENALTY}, 0.0], got {penalty} "
             "(hard ban -100 is forbidden for JaSoftGuard)"
@@ -376,21 +384,37 @@ def build_table_from_vocab(
     }
 
 
+def _atomic_write_bytes(path: str, payload: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".ja_soft_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def write_json_table(table: Dict[str, object], path: str) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(table, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    payload = (json.dumps(table, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, payload)
 
 
 def write_binary_table(table: Dict[str, object], path: str) -> None:
     """Writes binary `JASG` v1 format matching strata::core::JaSoftGuard::load_table_binary."""
     token_ids: List[int] = list(table["token_ids"])  # type: ignore[arg-type]
     default_penalty = float(table["default_penalty"])  # type: ignore[arg-type]
-    with open(path, "wb") as f:
-        f.write(b"JASG")
-        f.write(struct.pack("<IIfI", 1, 0, default_penalty, len(token_ids)))
-        if token_ids:
-            f.write(struct.pack(f"<{len(token_ids)}i", *token_ids))
+    chunks = [b"JASG", struct.pack("<IIfI", 1, 0, default_penalty, len(token_ids))]
+    if token_ids:
+        chunks.append(struct.pack(f"<{len(token_ids)}i", *token_ids))
+    _atomic_write_bytes(path, b"".join(chunks))
 
 
 def format_strata_logit_bias(token_ids: Sequence[int], penalty: float) -> str:
@@ -404,9 +428,7 @@ def write_logit_bias_file(table: Dict[str, object], path: str) -> str:
         table["token_ids"],  # type: ignore[arg-type]
         float(table["default_penalty"]),  # type: ignore[arg-type]
     )
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.write("\n")
+    _atomic_write_bytes(path, (text + "\n").encode("utf-8"))
     return text
 
 

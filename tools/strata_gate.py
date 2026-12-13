@@ -20,11 +20,13 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
 import statistics
 import sys
+import tempfile
 import time
 from typing import Any, Mapping, Sequence
 
@@ -126,8 +128,11 @@ def resolve_power_preset(name: str) -> dict[str, float]:
 
 
 def compute_composite_score(ja_tok_s: float, code_tok_s: float, p16k_tok_s: float) -> float:
-    if ja_tok_s <= 0 or code_tok_s <= 0 or p16k_tok_s <= 0:
-        raise ValueError("All throughputs must be > 0")
+    if not all(
+        not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x) and x > 0
+        for x in (ja_tok_s, code_tok_s, p16k_tok_s)
+    ):
+        raise ValueError("All throughputs must be finite and > 0")
     return ((ja_tok_s / REF_JA_TOK_S) ** WEIGHT_JA) * ((code_tok_s / REF_CODE_TOK_S) ** WEIGHT_CODE) * ((p16k_tok_s / REF_P16K_TOK_S) ** WEIGHT_P16K)
 
 
@@ -141,10 +146,13 @@ class EnergyEfficiencyResult:
 
 
 def compute_jpy_per_1m_out(p_gpu_w: float, p_cpu_w: float, tok_s: float, *, jpy_per_kwh: float = DEFAULT_JPY_PER_KWH) -> tuple[float, float]:
-    if tok_s <= 0:
-        raise ValueError("tok_s must be > 0")
-    if p_gpu_w < 0 or p_cpu_w < 0 or jpy_per_kwh < 0:
-        raise ValueError("Power and electricity rate must be >= 0")
+    if isinstance(tok_s, bool) or not isinstance(tok_s, (int, float)) or not math.isfinite(tok_s) or tok_s <= 0:
+        raise ValueError("tok_s must be finite and > 0")
+    if not all(
+        not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x) and x >= 0
+        for x in (p_gpu_w, p_cpu_w, jpy_per_kwh)
+    ):
+        raise ValueError("Power and electricity rate must be finite and >= 0")
     p_wall = (p_gpu_w + p_cpu_w + SYSTEM_OVERHEAD_W) / PSU_EFFICIENCY
     factor = JPY_1M_OUT_FACTOR_AT_31 * (jpy_per_kwh / DEFAULT_JPY_PER_KWH)
     return p_wall, factor * p_wall / tok_s
@@ -291,23 +299,31 @@ def validate_wddm_invariants(
     violations: list[str] = []
     if gfx.strip().lower() != TARGET_GFX:
         violations.append(f"gfx={gfx!r} != {TARGET_GFX!r}")
-    if vram_mib < 0 or ram_mib < 0 or shared_vram_mib < 0:
-        violations.append("memory metrics must be >= 0")
-    effective_vram = vram_mib + shared_vram_mib
-    if effective_vram > WDDM_0SSD_VRAM_CAP_MIB:
-        violations.append(
-            f"vram_mib={effective_vram:.2f} > {WDDM_0SSD_VRAM_CAP_MIB:.1f} ({WDDM_0SSD_VRAM_CAP_GIB:.2f} GiB)"
-        )
-    if shared_vram_mib > 0.0:
-        violations.append(f"shared_vram_mib={shared_vram_mib:.2f} > 0 (WDDM shared VRAM spill forbidden)")
-    if ram_mib > WDDM_0SSD_RAM_CAP_MIB:
-        violations.append(
-            f"ram_mib={ram_mib:.2f} > {WDDM_0SSD_RAM_CAP_MIB:.1f} ({WDDM_0SSD_RAM_CAP_GIB:.2f} GiB)"
-        )
-    if pagefile_bytes > 0 or pagefile_mib > 0.0:
-        violations.append(f"0-SSD breach: pagefile_bytes={pagefile_bytes}, pagefile_mib={pagefile_mib}")
-    if io_read_bytes > 0 or io_read_mbps > 0.0:
-        violations.append(f"0-SSD breach: io_read_bytes={io_read_bytes}, io_read_mbps={io_read_mbps}")
+    if not all(
+        math.isfinite(float(x))
+        for x in (vram_mib, ram_mib, shared_vram_mib, pagefile_mib, io_read_mbps)
+    ):
+        violations.append("memory/io metrics must be finite (no NaN/Inf)")
+    else:
+        if vram_mib < 0 or ram_mib < 0 or shared_vram_mib < 0:
+            violations.append("memory metrics must be >= 0")
+        effective_vram = vram_mib + shared_vram_mib
+        if effective_vram > WDDM_0SSD_VRAM_CAP_MIB:
+            violations.append(
+                f"vram_mib={effective_vram:.2f} > {WDDM_0SSD_VRAM_CAP_MIB:.1f} ({WDDM_0SSD_VRAM_CAP_GIB:.2f} GiB)"
+            )
+        if shared_vram_mib > 0.0:
+            violations.append(f"shared_vram_mib={shared_vram_mib:.2f} > 0 (WDDM shared VRAM spill forbidden)")
+        if ram_mib > WDDM_0SSD_RAM_CAP_MIB:
+            violations.append(
+                f"ram_mib={ram_mib:.2f} > {WDDM_0SSD_RAM_CAP_MIB:.1f} ({WDDM_0SSD_RAM_CAP_GIB:.2f} GiB)"
+            )
+        if pagefile_bytes < 0 or pagefile_mib < 0.0 or io_read_bytes < 0 or io_read_mbps < 0.0:
+            violations.append("pagefile/io metrics must be >= 0")
+        if pagefile_bytes > 0 or pagefile_mib > 0.0:
+            violations.append(f"0-SSD breach: pagefile_bytes={pagefile_bytes}, pagefile_mib={pagefile_mib}")
+        if io_read_bytes > 0 or io_read_mbps > 0.0:
+            violations.append(f"0-SSD breach: io_read_bytes={io_read_bytes}, io_read_mbps={io_read_mbps}")
 
     if env is not None:
         for key in ("STRATA_HC_Q8", "STRATA_HIP_GRAPH", "STRATA_HIP_VMM", "STRATA_VERIFY_ASYNC_LAUNCH"):
@@ -332,6 +348,12 @@ def validate_wddm_invariants(
 
 
 def trimmed_median(values: Sequence[float], trim_fraction: float = DEFAULT_TRIM_FRACTION) -> float:
+    if not values:
+        raise ValueError("values must be non-empty")
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("values must contain only finite numbers")
+    if not math.isfinite(trim_fraction) or not (0.0 <= trim_fraction < 0.5):
+        raise ValueError(f"trim_fraction must be in [0.0, 0.5), got {trim_fraction!r}")
     ordered = sorted(values)
     k = int(math.floor(len(ordered) * trim_fraction))
     if k > 0 and len(ordered) - 2 * k >= 1:
@@ -341,6 +363,10 @@ def trimmed_median(values: Sequence[float], trim_fraction: float = DEFAULT_TRIM_
 
 def _percentile(sorted_vals: Sequence[float], q: float) -> float:
     n = len(sorted_vals)
+    if n == 0:
+        raise ValueError("sorted_vals must be non-empty")
+    if not math.isfinite(q) or not (0.0 <= q <= 1.0):
+        raise ValueError(f"q must be in [0.0, 1.0], got {q!r}")
     if n == 1:
         return float(sorted_vals[0])
     pos = q * (n - 1)
@@ -371,9 +397,19 @@ def evaluate_interleaved_ababab(
     min_gain: float = DEFAULT_MIN_GAIN,
     drop_first_pair: bool = True,
 ) -> InterleavedGateResult:
+    if not pairs:
+        raise ValueError("pairs must be non-empty")
+    if n_boot <= 0:
+        raise ValueError(f"n_boot must be positive, got {n_boot!r}")
+    if not math.isfinite(min_gain) or min_gain <= 0.0:
+        raise ValueError(f"min_gain must be finite and > 0, got {min_gain!r}")
     dropped = 1 if (drop_first_pair and len(pairs) > 1) else 0
     kept = list(pairs[dropped:])
-    ratios = [b / a for a, b in kept]
+    ratios: list[float] = []
+    for a, b in kept:
+        if not (math.isfinite(a) and math.isfinite(b)) or a <= 0.0 or b <= 0.0:
+            raise ValueError(f"Interleaved pair values must be finite and > 0, got ({a!r}, {b!r})")
+        ratios.append(b / a)
     tm = trimmed_median(ratios)
     rng = random.Random(seed)
     n = len(ratios)
@@ -419,6 +455,10 @@ class KldGateResult:
 
 
 def _log_softmax(logits: Sequence[float]) -> tuple[list[float], int]:
+    if not logits:
+        raise ValueError("logits must be non-empty")
+    if not all(math.isfinite(v) for v in logits):
+        raise ValueError("logits must contain only finite numbers")
     mx = max(logits)
     argmax = logits.index(mx)
     log_z = mx + math.log(sum(math.exp(v - mx) for v in logits))
@@ -437,7 +477,13 @@ def evaluate_kld_summary(
     norm_base = baseline.strip().lower()
     if norm_base not in KLD_ALLOWED_BASELINES:
         raise ValueError(f"KLD baseline must be one of {KLD_ALLOWED_BASELINES}, got {baseline!r}")
-    if mean_kld < 0 or p99_9_kld < 0 or not (0.0 <= top1_match <= 1.0):
+    if (
+        not (math.isfinite(mean_kld) and math.isfinite(p99_9_kld) and math.isfinite(top1_match))
+        or (max_kld is not None and (not math.isfinite(max_kld) or max_kld < 0))
+        or mean_kld < 0
+        or p99_9_kld < 0
+        or not (0.0 <= top1_match <= 1.0)
+    ):
         raise ValueError("Invalid KLD summary metrics")
     tail_ok = p99_9_kld <= KLD_P999_MAX and top1_match >= KLD_TOP1_MATCH_MIN
     if mean_kld <= KLD_GOLD_MEAN_MAX and tail_ok:
@@ -472,6 +518,8 @@ def evaluate_kld_pairs(
     klds: list[float] = []
     hits = 0
     for r, c in zip(ref_seq, cand_seq):
+        if len(r) != len(c) or not r:
+            raise ValueError("Mismatched or empty logit vectors")
         lp, rt = _log_softmax(r)
         lq, ct = _log_softmax(c)
         kl = max(0.0, sum(math.exp(p) * (p - q) for p, q in zip(lp, lq)))
@@ -591,10 +639,31 @@ def evaluate_ja_watchdog(text: str, *, record_id: str = "0") -> FastGateRecordRe
 
 
 def _emit_json(payload: Any, out_path: Path | None) -> None:
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(text + "\n", encoding="utf-8")
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=str(out_path.parent),
+                prefix=f".{out_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                fh.write(text + "\n")
+                fh.flush()
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
     else:
         print(text)
 

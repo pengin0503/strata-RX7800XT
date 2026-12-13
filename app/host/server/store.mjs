@@ -1,6 +1,6 @@
 import { migrateSetup } from './setup.mjs';
 /** Tiny persisted state for the host: one JSON file under STRATA_HOME. */
-import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
 import { alignModels, isDriveRoot, libraryFolderFromPick, makeFolder } from './model-folder.mjs';
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -30,6 +30,18 @@ function resolveHome() {
 export const HOME = resolveHome();
 export const DATA_DIR = join(HOME, 'data');
 const STATE_FILE = join(DATA_DIR, 'state.json');
+let atomicSeq = 0;
+
+function atomicWriteJsonSync(filePath, data) {
+  const tmp = `${filePath}.tmp-${process.pid}-${++atomicSeq}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore cleanup error */ }
+    throw err;
+  }
+}
 
 const DEFAULTS = {
   version: 1,
@@ -53,6 +65,7 @@ function read() {
   try {
     if (!existsSync(STATE_FILE)) return structuredClone(DEFAULTS);
     const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return structuredClone(DEFAULTS);
     return { ...structuredClone(DEFAULTS), ...parsed, setup: migrateSetup(parsed.setup) };
   } catch {
     return structuredClone(DEFAULTS);
@@ -136,7 +149,7 @@ export function changeModelsDirectory(directory) {
   const installedByDirectory = { ...state.installedByDirectory, [MODELS_DIR]: state.installed ?? {} };
   const updated = { ...state, modelsDir: next, installedByDirectory, installed: installedByDirectory[next] ?? {}, current: null, loaded: null };
   // Commit the preference before exposing it; a persistence error leaves the old library active.
-  writeFileSync(STATE_FILE, JSON.stringify(updated, null, 2));
+  atomicWriteJsonSync(STATE_FILE, updated);
   state = updated; MODELS_DIR = next;
   return true;
 }
@@ -147,22 +160,31 @@ export function get() {
 
 export function save() {
   try {
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+    atomicWriteJsonSync(STATE_FILE, state);
   } catch (err) {
     console.error('[strata] could not persist state:', err.message);
   }
 }
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function update(patch) {
-  state = { ...state, ...patch };
-  save();
+  if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+    const clean = {};
+    for (const key of Object.keys(patch)) {
+      if (!UNSAFE_KEYS.has(key)) clean[key] = patch[key];
+    }
+    state = { ...state, ...clean };
+    save();
+  }
   return state;
 }
 
 export function diskFreeGb(path = HOME) {
   try {
     const s = statfsSync(path);
-    return (s.bavail * s.bsize) / 1024 ** 3;
+    const gb = (Number(s.bavail) * Number(s.bsize)) / 1024 ** 3;
+    return Number.isFinite(gb) && gb > 0 ? gb : 0;
   } catch {
     return 0;
   }
@@ -171,7 +193,8 @@ export function diskFreeGb(path = HOME) {
 export function diskTotalGb(path = HOME) {
   try {
     const s = statfsSync(path);
-    return (s.blocks * s.bsize) / 1024 ** 3;
+    const gb = (Number(s.blocks) * Number(s.bsize)) / 1024 ** 3;
+    return Number.isFinite(gb) && gb > 0 ? gb : 0;
   } catch {
     return 0;
   }

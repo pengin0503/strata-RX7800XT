@@ -1,0 +1,125 @@
+{
+  "schema_version": "1.1.0",
+  "updated_at": "2026-12-10T19:42:00+09:00",
+  "branch": "feat/phase-c-track1-4-hardware-free-pack",
+  "base_branch": "rx7800xt-opt",
+  "handoff_doc": "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md",
+  "policy": {
+    "provisional_cumulative_delta_kld_cap": 0.01,
+    "single_change_delta_kld_cap": 0.005,
+    "needle_pass_required": "3/3",
+    "gdn_linear_only_state_mib": 61.4,
+    "dual_os_vram_caps_mib": {
+      "ubuntu_2404_display": {
+        "total_cap_mib": 15360,
+        "safe_ceiling_mib": 14848
+      },
+      "ubuntu_2404_headless": {
+        "total_cap_mib": 15872,
+        "safe_ceiling_mib": 15360
+      },
+      "windows_11_wddm": {
+        "total_cap_mib": 14848,
+        "safe_ceiling_mib": 14336
+      }
+    },
+    "baseline_reference": "Fixed all-OFF exact strata-mix baseline",
+    "default_opt_in_off": true,
+    "zero_ssd_strict_mix_s": true,
+    "tree_verify_allowed": false,
+    "madv_hugepage_ext4_mmap_valid": false,
+    "hard_locks": [
+      "STRATA_HC_Q8=0",
+      "STRATA_KV_FP8=0",
+      "0-SSD strict on mix-s",
+      "30-layer GDN Linear-Only guard (61.4 MiB state; Tree-Verify rejected)",
+      "Dual-OS VRAM caps (ubuntu_2404_display: 15360/14848 MiB, ubuntu_2404_headless: 15872/15360 MiB, windows_11_wddm: 14848/14336 MiB)",
+      "Single LoRA only (never stack LPFchan + OS-Software)",
+      "Keep proven-stable 1050 mV undervolt untouched"
+    ]
+  },
+  "tracks": {
+    "track1_hardening_and_zero_code_ab": {
+      "files": [
+        "tools/apply_track1_adversarial_hardening.py",
+        "tools/track1_ab_evaluator.py",
+        "tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh",
+        "tests/test_track1_adversarial_hardening.py",
+        "tests/test_track1_cumulative_kld_ab.py"
+      ],
+      "real_hw_next": [
+        "python3 tools/apply_track1_adversarial_hardening.py --repo-root . --dry-run",
+        "bash tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --model /mnt/k-drive/Qwen4-35B-A3B-mix-s.mix --out-dir ./artifacts/track1_ab"
+      ]
+    },
+    "track3_quality_sampling_drafter_serve": {
+      "files": [
+        "engine/src/mix/mix_lossless_sampler.hpp",
+        "engine/src/mix/mix_quality_guards.hpp",
+        "engine/src/mix/mix_composite_drafter.hpp",
+        "engine/src/mix/mix_serve_session.hpp",
+        "tests/test_mix_lossless_sampler.cpp",
+        "tests/test_mix_lossless_sampler.py",
+        "tests/test_mix_quality_guards.cpp",
+        "tests/test_mix_quality_guards.py",
+        "tests/test_mix_composite_drafter.cpp",
+        "tests/test_mix_composite_drafter.py",
+        "tests/test_mix_serve_session.cpp",
+        "tests/test_mix_serve_session.py"
+      ],
+      "real_hw_next": [
+        "Wire headers into engine/src/mix/mix_main.cpp behind opt-in CLI/env flags",
+        "Run M9 6-axis 12-prompt sweep (scale 0.6/0.8/1.0/1.15) via tools/m9_ja_lora_6axis_eval.py"
+      ]
+    },
+    "track4_longctx_512k_1m": {
+      "files": [
+        "engine/src/mix/mix_longctx_yarn_leansparse.hpp",
+        "tools/bilingual_needle_512k_suite.py",
+        "tests/test_mix_longctx_yarn_leansparse.cpp",
+        "tests/test_mix_longctx_yarn_leansparse.py"
+      ],
+      "real_hw_next": [
+        "Wire YaRN (--yarn-orig-ctx 262144) & LeanSparse into mix_main.cpp",
+        "Run filled 512K bilingual Needle 3/3 via tools/bilingual_needle_512k_suite.py --ctx 524288"
+      ]
+    },
+    "unified_facade_ledger_ci_and_adversarial_suite": {
+      "files": [
+        "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+        "tests/test_mix_track1_4_runtime_facade.cpp",
+        "tests/test_mix_track1_4_runtime_facade.py",
+        "tests/test_adversarial_cpp_edge_cases.cpp",
+        "tests/test_adversarial_cpp_edge_cases.py",
+        "tests/test_adversarial_tools_and_docs.py",
+        "tools/benchmark_record_ledger.py",
+        "tests/test_benchmark_record_ledger.py",
+        ".github/workflows/hardware-free-tests.yml"
+      ],
+      "real_hw_next": [
+        "python3 tools/benchmark_record_ledger.py audit --ledger ./artifacts/ledger.jsonl",
+        "Include mix_track1_4_runtime_facade.hpp in mix_main.cpp for unified opt-in env parsing & hard-lock enforcement"
+      ]
+    },
+    "metrics_lut_and_linux_wrappers": {
+      "files": [
+        "configs/gfx1101_mix1_shape_lut.template.json",
+        "tools/gfx1101_shape_lut_autotuner.py",
+        "tools/rocpd_compact_summarizer.py",
+        "tools/m9_ja_lora_6axis_eval.py",
+        "tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh",
+        "tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh",
+        "tools/VERIFY-ROCM102-OVERLAY-RUNPATH.sh",
+        "tests/test_gfx1101_shape_lut_autotuner.py",
+        "tests/test_rocpd_and_m9_harnesses.py",
+        "tests/test_linux_wrappers_and_agy_handoff.py"
+      ],
+      "real_hw_next": [
+        "bash tools/VERIFY-ROCM102-OVERLAY-RUNPATH.sh --binary build-linux-q4lite-hip/strata-mix",
+        "bash tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh -- <bench_cmd>",
+        "bash tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh --mode both -- <bench_cmd>"
+      ]
+    }
+  },
+  "verification_command": "python3 -m unittest discover -s tests -p 'test_*.py' -v"
+}

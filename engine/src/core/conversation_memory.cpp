@@ -9,25 +9,15 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
-#include "strata/platform/commit.hpp"
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <sys/sysctl.h>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -93,16 +83,62 @@ ArenaCgroupRoom finalize_arena_room(uint64_t limit, uint64_t usage, uint64_t raw
 std::atomic<uint64_t> g_locked_own_file_bytes{0};
 std::atomic<uint64_t> g_memory_limit_bytes{0};
 
-#if defined(_WIN32)
-// Opt-in (default OFF) strict 0-SSD-wear guard: never count page-file growth above physical RAM.
-bool zero_ssd_spill_only() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_ZERO_SSD_SPILL");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+#if !defined(_WIN32)
+struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+int open_readonly_eintr(const char* path) {
+    for (;;) {
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0 || errno != EINTR) return fd;
+    }
 }
 #endif
+
+bool read_proc_file(const fs::path& path, std::string& out) {
+    constexpr size_t kMaxProcBytes = 16u << 20;
+#if !defined(_WIN32)
+    FdGuard fg{open_readonly_eintr(path.c_str())};
+    if (fg.fd < 0) return false;
+    out.clear();
+    out.reserve(4096);
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(fg.fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            out.clear();
+            return false;
+        }
+        if (n == 0) break;
+        if (static_cast<size_t>(n) > kMaxProcBytes - out.size()) {
+            out.clear();
+            return false;
+        }
+        out.append(buf, static_cast<size_t>(n));
+    }
+    return true;
+#else
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.clear();
+    out.reserve(4096);
+    char buf[4096];
+    while (in.read(buf, sizeof buf) || in.gcount() > 0) {
+        const size_t n = static_cast<size_t>(in.gcount());
+        if (n > kMaxProcBytes - out.size()) {
+            out.clear();
+            return false;
+        }
+        out.append(buf, n);
+    }
+    return !in.bad();
+#endif
+}
 
 // "<key> <n> kB", exactly once, nothing else on the line; the value in bytes.  Anything else is unknown.
 std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, std::string_view wanted) {
@@ -115,15 +151,23 @@ std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, std::string_view
     return result;
 }
 
-// Single-pass extraction of MemAvailable and MemTotal from /proc/meminfo.
+// Single-pass extraction of MemAvailable and MemTotal from /proc/meminfo (zero per-line heap allocs).
 bool read_meminfo_avail_total(const std::string& path, std::optional<uint64_t>& available,
                               std::optional<uint64_t>& total) {
-    std::ifstream in(path);
-    if (!in) return false;
+    std::string text;
+    if (!read_proc_file(path, text)) {
+        available.reset();
+        total.reset();
+        return false;
+    }
     bool avail_bad = false;
     bool total_bad = false;
-    std::string line;
-    while (std::getline(in, line)) {
+    std::string_view rem(text);
+    while (!rem.empty()) {
+        const size_t nl = rem.find('\n');
+        const std::string_view line = nl == std::string_view::npos ? rem : rem.substr(0, nl);
+        if (nl == std::string_view::npos) rem = {};
+        else rem.remove_prefix(nl + 1);
         if (!avail_bad && !parse_kb_line(line, "MemAvailable:", available)) {
             avail_bad = true;
             available.reset();
@@ -132,11 +176,6 @@ bool read_meminfo_avail_total(const std::string& path, std::optional<uint64_t>& 
             total_bad = true;
             total.reset();
         }
-    }
-    if (in.bad() || (in.fail() && !in.eof())) {
-        available.reset();
-        total.reset();
-        return false;
     }
     return available.has_value();
 }
@@ -148,17 +187,36 @@ struct Value {
 };
 
 Value read_value(const fs::path& path) {
+    char buf[64];
+    size_t len = 0;
+#if !defined(_WIN32)
+    FdGuard fg{open_readonly_eintr(path.c_str())};
+    if (fg.fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return {};
+        return {Value::bad, 0};
+    }
+    while (len < sizeof buf) {
+        const ssize_t n = ::read(fg.fd, buf + len, sizeof buf - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return {Value::bad, 0};
+        }
+        if (n == 0) break;
+        len += static_cast<size_t>(n);
+    }
+    if (len == sizeof buf) return {Value::bad, 0};
+#else
     std::error_code ec;
     const bool there = fs::exists(path, ec);
     if (ec) return {Value::bad, 0};
     if (!there) return {};
     std::ifstream file(path);
     if (!file) return {Value::bad, 0};
-    char buf[64];
     file.read(buf, sizeof buf);
     if (file.bad()) return {Value::bad, 0};
-    size_t len = static_cast<size_t>(file.gcount());
+    len = static_cast<size_t>(file.gcount());
     if (len == sizeof buf) return {Value::bad, 0};
+#endif
     while (len > 0 && is_ws(buf[len - 1])) --len;
     if (len == 0) return {Value::bad, 0};
     const std::string_view sv(buf, len);
@@ -172,11 +230,9 @@ Value read_value(const fs::path& path) {
 // (cache_credit_from_stat in the header has the rules).  A memory.stat that is missing gives no credit - not an
 // unknown sample.
 CacheCredit reclaimable_cache(const fs::path& dir, uint64_t current, bool v1) {
-    std::ifstream stat(dir / "memory.stat");
-    if (!stat) return {};
-    std::ostringstream text;
-    text << stat.rdbuf();
-    return cache_credit_from_stat(text.str(), current, v1);
+    std::string text;
+    if (!read_proc_file(dir / "memory.stat", text)) return {};
+    return cache_credit_from_stat(text, current, v1);
 }
 
 // What the cgroup files say: every finite limit with the usage charged against it (and the cache credits of that
@@ -253,16 +309,20 @@ bool group_dirs(const fs::path& root, std::string_view group, std::vector<fs::pa
 
 bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
     std::optional<std::string> v2_group, v1_group;
-    std::ifstream groups(paths.self_cgroup);
-    if (!groups) {
+    std::string groups_text;
+    if (!read_proc_file(paths.self_cgroup, groups_text)) {
         v2_group = "/";   // no /proc/self/cgroup: the mount's own top group is still readable
     } else {
-        std::string line;
-        while (std::getline(groups, line)) {
-            const size_t c1 = line.find(':');
-            const size_t c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
-            if (c2 == std::string::npos) continue;
-            const std::string_view sv(line);
+        std::string_view rem_lines(groups_text);
+        while (!rem_lines.empty()) {
+            const size_t nl = rem_lines.find('\n');
+            std::string_view sv = nl == std::string_view::npos ? rem_lines : rem_lines.substr(0, nl);
+            if (nl == std::string_view::npos) rem_lines = {};
+            else rem_lines.remove_prefix(nl + 1);
+            if (!sv.empty() && sv.back() == '\r') sv.remove_suffix(1);
+            const size_t c1 = sv.find(':');
+            const size_t c2 = c1 == std::string_view::npos ? c1 : sv.find(':', c1 + 1);
+            if (c2 == std::string_view::npos) continue;
             const std::string_view controllers = sv.substr(c1 + 1, c2 - c1 - 1);
             const std::string_view group = sv.substr(c2 + 1);
             if (sv.substr(0, c1) == "0" && controllers.empty()) {
@@ -436,13 +496,9 @@ uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats) {
 }
 
 uint64_t zfs_arc_reclaimable_bytes(const std::string& path) {
-    // the file is read on every system: only Linux has it (no file: 0), and memory_guard_test's fixture gives its own path
-    // on Windows too (a Linux-only read failed that test there)
-    std::ifstream in(path);
-    if (!in) return 0;
-    std::ostringstream text;
-    text << in.rdbuf();
-    const uint64_t b = zfs_arc_reclaimable_from_text(text.str());
+    std::string text;
+    if (!read_proc_file(path, text)) return 0;
+    const uint64_t b = zfs_arc_reclaimable_from_text(text);
     static std::atomic<bool> said{false};
     if (b >= (uint64_t(1) << 30) && !said.exchange(true))
         std::fprintf(stderr, "[strata] memory: %.1f GiB of the ZFS ARC is counted as available RAM (ZFS gives it back when "
@@ -475,55 +531,17 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     }
     std::optional<uint64_t> own_mapped;
     if (!cg.limits.empty()) {   // only a limit can use it
-        std::ifstream status(paths.self_status);
-        if (status) {
-            std::ostringstream text;
-            text << status.rdbuf();
-            own_mapped = own_evictable_mapped_bytes(text.str(), locked_own_file_bytes());
+        std::string text;
+        if (read_proc_file(paths.self_status, text)) {
+            own_mapped = own_evictable_mapped_bytes(text, locked_own_file_bytes());
         }
     }
     return combine(available, total, cg, explicit_limit, mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE")), own_mapped);
 }
 
 std::optional<HostMemoryReading> sample_host_memory() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof status;
-    // #1607: the commit limit (RAM + page file) refuses an allocation while physical RAM is still free
-    if (!GlobalMemoryStatusEx(&status)) return {};
-    const uint64_t total_phys = static_cast<uint64_t>(status.ullTotalPhys);
-    const uint64_t avail_phys = std::min<uint64_t>(static_cast<uint64_t>(status.ullAvailPhys), total_phys);
-    // #5742: the commit with the room the page files may still grow by; opt-in STRATA_ZERO_SSD_SPILL=1
-    // omits page-file growth so Windows never relies on SSD paging for conversation parking.
-    const uint64_t commit = zero_ssd_spill_only()
-        ? static_cast<uint64_t>(status.ullAvailPageFile)
-        : strata::platform::commit_available(static_cast<uint64_t>(status.ullAvailPageFile),
-                                             strata::platform::commit_growth(total_phys));
-    return combine(std::min<uint64_t>(avail_phys, commit), total_phys, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
-#elif defined(__linux__)
+    // Ubuntu/Linux: /proc/meminfo MemAvailable counts only free + reclaimable RAM (never swap: 0 B SSD write invariant).
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
-#elif defined(__APPLE__)
-    // The rule of metal/src/engine/arena_budget.h's arena_avail(): free + purgeable pages, plus the inactive and speculative
-    // ones only up to the file-backed page count (other programs' inactive anonymous memory is what compresses or swaps).
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vs), &count) != KERN_SUCCESS) return {};
-    uint64_t total = 0;
-    size_t len = sizeof total;
-    if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0 || total == 0) return {};
-    const uint64_t pg = static_cast<uint64_t>(vm_page_size);
-    const uint64_t free_pages = sat_add(static_cast<uint64_t>(vs.free_count), static_cast<uint64_t>(vs.purgeable_count));
-    const uint64_t file_pages = std::min<uint64_t>(
-        sat_add(static_cast<uint64_t>(vs.inactive_count), static_cast<uint64_t>(vs.speculative_count)),
-        static_cast<uint64_t>(vs.external_page_count));
-    const uint64_t total_pages = sat_add(free_pages, file_pages);
-    const uint64_t available = pg > 0 && total_pages > std::numeric_limits<uint64_t>::max() / pg
-        ? std::numeric_limits<uint64_t>::max()
-        : total_pages * pg;
-    return combine(std::min<uint64_t>(available, total), total, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
-#else
-    return {};
-#endif
 }
 
 std::optional<uint64_t> available_host_bytes() {

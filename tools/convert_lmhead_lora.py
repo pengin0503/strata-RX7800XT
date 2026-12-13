@@ -29,6 +29,7 @@ import json
 import math
 import os
 import random
+import shutil
 import struct
 import sys
 import tempfile
@@ -104,8 +105,49 @@ def _f32_list_to_f32_bytes(vals: Sequence[float]) -> bytes:
     return struct.pack(f"<{len(vals)}f", *vals)
 
 
+def _read_exact(f: BinaryIO, n: int) -> bytes:
+    if n < 0:
+        raise ValueError(f"Negative read length: {n}")
+    buf = f.read(n)
+    if len(buf) != n:
+        raise EOFError(f"Unexpected EOF: expected {n} bytes, got {len(buf)}")
+    return buf
+
+
+def _validate_finite_matrix(mat: Any, name: str, out_dtype: int) -> None:
+    if HAS_NUMPY:
+        arr = np.asarray(mat, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Matrix {name} contains non-finite (NaN/Inf) values")
+        if out_dtype == LHL_DTYPE_F16:
+            f16 = arr.astype("<f2")
+            if not np.all(np.isfinite(f16)):
+                raise ValueError(f"Matrix {name} overflows FP16 into Inf/NaN")
+        return
+    flat, _ = mat
+    for v in flat:
+        if not math.isfinite(v):
+            raise ValueError(f"Matrix {name} contains non-finite (NaN/Inf) value")
+        if out_dtype == LHL_DTYPE_F16 and abs(v) > 65504.0:
+            raise ValueError(f"Matrix {name} value {v} overflows FP16")
+
+
 def _decode_tensor_to_f32(raw: bytes, dtype_name: str, shape: Tuple[int, ...]) -> Any:
     """Returns a 2D numpy float32 array (if NumPy present) or flat list of floats + shape."""
+    if not shape or any(d <= 0 for d in shape):
+        raise ValueError(f"Invalid tensor shape: {shape}")
+    elem_bytes = 4 if dtype_name == "F32" else (2 if dtype_name in ("F16", "BF16") else 0)
+    if elem_bytes == 0:
+        raise ValueError(f"Unsupported tensor dtype: {dtype_name}")
+    n_elems = 1
+    for d in shape:
+        n_elems *= d
+    expected_bytes = n_elems * elem_bytes
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"Truncated or oversized tensor buffer for {dtype_name} shape={shape}: "
+            f"expected {expected_bytes} B, got {len(raw)} B"
+        )
     if HAS_NUMPY:
         if dtype_name == "F32":
             arr = np.frombuffer(raw, dtype="<f4").copy()
@@ -207,8 +249,10 @@ def load_from_safetensors(
         raise FileNotFoundError(f"Safetensors file not found: {st_path}")
 
     with open(st_path, "rb") as f:
-        hdr_len = struct.unpack("<Q", f.read(8))[0]
-        hdr_json = json.loads(f.read(hdr_len).decode("utf-8"))
+        hdr_len = struct.unpack("<Q", _read_exact(f, 8))[0]
+        if hdr_len == 0:
+            raise ValueError(f"Empty safetensors header in {st_path}")
+        hdr_json = json.loads(_read_exact(f, hdr_len).decode("utf-8"))
         data_offset = 8 + hdr_len
 
         tensor_keys = [k for k in hdr_json.keys() if k != "__metadata__"]
@@ -223,8 +267,10 @@ def load_from_safetensors(
             if len(shape) != 2:
                 raise ValueError(f"Expected 2D tensor for {key}, got shape {shape}")
             start, end = info["data_offsets"]
+            if start < 0 or end < start:
+                raise ValueError(f"Invalid data_offsets for {key}: {(start, end)}")
             f.seek(data_offset + start)
-            raw = f.read(end - start)
+            raw = _read_exact(f, end - start)
             return _decode_tensor_to_f32(raw, dtype_name, shape)
 
         mat_a = _read_one(key_a)
@@ -253,6 +299,8 @@ def load_from_safetensors(
                 alpha = float(cfg["lora_alpha"])
     if alpha is None:
         alpha = float(rank)
+    if not math.isfinite(alpha):
+        raise ValueError(f"lora_alpha must be finite, got {alpha!r}")
 
     return mat_a, mat_b, alpha
 
@@ -261,37 +309,37 @@ def load_from_safetensors(
 # GGUF LoRA Reader (output.weight.lora_a / output.weight.lora_b)
 # -----------------------------------------------------------------------------
 def _gguf_read_str(f: BinaryIO) -> str:
-    n = struct.unpack("<Q", f.read(8))[0]
-    return f.read(n).decode("utf-8", errors="replace")
+    n = struct.unpack("<Q", _read_exact(f, 8))[0]
+    return _read_exact(f, n).decode("utf-8", errors="replace")
 
 
 def _gguf_read_val(f: BinaryIO, vtype: int) -> Any:
     if vtype == GGUF_TYPE_UINT8:
-        return struct.unpack("<B", f.read(1))[0]
+        return struct.unpack("<B", _read_exact(f, 1))[0]
     if vtype == GGUF_TYPE_INT8:
-        return struct.unpack("<b", f.read(1))[0]
+        return struct.unpack("<b", _read_exact(f, 1))[0]
     if vtype == GGUF_TYPE_UINT16:
-        return struct.unpack("<H", f.read(2))[0]
+        return struct.unpack("<H", _read_exact(f, 2))[0]
     if vtype == GGUF_TYPE_INT16:
-        return struct.unpack("<h", f.read(2))[0]
+        return struct.unpack("<h", _read_exact(f, 2))[0]
     if vtype == GGUF_TYPE_UINT32:
-        return struct.unpack("<I", f.read(4))[0]
+        return struct.unpack("<I", _read_exact(f, 4))[0]
     if vtype == GGUF_TYPE_INT32:
-        return struct.unpack("<i", f.read(4))[0]
+        return struct.unpack("<i", _read_exact(f, 4))[0]
     if vtype == GGUF_TYPE_FLOAT32:
-        return struct.unpack("<f", f.read(4))[0]
+        return struct.unpack("<f", _read_exact(f, 4))[0]
     if vtype == GGUF_TYPE_BOOL:
-        return bool(struct.unpack("<B", f.read(1))[0])
+        return bool(struct.unpack("<B", _read_exact(f, 1))[0])
     if vtype == GGUF_TYPE_STRING:
         return _gguf_read_str(f)
     if vtype == GGUF_TYPE_UINT64:
-        return struct.unpack("<Q", f.read(8))[0]
+        return struct.unpack("<Q", _read_exact(f, 8))[0]
     if vtype == GGUF_TYPE_INT64:
-        return struct.unpack("<q", f.read(8))[0]
+        return struct.unpack("<q", _read_exact(f, 8))[0]
     if vtype == GGUF_TYPE_FLOAT64:
-        return struct.unpack("<d", f.read(8))[0]
+        return struct.unpack("<d", _read_exact(f, 8))[0]
     if vtype == GGUF_TYPE_ARRAY:
-        elem_type, count = struct.unpack("<IQ", f.read(12))
+        elem_type, count = struct.unpack("<IQ", _read_exact(f, 12))
         return [_gguf_read_val(f, elem_type) for _ in range(count)]
     raise ValueError(f"Unsupported GGUF metadata type: {vtype}")
 
@@ -303,28 +351,30 @@ def load_from_gguf(
     tensor_b_override: Optional[str] = None,
 ) -> Tuple[Any, Any, float]:
     with open(gguf_path, "rb") as f:
-        magic = f.read(4)
+        magic = _read_exact(f, 4)
         if magic != GGUF_MAGIC:
             raise ValueError(f"Invalid GGUF magic in {gguf_path}: {magic!r}")
-        version, tensor_count, kv_count = struct.unpack("<IQQ", f.read(20))
+        version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20))
         if version not in (2, 3):
             raise ValueError(f"Unsupported GGUF version: {version}")
 
         kv: Dict[str, Any] = {}
         for _ in range(kv_count):
             k = _gguf_read_str(f)
-            vt = struct.unpack("<I", f.read(4))[0]
+            vt = struct.unpack("<I", _read_exact(f, 4))[0]
             kv[k] = _gguf_read_val(f, vt)
 
         tensors: Dict[str, Tuple[List[int], int, int]] = {}
         for _ in range(tensor_count):
             name = _gguf_read_str(f)
-            n_dims = struct.unpack("<I", f.read(4))[0]
-            dims = list(struct.unpack(f"<{n_dims}Q", f.read(8 * n_dims)))
-            ggml_type, offset = struct.unpack("<IQ", f.read(12))
+            n_dims = struct.unpack("<I", _read_exact(f, 4))[0]
+            dims = list(struct.unpack(f"<{n_dims}Q", _read_exact(f, 8 * n_dims)))
+            ggml_type, offset = struct.unpack("<IQ", _read_exact(f, 12))
             tensors[name] = (dims, ggml_type, offset)
 
         alignment = int(kv.get("general.alignment", 32))
+        if alignment <= 0:
+            raise ValueError(f"Invalid GGUF alignment: {alignment}")
         pos = f.tell()
         data_base = ((pos + alignment - 1) // alignment) * alignment
 
@@ -381,6 +431,8 @@ def load_from_gguf(
             alpha = float(kv["adapter.lora.alpha"])
         if alpha is None:
             alpha = float(rank)
+        if not math.isfinite(alpha):
+            raise ValueError(f"lora_alpha must be finite, got {alpha!r}")
 
         return mat_a, mat_b, alpha
 
@@ -400,6 +452,14 @@ def write_lhl(
     if rank_a != rank_b:
         raise ValueError(f"Rank mismatch: A has {rank_a}, B has {rank_b}")
     rank = rank_a
+    if rank <= 0 or n_embd <= 0 or n_vocab <= 0:
+        raise ValueError(f"Invalid LoRA dimensions: rank={rank}, n_embd={n_embd}, n_vocab={n_vocab}")
+    if not math.isfinite(float(alpha)):
+        raise ValueError(f"alpha must be finite, got {alpha!r}")
+    if out_dtype not in (LHL_DTYPE_F32, LHL_DTYPE_F16):
+        raise ValueError(f"Unsupported out_dtype: {out_dtype!r}")
+    _validate_finite_matrix(mat_a, "A", out_dtype)
+    _validate_finite_matrix(mat_b, "B", out_dtype)
 
     hdr = struct.pack(
         LHL_HEADER_FMT,
@@ -414,11 +474,31 @@ def write_lhl(
     bytes_a = _encode_matrix(mat_a, out_dtype)
     bytes_b = _encode_matrix(mat_b, out_dtype)
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(hdr)
-        f.write(bytes_a)
-        f.write(bytes_b)
+    abs_out = os.path.abspath(out_path)
+    out_dir = os.path.dirname(abs_out)
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=out_dir,
+            prefix=f".{os.path.basename(abs_out)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(hdr)
+            f.write(bytes_a)
+            f.write(bytes_b)
+            f.flush()
+        os.replace(tmp_path, abs_out)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
     payload_bytes = len(bytes_a) + len(bytes_b)
     return {
@@ -453,8 +533,12 @@ def read_lhl(lhl_path: str) -> Tuple[Dict[str, Any], Any, Any]:
         else:
             raise ValueError(f"Unsupported .lhl dtype: {dtype}")
 
-        raw_a = f.read(rank * n_embd * elem_bytes)
-        raw_b = f.read(n_vocab * rank * elem_bytes)
+        if rank == 0 or n_embd == 0 or n_vocab == 0:
+            raise ValueError(f"Invalid .lhl dimensions: rank={rank}, n_embd={n_embd}, n_vocab={n_vocab}")
+        if not math.isfinite(alpha):
+            raise ValueError(f"Non-finite .lhl alpha: {alpha!r}")
+        raw_a = _read_exact(f, rank * n_embd * elem_bytes)
+        raw_b = _read_exact(f, n_vocab * rank * elem_bytes)
         mat_a = _decode_tensor_to_f32(raw_a, dtype_name, (rank, n_embd))
         mat_b = _decode_tensor_to_f32(raw_b, dtype_name, (n_vocab, rank))
 
@@ -481,6 +565,10 @@ def _apply_lora_ref(
 ) -> List[float]:
     rank, n_embd = _shape_of(mat_a)
     n_vocab, _ = _shape_of(mat_b)
+    if rank <= 0:
+        raise ValueError(f"rank must be positive, got {rank}")
+    if not (math.isfinite(float(alpha)) and math.isfinite(float(scale))):
+        raise ValueError(f"alpha and scale must be finite, got alpha={alpha!r}, scale={scale!r}")
     eff_scale = float(scale) * (float(alpha) / float(rank))
     if HAS_NUMPY:
         h_arr = np.asarray(h, dtype=np.float32)
@@ -700,8 +788,6 @@ def run_self_test(dump_test_dir: Optional[str] = None) -> int:
         return 0
     finally:
         if cleanup:
-            import shutil
-
             shutil.rmtree(work_dir, ignore_errors=True)
 
 

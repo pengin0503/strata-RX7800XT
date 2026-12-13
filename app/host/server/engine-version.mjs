@@ -4,8 +4,11 @@
  * An older engine would start the download and then fail on the files, so the app says "needs a newer engine" first.
  */
 export function parseEngineVersion(value) {
-  const m = /^\s*v?(\d+(?:\.\d+){0,3})/.exec(String(value ?? ''));
-  return m ? m[1].split('.').map(Number) : null;
+  if (typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value))) return null;
+  const m = /^\s*v?(\d+(?:\.\d+){0,3})/.exec(String(value));
+  if (!m) return null;
+  const parts = m[1].split('.').map(Number);
+  return parts.every(n => Number.isSafeInteger(n)) ? parts : null;
 }
 
 /** True when `installed` is known and older than `minimum`. An engine built from this checkout ('local') or one whose version cannot be read is never called too old. */
@@ -24,12 +27,20 @@ export function engineTooOld(installed, minimum, source = null) {
 export function markEngine(catalog, engine) {
   if (!catalog || !Array.isArray(catalog.families)) return catalog;
   const version = engine?.version ?? null, source = engine?.source ?? null;
-  return { ...catalog, families: catalog.families.map(f => ({ ...f, sizes: (f.sizes ?? []).map(s => ({ ...s, needsNewerEngine: engineTooOld(version, s.engine_min, source) })) })) };
+  return {
+    ...catalog,
+    families: catalog.families.map(f => {
+      if (!f || typeof f !== 'object') return f;
+      const sizes = Array.isArray(f.sizes) ? f.sizes : [];
+      return { ...f, sizes: sizes.map(s => (s && typeof s === 'object' ? { ...s, needsNewerEngine: engineTooOld(version, s.engine_min, source) } : s)) };
+    }),
+  };
 }
 
 /** The plain sentence for a refused install or load, or null when the engine is new enough. */
 export function engineRefusal(catalog, modelId, engine) {
-  const size = catalog?.families?.flatMap(f => f.sizes ?? []).find(s => s.id === modelId);
+  if (!Array.isArray(catalog?.families)) return null;
+  const size = catalog.families.flatMap(f => (Array.isArray(f?.sizes) ? f.sizes : [])).find(s => s?.id === modelId);
   if (!size?.needsNewerEngine) return null;
-  return `This model needs a newer engine: ${size.model} needs engine ${size.engine_min} or newer, and this one is ${engine?.version}. Update the engine in Settings, then try again.`;
+  return `This model needs a newer engine: ${size.model} needs engine ${size.engine_min} or newer, and this one is ${engine?.version ?? 'older'}. Update the engine in Settings, then try again.`;
 }

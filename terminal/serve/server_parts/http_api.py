@@ -3,12 +3,15 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import hmac
+import io
 import json
 import os
 import re
 import socket
 import socketserver
 import sys
+import threading
+import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from strata_control import engine_component
@@ -46,7 +49,8 @@ class Server(ThreadingHTTPServer):
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
-        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+        handler_cls = _wrap_lora_routes(RequestHandlerClass)
+        super().__init__(server_address, handler_cls, bind_and_activate)
 
     def server_bind(self):
         # http.server's own server_bind also asks socket.getfqdn(host) for a server_name nothing here reads; on a Mac whose reverse lookup
@@ -646,7 +650,6 @@ MODEL_CARD_SAMPLING = {
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
 
-
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
 CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
 SAMPLING_PARAM_KEYS = (
@@ -683,6 +686,13 @@ def model_card_sampling(arch, thinking, greedy=False) -> dict:
     A penalty makes the engine sample from its logits: the answer is no longer the greedy one, and the MTP drafts
     (greedy requests only) never run - with Qwen3.6's presence_penalty 1.5, 0 drafts on every temperature-0 request."""
     sets = MODEL_CARD_SAMPLING.get(arch) if arch else None
+    if sets is None and isinstance(arch, str) and arch:
+        norm = arch.strip().lower()
+        if norm.endswith("_mix1"):
+            sets = MODEL_CARD_SAMPLING.get(norm[:-5])
+        if sets is None:
+            compact = norm.replace("-", "").replace("_", "")
+            sets = MODEL_CARD_SAMPLING.get(compact)
     card = dict(sets["thinking" if thinking else "instruct"]) if sets else {}
     if greedy:
         for k in CARD_PENALTIES:
@@ -701,8 +711,18 @@ def asks_greedy(*layers) -> bool:
 
 
 def default_model_name(cfg: dict) -> str:
-    """The config's "model_name", else its family's name ("arch": qwen4exp, qwen35moe), else Flash-Next's."""
-    return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
+    """The config's "model_name", else its family's name ("arch"), else the local model file stem when present, else Flash-Next's."""
+    if cfg.get("model_name"):
+        return cfg["model_name"]
+    arch = cfg.get("arch")
+    if arch in FAMILY_MODEL_NAMES:
+        return FAMILY_MODEL_NAMES[arch]
+    model_path = cfg.get("model") or cfg.get("mix_model")
+    if isinstance(model_path, str) and model_path.strip():
+        stem = Path(model_path.strip()).stem
+        if stem:
+            return stem
+    return FAMILY_MODEL_NAMES.get(arch or "qwen4exp", "qwen3.8-flash-next")
 
 
 def with_current_reader(cfg: dict, package: Path) -> dict:
@@ -905,3 +925,497 @@ def arm_faulthandler(env: dict | None = None) -> bool:
         return True
     except Exception:                                  # noqa: BLE001 - arming a crash reporter never breaks a start
         return False
+
+
+from .http_sampling import apply_rx7800xt_autotune_request_overrides  # noqa: E402, F401
+
+
+def handle_get_loras(engine) -> tuple[int, dict]:
+    """Handle ``GET /v1/loras`` for the active engine (empty list when none loaded; default OFF)."""
+    from serve.server_parts.engines import engine_list_loras
+
+    return 200, engine_list_loras(engine)
+
+
+def handle_post_lora_scale(engine, payload) -> tuple[int, dict]:
+    """Handle ``POST /v1/loras/scale`` accepting ``{"index": int, "scale": float}``."""
+    from serve.server_parts.engines import (
+        EngineDied,
+        engine_set_lora_scale,
+        is_mix_serve_engine,
+        validate_lora_scale_request,
+    )
+
+    if not isinstance(payload, dict):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "request body must be a JSON object",
+            }
+        }
+    if "index" not in payload or "scale" not in payload:
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "missing required field 'index' or 'scale'",
+            }
+        }
+    try:
+        idx, scale_f = validate_lora_scale_request(payload["index"], payload["scale"])
+    except ValueError as exc:
+        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+
+    supports_lora = engine is not None and (
+        (hasattr(engine, "set_lora_scale") and callable(engine.set_lora_scale))
+        or is_mix_serve_engine(engine)
+    )
+    if not supports_lora:
+        return 503, {
+            "error": {
+                "type": "server_error",
+                "message": "active engine does not support runtime LoRA scaling",
+            }
+        }
+
+    try:
+        updated = engine_set_lora_scale(engine, idx, scale_f)
+    except IndexError as exc:
+        return 404, {"error": {"type": "not_found_error", "message": str(exc)}}
+    except ValueError as exc:
+        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+    except (NotImplementedError, EngineDied, RuntimeError) as exc:
+        return 503, {"error": {"type": "server_error", "message": str(exc)}}
+
+    if isinstance(updated, dict):
+        return 200, updated
+    return 200, {"status": "ok", "index": idx, "scale": scale_f}
+
+
+def handle_get_lora_telemetry(engine) -> tuple[int, dict]:
+    """Handle ``GET /v1/loras/telemetry`` for the active engine."""
+    from serve.server_parts.engines import (
+        _compute_lora_telemetry_metrics,
+        engine_lora_telemetry,
+    )
+
+    telemetry = dict(engine_lora_telemetry(engine))
+    if "lora_vram_mib" not in telemetry or "interference_risk" not in telemetry:
+        metrics = _compute_lora_telemetry_metrics(telemetry.get("loras"))
+        for key, value in metrics.items():
+            telemetry.setdefault(key, value)
+    return 200, telemetry
+
+
+def handle_post_lora_route(engine, payload) -> tuple[int, dict]:
+    """Handle ``POST /v1/loras/route`` accepting ``task_intent`` or ``messages`` + ``has_images``."""
+    from serve.server_parts.engines import (
+        EngineDied,
+        engine_route_loras,
+        is_mix_serve_engine,
+    )
+
+    if not isinstance(payload, dict):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "request body must be a JSON object",
+            }
+        }
+
+    task_intent = payload.get("task_intent")
+    messages = payload.get("messages")
+    has_images = payload.get("has_images", False)
+
+    if task_intent is not None and not isinstance(task_intent, str):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "'task_intent' must be a string",
+            }
+        }
+    if messages is not None and not isinstance(messages, list):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "'messages' must be a list",
+            }
+        }
+    if not isinstance(has_images, bool):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "'has_images' must be a boolean",
+            }
+        }
+    if (task_intent is None or not task_intent.strip()) and messages is None and not has_images:
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "missing required field 'task_intent' or 'messages'",
+            }
+        }
+
+    supports_lora = engine is not None and (
+        (hasattr(engine, "apply_task_route") and callable(engine.apply_task_route))
+        or is_mix_serve_engine(engine)
+    )
+    if not supports_lora:
+        return 503, {
+            "error": {
+                "type": "server_error",
+                "message": "active engine does not support runtime LoRA routing",
+            }
+        }
+
+    try:
+        routed = engine_route_loras(
+            engine,
+            task_intent=task_intent,
+            messages=messages,
+            has_images=has_images,
+        )
+    except ValueError as exc:
+        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+    except (NotImplementedError, EngineDied, RuntimeError) as exc:
+        return 503, {"error": {"type": "server_error", "message": str(exc)}}
+
+    return 200, routed
+
+
+def _maybe_auto_route_request(engine, req: dict) -> dict | None:
+    """Opt-in per-request LoRA routing when ``auto_route_loras: true`` (default OFF)."""
+    if not isinstance(req, dict) or req.get("auto_route_loras") is not True:
+        return None
+    from serve.server_parts.engines import engine_route_loras, is_mix_serve_engine
+
+    supports_lora = engine is not None and (
+        (hasattr(engine, "apply_task_route") and callable(engine.apply_task_route))
+        or is_mix_serve_engine(engine)
+    )
+    if not supports_lora:
+        return None
+
+    messages = req.get("messages")
+    if messages is None and isinstance(req.get("input"), list):
+        messages = req.get("input")
+    has_images = bool(req.get("has_images", False))
+    task_intent = req.get("task_intent")
+    if task_intent is not None and not isinstance(task_intent, str):
+        task_intent = None
+    return engine_route_loras(
+        engine,
+        task_intent=task_intent,
+        messages=messages,
+        has_images=has_images,
+    )
+
+
+def _send_lora_json(handler, code: int, obj: dict) -> None:
+    if hasattr(handler, "_json") and callable(handler._json):
+        handler._json(code, obj)
+        return
+    body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]:
+    _MAX_LORA_BODY_BYTES = 1024 * 1024  # 1 MiB cap for fallback reader
+    try:
+        if hasattr(handler, "_body") and callable(handler._body):
+            raw = handler._body()
+        elif hasattr(handler, "_read_body") and callable(handler._read_body):
+            raw = handler._read_body()
+        else:
+            raw_len = handler.headers.get("Content-Length") if handler.headers else None
+            length = int(raw_len) if raw_len is not None and str(raw_len).strip().isdigit() else 0
+            if length > _MAX_LORA_BODY_BYTES:
+                raise BadBody(413, f"request body exceeds {_MAX_LORA_BODY_BYTES} bytes")
+            raw = handler.rfile.read(length) if length > 0 else b""
+    except BadBody as exc:
+        return None, (
+            exc.status,
+            {"error": {"type": "invalid_request_error", "message": str(exc)}},
+        )
+    except (ValueError, OSError) as exc:
+        return None, (
+            400,
+            {"error": {"type": "invalid_request_error", "message": f"invalid request body: {exc}"}},
+        )
+    if not raw:
+        return None, (
+            400,
+            {"error": {"type": "invalid_request_error", "message": "empty JSON body"}},
+        )
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return None, (
+            400,
+            {"error": {"type": "invalid_request_error", "message": f"invalid JSON: {exc}"}},
+        )
+    return parsed, None
+
+
+_SSE_DATA_PREFIX = b"data: "
+_SSE_FRAME_END = b"\n\n"
+_SSE_TERMINAL_MARKERS = (
+    b"[DONE]",
+    b": keep-alive",
+    b"event: message_stop",
+    b"event: response.completed",
+    b"event: error",
+)
+
+
+def sse_flush_interval_s(env: dict | None = None) -> float:
+    """Opt-in SSE micro-batch flush interval in seconds via ``STRATA_SSE_FLUSH_MS`` (default 0 = immediate flush)."""
+    raw = (os.environ if env is None else env).get("STRATA_SSE_FLUSH_MS")
+    if raw is None or not str(raw).strip():
+        return 0.0
+    try:
+        ms = float(str(raw).strip())
+    except ValueError:
+        return 0.0
+    if ms <= 0.0 or ms != ms:
+        return 0.0
+    return min(ms, 250.0) / 1000.0
+
+
+def format_sse_frame(payload, event: str | None = None) -> bytes:
+    """Serialize an SSE event into a single compact UTF-8 bytes frame (no redundant JSON whitespace)."""
+    if isinstance(payload, (bytes, bytearray)):
+        data_bytes = bytes(payload)
+    elif isinstance(payload, str):
+        data_bytes = payload.encode("utf-8")
+    else:
+        data_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if event:
+        return b"event: " + str(event).encode("utf-8") + b"\ndata: " + data_bytes + _SSE_FRAME_END
+    return _SSE_DATA_PREFIX + data_bytes + _SSE_FRAME_END
+
+
+class _CoalescingSseWfile:
+    """Thread-safe wfile proxy that coalesces bursts of rapid SSE token frames when ``STRATA_SSE_FLUSH_MS > 0``."""
+
+    def __init__(self, raw_wfile, interval_s: float, max_bytes: int = 8192):
+        self._raw = raw_wfile
+        self._interval_s = float(interval_s)
+        self._max_bytes = int(max_bytes)
+        self._buf = bytearray()
+        self._last_flush = 0.0  # flush first SSE frame immediately (0ms TTFT overhead)
+        self._lock = threading.Lock()
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        view = memoryview(data)
+        n = len(view)
+        if n == 0:
+            return 0
+        with self._lock:
+            self._buf.extend(view)
+            now = time.monotonic()
+            has_terminal = any(m in self._buf for m in _SSE_TERMINAL_MARKERS)
+            if (
+                len(self._buf) >= self._max_bytes
+                or (now - self._last_flush) >= self._interval_s
+                or has_terminal
+            ):
+                self._drain_locked(now)
+        return n
+
+    def _drain_locked(self, now: float | None = None) -> None:
+        if self._buf:
+            self._raw.write(self._buf)
+            self._buf.clear()
+        self._raw.flush()
+        self._last_flush = time.monotonic() if now is None else now
+
+    def _drain(self, now: float | None = None) -> None:
+        with self._lock:
+            self._drain_locked(now)
+
+    def flush(self, force: bool = False) -> None:
+        with self._lock:
+            if force or not self._buf:
+                self._drain_locked()
+                return
+            now = time.monotonic()
+            if (now - self._last_flush) >= self._interval_s or len(self._buf) >= self._max_bytes:
+                self._drain_locked(now)
+
+    def close(self) -> None:
+        try:
+            with self._lock:
+                self._drain_locked()
+        finally:
+            self._raw.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+
+_AUTO_ROUTE_CHAT_PATHS = frozenset({
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/v1/messages",
+    "/v1/responses",
+})
+
+
+def _wrap_lora_routes(handler_cls):
+    """Wrap a request handler class to expose LoRA management, routing, and telemetry routes."""
+    if not isinstance(handler_cls, type) or getattr(handler_cls, "_strata_lora_routes_wrapped", False):
+        return handler_cls
+
+    class _LoraRouteHandler(handler_cls):
+        _strata_lora_routes_wrapped = True
+
+        def _lora_engine_and_fifo(self):
+            svc = getattr(self.server, "svc", None)
+            engine = getattr(svc, "engine", None) if svc is not None else getattr(self.server, "engine", None)
+            fifo = getattr(svc, "fifo", None) if svc is not None else None
+            return svc, engine, fifo
+
+        def _run_with_fifo(self, svc, fifo, fn):
+            if fifo is not None and hasattr(fifo, "acquire") and hasattr(fifo, "release"):
+                wait_s = float(getattr(svc, "vram_wait_s", 30.0))
+                if not fifo.acquire(timeout=wait_s):
+                    return 503, {
+                        "error": {
+                            "type": "server_error",
+                            "message": "a request is still running; try again when it has finished",
+                        }
+                    }
+                try:
+                    return fn()
+                finally:
+                    fifo.release()
+            return fn()
+
+        def _peek_and_replay_body(self) -> bytes | None:
+            try:
+                if hasattr(self, "_body") and callable(self._body):
+                    raw = self._body()
+                    self._body = lambda _b=raw: _b
+                else:
+                    raw_len = self.headers.get("Content-Length") if self.headers else None
+                    length = int(raw_len) if raw_len is not None and str(raw_len).strip().isdigit() else 0
+                    if length > 16 * 1024 * 1024:
+                        raise BadBody(413, "request body too large")
+                    raw = self.rfile.read(length) if length > 0 else b""
+                    self.rfile = io.BytesIO(raw)
+                return raw
+            except BadBody:
+                raise
+            except Exception:
+                return None
+
+        def _sse(self):
+            parent_sse = getattr(super(), "_sse", None)
+            if callable(parent_sse):
+                parent_sse()
+            conn = getattr(self, "connection", None)
+            if conn is not None:
+                try:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except (OSError, AttributeError):
+                    pass
+            interval_s = sse_flush_interval_s()
+            if interval_s > 0.0 and not isinstance(getattr(self, "wfile", None), _CoalescingSseWfile):
+                self._sse_orig_wfile = self.wfile
+                self.wfile = _CoalescingSseWfile(self.wfile, interval_s)
+
+        def finish(self):
+            if isinstance(getattr(self, "wfile", None), _CoalescingSseWfile):
+                try:
+                    self.wfile.flush(force=True)
+                except OSError:
+                    pass
+                self.wfile = self._sse_orig_wfile
+            parent_finish = getattr(super(), "finish", None)
+            if callable(parent_finish):
+                return parent_finish()
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path in ("/v1/loras", "/v1/loras/telemetry"):
+                if hasattr(self, "_foreign_page") and callable(self._foreign_page):
+                    if self._foreign_page(body=False):
+                        return
+                if hasattr(self, "_authorized") and callable(self._authorized):
+                    if not self._authorized():
+                        return
+                _, engine, _ = self._lora_engine_and_fifo()
+                if path == "/v1/loras/telemetry":
+                    code, body = handle_get_lora_telemetry(engine)
+                else:
+                    code, body = handle_get_loras(engine)
+                _send_lora_json(self, code, body)
+                return
+            parent_get = getattr(super(), "do_GET", None)
+            if callable(parent_get):
+                return parent_get()
+            _send_lora_json(self, 404, {"error": {"message": "not found"}})
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path in ("/v1/loras/scale", "/v1/loras/route"):
+                if hasattr(self, "_authorized") and callable(self._authorized):
+                    if not self._authorized():
+                        return
+                if hasattr(self, "_foreign_page") and callable(self._foreign_page):
+                    if self._foreign_page():
+                        return
+                payload, err = _read_lora_json_body(self)
+                if err is not None:
+                    _send_lora_json(self, err[0], err[1])
+                    return
+                svc, engine, fifo = self._lora_engine_and_fifo()
+                if path == "/v1/loras/scale":
+                    code, body = self._run_with_fifo(
+                        svc, fifo, lambda: handle_post_lora_scale(engine, payload)
+                    )
+                else:
+                    code, body = self._run_with_fifo(
+                        svc, fifo, lambda: handle_post_lora_route(engine, payload)
+                    )
+                _send_lora_json(self, code, body)
+                return
+
+            if path in _AUTO_ROUTE_CHAT_PATHS:
+                if hasattr(self, "_foreign_page") and callable(self._foreign_page):
+                    if self._foreign_page():
+                        return
+                if hasattr(self, "_authorized") and callable(self._authorized):
+                    if not self._authorized():
+                        return
+                try:
+                    raw = self._peek_and_replay_body()
+                except BadBody as exc:
+                    _send_lora_json(
+                        self,
+                        exc.status,
+                        {"error": {"type": "invalid_request_error", "message": str(exc)}},
+                    )
+                    return
+                if raw and b"auto_route_loras" in raw:
+                    try:
+                        req = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        req = None
+                    if isinstance(req, dict) and req.get("auto_route_loras") is True:
+                        svc, engine, fifo = self._lora_engine_and_fifo()
+                        self._run_with_fifo(
+                            svc, fifo, lambda: (200, _maybe_auto_route_request(engine, req) or {})
+                        )
+
+            parent_post = getattr(super(), "do_POST", None)
+            if callable(parent_post):
+                return parent_post()
+            _send_lora_json(self, 404, {"error": {"message": "not found"}})
+
+    _LoraRouteHandler.__name__ = handler_cls.__name__
+    return _LoraRouteHandler

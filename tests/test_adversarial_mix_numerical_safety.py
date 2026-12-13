@@ -1,0 +1,118 @@
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+def _compiler_supports_sanitizers() -> bool:
+    gpp = shutil.which("g++")
+    if not gpp:
+        return False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ext = ".exe" if os.name == "nt" else ""
+        binary = os.path.join(tmpdir, f"san_probe{ext}")
+        proc = subprocess.run(
+            [
+                gpp,
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-x",
+                "c++",
+                "-",
+                "-o",
+                binary,
+            ],
+            input="int main() { return 0; }\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        run = subprocess.run([binary], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        return run.returncode == 0
+
+
+class TestAdversarialMixNumericalSafety(unittest.TestCase):
+    def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        test_dir = Path(__file__).resolve().parent
+        repo_root = test_dir.parent
+        cpp_src = test_dir / "test_adversarial_mix_numerical_safety.cpp"
+        self.assertTrue(cpp_src.is_file(), f"Missing C++ test source: {cpp_src}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext = ".exe" if os.name == "nt" else ""
+            binary = os.path.join(tmpdir, f"test_adv_mix_{label}{ext}")
+            compile_cmd = [
+                gpp,
+                "-std=c++17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *extra_flags,
+                f"-I{repo_root}",
+                str(cpp_src),
+                "-o",
+                binary,
+            ]
+            compile_proc = subprocess.run(
+                compile_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(
+                compile_proc.returncode,
+                0,
+                f"[{label}] g++ compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+            )
+            self.assertEqual(
+                compile_proc.stderr.strip(),
+                "",
+                f"[{label}] Expected zero compiler warnings, got:\n{compile_proc.stderr}",
+            )
+
+            run_proc = subprocess.run(
+                [binary],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(
+                run_proc.returncode,
+                0,
+                f"[{label}] C++ test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+            )
+            self.assertIn(
+                "ALL ADVERSARIAL MIX NUMERICAL SAFETY TESTS PASSED",
+                run_proc.stdout,
+            )
+            print(f"[{label}]\n{run_proc.stdout}", end="")
+
+    def test_release_strict_werror(self) -> None:
+        self._compile_and_run([], "release_O2_Werror")
+
+    def test_asan_ubsan(self) -> None:
+        if not _compiler_supports_sanitizers():
+            self.skipTest("g++ on this host does not support -fsanitize=address,undefined")
+        self._compile_and_run(
+            ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
+            "asan_ubsan",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

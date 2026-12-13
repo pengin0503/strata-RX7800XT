@@ -22,16 +22,38 @@ export const TJUNCTION_THRESHOLDS_C = Object.freeze({
   THROTTLE_MIN: 110,
 });
 
-export function pickAmdGpuTempC({ junctionC = null, hotspotC = null, edgeC = null, gpuC = null } = {}) {
-  const valid = (v) => Number.isFinite(v) && v > 0 && v <= 150;
+export const TELEMETRY_SOURCES = Object.freeze([
+  'adlx+dxgi',
+  'hwinfo64',
+  'linux-sysfs',
+  'linux-sysfs+amd-smi',
+  'linux-amd-smi',
+  'linux-sysfs+rocm-smi',
+  'linux-rocm-smi',
+  'unavailable',
+]);
+
+const LADDER_RANK = Object.freeze({ UNKNOWN: 0, GREEN: 1, YELLOW: 2, ORANGE: 3, RED: 4 });
+const VALID_LADDER_LEVELS = new Set(Object.keys(LADDER_RANK));
+
+const isValidTempC = (v) => Number.isFinite(v) && v > 0 && v <= 150;
+const validTemp = (v) => (isValidTempC(v) ? v : null);
+const validNonNeg = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
+const roundTo = (value, factor) => Math.round((value + Number.EPSILON) * factor) / factor;
+const roundTo2 = (value) => roundTo(value, 100);
+const roundTo4 = (value) => roundTo(value, 10000);
+const safeObj = (v) => (v && typeof v === 'object' ? v : {});
+
+export function pickAmdGpuTempC(input = {}) {
+  const { junctionC = null, hotspotC = null, edgeC = null, gpuC = null } = safeObj(input);
   for (const candidate of [junctionC, hotspotC, edgeC, gpuC]) {
-    if (valid(candidate)) return candidate;
+    if (isValidTempC(candidate)) return candidate;
   }
   return null;
 }
 
 export function evaluateTjunctionStatus(tJunctionC) {
-  if (!Number.isFinite(tJunctionC) || tJunctionC <= 0 || tJunctionC > 150) {
+  if (!isValidTempC(tJunctionC)) {
     return { level: 'UNKNOWN', action: 'none' };
   }
   if (tJunctionC >= TJUNCTION_THRESHOLDS_C.THROTTLE_MIN) return { level: 'RED', action: 'emergency_stop' };
@@ -39,24 +61,8 @@ export function evaluateTjunctionStatus(tJunctionC) {
   return { level: 'GREEN', action: 'none' };
 }
 
-export const TELEMETRY_SOURCES = Object.freeze([
-  'adlx+dxgi',
-  'hwinfo64',
-  'unavailable',
-]);
-
-const VALID_LADDER_LEVELS = new Set(['UNKNOWN', 'GREEN', 'YELLOW', 'ORANGE', 'RED']);
-
-function roundTo2(value) {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
-
-function roundTo4(value) {
-  return Math.round((value + Number.EPSILON) * 10000) / 10000;
-}
-
 export function evaluateTmemLadder(tMemC, consecutiveAmberSessions = 0) {
-  if (!Number.isFinite(tMemC) || tMemC <= 0 || tMemC > 150) {
+  if (!isValidTempC(tMemC)) {
     return { level: 'UNKNOWN', action: 'none' };
   }
   if (tMemC >= TMEM_THRESHOLDS_C.RED_MIN) {
@@ -77,21 +83,24 @@ export function evaluateTmemLadder(tMemC, consecutiveAmberSessions = 0) {
   return { level: 'GREEN', action: 'none' };
 }
 
-export function computeTokPerJoule({ decodeTokS, watts } = {}) {
+export function computeTokPerJoule(input = {}) {
+  const { decodeTokS, watts } = safeObj(input);
   if (!Number.isFinite(decodeTokS) || decodeTokS <= 0 || !Number.isFinite(watts) || watts <= 0) {
     return null;
   }
   return roundTo4(decodeTokS / watts);
 }
 
-export function computeJpyPer1MOut({
-  gpuW,
-  cpuW,
-  decodeTokS,
-  baseSystemW = 35,
-  psuEfficiency = 0.90,
-  jpyPerKwh = DEFAULT_JPY_PER_KWH,
-} = {}) {
+export function computeJpyPer1MOut(input = {}) {
+  const {
+    gpuW,
+    cpuW,
+    decodeTokS,
+    baseSystemW = 35,
+    psuEfficiency = 0.90,
+    jpyPerKwh = DEFAULT_JPY_PER_KWH,
+  } = safeObj(input);
+
   if (
     !Number.isFinite(gpuW) || gpuW < 0 ||
     !Number.isFinite(cpuW) || cpuW < 0 ||
@@ -120,14 +129,16 @@ export function computeJpyPer1MOut({
   return { wallW, jpyPer1MOut, tokPerJ };
 }
 
-export function computeSessionJpyDelta({
-  tbpWatts,
-  cpuW = 20,
-  baseSystemW = 35,
-  psuEfficiency = 0.90,
-  elapsedSec = 0,
-  jpyPerKwh = DEFAULT_JPY_PER_KWH,
-} = {}) {
+export function computeSessionJpyDelta(input = {}) {
+  const {
+    tbpWatts,
+    cpuW = 20,
+    baseSystemW = 35,
+    psuEfficiency = 0.90,
+    elapsedSec = 0,
+    jpyPerKwh = DEFAULT_JPY_PER_KWH,
+  } = safeObj(input);
+
   if (
     !Number.isFinite(tbpWatts) || tbpWatts < 0 ||
     !Number.isFinite(cpuW) || cpuW < 0 ||
@@ -143,10 +154,9 @@ export function computeSessionJpyDelta({
   return roundTo4(kwh * jpyPerKwh);
 }
 
-export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable', sessionJpy = 0 } = {}) {
+export function normalizeTelemetrySnapshot(raw = null, options = {}) {
+  const { source = 'unavailable', sessionJpy = 0 } = safeObj(options);
   const safeSource = TELEMETRY_SOURCES.includes(source) ? source : 'unavailable';
-  const validTemp = (v) => (Number.isFinite(v) && v > 0 && v <= 150 ? v : null);
-  const validNonNeg = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
 
   const tbpWatts = validNonNeg(raw?.tbp_watts) ?? validNonNeg(raw?.gpuW);
   const tMemC = validTemp(raw?.t_mem_c) ?? validTemp(raw?.tMemC);
@@ -159,6 +169,7 @@ export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable',
         : 14848;
   const tJunctionC =
     validTemp(raw?.t_junction_c) ??
+    validTemp(raw?.t_junc_c) ??
     validTemp(raw?.tJunctionC) ??
     validTemp(raw?.hotspot_c) ??
     validTemp(raw?.hotspotC);
@@ -170,8 +181,7 @@ export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable',
     ? evaluateTmemLadder(tMemC, raw?.consecutiveAmberSessions ?? 0)
     : { level: 'UNKNOWN', action: 'none' };
   const tjStatus = evaluateTjunctionStatus(tJunctionC);
-  const rank = { UNKNOWN: 0, GREEN: 1, YELLOW: 2, ORANGE: 3, RED: 4 };
-  const computedLevel = (rank[tjStatus.level] ?? 0) > (rank[ladder.level] ?? 0) ? tjStatus.level : ladder.level;
+  const computedLevel = (LADDER_RANK[tjStatus.level] ?? 0) > (LADDER_RANK[ladder.level] ?? 0) ? tjStatus.level : ladder.level;
   const ladderState =
     typeof raw?.ladder_state === 'string' && VALID_LADDER_LEVELS.has(raw.ladder_state)
       ? raw.ladder_state
@@ -197,43 +207,34 @@ export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable',
   };
 }
 
-export async function readTelemetryWithFallback({
-  adlxDxgiProvider = null,
-  hwinfoProvider = null,
-  sessionJpy = 0,
-} = {}) {
-  if (typeof adlxDxgiProvider === 'function') {
-    try {
-      const data = await adlxDxgiProvider();
-      if (data && typeof data === 'object') {
-        return normalizeTelemetrySnapshot(data, { source: 'adlx+dxgi', sessionJpy });
+export async function readTelemetryWithFallback(options = {}) {
+  const { adlxDxgiProvider = null, hwinfoProvider = null, sessionJpy = 0 } = safeObj(options);
+  for (const [provider, source] of [[adlxDxgiProvider, 'adlx+dxgi'], [hwinfoProvider, 'hwinfo64']]) {
+    if (typeof provider === 'function') {
+      try {
+        const data = await provider();
+        if (data && typeof data === 'object') {
+          return normalizeTelemetrySnapshot(data, { source, sessionJpy });
+        }
+      } catch {
+        // Fall through to next provider
       }
-    } catch {
-      // Fall through to HWiNFO64
-    }
-  }
-  if (typeof hwinfoProvider === 'function') {
-    try {
-      const data = await hwinfoProvider();
-      if (data && typeof data === 'object') {
-        return normalizeTelemetrySnapshot(data, { source: 'hwinfo64', sessionJpy });
-      }
-    } catch {
-      // Fall through to unavailable
     }
   }
   return normalizeTelemetrySnapshot(null, { source: 'unavailable', sessionJpy });
 }
 
-export function createHwinfoPoller({
-  readVsbFn = null,
-  intervalMs = 2000,
-  onSample = null,
-  onError = null,
-  baseSystemW = 35,
-  psuEfficiency = 0.90,
-  jpyPerKwh = DEFAULT_JPY_PER_KWH,
-} = {}) {
+export function createHwinfoPoller(options = {}) {
+  const {
+    readVsbFn = null,
+    intervalMs = 2000,
+    onSample = null,
+    onError = null,
+    baseSystemW = 35,
+    psuEfficiency = 0.90,
+    jpyPerKwh = DEFAULT_JPY_PER_KWH,
+  } = safeObj(options);
+
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
     throw new RangeError('intervalMs must be a positive finite number');
   }
@@ -242,43 +243,47 @@ export function createHwinfoPoller({
   let inFlight = false;
   let lastSample = null;
 
+  function emitSample(snapshot) {
+    lastSample = snapshot;
+    if (typeof onSample === 'function') {
+      try {
+        const res = onSample(snapshot);
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch {
+        // Isolate observer callback errors from telemetry polling
+      }
+    }
+    return snapshot;
+  }
+
   async function sample() {
     const timestamp = new Date().toISOString();
-    if (typeof readVsbFn !== 'function') {
-      const unavailable = { ok: false, source: 'unavailable', timestamp, raw: null, tmem: null, power: null };
-      lastSample = unavailable;
-      if (typeof onSample === 'function') onSample(unavailable);
-      return unavailable;
-    }
-
-    const raw = await readVsbFn();
+    const raw = typeof readVsbFn === 'function' ? await readVsbFn() : null;
     if (!raw || typeof raw !== 'object') {
-      const unavailable = { ok: false, source: 'unavailable', timestamp, raw: null, tmem: null, power: null };
-      lastSample = unavailable;
-      if (typeof onSample === 'function') onSample(unavailable);
-      return unavailable;
+      return emitSample({ ok: false, source: 'unavailable', timestamp, raw: null, tmem: null, power: null });
     }
 
     const tmem = Number.isFinite(raw.tMemC)
       ? evaluateTmemLadder(raw.tMemC, raw.consecutiveAmberSessions ?? 0)
       : null;
 
-    const power =
-      Number.isFinite(raw.gpuW) && raw.gpuW >= 0 && Number.isFinite(raw.cpuW) && raw.cpuW >= 0
-        ? computeJpyPer1MOut({
-            gpuW: raw.gpuW,
-            cpuW: raw.cpuW,
-            decodeTokS: raw.decodeTokS ?? 0,
-            baseSystemW: raw.baseSystemW ?? baseSystemW,
-            psuEfficiency: raw.psuEfficiency ?? psuEfficiency,
-            jpyPerKwh: raw.jpyPerKwh ?? jpyPerKwh,
-          })
-        : null;
+    let power = null;
+    if (Number.isFinite(raw.gpuW) && raw.gpuW >= 0 && Number.isFinite(raw.cpuW) && raw.cpuW >= 0) {
+      try {
+        power = computeJpyPer1MOut({
+          gpuW: raw.gpuW,
+          cpuW: raw.cpuW,
+          decodeTokS: raw.decodeTokS ?? 0,
+          baseSystemW: raw.baseSystemW ?? baseSystemW,
+          psuEfficiency: raw.psuEfficiency ?? psuEfficiency,
+          jpyPerKwh: raw.jpyPerKwh ?? jpyPerKwh,
+        });
+      } catch {
+        power = null;
+      }
+    }
 
-    const snapshot = { ok: true, source: 'hwinfo-vsb', timestamp, raw, tmem, power };
-    lastSample = snapshot;
-    if (typeof onSample === 'function') onSample(snapshot);
-    return snapshot;
+    return emitSample({ ok: true, source: 'hwinfo-vsb', timestamp, raw, tmem, power });
   }
 
   function start(callback = null) {
@@ -288,9 +293,19 @@ export function createHwinfoPoller({
       inFlight = true;
       try {
         const snapshot = await sample();
-        if (typeof callback === 'function') callback(snapshot);
+        if (typeof callback === 'function') {
+          try {
+            const res = callback(snapshot);
+            if (res && typeof res.catch === 'function') res.catch(() => {});
+          } catch { /* ignore */ }
+        }
       } catch (err) {
-        if (typeof onError === 'function') onError(err);
+        if (typeof onError === 'function') {
+          try {
+            const res = onError(err);
+            if (res && typeof res.catch === 'function') res.catch(() => {});
+          } catch { /* ignore */ }
+        }
       } finally {
         inFlight = false;
       }

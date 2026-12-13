@@ -95,8 +95,10 @@ def quantize_rows_cp2(rows_f32: np.ndarray) -> np.ndarray:
         raise ValueError(f"Expected 2D array [N, dim], got shape {rows.shape}")
     n_rows, dim = rows.shape
     rb = ple_cp2_row_bytes(dim)
-    if dim == 0:
+    if n_rows == 0 or dim == 0:
         return np.zeros((n_rows, rb), dtype=np.uint8)
+    if not np.all(np.isfinite(rows)):
+        raise ValueError("quantize_rows_cp2 input contains non-finite (NaN/Inf) values")
 
     mn = rows.min(axis=1, keepdims=True)
     mx = rows.max(axis=1, keepdims=True)
@@ -148,10 +150,14 @@ def dequantize_rows_cp2(packed_rows: np.ndarray, dim: int) -> np.ndarray:
     Dequantize packed CP2 rows [N, row_bytes] back to FP32 [N, dim].
     Exact match of strata::ngram::ple_cp2_dequantize_row in ple_cp2.hpp.
     """
+    if dim < 0:
+        raise ValueError(f"dim must be non-negative, got {dim}")
     rb = ple_cp2_row_bytes(dim)
     if packed_rows.ndim != 2 or packed_rows.shape[1] != rb:
         raise ValueError(f"Expected shape [N, {rb}], got {packed_rows.shape}")
     n_rows = packed_rows.shape[0]
+    if n_rows == 0 or dim == 0:
+        return np.zeros((n_rows, dim), dtype=np.float32)
     centroids = np.ascontiguousarray(packed_rows[:, :16]).view("<f4").reshape(n_rows, 4)
     codes = packed_rows[:, 16:]  # [N, n_code_bytes]
     n_code_bytes = codes.shape[1]
@@ -262,6 +268,8 @@ def parse_gguf_header(fp: BinaryIO) -> GgufHeader:
         tensors.append(GgufTensorInfo(name=name, dims=dims, ggml_type=ggml_type, offset=offset))
 
     alignment = int(metadata.get("general.alignment", 32))
+    if alignment <= 0:
+        raise ValueError(f"Invalid GGUF alignment: {alignment}")
     pos = fp.tell()
     data_start = ((pos + alignment - 1) // alignment) * alignment
     return GgufHeader(
@@ -275,6 +283,19 @@ def parse_gguf_header(fp: BinaryIO) -> GgufHeader:
 
 def dequantize_chunk_to_f32(raw_bytes: bytes, n_rows: int, dim: int, ggml_type: int) -> np.ndarray:
     """Dequantize a chunk of `n_rows` rows (each `dim` elements) into FP32 [n_rows, dim]."""
+    if n_rows < 0 or dim < 0:
+        raise ValueError(f"n_rows and dim must be non-negative, got n_rows={n_rows}, dim={dim}")
+    if ggml_type in GGML_BLOCK_INFO:
+        blk_elems, blk_bytes = GGML_BLOCK_INFO[ggml_type]
+        if dim % blk_elems != 0:
+            raise ValueError(
+                f"{GGML_TYPE_NAMES.get(ggml_type, ggml_type)} requires dim % {blk_elems} == 0, got {dim}"
+            )
+        expected_bytes = n_rows * (dim // blk_elems) * blk_bytes
+        if len(raw_bytes) != expected_bytes:
+            raise ValueError(
+                f"Buffer size mismatch for type {ggml_type}: expected {expected_bytes} B, got {len(raw_bytes)} B"
+            )
     if ggml_type == GGML_TYPE_F32:
         return np.frombuffer(raw_bytes, dtype="<f4").reshape(n_rows, dim).copy()
 
@@ -412,6 +433,8 @@ def convert_gguf_to_ple2(
     chunk_rows: int = 4096,
     quiet: bool = False,
 ) -> Dict[str, object]:
+    if isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows <= 0:
+        raise ValueError(f"chunk_rows must be a positive integer, got {chunk_rows!r}")
     t0 = time.perf_counter()
     with open(input_gguf, "rb") as fin:
         header = parse_gguf_header(fin)
@@ -430,29 +453,48 @@ def convert_gguf_to_ple2(
         dst_row_bytes = ple_cp2_row_bytes(dim)
 
         fin.seek(header.data_start + tensor.offset, os.SEEK_SET)
-        out_dir = os.path.dirname(os.path.abspath(output_ple2))
+        abs_out = os.path.abspath(output_ple2)
+        out_dir = os.path.dirname(abs_out)
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
 
-        with open(output_ple2, "wb") as fout:
-            fout.write(
-                struct.pack(
-                    PLCP_HEADER_FMT,
-                    PLCP_MAGIC,
-                    PLCP_VERSION,
-                    n_vocab,
-                    dim,
-                    dst_row_bytes,
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=out_dir or ".",
+                prefix=f".{os.path.basename(abs_out)}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fout:
+                tmp_path = fout.name
+                fout.write(
+                    struct.pack(
+                        PLCP_HEADER_FMT,
+                        PLCP_MAGIC,
+                        PLCP_VERSION,
+                        n_vocab,
+                        dim,
+                        dst_row_bytes,
+                    )
                 )
-            )
-            done = 0
-            while done < n_vocab:
-                batch = min(chunk_rows, n_vocab - done)
-                raw = _read_exact(fin, batch * src_row_bytes)
-                f32_rows = dequantize_chunk_to_f32(raw, batch, dim, tensor.ggml_type)
-                cp2_rows = quantize_rows_cp2(f32_rows)
-                fout.write(cp2_rows.tobytes())
-                done += batch
+                done = 0
+                while done < n_vocab:
+                    batch = min(chunk_rows, n_vocab - done)
+                    raw = _read_exact(fin, batch * src_row_bytes)
+                    f32_rows = dequantize_chunk_to_f32(raw, batch, dim, tensor.ggml_type)
+                    cp2_rows = quantize_rows_cp2(f32_rows)
+                    fout.write(cp2_rows.tobytes())
+                    done += batch
+                fout.flush()
+            os.replace(tmp_path, abs_out)
+        except BaseException:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     elapsed = time.perf_counter() - t0
     src_bytes = n_vocab * src_row_bytes
@@ -483,15 +525,36 @@ def convert_gguf_to_ple2(
 def write_ple2_file(path: str, rows_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Encode FP32 rows [n_vocab, dim] into a .ple2 file and return (packed_bytes, decoded_f32)."""
     rows = np.ascontiguousarray(rows_f32, dtype=np.float32)
+    if rows.ndim != 2:
+        raise ValueError(f"Expected 2D array [n_vocab, dim], got shape {rows.shape}")
     n_vocab, dim = rows.shape
     rb = ple_cp2_row_bytes(dim)
     packed = quantize_rows_cp2(rows)
-    out_dir = os.path.dirname(os.path.abspath(path))
+    abs_path = os.path.abspath(path)
+    out_dir = os.path.dirname(abs_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    with open(path, "wb") as fout:
-        fout.write(struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, rb))
-        fout.write(packed.tobytes())
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=out_dir or ".",
+            prefix=f".{os.path.basename(abs_path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fout:
+            tmp_path = fout.name
+            fout.write(struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, rb))
+            fout.write(packed.tobytes())
+            fout.flush()
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     decoded = dequantize_rows_cp2(packed, dim)
     return packed, decoded
 

@@ -200,8 +200,12 @@ def compute_layer_pin_allocation(
             prev_attn = _layer_attn_compute_ms(profile, layer_idx - 1)
             curr_attn = _layer_attn_compute_ms(profile, layer_idx)
             hiding_window_ms = prev_attn + profile.moe_ffn_base_compute_ms + curr_attn
+            if not math.isfinite(hiding_window_ms) or hiding_window_ms <= 0.0:
+                raise ValueError(f"Invalid non-positive hiding_window_ms: {hiding_window_ms}")
             weights.append(1.0 / (hiding_window_ms ** 1.35))
         weight_sum = sum(weights)
+        if not math.isfinite(weight_sum) or weight_sum <= 0.0:
+            raise ValueError(f"Invalid layer weight sum: {weight_sum}")
 
         allocated_rest = [
             min(NUM_EXPERTS_PER_LAYER, int(math.floor(remaining * (w / weight_sum))))
@@ -270,8 +274,14 @@ def compute_layer_pin_allocation(
 
 def build_zipf_cdf(n: int, skew: float) -> List[float]:
     """Build normalized cumulative distribution for Zipf(n, skew)."""
+    if n <= 0:
+        raise ValueError(f"n must be > 0, got {n}")
+    if not math.isfinite(skew) or skew < 0.0:
+        raise ValueError(f"skew must be finite and >= 0.0, got {skew}")
     weights = [1.0 / ((rank + 1) ** skew) for rank in range(n)]
     total = sum(weights)
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"Invalid Zipf total weight: {total}")
     cdf: List[float] = []
     acc = 0.0
     for w in weights:
@@ -283,9 +293,13 @@ def build_zipf_cdf(n: int, skew: float) -> List[float]:
 
 def sample_top_k_experts(rng: random.Random, cdf: Sequence[float], k: int) -> List[int]:
     """Sample k distinct expert indices in [0, len(cdf)-1] following the Zipf CDF."""
+    n = len(cdf)
+    if k < 0 or k > n:
+        raise ValueError(f"k={k} must be in [0, {n}]")
+    if k == 0:
+        return []
     chosen: List[int] = []
     seen = set()
-    n = len(cdf)
     while len(chosen) < k:
         u = rng.random()
         lo, hi = 0, n - 1
@@ -341,6 +355,8 @@ class UncoordinatedTwoSlotSDMA:
 
     def submit(self, issue_time_ms: float, size_mib: float, is_cold_moe: bool = False) -> float:
         """Submit an H2D DMA and return its completion timestamp (ms)."""
+        if not math.isfinite(issue_time_ms) or not math.isfinite(size_mib) or size_mib < 0.0:
+            raise ValueError(f"Invalid DMA submission: issue_time_ms={issue_time_ms}, size_mib={size_mib}")
         slot_idx = 0 if self.slot_free_at[0] <= self.slot_free_at[1] else 1
         other_idx = 1 - slot_idx
 
@@ -399,6 +415,8 @@ class PriorityTwoSlotSDMAArbiter:
 
     def submit_critical_ple(self, issue_time_ms: float, size_mib: float) -> float:
         """Submit mandatory PLE transfer on dedicated Slot 0 (preemptive PCIe priority)."""
+        if not math.isfinite(issue_time_ms) or not math.isfinite(size_mib) or size_mib < 0.0:
+            raise ValueError(f"Invalid PLE DMA submission: issue_time_ms={issue_time_ms}, size_mib={size_mib}")
         start_t = max(issue_time_ms, self.slot0_free_at)
         slot1_busy = self.slot1_free_at > start_t + 1e-12
         eff_rate = PCIE4_X16_MIB_PER_MS * (0.85 if slot1_busy else 1.0)
@@ -418,6 +436,10 @@ class PriorityTwoSlotSDMAArbiter:
         next_ple_deadline_ms: float,
     ) -> float:
         """Submit 1-layer-ahead cold MoE prefetch on Slot 1 with dlc=1 & slack admission."""
+        if not math.isfinite(issue_time_ms) or not math.isfinite(size_mib) or size_mib < 0.0 or not math.isfinite(next_ple_deadline_ms):
+            raise ValueError(
+                f"Invalid MoE DMA submission: issue_time_ms={issue_time_ms}, size_mib={size_mib}, next_ple_deadline_ms={next_ple_deadline_ms}"
+            )
         start_t = max(issue_time_ms, self.slot1_free_at)
 
         # Dynamic admission: defer low-priority MoE prefetch if PLE deadline slack < 0.08 ms.
@@ -460,6 +482,8 @@ def simulate_mode(
         raise ValueError(f"Unsupported mode: {mode!r}. Expected one of {MODES}.")
     if ctx_k not in CONTEXT_PROFILES:
         raise ValueError(f"Unsupported ctx_k: {ctx_k}. Expected one of {SUPPORTED_CONTEXTS}.")
+    if num_tokens < 1:
+        raise ValueError(f"num_tokens must be >= 1, got {num_tokens}")
 
     profile = CONTEXT_PROFILES[ctx_k]
     is_pm_bapp = mode == "pm_bapp"

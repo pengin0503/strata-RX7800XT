@@ -1,24 +1,30 @@
 /**
  * Zone-A Desktop Host environment fingerprint, selective cache quarantine,
- * and Win11 gfx1101 env guardrail checks (#7682 STRATA_DRIVE_TEMP, PR #8737 MTP flags)
- * for AMD Radeon RX 7800 XT (gfx1101).
+ * and Win11/Linux gfx1101 env guardrail checks (#7682 STRATA_DRIVE_TEMP, PR #8737 MTP flags)
+ * for AMD Radeon RX 7800 XT (gfx1101) with optional NVIDIA CUDA (sm_86) coexistence.
  */
 import { createHash } from 'node:crypto';
 
 const FINGERPRINT_KEYS = Object.freeze([
   'rocmVersion',
   'adrenalinVersion',
+  'cudaVersion',
+  'nvidiaDriverVersion',
   'modelHash',
   'pleHash',
   'gpuArch',
+  'cudaArch',
 ]);
 
 const QUARANTINE_RULES = Object.freeze({
   rocmVersion: Object.freeze(['hipblaslt_cache', 'miopen_cache']),
   adrenalinVersion: Object.freeze(['hipblaslt_cache', 'miopen_cache']),
+  cudaVersion: Object.freeze(['cuda_cache']),
+  nvidiaDriverVersion: Object.freeze(['cuda_cache']),
   modelHash: Object.freeze(['prompt_cache', 'strata_snap']),
   pleHash: Object.freeze(['prompt_cache', 'strata_snap']),
   gpuArch: Object.freeze(['hipblaslt_cache', 'miopen_cache', 'prompt_cache', 'strata_snap']),
+  cudaArch: Object.freeze(['cuda_cache', 'prompt_cache', 'strata_snap']),
 });
 
 export const BLOCKED_MTP_FLAGS = Object.freeze([
@@ -27,8 +33,6 @@ export const BLOCKED_MTP_FLAGS = Object.freeze([
   'STRATA_MTP_FAST_PROB_SAMPLE',
 ]);
 
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-
 function normalizeField(value, fallback = '') {
   if (value === null || value === undefined) return fallback;
   return String(value).trim();
@@ -36,49 +40,45 @@ function normalizeField(value, fallback = '') {
 
 function isFlagEnabled(value) {
   const v = normalizeField(value, '').toLowerCase();
-  return v !== '' && v !== '0' && v !== 'false' && v !== 'off' && v !== 'no';
+  if (v === '' || v === '0' || v === 'false' || v === 'off' || v === 'no') return false;
+  const num = Number(v);
+  if (Number.isFinite(num) && num === 0) return false;
+  return true;
 }
 
-function normalizeConfig({
-  rocmVersion = '',
-  adrenalinVersion = '',
-  modelHash = '',
-  pleHash = '',
-  gpuArch = 'gfx1101',
-} = {}) {
+function normalizeConfig(input = {}) {
+  const {
+    rocmVersion = '',
+    adrenalinVersion = '',
+    cudaVersion = '',
+    nvidiaDriverVersion = '',
+    modelHash = '',
+    pleHash = '',
+    gpuArch = 'gfx1101',
+    cudaArch = '',
+  } = input && typeof input === 'object' ? input : {};
   return Object.freeze({
     rocmVersion: normalizeField(rocmVersion, ''),
     adrenalinVersion: normalizeField(adrenalinVersion, ''),
+    cudaVersion: normalizeField(cudaVersion, ''),
+    nvidiaDriverVersion: normalizeField(nvidiaDriverVersion, ''),
     modelHash: normalizeField(modelHash, ''),
     pleHash: normalizeField(pleHash, ''),
     gpuArch: normalizeField(gpuArch, 'gfx1101') || 'gfx1101',
+    cudaArch: normalizeField(cudaArch, ''),
   });
 }
 
 function resolveFingerprintRecord(input) {
   if (!input || typeof input !== 'object') return computeEnvFingerprint({});
-  if (
-    typeof input.fingerprint === 'string' &&
-    SHA256_HEX_RE.test(input.fingerprint) &&
-    input.config &&
-    typeof input.config === 'object'
-  ) {
-    return { fingerprint: input.fingerprint, config: normalizeConfig(input.config) };
-  }
   if (input.config && typeof input.config === 'object') {
     return computeEnvFingerprint(input.config);
   }
   return computeEnvFingerprint(input);
 }
 
-export function computeEnvFingerprint({
-  rocmVersion = '',
-  adrenalinVersion = '',
-  modelHash = '',
-  pleHash = '',
-  gpuArch = 'gfx1101',
-} = {}) {
-  const config = normalizeConfig({ rocmVersion, adrenalinVersion, modelHash, pleHash, gpuArch });
+export function computeEnvFingerprint(input = {}) {
+  const config = normalizeConfig(input);
   const canonicalPayload = JSON.stringify(FINGERPRINT_KEYS.map((key) => [key, config[key]]));
   const fingerprint = createHash('sha256').update(canonicalPayload, 'utf8').digest('hex');
   return Object.freeze({ fingerprint, algorithm: 'sha256', config });
@@ -113,7 +113,7 @@ export function diffEnvFingerprint(prev, next) {
 }
 
 /**
- * Validates RX 7800 XT (Win11 gfx1101) environment variables against:
+ * Validates RX 7800 XT (gfx1101) environment variables dynamically against:
  *  - #7682: STRATA_DRIVE_TEMP must be unset/empty (0-SSD guard)
  *  - PR #8737: Blocked MTP flags (STRATA_MTP_COND_GRAPH, STRATA_MTP_DUAL_STREAM,
  *    STRATA_MTP_FAST_PROB_SAMPLE) and STRATA_MTP_Q8_SM60 must be unset or "0"

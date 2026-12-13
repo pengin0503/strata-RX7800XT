@@ -24,11 +24,15 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, field
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Any, Mapping, Sequence
 
@@ -46,6 +50,7 @@ EXPECTED_WARM_STATE_LUT_BYTES: int = 448
 
 DEFAULT_GATE_TIMEOUT_SEC: int = 120
 DEFAULT_TEST_TIMEOUT_SEC: int = 300
+MAX_SUBPROCESS_OUTPUT_BYTES: int = 4 * 1024 * 1024
 
 
 @dataclass
@@ -64,33 +69,132 @@ class GateResult:
     errors: list[str] = field(default_factory=list)
 
 
+def _read_stream_bounded(stream: Any, limit: int, out_buf: list[bytes]) -> None:
+    if stream is None:
+        return
+    collected = bytearray()
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            if len(collected) < limit:
+                remaining = limit - len(collected)
+                collected.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    truncated = True
+            else:
+                truncated = True
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    if truncated:
+        collected.extend(b"\n...[truncated]...\n")
+    out_buf.append(bytes(collected))
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_subprocess(
     cmd: Sequence[str],
     *,
     cwd: Path,
     timeout_sec: int,
+    max_output_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
 ) -> tuple[int | None, str, str, float, str | None]:
-    """Execute a subprocess and return (returncode, stdout, stderr, elapsed_ms, error_code)."""
+    """Execute a subprocess with process-group cleanup and bounded UTF-8 capture."""
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             list(cmd),
             cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=(os.name != "nt"),
         )
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return proc.returncode, proc.stdout or "", proc.stderr or "", elapsed_ms, None
     except FileNotFoundError as exc:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return 127, "", str(exc), elapsed_ms, "RUNTIME_NOT_FOUND"
-    except subprocess.TimeoutExpired as exc:
+    except OSError as exc:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        out = exc.stdout if isinstance(exc.stdout, str) else ""
-        err = exc.stderr if isinstance(exc.stderr, str) else f"Timed out after {timeout_sec}s"
-        return 124, out, err, elapsed_ms, "TIMEOUT"
+        return 126, "", str(exc), elapsed_ms, "EXEC_ERROR"
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    t_out = threading.Thread(
+        target=_read_stream_bounded, args=(proc.stdout, max_output_bytes, out_chunks), daemon=True
+    )
+    t_err = threading.Thread(
+        target=_read_stream_bounded, args=(proc.stderr, max_output_bytes, err_chunks), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_process_group(proc)
+    finally:
+        if proc.poll() is None:
+            _terminate_process_group(proc)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    out = (out_chunks[0] if out_chunks else b"").decode("utf-8", errors="replace")
+    err = (err_chunks[0] if err_chunks else b"").decode("utf-8", errors="replace")
+    if timed_out:
+        return 124, out, err or f"Timed out after {timeout_sec}s", elapsed_ms, "TIMEOUT"
+    return proc.returncode, out, err, elapsed_ms, None
 
 
 def _missing_gate(
@@ -847,6 +951,27 @@ def run_untouched_dirs_gate(
                 errors.append(f"Git working tree touches forbidden path: {ln.strip()}")
         elif strict:
             errors.append(f"git status check failed: {stderr.strip() or err_code}")
+
+        ref_rc, _, _, _, ref_err = _run_subprocess(
+            ["git", "rev-parse", "--verify", "--quiet", "origin/rx7800xt-opt"],
+            cwd=repo_root,
+            timeout_sec=timeout_sec,
+        )
+        if ref_err is None and ref_rc == 0:
+            diff_rc, diff_out, diff_err, _, diff_err_code = _run_subprocess(
+                ["git", "diff", "--name-only", "origin/rx7800xt-opt...HEAD", "--", *targets],
+                cwd=repo_root,
+                timeout_sec=timeout_sec,
+            )
+            if diff_err_code is None and diff_rc == 0:
+                git_checked = True
+                for ln in diff_out.splitlines():
+                    if ln.strip():
+                        errors.append(
+                            f"Git diff origin/rx7800xt-opt..HEAD touches forbidden path: {ln.strip()}"
+                        )
+            elif strict:
+                errors.append(f"git diff check failed: {diff_err.strip() or diff_err_code}")
     else:
         # In an overlay/staged directory, forbidden directories must not exist at all
         for forbidden in FORBIDDEN_UNTOUCHED_DIRS:
@@ -1315,7 +1440,7 @@ def run_all_gates(
     skipped = sum(1 for g in gates if g.status == "SKIPPED")
     missing_gates = sum(1 for g in gates if g.error_code == "MISSING_GATE_SCRIPT")
 
-    overall_ok = failed == 0
+    overall_ok = (failed == 0) and all(g.ok for g in gates)
     return {
         "schema_version": SCHEMA_VERSION,
         "status": "PASS" if overall_ok else "FAIL",
@@ -1367,9 +1492,23 @@ def format_human_report(report: Mapping[str, Any]) -> str:
 
 
 def _write_json_out(path: Path, report: Mapping[str, Any]) -> None:
-    """Persist structured JSON CI report to `path`, creating parent directories if needed."""
+    """Atomically persist structured JSON CI report to `path`, creating parent dirs if needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1432,7 +1571,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json_out is not None:
             _write_json_out(args.json_out, err_report)
         if args.as_json:
-            print(json.dumps(err_report, indent=2))
+            print(json.dumps(err_report, indent=2, ensure_ascii=False, allow_nan=False))
         else:
             print(f"Error: {err_report['error']}", file=sys.stderr)
         return 1
@@ -1441,10 +1580,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json_out is not None:
         _write_json_out(args.json_out, report)
     if args.as_json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_human_report(report))
-    return 0 if report["ok"] else 1
+    any_failed = any(
+        (not g.get("ok", False)) or g.get("status") == "FAIL"
+        for g in report.get("gates", [])
+    )
+    return 0 if (report["ok"] and not any_failed) else 1
 
 
 if __name__ == "__main__":

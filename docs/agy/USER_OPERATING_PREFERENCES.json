@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.3.0",
+  "updated_at": "2026-12-10",
+  "purpose": "Explicit practical operating boundaries confirmed directly by the user so agy (Neon) aligns optimization tradeoffs with real-world usage without wasting effort.",
+  "autonomy": {
+    "procedure_freedom": "full",
+    "note": "Do not force fixed step-by-step sequences; Neon freely decides execution order based on facts, maps, and A/B gates."
+  },
+  "vram_and_display_policy": {
+    "primary_ubuntu_profile": "ubuntu_2404_display (cap 15,360 MiB / safe ceiling 14,848 MiB)",
+    "igpu_headless_switching": "cable_swap_only_ok_avoid_complex_bios",
+    "note": "Simple display cable swap to motherboard/iGPU is acceptable for +512 MiB headless headroom (15,360 MiB safe ceiling), but avoid complex BIOS tuning."
+  },
+  "zero_ssd_policy": {
+    "mix_s_primary_model": "strict (pswpin_delta == 0, pswpout_delta == 0, pgmajfault_delta == 0)",
+    "oversized_models_exceeding_ram_vram": "pragmatic_relaxation_allowed",
+    "note": "Enforce 0-SSD strictly on Qwen4-35B-A3B-mix-s and any model that fits in 16 GiB VRAM + 32 GB RAM. For models where 0-SSD is physically impossible (e.g., early large quantizations of future Qwen4-Flash), relax 0-SSD pragmatically."
+  },
+  "gpu_power_and_clock_safety": {
+    "level": "keep_proven_1050mv_avoid_further_risk",
+    "existing_stable_setting": "1050 mV undervolt (already proven stable on this RX 7800 XT)",
+    "allowed": [
+      "Keep existing proven-stable 1050 mV undervolt",
+      "Reversible launch-only amdgpu COMPUTE power profile (pp_power_profile_mode = 5, auto-restored to 0/auto on exit)"
+    ],
+    "avoid": [
+      "Pushing undervolt lower than 1050 mV or aggressive overclocking",
+      "Full ROCm or amdgpu.ko kernel driver rebuilds"
+    ]
+  },
+  "lora_policy": {
+    "policy_ref": "docs/agy/LORA_SELECTION_AND_AB_POLICY.md",
+    "primary_adapter": "OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA (heretic-v2/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf, 240.2 MB)",
+    "retired_adapter": "LPFchan/Qwen4-35B-A3B-abliterated-lora (do NOT stack with OS-Software integrated LoRA)",
+    "speed_fallback": "lilcheaty/Qwen4-35B-A3B-Uncensored-Control-Vector-GGUF (321 KB, ~0% speed overhead if LoRA drops below 100 tok/s gate)",
+    "speed_gate_tok_s": 100.0,
+    "new_lora_training_planned": false,
+    "focus": "M9 A/B measurement of base mix-s vs OS-Software integrated Heretic-v2-Japanese-Fix LoRA (and lilcheaty Control Vector fallback if decode < 100 tok/s)."
+  },
+  "future_model_targets": [
+    "Qwen4-35B-A3B-mix-s (primary daily driver, 100% VRAM + Q5_1 PLE RAM, strict 0-SSD, 256K/1M hybrid KV roadmap)",
+    "Future Qwen4-Flash (MoE hybrid VRAM+DDR5 RAM target; 0-SSD if total <= ~40-44 GiB, pragmatic NVMe fallback if larger)",
+    "27B Dense class (viable only if quantized to ~3.2-3.5 bpw / <= 12.2 GiB to stay 100% VRAM-resident)"
+  ],
+  "measurement_and_token_policy": {
+    "speed_bench_error_budget_pct": "< 1.0% (target < 0.1% via Tier 0 passive probes)",
+    "heavy_profilers": "Isolate rocprofv3/perf/--hip-trace to separate Tier 1 single-shot diagnostic runs.",
+    "agy_token_budget": "Index-first lazy load + compact aggregated JSON (<= 400 tokens/run); keep raw trace CSVs on disk."
+  },
+  "kld_and_execution_policy": {
+    "provisional_cumulative_delta_kld_cap": 0.01,
+    "baseline_reference": "Fixed all-OFF exact strata-mix baseline",
+    "hard_locks": [
+      "STRATA_HC_Q8=0",
+      "STRATA_KV_FP8=0",
+      "0-SSD strict on mix-s",
+      "No re-quantization of MAD1 dense weights",
+      "Single LoRA adapter only (never stack two Japanese LoRAs)"
+    ],
+    "approved_implementation_order": [
+      "Track 1: P0/P1 Hardening + Cumulative ΔKLD + Zero-Code A/B",
+      "Track 2: Prefill 3,000+ tok/s (conv_l2 + bm64<B> + BF16 + phase-aliased VRAM)",
+      "Track 3: Fundamental Quality & Decode JA/UX (min-p + lossless T>0 spec + <think> guard + auto-lang LoRA + suffix-v3 + --serve)",
+      "Track 4: True Filled-512K/1M Production (YaRN RoPE + ix_pooled LeanSparse + 512K bilingual Needle 3/3)"
+    ],
+    "master_design_ref": "docs/agy/MASTER_EXHAUSTIVE_IMPROVEMENT_DESIGN_2026_12_10.md"
+  }
+}

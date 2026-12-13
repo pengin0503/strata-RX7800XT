@@ -1,8 +1,8 @@
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{mmf.cuh,mma.cuh,unary.cu,binbcast.cu}.
 // PR #19 Wave 3 (W3-03): ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
-// 100%-lane-active HIP row-parallel scalar_score_kernel, 64-bit 1M-context block/cell indexing,
-// and NaN-safe ReLU + shared head-score emitter (Delta-KLD = 0).
+// 100%-lane-active HIP row-parallel scalar_score_kernel (LDS-staged query + 128-bit float4 single-pass),
+// 64-bit 1M-context block/cell indexing, and NaN-safe ReLU + shared head-score emitter (Delta-KLD = 0).
 // MIT License - Copyright (c) 2023-2026 The ggml authors
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software.
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
@@ -19,7 +19,7 @@
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
-constexpr int D = 128, HEADS = 4, R = 4, ROWS = 32, WARPS = 2, STRIDE = 36, COMBINE = 68, kHipScoreThreads = 64;
+constexpr int D = 128, HEADS = 4, R = 4, ROWS = 32, WARPS = 2, STRIDE = 36, COMBINE = 68, kHipScoreThreads = 128;
 static_assert(D == strata::core::kCompiledGeometry.idx_key_dim && HEADS == strata::core::kCompiledGeometry.idx_q_heads && R == strata::core::kCompiledGeometry.idx_block,
               "native_qsa_score is compiled for core/geometry.hpp");
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -142,8 +142,9 @@ __global__ STRATA_SCORE_LAUNCH_BOUNDS(64, 1) void score_kernel(
 #endif
 }
 #else
-// gfx1101 Wave32 row-parallel scalar F32 score kernel (0 B LDS, 100% active lanes, Delta-KLD = 0).
-static_assert(0u <= kGfx1101MaxLdsBytes, "scalar_score_kernel LDS exceeds gfx1101 64 KB/CU");
+// gfx1101 Wave32 row-parallel F32 score kernel:
+// Stages query[4][128] (2 KiB LDS) once per 128-thread WG via 128-bit float4 loads (1 float4/thread),
+// then streams each row of `pooled` ONCE via 128-bit float4 loads across all 4 heads in exact __fmaf_rn order (Delta-KLD = 0).
 __global__ STRATA_SCORE_LAUNCH_BOUNDS(kHipScoreThreads, 4) void scalar_score_kernel(
         const float* __restrict__ pooled, const float* __restrict__ query,
         const float* __restrict__ bias, const int32_t* __restrict__ step,
@@ -151,18 +152,54 @@ __global__ STRATA_SCORE_LAUNCH_BOUNDS(kHipScoreThreads, 4) void scalar_score_ker
     const int n = step[kStepNKv], full = step[kStepNBid];
     if (n < 1 || n > max_cells || step[kStepPos] != n - 1 || full != n / R ||
         step[kStepWidth] != (n < 2051 ? n : 2051)) return;
-    const int64_t row = int64_t(blockIdx.x) * kHipScoreThreads + int64_t(threadIdx.x);
+    const int64_t row0 = int64_t(blockIdx.x) * kHipScoreThreads;
+    if (row0 > full) return;
+
+    __shared__ __align__(16) float s_query[HEADS * D];
+    static_assert(sizeof(s_query) <= kGfx1101MaxLdsBytes, "scalar_score_kernel LDS exceeds gfx1101 64 KB/CU");
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((reinterpret_cast<std::uintptr_t>(query) & 15u) == 0u) {
+        // HEADS * D / 4 == 128 == kHipScoreThreads: 1 coalesced 128-bit float4 load per thread.
+        reinterpret_cast<float4*>(s_query)[tid] = reinterpret_cast<const float4*>(query)[tid];
+    } else {
+        for (int i = tid; i < HEADS * D; i += kHipScoreThreads) s_query[i] = query[i];
+    }
+    __syncthreads();
+
+    const int64_t row = row0 + int64_t(tid);
     if (row > full) return;
     const float* p_row = pooled + std::size_t(row) * D;
-    float h[HEADS];
-#pragma unroll
-    for (int head = 0; head < HEADS; ++head) {
-        const float* q_head = query + std::size_t(head) * D;
-        float dot = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    const float4* q0 = reinterpret_cast<const float4*>(s_query + 0 * D);
+    const float4* q1 = reinterpret_cast<const float4*>(s_query + 1 * D);
+    const float4* q2 = reinterpret_cast<const float4*>(s_query + 2 * D);
+    const float4* q3 = reinterpret_cast<const float4*>(s_query + 3 * D);
+    if ((reinterpret_cast<std::uintptr_t>(p_row) & 15u) == 0u) {
+        const float4* p4 = reinterpret_cast<const float4*>(p_row);
+#pragma unroll 4
+        for (int d4 = 0; d4 < D / 4; ++d4) {
+            const float4 pv = p4[d4];
+            const float4 qv0 = q0[d4];
+            const float4 qv1 = q1[d4];
+            const float4 qv2 = q2[d4];
+            const float4 qv3 = q3[d4];
+            acc0 = __fmaf_rn(pv.w, qv0.w, __fmaf_rn(pv.z, qv0.z, __fmaf_rn(pv.y, qv0.y, __fmaf_rn(pv.x, qv0.x, acc0))));
+            acc1 = __fmaf_rn(pv.w, qv1.w, __fmaf_rn(pv.z, qv1.z, __fmaf_rn(pv.y, qv1.y, __fmaf_rn(pv.x, qv1.x, acc1))));
+            acc2 = __fmaf_rn(pv.w, qv2.w, __fmaf_rn(pv.z, qv2.z, __fmaf_rn(pv.y, qv2.y, __fmaf_rn(pv.x, qv2.x, acc2))));
+            acc3 = __fmaf_rn(pv.w, qv3.w, __fmaf_rn(pv.z, qv3.z, __fmaf_rn(pv.y, qv3.y, __fmaf_rn(pv.x, qv3.x, acc3))));
+        }
+    } else {
 #pragma unroll 8
-        for (int d = 0; d < D; ++d) dot = __fmaf_rn(p_row[d], q_head[d], dot);
-        h[head] = relu_nan_safe(dot);
+        for (int d = 0; d < D; ++d) {
+            const float pv = p_row[d];
+            acc0 = __fmaf_rn(pv, s_query[0 * D + d], acc0);
+            acc1 = __fmaf_rn(pv, s_query[1 * D + d], acc1);
+            acc2 = __fmaf_rn(pv, s_query[2 * D + d], acc2);
+            acc3 = __fmaf_rn(pv, s_query[3 * D + d], acc3);
+        }
     }
+    const float h[HEADS] = {relu_nan_safe(acc0), relu_nan_safe(acc1), relu_nan_safe(acc2), relu_nan_safe(acc3)};
     emit_row_score(h, bias, row, full, n, cells);
 }
 #endif

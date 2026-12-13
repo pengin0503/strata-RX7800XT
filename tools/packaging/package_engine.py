@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -44,6 +45,21 @@ from strata_control import engine_component as ec, shape_engine  # noqa: E402
 from strata_control.components import BACKEND_MATRIX, host_platform  # noqa: E402
 
 
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def sha256(path: Path) -> str:
@@ -129,16 +145,16 @@ def stamp_vision_archs(stage: Path, archs: str) -> None:
     except (OSError, ValueError):
         data = {}
     data["vision_archs"] = ";".join(str(n) for n in sorted(_arch_numbers(archs)))
-    path.write_text(json.dumps(data, indent=1) + chr(10), encoding="utf-8")
+    _atomic_write_text(path, json.dumps(data, indent=1) + "\n")
 
 
 def git_build_id(repo: Path = ROOT) -> str:
     """The source commit of the engine build, `-dirty` when the tree had changes. `unknown` outside a checkout."""
     try:
         head = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True,
-                              text=True, timeout=20).stdout.strip()
+                              text=True, encoding="utf-8", errors="replace", timeout=20).stdout.strip()
         dirty = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
-                               capture_output=True, text=True, timeout=60).stdout.strip()
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     return (head + ("-dirty" if dirty else "")) if head else "unknown"
@@ -175,7 +191,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
     if backend not in BACKEND_MATRIX:
         raise SystemExit(f"unknown backend {backend!r}")
     if backend != "cpu" and not archs:
-        raise SystemExit(f"a {backend} package needs at least one --arch (sm_86, gfx1201, ...)")
+        raise SystemExit(f"a {backend} package needs at least one --arch (sm_86, gfx1101, gfx1201, ...)")
     if backend == "cuda" and variant == "cuda12" and not any(a in ("sm_60", "sm_61", "sm_70") for a in archs):
         # #3503: the cuda12 package is what the feed and docs/DOCKER.md offer to GTX 10 / P100 / V100; one built for
         # sm_75 and up starts a restart loop on those cards ("this PC's GPU is sm_60")
@@ -224,7 +240,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             manifest["min_runtime"] = min_runtime
         if notes:
             manifest["notes"] = notes
-        (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+        _atomic_write_text(staging / ec.MANIFEST, json.dumps(manifest, indent=1) + "\n")
         if os.name != "nt":
             for exe_name in (entrypoint, "strata-vision", "strata-vision-hip"):      # the programs setup starts: executable in the tar
                 if (staging / exe_name).is_file():
@@ -238,16 +254,27 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
 
 
 def _default_search(target: str) -> list[Path]:
-    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP toolkits and PATH."""
-    if not target.startswith("windows"):
-        return []
+    """Where a build finds redistributable runtime libraries: CUDA/HIP/ROCm toolkits and PATH/LD paths."""
     found: list[Path] = []
-    for var in ("CUDA_PATH", "HIP_PATH"):
-        root = os.environ.get(var)
-        if root:
-            found += [Path(root) / "bin" / "x64", Path(root) / "bin"]
-    found += [Path(x) for x in os.environ.get("PATH", "").split(os.pathsep) if x]
-    return [d for d in found if d.is_dir()]
+    if target.startswith("windows"):
+        for var in ("CUDA_PATH", "HIP_PATH", "ROCM_PATH"):
+            root = os.environ.get(var)
+            if root:
+                found += [Path(root) / "bin" / "x64", Path(root) / "bin"]
+        found += [Path(x) for x in os.environ.get("PATH", "").split(os.pathsep) if x]
+    elif target.startswith("linux"):
+        for var in ("ROCM_PATH", "HIP_PATH", "CUDA_PATH"):
+            root = os.environ.get(var)
+            if root:
+                found += [Path(root) / "lib", Path(root) / "lib64"]
+        found += [Path("/opt/rocm/lib"), Path("/usr/local/cuda/lib64")]
+    seen: set[Path] = set()
+    uniq: list[Path] = []
+    for d in found:
+        if d.is_dir() and d not in seen:
+            seen.add(d)
+            uniq.append(d)
+    return uniq
 
 
 def _bundle_missing_libraries(staging: Path, target: str, rels: list[str], search: list[Path], allow: list[str]) -> list[dict]:
@@ -303,7 +330,7 @@ def _vc_runtime_notice(staging: Path, target: str, files: list[dict]) -> list[di
         return []
     dest = staging / rel
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(source.read_text(encoding="utf-8") + "".join(f"  {name}\n" for name in held), encoding="utf-8")
+    _atomic_write_text(dest, source.read_text(encoding="utf-8") + "".join(f"  {name}\n" for name in held))
     return [{"path": rel, "sha256": sha256(dest), "bytes": dest.stat().st_size}]
 
 

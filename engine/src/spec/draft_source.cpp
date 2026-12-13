@@ -1,4 +1,5 @@
 // src/spec/draft_source.cpp - see include/strata/spec/draft_source.hpp.
+// Zen 5 optimized: zero per-call heap allocations (256-entry L1D stack scratch + monotonic thread_local fallback).
 #include "strata/spec/draft_source.hpp"
 
 #include <algorithm>
@@ -16,10 +17,11 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
                          int32_t* out, int* match, int* source) {
     if (match) *match = 0;
     if (source) *source = -1;
-    if (max_k <= 0 || !out) return 0;
+    if (max_k <= 0 || !out) [[unlikely]] return 0;
 
     const int safe_tail = (tail && n_tail > 0) ? n_tail : 0;
     const int safe_pending = std::clamp(n_pending, 0, safe_tail);
+    const int32_t* const safe_tail_ptr = safe_tail > 0 ? tail : nullptr;
 
     int best = 0;
     int best_match = 0;
@@ -28,7 +30,7 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
     // Fast path: write `own` directly into `out` (zero scratch allocation and zero copy).
     {
         int m = 0;
-        const int k = own.propose(safe_tail > 0 ? tail : nullptr, safe_tail, safe_pending, max_k, out, &m);
+        const int k = own.propose(safe_tail_ptr, safe_tail, safe_pending, max_k, out, &m);
         if (k > 0 && m >= min_match && m > best_match) {
             best = std::min(k, max_k);
             best_match = m;
@@ -37,20 +39,22 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
     }
 
     auto& extras = extra_draft_sources();
-    if (!extras.empty()) {
-        constexpr int kStackCap = 64;
+    if (!extras.empty()) [[unlikely]] {
+        constexpr int kStackCap = 256;
         int32_t stack_buf[kStackCap];
-        std::vector<int32_t> heap_buf;
         int32_t* scratch = stack_buf;
-        if (max_k > kStackCap) {
-            heap_buf.resize(static_cast<size_t>(max_k));
-            scratch = heap_buf.data();
+        if (max_k > kStackCap) [[unlikely]] {
+            thread_local std::vector<int32_t> tls_scratch;
+            if (tls_scratch.size() < static_cast<size_t>(max_k)) {
+                tls_scratch.resize(static_cast<size_t>(max_k));
+            }
+            scratch = tls_scratch.data();
         }
         int index = 1;
         for (auto& s : extras) {
             if (!s) continue;
             int m = 0;
-            const int k = s->propose(safe_tail > 0 ? tail : nullptr, safe_tail, safe_pending, max_k, scratch, &m);
+            const int k = s->propose(safe_tail_ptr, safe_tail, safe_pending, max_k, scratch, &m);
             const int cur_idx = index++;
             if (k <= 0 || m < min_match || m <= best_match) continue;
             best = std::min(k, max_k);

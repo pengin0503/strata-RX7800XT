@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import shutil
 import struct
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -60,9 +63,132 @@ SPEC_OVERHEAD_GIB = {
 }
 
 
+def _run_probe_cmd(cmd: list[str], timeout_s: float = 5.0) -> str | None:
+    if not cmd or shutil.which(cmd[0]) is None:
+        return None
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return res.stdout if res.returncode == 0 else None
+
+
+def probe_gpu_devices(timeout_s: float = 5.0) -> dict[str, Any]:
+    """Probe AMD ROCm (RX 7800 XT gfx1101) and optional NVIDIA CUDA (RTX 3060 sm_86) coexistence."""
+    rocm_devices: list[dict[str, Any]] = []
+    cuda_devices: list[dict[str, Any]] = []
+
+    rocm_out = _run_probe_cmd(["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--json"], timeout_s=timeout_s)
+    if rocm_out:
+        try:
+            payload = json.loads(rocm_out)
+            if isinstance(payload, dict):
+                for card_key, info in sorted(payload.items()):
+                    if not isinstance(info, dict):
+                        continue
+                    name = info.get("Card Series") or info.get("Card Model") or info.get("Product Name") or card_key
+                    total_bytes = info.get("VRAM Total Memory (B)")
+                    vram_gib: float | None = None
+                    if total_bytes is not None:
+                        try:
+                            vram_gib = round(int(str(total_bytes).strip()) / (1024.0 ** 3), 2)
+                        except ValueError:
+                            vram_gib = None
+                    rocm_devices.append({"id": card_key, "backend": "rocm", "name": str(name), "vram_gib": vram_gib})
+        except json.JSONDecodeError:
+            pass
+
+    if not rocm_devices:
+        amd_out = _run_probe_cmd(["amd-smi", "static", "--asic", "--vram", "--json"], timeout_s=timeout_s)
+        if amd_out:
+            try:
+                payload = json.loads(amd_out)
+                gpu_list = payload.get("gpu_data") if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
+                if isinstance(gpu_list, list):
+                    for idx, item in enumerate(gpu_list):
+                        if not isinstance(item, dict):
+                            continue
+                        asic = item.get("asic") if isinstance(item.get("asic"), dict) else {}
+                        vram = item.get("vram") if isinstance(item.get("vram"), dict) else {}
+                        name = asic.get("market_name") or asic.get("asic_name") or f"AMD GPU ({idx})"
+                        vram_gib: float | None = None
+                        raw_size = vram.get("size")
+                        if isinstance(raw_size, dict):
+                            raw_val = raw_size.get("value")
+                            unit = str(raw_size.get("unit") or "").upper()
+                            try:
+                                num = float(raw_val)
+                                if math.isfinite(num) and num >= 0:
+                                    if unit == "B":
+                                        vram_gib = round(num / (1024.0 ** 3), 2)
+                                    elif unit in ("GB", "GIB"):
+                                        vram_gib = round(num, 2)
+                                    else:
+                                        vram_gib = round(num / 1024.0, 2)
+                            except (TypeError, ValueError):
+                                vram_gib = None
+                        gpu_id = item.get("gpu", idx)
+                        rocm_devices.append({"id": f"card{gpu_id}", "backend": "rocm", "name": str(name), "vram_gib": vram_gib})
+            except json.JSONDecodeError:
+                pass
+
+    if not rocm_devices and sys.platform.startswith("linux"):
+        drm_root = Path("/sys/class/drm")
+        if drm_root.is_dir():
+            for card in sorted(drm_root.glob("card[0-9]*")):
+                if not card.name[4:].isdigit():
+                    continue
+                dev_dir = card / "device"
+                vendor_file = dev_dir / "vendor"
+                vram_file = dev_dir / "mem_info_vram_total"
+                try:
+                    if not vendor_file.is_file() or vendor_file.read_text(encoding="utf-8").strip().lower() != "0x1002":
+                        continue
+                    vram_gib = None
+                    if vram_file.is_file():
+                        vram_gib = round(int(vram_file.read_text(encoding="utf-8").strip()) / (1024.0 ** 3), 2)
+                    rocm_devices.append({"id": card.name, "backend": "rocm", "name": f"AMD GPU ({card.name})", "vram_gib": vram_gib})
+                except (OSError, ValueError):
+                    continue
+
+    cuda_out = _run_probe_cmd(
+        ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+        timeout_s=timeout_s,
+    )
+    if cuda_out:
+        for line in cuda_out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3:
+                continue
+            try:
+                mib = float(parts[2])
+                vram_gib = round(mib / 1024.0, 2) if math.isfinite(mib) and mib >= 0.0 else None
+            except ValueError:
+                vram_gib = None
+            cuda_devices.append({"id": f"cuda:{parts[0]}", "backend": "cuda", "name": parts[1], "vram_gib": vram_gib})
+
+    return {
+        "rocm_devices": rocm_devices,
+        "cuda_devices": cuda_devices,
+        "coexistence": bool(rocm_devices and cuda_devices),
+    }
+
+
 def _read_str(buf: memoryview, off: int) -> tuple[str, int]:
+    if off + 8 > len(buf):
+        raise ValueError(f"Truncated GGUF string length at offset {off}")
     (n,) = struct.unpack_from("<Q", buf, off)
     off += 8
+    if off + n > len(buf):
+        raise ValueError(f"Truncated GGUF string payload ({n} bytes) at offset {off}")
     s = bytes(buf[off : off + n]).decode("utf-8", errors="replace")
     return s, off + n
 
@@ -71,11 +197,15 @@ def _read_val(buf: memoryview, off: int, vtype: int) -> tuple[Any, int]:
     if vtype == GGUF_TYPE_STRING:
         return _read_str(buf, off)
     if vtype == GGUF_TYPE_ARRAY:
+        if off + 12 > len(buf):
+            raise ValueError(f"Truncated GGUF array header at offset {off}")
         elem_type, count = struct.unpack_from("<IQ", buf, off)
         off += 12
         items = []
         if elem_type in SCALAR_FMT:
             sz = struct.calcsize(SCALAR_FMT[elem_type])
+            if off + sz * count > len(buf):
+                raise ValueError(f"Truncated GGUF scalar array ({count} elems) at offset {off}")
             if count <= 64:
                 for _ in range(count):
                     (v,) = struct.unpack_from(SCALAR_FMT[elem_type], buf, off)
@@ -93,13 +223,17 @@ def _read_val(buf: memoryview, off: int, vtype: int) -> tuple[Any, int]:
         return items, off
     if vtype in SCALAR_FMT:
         fmt = SCALAR_FMT[vtype]
+        sz = struct.calcsize(fmt)
+        if off + sz > len(buf):
+            raise ValueError(f"Truncated GGUF scalar (type={vtype}) at offset {off}")
         (v,) = struct.unpack_from(fmt, buf, off)
-        return v, off + struct.calcsize(fmt)
+        return v, off + sz
     raise ValueError(f"Unsupported GGUF metadata type: {vtype}")
 
 
 def inspect_gguf_header(path: Path, max_header_bytes: int = 16 * 1024 * 1024) -> dict[str, Any]:
-    raw = path.read_bytes()[:max_header_bytes]
+    with path.open("rb") as f:
+        raw = f.read(max_header_bytes)
     buf = memoryview(raw)
     if len(buf) < 24 or bytes(buf[:4]) != b"GGUF":
         raise ValueError(f"{path}: invalid GGUF magic")
@@ -108,6 +242,8 @@ def inspect_gguf_header(path: Path, max_header_bytes: int = 16 * 1024 * 1024) ->
     kv: dict[str, Any] = {}
     for _ in range(n_kv):
         key, off = _read_str(buf, off)
+        if off + 4 > len(buf):
+            raise ValueError(f"{path}: truncated GGUF KV value type at offset {off}")
         (vtype,) = struct.unpack_from("<I", buf, off)
         off += 4
         val, off = _read_val(buf, off, vtype)
@@ -117,19 +253,27 @@ def inspect_gguf_header(path: Path, max_header_bytes: int = 16 * 1024 * 1024) ->
     for _ in range(n_tensors):
         if off >= len(buf):
             break
-        name, off = _read_str(buf, off)
-        (n_dims,) = struct.unpack_from("<I", buf, off)
-        off += 4
-        dims = list(struct.unpack_from(f"<{n_dims}Q", buf, off))
-        off += 8 * n_dims
-        ttype, toff = struct.unpack_from("<IQ", buf, off)
-        off += 12
+        try:
+            name, next_off = _read_str(buf, off)
+            if next_off + 4 > len(buf):
+                break
+            (n_dims,) = struct.unpack_from("<I", buf, next_off)
+            next_off += 4
+            if next_off + 8 * n_dims + 12 > len(buf):
+                break
+            dims = list(struct.unpack_from(f"<{n_dims}Q", buf, next_off))
+            next_off += 8 * n_dims
+            ttype, toff = struct.unpack_from("<IQ", buf, next_off)
+            off = next_off + 12
+        except ValueError:
+            break
         tensors.append({"name": name, "dims": dims, "type": ttype, "offset": toff})
 
     arch = str(kv.get("general.architecture", "unknown"))
+
     def get_int(suffix: str, default: int = 0) -> int:
         for k in (f"{arch}.{suffix}", f"qwen4exp.{suffix}", f"qwen4.{suffix}", f"qwen35.{suffix}"):
-            if k in kv and isinstance(kv[k], (int, float)):
+            if k in kv and isinstance(kv[k], (int, float)) and not isinstance(kv[k], bool):
                 return int(kv[k])
         return default
 
@@ -209,8 +353,15 @@ def plan_qwen4_27b_vram(
     spec_mode: str = "none",
     with_plamo_sidecar: bool = False,
 ) -> dict[str, Any]:
+    if not isinstance(weights_gib, (int, float)) or isinstance(weights_gib, bool) or not math.isfinite(weights_gib) or weights_gib < 0.0:
+        raise ValueError(f"weights_gib must be finite and >= 0, got {weights_gib!r}")
+    if ctx <= 0:
+        raise ValueError(f"ctx must be > 0, got {ctx!r}")
     if spec_mode not in SPEC_OVERHEAD_GIB:
         raise ValueError(f"Unsupported spec_mode: {spec_mode}")
+    if kv_format != "auto" and kv_format not in KV_BYTES_PER_TOK_HEAD_D256:
+        raise ValueError(f"Unsupported kv_format: {kv_format}")
+
     kv_layers = 64 if arch_mode == "PURE_DENSE_FULL" else 16
     gdn_gib = 0.0 if arch_mode == "PURE_DENSE_FULL" else GDN_STATE_27B_GIB
     fixed_vram = gdn_gib + RUNTIME_SCRATCH_GIB + SPEC_OVERHEAD_GIB[spec_mode]
@@ -267,6 +418,8 @@ def plan_qwen4_27b_vram(
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="Qwen4-27B Day-0 GGUF inspector & RX 7800 XT Zero-Spill planner")
     ap.add_argument("--gguf", type=Path)
     ap.add_argument("--weights-gib", type=float, default=10.96)
@@ -275,6 +428,7 @@ def main() -> int:
     ap.add_argument("--spec-mode", default="none", choices=["none", "mtp", "dflash2"])
     ap.add_argument("--with-plamo-sidecar", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
+    ap.add_argument("--probe-gpu", action="store_true", help="Probe local ROCm and optional CUDA GPU devices")
     args = ap.parse_args()
 
     meta: dict[str, Any] = {"arch_mode": "HYBRID_GDN_QSA", "warnings": [], "has_fp8": False}
@@ -291,7 +445,10 @@ def main() -> int:
         spec_mode=args.spec_mode,
         with_plamo_sidecar=args.with_plamo_sidecar,
     )
-    print(json.dumps({"meta": meta, "plan": plan}, indent=2, ensure_ascii=False))
+    output: dict[str, Any] = {"meta": meta, "plan": plan}
+    if args.probe_gpu:
+        output["hardware"] = probe_gpu_devices()
+    print(json.dumps(output, indent=2, ensure_ascii=False))
     if args.verify_only:
         if meta.get("has_fp8") or not plan["zero_ssd_io_verified"] or plan["vram_used_gib"] > SAFE_HIP_CAP_GIB:
             return 1

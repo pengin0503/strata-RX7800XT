@@ -5,6 +5,7 @@ from __future__ import annotations
 from strata_control.private_files import private_mkdir as _private_mkdir
 import hashlib
 import errno
+import math
 import os
 import re
 import stat
@@ -44,11 +45,14 @@ def _lease_descriptor(path: Path, *, create: bool) -> int:
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags, 0o600)
-    details = os.fstat(descriptor)
-    if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1 or details.st_size > 65 or (os.name == "posix" and
-            (posix_owner.owner_only_wrong(path, details))):
+    try:
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1 or details.st_size > 65 or (os.name == "posix" and
+                (posix_owner.owner_only_wrong(path, details))):
+            raise ProfileError(posix_owner.owner_only_text("benchmark lease file must be owner-only", path), 5)
+    except BaseException:
         os.close(descriptor)
-        raise ProfileError(posix_owner.owner_only_text("benchmark lease file must be owner-only", path), 5)
+        raise
     return descriptor
 
 
@@ -131,7 +135,10 @@ def benchmark_activity(profile: str, path: Path) -> str:
 def request_cancel(profile: str, path: Path) -> dict:
     """Request cancellation only for the exact active owner-local benchmark."""
     directory = path.parent if path.name in ("results.json", "progress.json") else path
-    details = directory.lstat()
+    try:
+        details = directory.lstat()
+    except OSError:
+        raise ProfileError("benchmark output directory is unavailable", 5) from None
     if not stat.S_ISDIR(details.st_mode) or (os.name == "posix" and
             (posix_owner.owner_only_wrong(directory, details))):
         raise ProfileError(posix_owner.owner_only_text("benchmark output directory must be owner-only", directory), 5)
@@ -149,11 +156,21 @@ def request_cancel(profile: str, path: Path) -> dict:
                 (posix_owner.owner_only_wrong(marker, details))):
             raise ProfileError("benchmark cancellation marker is invalid", 5)
     else:
+        wrote = False
         try:
-            os.write(descriptor, b"1")
+            if os.write(descriptor, b"1") != 1:
+                raise ProfileError("cannot write benchmark cancellation marker", 5)
             os.fsync(descriptor)
+            wrote = True
+        except OSError:
+            raise ProfileError("cannot write benchmark cancellation marker", 5) from None
         finally:
             os.close(descriptor)
+            if not wrote:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
     current = bench.progress(directory)
     if current["state"] == "report_saved":
         raise ProfileError("benchmark already saved its final report", 6)
@@ -182,7 +199,7 @@ def _settings(profile: str, params: dict) -> tuple[dict, dict, Endpoint, Endpoin
     maximum = 64 if suite == "parallel-overload-v1" else 16
     if (type(concurrency) is not int or not 1 <= concurrency <= maximum or
             type(repeat) is not int or not 1 <= repeat <= 5 or
-            type(timeout) not in (int, float) or not 1 <= timeout <= 600):
+            type(timeout) not in (int, float) or not math.isfinite(timeout) or not 1 <= timeout <= 600):
         raise ProfileError("benchmark workload settings are outside supported bounds")
     if condition is not None and (not isinstance(condition, str) or
                                   not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", condition)):
@@ -192,7 +209,10 @@ def _settings(profile: str, params: dict) -> tuple[dict, dict, Endpoint, Endpoin
                       for kind in bench.SUITES[suite])
     if phase_count * (timeout + 30) > 1700:
         raise ProfileError("benchmark workload exceeds the Desktop job limit; reduce timeout or repeats")
-    path = Path(params["path"])
+    raw_path = params.get("path")
+    if not isinstance(raw_path, (str, Path)) or not str(raw_path) or "\x00" in str(raw_path):
+        raise ProfileError("benchmark output path must be a nonempty path", 2)
+    path = Path(raw_path)
     if path.exists() or path.is_symlink():
         raise ProfileError("benchmark output directory already exists", 2)
     if not path.parent.is_dir():
@@ -208,8 +228,12 @@ def _settings(profile: str, params: dict) -> tuple[dict, dict, Endpoint, Endpoin
     key = os.environ.get("STRATA_API_KEY")
     endpoint = Endpoint(url, key, timeout=10)
     telemetry = Endpoint(url, os.environ.get("STRATA_TELEMETRY_KEY") or key, timeout=3)
+    try:
+        source_bytes = source.read_bytes()
+    except OSError as exc:
+        raise ProfileError(f"cannot read profile source config ({type(exc).__name__})", 5) from None
     identity = {"profile": profile, "revision": revision, "source_config": str(source),
-                "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
                 "model_name": cfg.get("model_name"), "gpu": cfg.get("gpu")}
     return launch, identity, endpoint, telemetry, path
 
@@ -237,17 +261,18 @@ def plan(profile: str, params: dict) -> dict:
     if suite == "parallel-overload-v1":
         limit, deadline = work.get("admission_limit"), work.get("queue_timeout_s")
         if (type(limit) is not int or limit < 1 or type(deadline) not in (int, float) or
-                deadline <= 0 or count <= limit):
+                not math.isfinite(deadline) or deadline <= 0 or count <= limit):
             raise ProfileError("overload benchmark needs configured admission and concurrency above its limit", 5)
     if suite in ("parallel-cancel-v1", "parallel-prefill-cancel-v1"):
         slots = work.get("slots_effective")
         if (type(slots) is not int or not 1 <= slots <= 16 or
                 type(work.get("client_disconnect_cancels")) is not int):
             raise ProfileError("cancellation benchmark needs 1..16 slots and disconnect telemetry", 5)
+        q_timeout = work.get("queue_timeout_s")
         if suite == "parallel-cancel-v1" and (count < slots or
                 type(work.get("max_queue")) is not int or work["max_queue"] < 1 or
-                type(work.get("queue_timeout_s")) not in (int, float) or
-                work["queue_timeout_s"] < 2):
+                type(q_timeout) not in (int, float) or
+                not math.isfinite(q_timeout) or q_timeout < 2):
             raise ProfileError("cancellation benchmark needs a queue, two-second timeout and all slots", 5)
         if suite == "parallel-prefill-cancel-v1" and (slots < 2 or count < 2):
             raise ProfileError("prefill cancellation needs at least two slots and clients", 5)
@@ -335,6 +360,8 @@ def job_status(profile: str, job_id: str) -> dict:
             except ProfileError:
                 pass  # The benchmark worker may have finished the same receipt.
             record = _job_record(profile, job_id)
+    started_val = record.get("started_at")
+    started_ok = isinstance(started_val, (int, float)) and not isinstance(started_val, bool) and math.isfinite(started_val)
     if report is not None:
         state = "cancelled" if report.get("cancelled") else "completed"
         result = {"ok": True, "path": str(path), "successful": report["successful"],
@@ -351,11 +378,14 @@ def job_status(profile: str, job_id: str) -> dict:
         state = ("failed" if record["state"] == "failed" else
                  "running" if activity == "active" else "completion_unknown")
         if (state == "completion_unknown" and record["state"] == "running" and phase is None and
-                time.time() - record["started_at"] < 10):
+                started_ok and time.time() - started_val < 10):
             state = "launching"
+    finished_val = record.get("finished_at")
+    started_ms = round(started_val * 1000) if started_ok else 0
+    finished_ms = round(finished_val * 1000) if isinstance(finished_val, (int, float)) and not isinstance(finished_val, bool) and math.isfinite(finished_val) else None
     return {"ok": True, "job": {"job_id": job_id, "state": state,
-            "started_at": round(record["started_at"] * 1000),
-            "finished_at": round(record["finished_at"] * 1000) if record["finished_at"] is not None else None,
+            "started_at": started_ms,
+            "finished_at": finished_ms,
             "path": str(path), "result": result,
             "error": ("Benchmark failed before a complete report was saved." if state == "failed" else
                       "Benchmark completion needs inspection at the saved path."

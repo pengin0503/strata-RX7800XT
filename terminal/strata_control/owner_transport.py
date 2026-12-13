@@ -36,6 +36,9 @@ from __future__ import annotations
 import errno
 import os
 import socket
+import threading
+
+_UMASK_LOCK = threading.Lock()
 import stat
 import sys
 from pathlib import Path
@@ -68,7 +71,14 @@ def address_for(runtime_dir: Path, name: str) -> str:
     candidate = runtime_dir / f"{digest}.sock"
     if len(str(candidate).encode()) <= 90:
         return str(candidate)
-    return f"/tmp/strata-{os.getuid()}-{digest}.sock"
+    fallback_dir = Path(f"/tmp/strata-{os.getuid()}")
+    fallback_dir.mkdir(mode=0o700, exist_ok=True)
+    st = fallback_dir.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise TransportError(f"unsafe fallback socket directory: {fallback_dir}")
+    if st.st_mode & 0o077:
+        os.chmod(fallback_dir, 0o700)
+    return str(fallback_dir / f"{digest}.sock")
 
 
 class Listener:
@@ -86,23 +96,31 @@ class Listener:
         self._bound = False
 
     def bind(self) -> str:
-        if WINDOWS:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            # Loopback only, and no SO_REUSEADDR: a second owner must fail to bind rather than
-            # silently share the port with the first.
-            sock.bind(("127.0.0.1", 0))
-            self.address = f"tcp:127.0.0.1:{sock.getsockname()[1]}"
-        else:
-            path = Path(self.requested)
-            if path.exists():
-                # A leftover socket from a crashed owner. Only unlink when nothing is listening,
-                # which is exactly what the caller's stale check established before calling bind.
-                path.unlink()
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.bind(str(path))
-            os.chmod(path, 0o600)
-        sock.listen(5)
-        sock.settimeout(self._timeout)
+        sock = socket.socket(socket.AF_INET if WINDOWS else socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            if WINDOWS:
+                # Loopback only, and no SO_REUSEADDR: a second owner must fail to bind rather than
+                # silently share the port with the first.
+                sock.bind(("127.0.0.1", 0))
+                self.address = f"tcp:127.0.0.1:{sock.getsockname()[1]}"
+            else:
+                path = Path(self.requested)
+                if path.exists() or path.is_symlink():
+                    # A leftover socket from a crashed owner. Only unlink when nothing is listening,
+                    # which is exactly what the caller's stale check established before calling bind.
+                    path.unlink(missing_ok=True)
+                with _UMASK_LOCK:
+                    old_umask = os.umask(0o177)
+                    try:
+                        sock.bind(str(path))
+                    finally:
+                        os.umask(old_umask)
+                os.chmod(path, 0o600)
+            sock.listen(5)
+            sock.settimeout(self._timeout)
+        except BaseException:
+            sock.close()
+            raise
         self._sock = sock
         self._bound = True
         return self.address
@@ -148,11 +166,22 @@ def connect(address: str, *, timeout: float = 5.0) -> socket.socket:
     sock.settimeout(timeout)
     try:
         if WINDOWS:
-            _, host, port = address.split(":", 2)
-            sock.connect((host, int(port)))
+            parts = address.split(":", 2)
+            if len(parts) != 3:
+                raise TransportError(f"malformed owner address: {address!r}")
+            proto, host, port_s = parts
+            if proto != "tcp" or host != "127.0.0.1":
+                raise TransportError(f"refusing non-loopback owner address: {address!r}")
+            try:
+                port_num = int(port_s)
+            except ValueError:
+                raise TransportError(f"invalid owner port in address: {address!r}") from None
+            if not (1 <= port_num <= 65535):
+                raise TransportError(f"out-of-range owner port in address: {address!r}")
+            sock.connect((host, port_num))
         else:
             sock.connect(address)
-    except OSError:
+    except BaseException:
         sock.close()
         raise
     return sock

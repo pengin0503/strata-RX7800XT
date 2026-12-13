@@ -26,6 +26,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +46,13 @@ void ck(cudaError_t e, const char* what) {
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
 #else
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_MF_DPP_WAVE32 1
+#else
+#define STRATA_MF_DPP_WAVE32 0
 #endif
 constexpr size_t kGfx1101MaxLdsBytes = 65536u;
 constexpr int kQuantThreads = 256;       // 8 x Wave32
@@ -68,37 +76,108 @@ __device__ __forceinline__ float safe_swiglu(float gt, float up) {
     return isfinite(y) ? y : 0.0f;
 }
 
-__device__ __forceinline__ float warp_reduce_max(float v, int start_off = 16) {
-#pragma unroll
-    for (int o = start_off; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
-    return v;
+template <int O>
+__device__ __forceinline__ float warp_xor_f32(float v) {
+#if STRATA_MF_DPP_WAVE32
+    const int x = __float_as_int(v);
+    if constexpr (O == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
 }
 
-__device__ __forceinline__ int warp_reduce_sum(int v, int start_off = 16) {
-#pragma unroll
-    for (int o = start_off; o > 0; o >>= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
+template <int O>
+__device__ __forceinline__ int warp_xor_i32(int v) {
+#if STRATA_MF_DPP_WAVE32
+    if constexpr (O == 16)
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    else
+        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
+}
+
+template <int StartOff = 16>
+__device__ __forceinline__ float warp_reduce_max(float v) {
+#if STRATA_MF_DPP_WAVE32
+    if constexpr (StartOff >= 16) v = fmaxf(v, warp_xor_f32<16>(v));
+    if constexpr (StartOff >= 8)  v = fmaxf(v, warp_xor_f32<8>(v));
+    if constexpr (StartOff >= 4)  v = fmaxf(v, warp_xor_f32<4>(v));
+    if constexpr (StartOff >= 2)  v = fmaxf(v, warp_xor_f32<2>(v));
+    if constexpr (StartOff >= 1)  v = fmaxf(v, warp_xor_f32<1>(v));
     return v;
+#else
+#pragma unroll
+    for (int o = StartOff; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
+    return v;
+#endif
+}
+
+template <int StartOff = 16>
+__device__ __forceinline__ int warp_reduce_sum(int v) {
+#if STRATA_MF_DPP_WAVE32
+    if constexpr (StartOff >= 16) v += warp_xor_i32<16>(v);
+    if constexpr (StartOff >= 8)  v += warp_xor_i32<8>(v);
+    if constexpr (StartOff >= 4)  v += warp_xor_i32<4>(v);
+    if constexpr (StartOff >= 2)  v += warp_xor_i32<2>(v);
+    if constexpr (StartOff >= 1)  v += warp_xor_i32<1>(v);
+    return v;
+#else
+#pragma unroll
+    for (int o = StartOff; o > 0; o >>= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
+    return v;
+#endif
 }
 
 __device__ __forceinline__ float warp_reduce_max_sub4(float v) {
+#if STRATA_MF_DPP_WAVE32
+    v = fmaxf(v, warp_xor_f32<4>(v));
+    v = fmaxf(v, warp_xor_f32<8>(v));
+    v = fmaxf(v, warp_xor_f32<16>(v));
+    return v;
+#else
 #pragma unroll
     for (int o = 4; o < 32; o <<= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
     return v;
+#endif
 }
 
 __device__ __forceinline__ int warp_reduce_sum_sub4(int v) {
+#if STRATA_MF_DPP_WAVE32
+    v += warp_xor_i32<4>(v);
+    v += warp_xor_i32<8>(v);
+    v += warp_xor_i32<16>(v);
+    return v;
+#else
 #pragma unroll
     for (int o = 4; o < 32; o <<= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
     return v;
+#endif
 }
 
 __device__ __forceinline__ int warp_incl_scan(int x, int lane) {
+#if STRATA_MF_DPP_WAVE32
+    // Wave32 inclusive scan: in-register DPP row_shr (bound_ctrl=true zeroes OOB lanes per 16-lane row),
+    // then permlanex16 broadcasts lane 15's row-0 total into lanes 16..31.
+    x += __builtin_amdgcn_mov_dpp(x, 0x111, 0xF, 0xF, true);
+    x += __builtin_amdgcn_mov_dpp(x, 0x112, 0xF, 0xF, true);
+    x += __builtin_amdgcn_mov_dpp(x, 0x114, 0xF, 0xF, true);
+    x += __builtin_amdgcn_mov_dpp(x, 0x118, 0xF, 0xF, true);
+    const int carry = __builtin_amdgcn_permlanex16(x, x, 0xffffffffu, 0xffffffffu, false, false);
+    if (lane >= 16) x += carry;
+    return x;
+#else
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const int y = __shfl_up_sync(kWarpFullMask, x, o);
         if (lane >= o) x += y;
     }
     return x;
+#endif
 }
 
 constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, then {d0, c0, d1, c1}
@@ -147,7 +226,7 @@ Tables tables(void* scratch, int n_expert) {
 }
 
 // ---- activations: one warp per 64 values
-__global__ void __launch_bounds__(kQuantThreads)
+__global__ void __launch_bounds__(kQuantThreads, 4)
 quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
     const int64_t w = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
@@ -166,7 +245,7 @@ quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict_
 }
 
 // ---- grouping: counts, offsets and tiles, placement
-__global__ void __launch_bounds__(kGroupMaxThreads)
+__global__ void __launch_bounds__(kGroupMaxThreads, 1)
 count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
     extern __shared__ int32_t hist[];
     for (int e = threadIdx.x; e < E; e += blockDim.x) hist[e] = 0;
@@ -202,7 +281,7 @@ __device__ __forceinline__ void write_expert_tiles(Tables tb, int e, int o, int 
 }
 
 // one block, a thread per expert (E <= 1024)
-__global__ void __launch_bounds__(kGroupMaxThreads)
+__global__ void __launch_bounds__(kGroupMaxThreads, 1)
 scan_kernel(Tables tb, int E) {
     __shared__ int sh[32];
     static_assert(sizeof(sh) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
@@ -219,7 +298,7 @@ scan_kernel(Tables tb, int E) {
 
 // group_bounds: one gathered group's tables, expert e of the group (a local index) with the rows [bounds[e], bounds[e + 1]);
 // one block, a thread per expert (E <= 1024), the same tables scan_kernel writes
-__global__ void __launch_bounds__(kGroupMaxThreads)
+__global__ void __launch_bounds__(kGroupMaxThreads, 1)
 bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
     __shared__ int sh[32];
     static_assert(sizeof(sh) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
@@ -238,7 +317,7 @@ bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
     }
 }
 
-__global__ void __launch_bounds__(kQuantThreads)
+__global__ void __launch_bounds__(kQuantThreads, 4)
 place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb,
              int32_t* __restrict__ slot, int32_t* __restrict__ src) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -480,7 +559,7 @@ __device__ __forceinline__ w11_i8 wmma_iu8(w11_i4 a, w11_i4 b, w11_i8 c) {
 }
 
 template <bool GU>
-__global__ void __launch_bounds__(W_THREADS)
+__global__ void __launch_bounds__(W_THREADS, 2)
 expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
                   uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if STRATA_FUSED_W11
@@ -548,6 +627,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) c[h][mt][nt] = w11_i8{0, 0, 0, 0, 0, 0, 0, 0};
+                __builtin_amdgcn_s_setprio(1);
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {                  // k-step = 16-weight word ks of the block
                     w11_i4 A[2];
@@ -565,6 +645,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                         for (int mt = 0; mt < 2; ++mt) c[ks >> 1][mt][nt] = wmma_iu8(A[mt], B, c[ks >> 1][mt][nt]);
                     }
                 }
+                __builtin_amdgcn_s_setprio(0);
                 // the epilogue: per 64-weight block acc += d_w * (d_x0 * (dot0 - sum0) + d_x1 * (dot1 - sum1))
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
@@ -606,7 +687,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                     for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            const float up = __shfl_xor_sync(kWarpFullMask, acc[mt][nt][i], 16);
+                            const float up = warp_xor_f32<16>(acc[mt][nt][i]);
                             const float gt = acc[mt][nt][i];
                             if (hi == 0) hs[32 * wn + 16 * nt + l16][16 * wm + 8 * mt + i] = safe_swiglu(gt, up);
                         }
@@ -659,11 +740,11 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
 unsigned blocks(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
 
 struct DevInfo {
-    bool done = false;
     int cc = 0, sms = 0, occ_gu = 0, occ_d = 0;
 };
 std::mutex g_mu;
 DevInfo g_dev[32];
+std::atomic<bool> g_dev_done[32]{};
 
 #if defined(__HIPCC__)
 // Resident blocks per multiprocessor for the gfx11 WMMA prompt-expert kernels' persistent grids.  HIP counts a gfx11
@@ -679,17 +760,13 @@ static int wgp_blocks(int occ) {
     return env > 0 ? env : 2 * std::max(occ, 1);
 }
 #endif
-const DevInfo& dev_info() {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lk(g_mu);
-    DevInfo& d = g_dev[dev & 31];
-    if (d.done) return d;
-    d.done = true;
+void init_dev_info(int dev, DevInfo& d) {
 #if defined(STRATA_HIP_GFX906)
     // gfx906 reports compute capability 9.0 through HIP, but the mma.sync bodies above are CUDA sm_80+ only and
     // empty in a hipcc build: never available here (the prompt path keeps its own expert GEMMs)
-    return d;
+    (void) dev;
+    (void) d;
+    return;
 #elif defined(__HIPCC__)
     {   // gfx11 (RDNA3 / RDNA3.5) with this build's code for it: the WMMA kernels
         cudaDeviceProp prop;
@@ -698,14 +775,14 @@ const DevInfo& dev_info() {
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) ||
             hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(expert_w11_kernel<true>)) != hipSuccess) {
             cudaGetLastError();
-            return d;
+            return;
         }
         if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_gu, expert_w11_kernel<true>, W_THREADS, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_d, expert_w11_kernel<false>, W_THREADS, 0) != hipSuccess)
             d.occ_gu = d.occ_d = 0;
         d.cc = d.occ_gu >= 1 && d.occ_d >= 1 ? 80 : 0;
         cudaGetLastError();
-        return d;
+        return;
     }
 #else
     int major = 0, minor = 0;
@@ -715,13 +792,13 @@ const DevInfo& dev_info() {
     d.cc = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);   // STRATA_EMULATE_CC counts (tests)
     // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
     static const bool sm75 = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
-    if (d.cc < 75 || (d.cc < 80 && !sm75)) { d.cc = d.cc < 80 ? 0 : d.cc; return d; }
+    if (d.cc < 75 || (d.cc < 80 && !sm75)) { d.cc = d.cc < 80 ? 0 : d.cc; return; }
     // the device code of this card's arch must have the kernels (a build without an sm_75+ target has an empty body)
     cudaFuncAttributes fa{};
     if (cudaFuncGetAttributes(&fa, expert_kernel<true>) != cudaSuccess || fa.ptxVersion < (d.cc >= 80 ? 80 : 75)) {
         cudaGetLastError();
         d.cc = 0;
-        return d;
+        return;
     }
     ck(cudaFuncSetAttribute(expert_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(true)),
        "smem gu");
@@ -732,6 +809,18 @@ const DevInfo& dev_info() {
     if (d.occ_gu < 1 || d.occ_d < 1) d.cc = 0;                   // does not fit this card: the MMQ path
     cudaGetLastError();
 #endif
+}
+
+const DevInfo& dev_info() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int idx = dev & 31;
+    DevInfo& d = g_dev[idx];
+    if (g_dev_done[idx].load(std::memory_order_acquire)) return d;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_dev_done[idx].load(std::memory_order_relaxed)) return d;
+    init_dev_info(dev, d);
+    g_dev_done[idx].store(true, std::memory_order_release);
     return d;
 }
 

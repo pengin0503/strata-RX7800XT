@@ -11,9 +11,11 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import math
 from pathlib import Path
 import re
 import sys
+import unicodedata
 from typing import Any
 
 SCORE_WEIGHTS: dict[str, float] = {
@@ -38,7 +40,7 @@ STRICT_SC_CHARS: frozenset[str] = frozenset(
 )
 
 JAPANESE_BOTSU_COMPOUNDS_RE = re.compile(
-    r"(?:没収|没頭|没落|没後|没年|没交渉|没個性|没常識|埋没|日没|出没|沈没|水没|全没|戦没|病没|死没|陥没)"
+    r"(?:没収|没頭|没入|没落|没後|没年|没交渉|没個性|没常識|没却|没義道|埋没|日没|出没|沈没|水没|全没|戦没|病没|死没|陥没)"
 )
 
 # Strictly non-Japanese Chinese discourse/grammar phrases that leak even without SC characters
@@ -46,20 +48,22 @@ ZH_PHRASE_LEAK_RE = re.compile(
     r"(?:可以|但是|或者|而是|您好|如下所示|以及|由于|因此|此外|首先|其次|例如|比如|就是|正在|目前)"
 )
 
-_ZERO_WIDTH_RE = re.compile(r"[\x00\u200b\u200c\u200d\ufeff]")
+_ZERO_WIDTH_RE = re.compile(r"[\x00\u00ad\u200b\u200c\u200d\u2060\ufeff]")
 
 FENCED_CODE_BLOCK_RE = re.compile(r"(?m)^[ \t]{0,3}```[^\n]*\n.*?^[ \t]{0,3}```[ \t]*$", re.DOTALL)
 UNCLOSED_FENCE_TAIL_RE = re.compile(r"(?m)^[ \t]{0,3}```[^\n]*\n.*$", re.DOTALL)
 FENCE_LINE_RE = re.compile(r"(?m)^[ \t]{0,3}```")
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-URL_RE = re.compile(r"https?://\S+")
+URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
 QUOTED_SPAN_RE = re.compile(r"「[^」]*」|『[^』]*』")
 
 HIRAGANA_RE = re.compile(r"[\u3040-\u309F]")
-KATAKANA_RE = re.compile(r"[\u30A0-\u30FF\uFF66-\uFF9F]")
-KANJI_RE = re.compile(r"[\u4E00-\u9FFF]")
+KATAKANA_RE = re.compile(r"[\u30A0-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]")
+KANJI_RE = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3005]")
 LATIN_RE = re.compile(r"[A-Za-z]")
-CONTENT_CHAR_RE = re.compile(r"[\u3040-\u30FF\u4E00-\u9FFFA-Za-z0-9]")
+CONTENT_CHAR_RE = re.compile(
+    r"[\u3040-\u30FF\u31F0-\u31FF\uFF66-\uFF9F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3005A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]"
+)
 
 TRANSLATIONESE_PATTERNS: tuple[tuple[re.Pattern[str], float], ...] = (
     (re.compile(r"(?:それは|これは|それらは|これらは)[^。！？\n]{1,35}です(?:[。！]|が|ね|よ|$)"), 1.25),
@@ -93,7 +97,8 @@ FILLER_PATTERNS: tuple[tuple[re.Pattern[str], float], ...] = (
 
 POLITE_END_RE = re.compile(
     r"(?:"
-    r"ませんでした|でしょう|ましょう|ございます|いたします|おります|"
+    r"ませんでした|でしょうか|ましょうか|ましたか|でしたか|ですよね|ますよね|"
+    r"でしょう|ましょう|ございます|いたします|おります|"
     r"ください|なさい|ませんか|ですか|ますか|ですね|ますね|ですよ|ますよ|"
     r"ました|でした|ません|です|ます"
     r")$"
@@ -117,6 +122,8 @@ CONSECUTIVE_LOOP_RE = re.compile(r"(.{4,80}?)\1{2,}", re.DOTALL)
 
 
 def _clamp01(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
     return max(0.0, min(1.0, value))
 
 
@@ -126,6 +133,7 @@ def _sanitize_input(text: Any) -> str:
     raw = text if isinstance(text, str) else str(text)
     raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     raw = _ZERO_WIDTH_RE.sub("", raw)
+    raw = unicodedata.normalize("NFC", raw)
     return raw
 
 
@@ -244,7 +252,7 @@ def _score_register_consistency(prose: str) -> tuple[float, dict[str, Any]]:
             continue
         line = re.sub(r"^(?:[-*+・]|\d+[.)．、])\s*", "", line)
         for seg in re.split(r"[。！？!?]+", line):
-            s = seg.strip(" \t　」』）)】】、,：:…・")
+            s = seg.strip(" \t　」』）)】、,：:…・")
             if len(s) < 6 or not (HIRAGANA_RE.search(s) or KANJI_RE.search(s)):
                 continue
             if POLITE_END_RE.search(s):
@@ -554,7 +562,10 @@ _METRIC_LABELS_JA: dict[str, str] = {
 
 
 def compare_japanese_pair(response_a: Any, response_b: Any, tie_threshold: float = 0.02) -> dict[str, Any]:
-    thresh = max(0.0, float(tie_threshold))
+    raw_thresh = float(tie_threshold)
+    if not math.isfinite(raw_thresh) or raw_thresh < 0.0:
+        raise ValueError(f"tie_threshold must be finite and >= 0.0, got {tie_threshold!r}")
+    thresh = raw_thresh
     detail_a = score_japanese_response(response_a)
     detail_b = score_japanese_response(response_b)
     score_a = detail_a["ja_score"]
@@ -694,7 +705,12 @@ def _run_self_test() -> int:
 
 
 def _load_compare_payload(path_arg: str | None) -> dict[str, Any]:
-    raw = Path(path_arg).read_text(encoding="utf-8") if (path_arg and path_arg != "-") else sys.stdin.read()
+    if path_arg and path_arg != "-":
+        raw = Path(path_arg).read_text(encoding="utf-8")
+    elif hasattr(sys.stdin, "buffer"):
+        raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    else:
+        raw = sys.stdin.read()
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("Input JSON must be an object with 'responseA' and 'responseB'.")

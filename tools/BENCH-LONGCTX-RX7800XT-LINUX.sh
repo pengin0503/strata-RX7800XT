@@ -146,41 +146,48 @@ Fixed-Baseline KLD & Output Options:
 EOF
 }
 
+require_arg() {
+  if [[ "$2" -lt 2 ]]; then
+    echo -e "${C_RED}Option $1 requires a value.${C_RESET}" >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build)              DO_BUILD=1; shift ;;
     --rebuild)            DO_BUILD=1; DO_REBUILD=1; shift ;;
     --build-only)         DO_BUILD=1; BUILD_ONLY=1; shift ;;
-    --build-dir)          BUILD_DIR="$2"; shift 2 ;;
-    --rocm-path)          ROCM_PATH="$2"; shift 2 ;;
-    --jobs)               BUILD_JOBS="$2"; shift 2 ;;
+    --build-dir)          require_arg "$1" "$#"; BUILD_DIR="$2"; shift 2 ;;
+    --rocm-path)          require_arg "$1" "$#"; ROCM_PATH="$2"; shift 2 ;;
+    --jobs)               require_arg "$1" "$#"; BUILD_JOBS="$2"; shift 2 ;;
     --with-tests)         WITH_TESTS=1; shift ;;
-    --strata-bin)         STRATA_BIN="$2"; shift 2 ;;
-    --q4lite-bin)         Q4LITE_BIN="$2"; shift 2 ;;
-    --model-shard1)       MODEL_SHARD1="$2"; shift 2 ;;
-    --ple-path)           PLE_PATH="$2"; shift 2 ;;
-    --ple-row-cache)      PLE_ROW_CACHE="$2"; shift 2 ;;
-    --mtp)                MTP_PACKED_PATH="$2"; shift 2 ;;
-    --expert-profile)     EXPERT_PROFILE="$2"; shift 2 ;;
-    --native-head-gguf)   NATIVE_HEAD_GGUF="$2"; shift 2 ;;
-    --script-ban-file)    SCRIPT_BAN_FILE="$2"; shift 2 ;;
+    --strata-bin)         require_arg "$1" "$#"; STRATA_BIN="$2"; shift 2 ;;
+    --q4lite-bin)         require_arg "$1" "$#"; Q4LITE_BIN="$2"; shift 2 ;;
+    --model-shard1)       require_arg "$1" "$#"; MODEL_SHARD1="$2"; shift 2 ;;
+    --ple-path)           require_arg "$1" "$#"; PLE_PATH="$2"; shift 2 ;;
+    --ple-row-cache)      require_arg "$1" "$#"; PLE_ROW_CACHE="$2"; shift 2 ;;
+    --mtp)                require_arg "$1" "$#"; MTP_PACKED_PATH="$2"; shift 2 ;;
+    --expert-profile)     require_arg "$1" "$#"; EXPERT_PROFILE="$2"; shift 2 ;;
+    --native-head-gguf)   require_arg "$1" "$#"; NATIVE_HEAD_GGUF="$2"; shift 2 ;;
+    --script-ban-file)    require_arg "$1" "$#"; SCRIPT_BAN_FILE="$2"; shift 2 ;;
     --use-full-ram-ple)   USE_FULL_RAM_PLE=1; shift ;;
     --tuned|--fast|--wave-x) ENABLE_WAVE_X=1; shift ;;
     --baseline)           BASELINE_MODE=1; shift ;;
-    --contexts)           IFS=',' read -r -a CONTEXTS <<< "$2"; shift 2 ;;
-    --workloads)          IFS=',' read -r -a WORKLOADS <<< "$2"; shift 2 ;;
-    --arms)               IFS=',' read -r -a ARMS <<< "$2"; ARMS_EXPLICIT=1; shift 2 ;;
-    --gen-tokens)         GEN_TOKENS="$2"; shift 2 ;;
-    --spec-window)        SPEC_WINDOW="$2"; shift 2 ;;
-    --prefill-chunk)      PREFILL_CHUNK="$2"; shift 2 ;;
-    --kv-resident)        KV_RESIDENT_CELLS="$2"; shift 2 ;;
-    --hip-safe-cap-mib)   HIP_SAFE_CAP_MIB="$2"; shift 2 ;;
-    --vram-reserve-mib)   VRAM_RESERVE_MIB="$2"; shift 2 ;;
-    --timeout)            ARM_TIMEOUT_S="$2"; shift 2 ;;
-    --fixed-base-dir)     FIXED_BASE_DIR="$2"; shift 2 ;;
+    --contexts)           require_arg "$1" "$#"; IFS=',' read -r -a CONTEXTS <<< "$2"; shift 2 ;;
+    --workloads)          require_arg "$1" "$#"; IFS=',' read -r -a WORKLOADS <<< "$2"; shift 2 ;;
+    --arms)               require_arg "$1" "$#"; IFS=',' read -r -a ARMS <<< "$2"; ARMS_EXPLICIT=1; shift 2 ;;
+    --gen-tokens)         require_arg "$1" "$#"; GEN_TOKENS="$2"; shift 2 ;;
+    --spec-window)        require_arg "$1" "$#"; SPEC_WINDOW="$2"; shift 2 ;;
+    --prefill-chunk)      require_arg "$1" "$#"; PREFILL_CHUNK="$2"; shift 2 ;;
+    --kv-resident)        require_arg "$1" "$#"; KV_RESIDENT_CELLS="$2"; shift 2 ;;
+    --hip-safe-cap-mib)   require_arg "$1" "$#"; HIP_SAFE_CAP_MIB="$2"; shift 2 ;;
+    --vram-reserve-mib)   require_arg "$1" "$#"; VRAM_RESERVE_MIB="$2"; shift 2 ;;
+    --timeout)            require_arg "$1" "$#"; ARM_TIMEOUT_S="$2"; shift 2 ;;
+    --fixed-base-dir)     require_arg "$1" "$#"; FIXED_BASE_DIR="$2"; shift 2 ;;
     --record-baseline)    RECORD_BASELINE=1; shift ;;
-    --tokens-dir)         TOKENS_DIR="$2"; shift 2 ;;
-    --out-dir)            OUT_DIR="$2"; shift 2 ;;
+    --tokens-dir)         require_arg "$1" "$#"; TOKENS_DIR="$2"; shift 2 ;;
+    --out-dir)            require_arg "$1" "$#"; OUT_DIR="$2"; shift 2 ;;
     --fail-on-reject)     FAIL_ON_REJECT=1; shift ;;
     --dry-run)            DRY_RUN=1; shift ;;
     -h|--help)            usage; exit 0 ;;
@@ -213,13 +220,16 @@ for w in "${WORKLOADS[@]}"; do
   esac
 done
 
-VALID_ARMS="base_w9 fp8_kv k8v4_kv turboquant_q4 qsa_host_dma gdn_chunked k8v4_dma_gdn 256k_k8v4_rot 256k_k8_tq4 256k_gdn_mma 256k_subwarp_dh2 256k_idx_i8_photon 512k_host_kv_offload waa_qsa_nq16 waa_wmma_swizzle waa_gdn_vgpr waa_q4_vram_pack waa_hybrid_overlap LongCtxMatrix WaveSTMatrix WaveAAMatrix AllMatrix"
 ACTIVE_ARMS=()
 MATRIX_MODE=""
 for a in "${ARMS[@]}"; do
-  if [[ ! " ${VALID_ARMS} " =~ " ${a} " ]]; then
-    echo -e "${C_RED}Invalid arm '${a}'${C_RESET}" >&2; exit 2
-  fi
+  case "${a}" in
+    base_w9|fp8_kv|k8v4_kv|turboquant_q4|qsa_host_dma|gdn_chunked|k8v4_dma_gdn|\
+    256k_k8v4_rot|256k_k8_tq4|256k_gdn_mma|256k_subwarp_dh2|256k_idx_i8_photon|512k_host_kv_offload|\
+    waa_qsa_nq16|waa_wmma_swizzle|waa_gdn_vgpr|waa_q4_vram_pack|waa_hybrid_overlap|\
+    LongCtxMatrix|WaveSTMatrix|WaveAAMatrix|AllMatrix) ;;
+    *) echo -e "${C_RED}Invalid arm '${a}'${C_RESET}" >&2; exit 2 ;;
+  esac
   case "${a}" in
     AllMatrix)     MATRIX_MODE="AllMatrix" ;;
     WaveAAMatrix)  [[ "${MATRIX_MODE}" != "AllMatrix" ]] && MATRIX_MODE="WaveAAMatrix" ;;
@@ -313,9 +323,11 @@ build_strata_linux() {
     return 0
   fi
 
+  resolve_rocm_path
   [[ ${DO_REBUILD} -eq 1 && -d "${BUILD_DIR}" ]] && rm -rf "${BUILD_DIR}"
+  export ROCM_PATH
   export PATH="${ROCM_PATH}/bin:${ROCM_PATH}/lib/llvm/bin:${PATH}"
-  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   cmake "${cmake_args[@]}"
   cmake --build "${BUILD_DIR}" --target strata -j "${BUILD_JOBS}"
   [[ -x "${BUILD_DIR}/strata" ]] && STRATA_BIN="${BUILD_DIR}/strata"
@@ -345,14 +357,90 @@ ALL_OPT_IN_VARS=(
   STRATA_DUMP_FIRST_LOGITS
 )
 
+ACTIVE_CHILD_PID=""
+cleanup_longctx() {
+  local rc=$?
+  if [[ -n "${ACTIVE_CHILD_PID}" ]] && kill -0 "${ACTIVE_CHILD_PID}" 2>/dev/null; then
+    local -a cpids=()
+    mapfile -t cpids < <(pgrep -P "${ACTIVE_CHILD_PID}" 2>/dev/null || true)
+    kill -TERM "${ACTIVE_CHILD_PID}" "${cpids[@]}" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "${ACTIVE_CHILD_PID}" "${cpids[@]}" 2>/dev/null || true
+  fi
+  return "${rc}"
+}
+trap cleanup_longctx EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+resolve_rocm_path() {
+  local cand pkg_dir
+  for cand in "${ROCM_PATH:-}" "/opt/rocm" /opt/rocm-10.2* /opt/rocm-*; do
+    [[ -n "${cand}" && -d "${cand}" ]] || continue
+    if [[ -x "${cand}/bin/rocminfo" || -d "${cand}/lib" ]]; then
+      ROCM_PATH="${cand}"
+      return 0
+    fi
+  done
+  if command -v dpkg-query >/dev/null 2>&1; then
+    pkg_dir="$(dpkg-query -L amdrocm10.2-gfx1101 2>/dev/null | awk '/^\/opt\/rocm[^\/]*\// { split($0, a, "/"); print "/" a[2] "/" a[3]; exit }' || true)"
+    if [[ -n "${pkg_dir}" && -d "${pkg_dir}" ]]; then
+      ROCM_PATH="${pkg_dir}"
+      return 0
+    fi
+  fi
+  return 0
+}
+
+detect_gfx1101_hip_device() {
+  if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+    printf '%s' "${HIP_VISIBLE_DEVICES}"
+    return 0
+  fi
+  local rocminfo_bin=""
+  if [[ -x "${ROCM_PATH}/bin/rocminfo" ]]; then
+    rocminfo_bin="${ROCM_PATH}/bin/rocminfo"
+  elif command -v rocminfo >/dev/null 2>&1; then
+    rocminfo_bin="$(command -v rocminfo)"
+  fi
+  if [[ -n "${rocminfo_bin}" ]]; then
+    local idx
+    idx="$("${rocminfo_bin}" 2>/dev/null | awk '
+      function flush_agent() {
+        if (in_agent && is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; found=1; exit 0 }
+          gpu_idx++
+        }
+      }
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { flush_agent(); in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ { if (arch == "") arch=$2 }
+      END { if (!found) flush_agent() }
+    ' || true)"
+    if [[ "${idx}" =~ ^[0-9]+$ ]]; then
+      printf '%s' "${idx}"
+      return 0
+    fi
+  fi
+  printf '0'
+}
+
 apply_base_env() {
+  resolve_rocm_path
   unset GPU_MAX_HW_QUEUES || true
   for v in "${ALL_OPT_IN_VARS[@]}"; do unset "${v}" || true; done
 
-  export HIP_VISIBLE_DEVICES="0"
+  local hip_dev
+  hip_dev="$(detect_gfx1101_hip_device)"
+  export HIP_VISIBLE_DEVICES="${hip_dev}"
+  export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-${hip_dev}}"
   export STRATA_HIP_SAFE_CAP_MIB="${HIP_SAFE_CAP_MIB}"
   export STRATA_PREFILL_CPU_SHARE="0"
-  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  if [[ -d "${ROCM_PATH}" ]]; then
+    export ROCM_PATH
+    export PATH="${ROCM_PATH}/bin:${PATH}"
+    export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  fi
 
   # Adopted Step 17 + Wave L Zero-KLD Invariants
   export STRATA_WMMA_SPLITK_HINTS="1"
@@ -360,7 +448,7 @@ apply_base_env() {
   export STRATA_PF_KQ_OCC="1"
   export STRATA_DP4A_K_USE_DSY="1"
   export STRATA_Q8_WAVE="1"
-  export STRATA_ATTN_RDNA3_DPP="1"
+  export STRATA_ATTN_RDNA3_DPP="0"
   export STRATA_AVG_BLOB_SIZING="1"
   export STRATA_KV_GROW_COLD_VICTIM="1"
   export STRATA_SHADOW_SAM="1"
@@ -590,9 +678,12 @@ PYEOF
 
 # --- Detect RX 7800 XT Sysfs VRAM Counter (excludes Ryzen iGPU) ---
 find_dgpu_vram_sysfs() {
-  local f total_bytes
+  local f total_bytes vendor_f vendor
   for f in /sys/class/drm/card*/device/mem_info_vram_total; do
     [[ -r "${f}" ]] || continue
+    vendor_f="${f%mem_info_vram_total}vendor"
+    vendor="$(cat "${vendor_f}" 2>/dev/null | tr "[:upper:]" "[:lower:]" || true)"
+    [[ "${vendor}" == "0x1002" ]] || continue
     total_bytes="$(cat "${f}" 2>/dev/null || echo 0)"
     # RX 7800 XT has 16 GiB (>= 8 GiB distinguishes dGPU from Zen 5 iGPU)
     if [[ "${total_bytes}" =~ ^[0-9]+$ ]] && (( total_bytes >= 8589934592 )); then
@@ -850,9 +941,18 @@ run_arm() {
   # Graceful check for --kv fp8 if current binary only supports fp16|int8|q4_0|k8v4
   if [[ "${arm_name}" == "fp8_kv" ]] && ! bin_supports_fp8_kv "${target_bin}"; then
     echo -e "  ${C_YELLOW}SKIP: ${target_bin} does not advertise --kv fp8 (pass --q4lite-bin or build with STRATA_KV_FP8).${C_RESET}"
-    cat > "${telem_file}" <<EOF
-{"run_id":"${run_id}","ctx":"${ctx_tag}","max_ctx":${max_ctx},"workload":"${workload}","arm":"${arm_name}","status":"UNSUPPORTED_IN_BIN","rc":0,"wall_s":0.0,"peak_vram_mib":null,"peak_ram_mib":null,"logits_file":""}
-EOF
+    python3 - "${telem_file}" "${run_id}" "${ctx_tag}" "${max_ctx}" "${workload}" "${arm_name}" <<'PYJSON'
+import json, sys
+p, run_id, ctx_tag, max_ctx, workload, arm_name = sys.argv[1:7]
+obj = {
+    "run_id": run_id, "ctx": ctx_tag, "max_ctx": int(max_ctx),
+    "workload": workload, "arm": arm_name, "status": "UNSUPPORTED_IN_BIN",
+    "rc": 0, "wall_s": 0.0, "peak_vram_mib": None, "peak_ram_mib": None, "logits_file": ""
+}
+with open(p, "w", encoding="utf-8") as fh:
+    json.dump(obj, fh, ensure_ascii=False, allow_nan=False)
+    fh.write("\n")
+PYJSON
     return 0
   fi
 
@@ -866,6 +966,7 @@ EOF
   timeout --signal=TERM --kill-after=15s "${ARM_TIMEOUT_S}s" \
     "${target_bin}" "${args[@]}" >"${log_file}" 2>&1 &
   local child_pid=$!
+  ACTIVE_CHILD_PID="${child_pid}"
 
   while kill -0 "${child_pid}" 2>/dev/null; do
     if [[ -n "${DGPU_VRAM_SYSFS}" && -r "${DGPU_VRAM_SYSFS}" ]]; then
@@ -876,8 +977,14 @@ EOF
       fi
     fi
     # Read VmHWM from the strata process (or its direct child under timeout)
+    local -a sampled_pids=("${child_pid}")
+    local -a sub_pids=()
+    mapfile -t sub_pids < <(pgrep -P "${child_pid}" 2>/dev/null || true)
+    if (( ${#sub_pids[@]} > 0 )); then
+      sampled_pids+=("${sub_pids[@]}")
+    fi
     local p
-    for p in "${child_pid}" $(pgrep -P "${child_pid}" 2>/dev/null || true); do
+    for p in "${sampled_pids[@]}"; do
       if [[ -r "/proc/${p}/status" ]]; then
         local hwm
         hwm="$(awk '/^VmHWM:/ {print $2}' "/proc/${p}/status" 2>/dev/null || echo 0)"
@@ -890,6 +997,7 @@ EOF
   done
 
   wait "${child_pid}" || rc=$?
+  ACTIVE_CHILD_PID=""
   t_end="$(date +%s.%N)"
   wall_s="$(awk -v s="${t_start}" -v e="${t_end}" 'BEGIN { printf "%.2f", (e - s) }')"
 
@@ -924,9 +1032,25 @@ EOF
   [[ ${rc} -ne 0 ]] && status_str="FAIL"
   [[ ${rc} -eq 124 ]] && status_str="TIMEOUT"
 
-  cat > "${telem_file}" <<EOF
-{"run_id":"${run_id}","ctx":"${ctx_tag}","max_ctx":${max_ctx},"workload":"${workload}","arm":"${arm_name}","status":"${status_str}","rc":${rc},"wall_s":${wall_s},"peak_vram_mib":${peak_vram_mib},"peak_ram_mib":${peak_ram_mib},"logits_file":"${actual_logits}","log_file":"${log_file}"}
-EOF
+  python3 - "${telem_file}" "${run_id}" "${ctx_tag}" "${max_ctx}" "${workload}" "${arm_name}" "${status_str}" "${rc}" "${wall_s}" "${peak_vram_mib}" "${peak_ram_mib}" "${actual_logits}" "${log_file}" <<'PYJSON'
+import json, math, sys
+p, run_id, ctx_tag, max_ctx, workload, arm_name, status_str, rc, wall_s, pv, pr, lf, logf = sys.argv[1:14]
+def _opt_float(s):
+    if s == "null" or not s:
+        return None
+    v = float(s)
+    return v if math.isfinite(v) else None
+obj = {
+    "run_id": run_id, "ctx": ctx_tag, "max_ctx": int(max_ctx),
+    "workload": workload, "arm": arm_name, "status": status_str,
+    "rc": int(rc), "wall_s": _opt_float(wall_s) or 0.0,
+    "peak_vram_mib": _opt_float(pv), "peak_ram_mib": _opt_float(pr),
+    "logits_file": lf, "log_file": logf
+}
+with open(p, "w", encoding="utf-8") as fh:
+    json.dump(obj, fh, ensure_ascii=False, allow_nan=False)
+    fh.write("\n")
+PYJSON
 
   echo -e "  Status: ${status_str} (rc=${rc}, wall=${wall_s}s, peak_vram=${peak_vram_mib} MiB, peak_ram=${peak_ram_mib} MiB)"
 }
@@ -1118,7 +1242,7 @@ for tf in telem_files:
         "peak_vram_mib": rec.get("peak_vram_mib"),
         "peak_ram_mib": rec.get("peak_ram_mib"),
         "needle_score": score_needles(rec["workload"], dec_text),
-        "kld_vs_base_w9": kl,
+        "kld_vs_base_w9": (kl if (kl is not None and math.isfinite(kl)) else None),
         "kld_ref_source": ref_source,
         "top1_match": top1,
         "bit_exact": exact,
@@ -1132,7 +1256,7 @@ summary = {
     "thresholds": {"gold_max_kld": GOLD_MAX_KLD, "silver_max_kld": SILVER_MAX_KLD},
     "records": records,
 }
-(out_dir / "longctx_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+(out_dir / "longctx_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
 
 def fmt(v, suffix=""):
     return "-" if v is None else f"{v}{suffix}"

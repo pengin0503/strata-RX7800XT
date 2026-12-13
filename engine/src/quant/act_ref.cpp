@@ -4,9 +4,15 @@
 // ggml/src/ggml-quants.c at 3cf03257f219afbe7334045ff7c6a06ac68c627d, Copyright (c) 2023-2026 The ggml authors, MIT).  Q8_0 / Q8_1 round half
 // away from zero (roundf) here; ggml's AVX / AVX2 quantizers round half to even (x86/act_avx*.cpp).  Q8_K is ggml's scalar code on every x86
 // flavour, and its scale is -127/max, not -128/max (the comment in the loop says why): do not "fix" that.
+// Zen 5 AVX-512F / F16C / L1D+L2 prefetch fast paths preserve bit-exact Generic rounding semantics.
 #include "strata/quant/act.hpp"
 
 #include <cassert>
+
+#if defined(__AVX512F__) || defined(__F16C__) || \
+    (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+#include <immintrin.h>
+#endif
 
 #include "internal.hpp"
 #include "registry.hpp"
@@ -18,11 +24,72 @@
 namespace strata::quant {
 namespace {
 
+inline void act_prefetch_l1(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+    (void) p;
+#endif
+}
+
+inline void act_prefetch_l2(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 2);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T1);
+#else
+    (void) p;
+#endif
+}
+
+inline uint16_t act_fp32_to_fp16(float f) noexcept {
+#if defined(__F16C__)
+    return static_cast<uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT)));
+#else
+    return fp32_to_fp16(f);
+#endif
+}
+
+#if defined(__AVX512F__)
+// Bit-exact IEEE-754 roundf (round half away from zero) for 16 float lanes in [-127, 127].
+inline __m512i avx512_roundf_epi32(__m512 v) noexcept {
+    const __m512i sign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+    const __m512 v_abs = _mm512_abs_ps(v);
+    const __m512 v_trunc = _mm512_roundscale_ps(v_abs, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m512 frac = _mm512_sub_ps(v_abs, v_trunc);
+    const __mmask16 ge_half = _mm512_cmp_ps_mask(frac, _mm512_set1_ps(0.5f), _CMP_GE_OQ);
+    const __m512 v_round_abs = _mm512_mask_add_ps(v_trunc, ge_half, v_trunc, _mm512_set1_ps(1.0f));
+    const __m512i v_bits = _mm512_or_si512(
+        _mm512_castps_si512(v_round_abs),
+        _mm512_and_si512(_mm512_castps_si512(v), sign_mask));
+    return _mm512_cvttps_epi32(_mm512_castsi512_ps(v_bits));
+}
+#endif
+
 void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int64_t k) {
     assert(k % QK8_0 == 0);
-    const int nb = k / QK8_0;
+    const int nb = (int) (k / QK8_0);
 
     for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) act_prefetch_l1(x + (size_t) (i + 2) * QK8_0);
+        if (i + 8 < nb) act_prefetch_l2(x + (size_t) (i + 8) * QK8_0);
+#if defined(__AVX512F__)
+        static_assert(QK8_0 == 32, "QK8_0 must be 32");
+        const float* xb = x + (size_t) i * QK8_0;
+        const __m512 v0 = _mm512_loadu_ps(xb);
+        const __m512 v1 = _mm512_loadu_ps(xb + 16);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
+        const float d = amax / ((1 << 7) - 1);
+        const float id = d ? 1.0f / d : 0.0f;
+        y[i].d = act_fp32_to_fp16(d);
+        const __m512 vid = _mm512_set1_ps(id);
+        const __m512i q0 = avx512_roundf_epi32(_mm512_mul_ps(v0, vid));
+        const __m512i q1 = avx512_roundf_epi32(_mm512_mul_ps(v1, vid));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), _mm512_cvtepi32_epi8(q0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), _mm512_cvtepi32_epi8(q1));
+#else
         float amax = 0.0f; // absolute max
 
         for (int j = 0; j < QK8_0; j++) {
@@ -33,22 +100,42 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
         const float d = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = fp32_to_fp16(d);
+        y[i].d = act_fp32_to_fp16(d);
 
         for (int j = 0; j < QK8_0; ++j) {
             const float x0 = x[i*QK8_0 + j]*id;
 
             y[i].qs[j] = roundf(x0);
         }
+#endif
     }
 }
 
 void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int64_t k) {
     assert(QK8_1 == 32);
     assert(k % QK8_1 == 0);
-    const int nb = k / QK8_1;
+    const int nb = (int) (k / QK8_1);
 
     for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) act_prefetch_l1(x + (size_t) (i + 2) * QK8_1);
+        if (i + 8 < nb) act_prefetch_l2(x + (size_t) (i + 8) * QK8_1);
+#if defined(__AVX512F__)
+        static_assert(QK8_1 == 32, "QK8_1 must be 32");
+        const float* xb = x + (size_t) i * QK8_1;
+        const __m512 v0 = _mm512_loadu_ps(xb);
+        const __m512 v1 = _mm512_loadu_ps(xb + 16);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
+        const float d = amax / ((1 << 7) - 1);
+        const float id = d ? 1.0f / d : 0.0f;
+        y[i].d = act_fp32_to_fp16(d);
+        const __m512 vid = _mm512_set1_ps(id);
+        const __m512i q0 = avx512_roundf_epi32(_mm512_mul_ps(v0, vid));
+        const __m512i q1 = avx512_roundf_epi32(_mm512_mul_ps(v1, vid));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), _mm512_cvtepi32_epi8(q0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), _mm512_cvtepi32_epi8(q1));
+        const int sum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+        y[i].s = act_fp32_to_fp16(sum * d);
+#else
         float amax = 0.0f; // absolute max
 
         for (int j = 0; j < QK8_1; j++) {
@@ -59,7 +146,7 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
         const float d = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = fp32_to_fp16(d);
+        y[i].d = act_fp32_to_fp16(d);
 
         int sum = 0;
 
@@ -74,7 +161,8 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
             sum += y[i].qs[QK8_1/2 + j];
         }
 
-        y[i].s = fp32_to_fp16(sum*d);
+        y[i].s = act_fp32_to_fp16(sum*d);
+#endif
     }
 }
 
@@ -82,8 +170,50 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
-    for (int i = 0; i < nb; i++) {
-
+    for (int64_t i = 0; i < nb; i++) {
+        if (i + 1 < nb) act_prefetch_l1(x + QK_K);
+        if (i + 2 < nb) act_prefetch_l2(x + 2 * QK_K);
+#if defined(__AVX512F__)
+        static_assert(QK_K == 256, "QK_K must be 256");
+        __m512 vmax0 = _mm512_setzero_ps();
+        __m512 vmax1 = _mm512_setzero_ps();
+        for (int j = 0; j < QK_K; j += 32) {
+            vmax0 = _mm512_max_ps(vmax0, _mm512_abs_ps(_mm512_loadu_ps(x + j)));
+            vmax1 = _mm512_max_ps(vmax1, _mm512_abs_ps(_mm512_loadu_ps(x + j + 16)));
+        }
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
+        if (!amax) {
+            y[i].d = 0;
+            memset(y[i].qs, 0, QK_K);
+            x += QK_K;
+            continue;
+        }
+        // Locate the first element achieving `amax` (matches scalar `if (ax > amax) { amax = ax; max = x[j]; }`).
+        const __m512 vamax = _mm512_set1_ps(amax);
+        float max = amax;
+        for (int j = 0; j < QK_K; j += 16) {
+            const __mmask16 eq = _mm512_cmp_ps_mask(_mm512_abs_ps(_mm512_loadu_ps(x + j)), vamax, _CMP_EQ_OQ);
+            if (eq != 0) {
+                const int lane = __builtin_ctz(static_cast<unsigned>(eq));
+                max = x[j + lane];
+                break;
+            }
+        }
+        //const float iscale = -128.f/max;
+        // We need this change for IQ2_XXS, else the AVX implementation becomes very awkward
+        const float iscale = -127.f / max;
+        const __m512 viscale = _mm512_set1_ps(iscale);
+        const __m512i v127 = _mm512_set1_epi32(127);
+        for (int g = 0; g < QK_K / 16; ++g) {
+            const __m512 xv = _mm512_loadu_ps(x + g * 16);
+            // `_mm512_cvtps_epi32` uses round-half-to-even (matching `nearest_int` for |v| <= 4194303).
+            const __m512i qi = _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(xv, viscale)), v127);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + g * 16), _mm512_cvtepi32_epi8(qi));
+            y[i].bsums[g] = static_cast<int16_t>(_mm512_reduce_add_epi32(qi));
+        }
+        y[i].d = 1 / iscale;
+        x += QK_K;
+#else
         float max = 0;
         float amax = 0;
         for (int j = 0; j < QK_K; ++j) {
@@ -114,6 +244,7 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
         }
         y[i].d = 1/iscale;
         x += QK_K;
+#endif
     }
 }
 
@@ -122,9 +253,41 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
 
     assert(k % qk == 0);
 
-    const int nb = k / qk;
+    const int nb = (int) (k / qk);
 
     for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) act_prefetch_l1(x + (size_t) (i + 2) * qk);
+        if (i + 8 < nb) act_prefetch_l2(x + (size_t) (i + 8) * qk);
+#if defined(__AVX512F__)
+        static_assert(QK4_0 == 32, "QK4_0 must be 32");
+        const float* xb = x + (size_t) i * qk;
+        const __m512 v0 = _mm512_loadu_ps(xb);
+        const __m512 v1 = _mm512_loadu_ps(xb + 16);
+        const __m512 a0 = _mm512_abs_ps(v0);
+        const __m512 a1 = _mm512_abs_ps(v1);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+        float max = 0.0f;
+        if (amax > 0.0f) {
+            const __m512 vamax = _mm512_set1_ps(amax);
+            const __mmask16 m0 = _mm512_cmp_ps_mask(a0, vamax, _CMP_EQ_OQ);
+            if (m0 != 0) {
+                max = xb[__builtin_ctz(static_cast<unsigned>(m0))];
+            } else {
+                const __mmask16 m1 = _mm512_cmp_ps_mask(a1, vamax, _CMP_EQ_OQ);
+                if (m1 != 0) max = xb[16 + __builtin_ctz(static_cast<unsigned>(m1))];
+            }
+        }
+        const float d  = max / -8;
+        const float id = d ? 1.0f / d : 0.0f;
+        y[i].d = act_fp32_to_fp16(d);
+        const __m512 vid = _mm512_set1_ps(id);
+        const __m512 v85 = _mm512_set1_ps(8.5f);
+        const __m512i v15 = _mm512_set1_epi32(15);
+        const __m512i xi0 = _mm512_min_epi32(_mm512_cvttps_epi32(_mm512_add_ps(_mm512_mul_ps(v0, vid), v85)), v15);
+        const __m512i xi1 = _mm512_min_epi32(_mm512_cvttps_epi32(_mm512_add_ps(_mm512_mul_ps(v1, vid), v85)), v15);
+        const __m512i packed = _mm512_or_si512(_mm512_and_si512(xi0, v15), _mm512_slli_epi32(xi1, 4));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), _mm512_cvtepi32_epi8(packed));
+#else
         float amax = 0.0f; // absolute max
         float max  = 0.0f;
 
@@ -139,7 +302,7 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
         const float d  = max / -8;
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = fp32_to_fp16(d);
+        y[i].d = act_fp32_to_fp16(d);
 
         for (int j = 0; j < qk/2; ++j) {
             const float x0 = x[i*qk + 0    + j]*id;
@@ -151,6 +314,7 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
             y[i].qs[j]  = xi0;
             y[i].qs[j] |= xi1 << 4;
         }
+#endif
     }
 }
 

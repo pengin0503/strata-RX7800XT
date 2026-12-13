@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -36,7 +37,6 @@ GGUF_VERSION = 3
 GGUF_TYPE_UINT32 = 4
 GGUF_TYPE_FLOAT32 = 6
 GGUF_TYPE_STRING = 8
-GGUF_TYPE_ARRAY = 9
 GGML_TYPE_F32 = 0
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_BF16 = 30
@@ -70,27 +70,36 @@ def align_up(n: int, a: int) -> int:
 
 
 def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
-    """Round-to-nearest-even float32 -> uint16 BF16."""
+    """Round-to-nearest-even float32 -> uint16 BF16 (preserving NaNs without wrap-around)."""
     u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
-    lsb = (u32 >> 16) & np.uint32(1)
+    nan_mask = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
     rounding_bias = np.uint32(0x7FFF) + lsb
-    return ((u32 + rounding_bias) >> 16).astype(np.uint16)
+    bf16 = ((u32 + rounding_bias) >> np.uint32(16)).astype(np.uint16)
+    if np.any(nan_mask):
+        bf16 = np.where(nan_mask, np.uint16(0x7FC0), bf16)
+    return bf16
 
 
 def quantize_q8_0(arr: np.ndarray) -> bytes:
     """Pack float32 tensor into standard GGML Q8_0 blocks (34 bytes per 32 values: fp16 scale + 32 int8)."""
     x = np.ascontiguousarray(arr, dtype=np.float32)
+    if x.size == 0:
+        return b""
     if x.ndim == 1:
         rows, cols = 1, x.shape[0]
     else:
         rows, cols = x.shape[0], int(np.prod(x.shape[1:]))
     if cols % 32 != 0:
         raise ValueError(f"Q8_0 requires cols % 32 == 0, got shape {x.shape}")
+    max_val = 65504.0 * 127.0
+    if not np.all(np.isfinite(x)):
+        x = np.nan_to_num(x, nan=0.0, posinf=max_val, neginf=-max_val)
     blocks = x.reshape(rows * (cols // 32), 32)
     amax = np.max(np.abs(blocks), axis=1)
-    scales = (amax / 127.0).astype(np.float16)
+    scales = np.clip(amax / 127.0, 0.0, 65504.0).astype(np.float16)
     scales_f32 = scales.astype(np.float32)
-    inv_d = np.where(scales_f32 > 0.0, 1.0 / scales_f32, 0.0)[:, None]
+    inv_d = np.divide(1.0, scales_f32, out=np.zeros_like(scales_f32), where=scales_f32 > 0.0)[:, None]
     qs = np.clip(np.rint(blocks * inv_d), -127, 127).astype(np.int8)
 
     # Interleave 2-byte fp16 scale + 32-byte int8 quants -> 34 bytes/block
@@ -107,7 +116,7 @@ def classify_tensor_dtype(name: str, shape: Tuple[int, ...], codebook_dtype: str
     if (
         len(shape) == 1
         or "norm" in name
-        or "conv" in name
+        or "base_kernel" in name
         or "bias" in name
         or (len(shape) >= 2 and shape[-1] % 32 != 0)
     ):
@@ -173,7 +182,7 @@ def write_df2p(
         cur = align_up(cur, TENSOR_ALIGN)
         offsets.append(cur)
         rows = shape[0] if len(shape) >= 2 else 1
-        cols = int(np.prod(shape[1:])) if len(shape) >= 2 else shape[0]
+        cols = int(np.prod(shape[1:])) if len(shape) >= 2 else (shape[0] if len(shape) == 1 else 1)
         lines.append(f"t {name} {dtype} {rows} {cols} {cur} {len(blob)}")
         cur += len(blob)
     lines.append("end\n")
@@ -183,21 +192,29 @@ def write_df2p(
     pad_len = total_hdr - (12 + len(index_bytes))
     index_padded = index_bytes + (b" " * pad_len)
 
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(DF2P_MAGIC)
-        f.write(struct.pack("<II", DF2P_VERSION, len(index_padded)))
-        f.write(index_padded)
-        data_start = f.tell()
-        assert data_start == total_hdr
-        for (_, _, _, blob), off in zip(tensors, offsets):
-            target = data_start + off
-            pos = f.tell()
-            if pos < target:
-                f.write(b"\x00" * (target - pos))
-            f.write(blob)
-        final_size = f.tell()
-    tmp.replace(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(DF2P_MAGIC)
+            f.write(struct.pack("<II", DF2P_VERSION, len(index_padded)))
+            f.write(index_padded)
+            data_start = f.tell()
+            assert data_start == total_hdr
+            for (_, _, _, blob), off in zip(tensors, offsets):
+                target = data_start + off
+                pos = f.tell()
+                if pos < target:
+                    f.write(b"\x00" * (target - pos))
+                f.write(blob)
+            final_size = f.tell()
+        tmp.replace(out_path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return final_size
 
 
@@ -249,7 +266,7 @@ def write_gguf(
         key = _gguf_str(f"dflash2.{k}")
         if isinstance(v, float):
             kv_entries.append(key + struct.pack("<If", GGUF_TYPE_FLOAT32, v))
-        elif isinstance(v, int):
+        elif isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 0xFFFFFFFF:
             kv_entries.append(key + struct.pack("<II", GGUF_TYPE_UINT32, v))
         else:
             kv_entries.append(key + struct.pack("<I", GGUF_TYPE_STRING) + _gguf_str(str(v)))
@@ -262,32 +279,40 @@ def write_gguf(
         cur = align_up(cur, 32)
         offsets.append(cur)
         # GGUF stores dimensions in reverse (ne0 = innermost cols, ne1 = rows)
-        dims = list(reversed(shape))
-        chunk = _gguf_str(name) + struct.pack("<I", len(dims))
-        for d in dims:
-            chunk += struct.pack("<Q", int(d))
-        chunk += struct.pack("<IQ", dtype_map[dtype], cur)
+        dims = tuple(int(d) for d in reversed(shape))
+        chunk = (
+            _gguf_str(name)
+            + struct.pack(f"<I{len(dims)}QIQ", len(dims), *dims, dtype_map[dtype], cur)
+        )
         t_info_chunks.append(chunk)
         cur += len(blob)
 
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(GGUF_MAGIC)
-        f.write(struct.pack("<IQQ", GGUF_VERSION, len(tensors), len(kv_entries)))
-        for kv in kv_entries:
-            f.write(kv)
-        for ti in t_info_chunks:
-            f.write(ti)
-        data_start = align_up(f.tell(), 32)
-        if f.tell() < data_start:
-            f.write(b"\x00" * (data_start - f.tell()))
-        for (_, _, _, blob), off in zip(tensors, offsets):
-            target = data_start + off
-            if f.tell() < target:
-                f.write(b"\x00" * (target - f.tell()))
-            f.write(blob)
-        final_size = f.tell()
-    tmp.replace(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(GGUF_MAGIC)
+            f.write(struct.pack("<IQQ", GGUF_VERSION, len(tensors), len(kv_entries)))
+            for kv in kv_entries:
+                f.write(kv)
+            for ti in t_info_chunks:
+                f.write(ti)
+            data_start = align_up(f.tell(), 32)
+            if f.tell() < data_start:
+                f.write(b"\x00" * (data_start - f.tell()))
+            for (_, _, _, blob), off in zip(tensors, offsets):
+                target = data_start + off
+                if f.tell() < target:
+                    f.write(b"\x00" * (target - f.tell()))
+                f.write(blob)
+            final_size = f.tell()
+        tmp.replace(out_path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return final_size
 
 

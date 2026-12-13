@@ -6,9 +6,14 @@
 // cache on the machine, which is not something a test should do while other work is running.
 #include "strata/core/pinned.hpp"
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -27,15 +32,40 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
+        auto parse_u64 = [](const char* s, uint64_t lo, uint64_t hi, uint64_t& out) -> bool {
+            if (!s || *s == '\0' || *s == '-') return false;
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(s, &end, 10);
+            if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) return false;
+            out = static_cast<uint64_t>(v);
+            return true;
+        };
         if (a == "--file") path = val();
-        else if (a == "--layers") layers = std::strtoull(val(), nullptr, 10);
-        else if (a == "--threads") threads = std::atoi(val());
-        else if (a == "--chunk-mb") chunk = std::strtoull(val(), nullptr, 10) << 20;
-        else if (a == "--no-pin") pin = false;
+        else if (a == "--layers") {
+            if (!parse_u64(val(), 1, 4096, layers)) {
+                std::fprintf(stderr, "--layers must be an integer in 1..4096\n");
+                return 2;
+            }
+        } else if (a == "--threads") {
+            uint64_t tv = 0;
+            if (!parse_u64(val(), 1, 1024, tv)) {
+                std::fprintf(stderr, "--threads must be an integer in 1..1024\n");
+                return 2;
+            }
+            threads = static_cast<int>(tv);
+        } else if (a == "--chunk-mb") {
+            uint64_t mb = 0;
+            if (!parse_u64(val(), 1, 16384, mb)) {
+                std::fprintf(stderr, "--chunk-mb must be an integer in 1..16384\n");
+                return 2;
+            }
+            chunk = mb << 20;
+        } else if (a == "--no-pin") pin = false;
         else if (a == "--stream") stream = true;
         else if (a == "--help" || a == "-h") {
             std::printf("usage: strata-load --file experts.bin [--layers N] [--threads N] [--chunk-mb N]\n"
-                        "                   [--no-pin]\n");
+                        "                   [--no-pin] [--stream]\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -44,22 +74,28 @@ int main(int argc, char** argv) {
     }
     if (path.empty()) { std::fprintf(stderr, "--file is required\n"); return 2; }
 
-    const uint64_t bytes = layers * blobs_per_layer * blob_bytes;
+    const uint64_t layer_bytes = blobs_per_layer * blob_bytes;
+    if (layers > std::numeric_limits<uint64_t>::max() / layer_bytes) {
+        std::fprintf(stderr, "requested arena size overflows 64-bit byte count\n");
+        return 2;
+    }
+    const uint64_t bytes = layers * layer_bytes;
     std::printf("expert arena: %llu layers x %llu blobs x %llu B = %.3f GiB\n", (unsigned long long) layers,
                 (unsigned long long) blobs_per_layer, (unsigned long long) blob_bytes,
                 (double) bytes / (1024.0 * 1024 * 1024));
 
-    strata::core::PinnedArena arena;
+    std::optional<strata::core::PinnedArena> arena;
+    std::unique_ptr<uint8_t, decltype(&std::free)> raw_buf(nullptr, &std::free);
     uint8_t* dst = nullptr;
     if (pin) {
-        // constructed in place so the note from the constructor can be printed before the load
-        new (&arena) strata::core::PinnedArena(bytes);
-        std::printf("backing: %s\n", arena.note.c_str());
-        if (!arena.valid()) { std::fprintf(stderr, "arena allocation failed\n"); return 1; }
-        dst = arena.data();
+        arena.emplace(bytes);
+        std::printf("backing: %s\n", arena->note.c_str());
+        if (!arena->valid()) { std::fprintf(stderr, "arena allocation failed\n"); return 1; }
+        dst = arena->data();
     } else {
-        dst = (uint8_t*) std::malloc((size_t) bytes);
-        if (!dst) { std::fprintf(stderr, "malloc failed\n"); return 1; }
+        raw_buf.reset(static_cast<uint8_t*>(std::malloc(static_cast<size_t>(bytes))));
+        if (!raw_buf) { std::fprintf(stderr, "malloc failed\n"); return 1; }
+        dst = raw_buf.get();
         std::printf("backing: malloc, NOT pinned (--no-pin)\n");
     }
 
@@ -103,10 +139,15 @@ int main(int argc, char** argv) {
         std::printf("\nper-token expert stream at E = 663.6 MB and hit rate h (VRAM-resident fraction):\n");
         std::printf("  %-8s %-14s %-14s %s\n", "h", "miss MB/token", "ms at 1 blob", "tok/s ceiling");
         const strata::core::StreamStats one = strata::core::stream_bandwidth(dst, blob_bytes, blob_bytes, 64);
-        for (double h : {0.0, 0.5, 0.833, 0.9, 0.95}) {
-            const double miss_mb = (1.0 - h) * 663.6;
-            const double ms = miss_mb / 1000.0 / (one.gib_per_second() * 1.073741824) * 1000.0;
-            std::printf("  %-8.3f %-14.1f %-14.2f %.1f\n", h, miss_mb, ms, ms > 0 ? 1000.0 / ms : 0.0);
+        const double one_gbps = one.seconds > 0.0 ? one.gib_per_second() * 1.073741824 : 0.0;
+        if (one_gbps <= 0.0) {
+            std::fprintf(stderr, "warning: 1-blob stream bandwidth measurement failed\n");
+        } else {
+            for (double h : {0.0, 0.5, 0.833, 0.9, 0.95}) {
+                const double miss_mb = (1.0 - h) * 663.6;
+                const double ms = miss_mb / 1000.0 / one_gbps * 1000.0;
+                std::printf("  %-8.3f %-14.1f %-14.2f %.1f\n", h, miss_mb, ms, ms > 0 ? 1000.0 / ms : 0.0);
+            }
         }
         std::printf("  h = 0.167 is the design's constant; h = 0.833 is its complement, shown because the\n"
                     "  plan's E = 663.6 MB is the FULL expert set per token, so which fraction is cached is\n"

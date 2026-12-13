@@ -9,38 +9,51 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
-// ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset) + Wave64-safe guard
+// ---- RDNA3 gfx1101 Wave32 toggle (default ON, ΔKLD = 0.0, STRATA_Q4_SPEC_WAVE32=0 disables) + Wave64-safe guard
 inline bool spec_wave32_enabled() {
-    static const bool on = [] {
-        if (!env_is_one("STRATA_Q4_SPEC_WAVE32")) return false;
+    if (!env_default_on("STRATA_Q4_SPEC_WAVE32")) return false;
+    static const bool dev_warp32 = [] {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return false;
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
         return true;
     }();
-    return on;
+    return dev_warp32;
 }
 
 inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-template <typename T>
-__device__ __forceinline__ T w32_shfl_xor(T v, int lane_mask) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, lane_mask, 32);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_Q4_SPEC_DPP_W32 1
 #else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, lane_mask);
+#define STRATA_Q4_SPEC_DPP_W32 0
+#endif
+
+template <int M>
+__device__ __forceinline__ float w32_shfl_xor_f32(float v) {
+#if STRATA_Q4_SPEC_DPP_W32
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
 #endif
 }
 
-template <typename T>
-__device__ __forceinline__ T w32_shfl(T v, int src_lane) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl(v, src_lane, 32);
+__device__ __forceinline__ int w32_bcast0(int v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
+    return __builtin_amdgcn_readfirstlane(v);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl(v, 0, 32);
 #else
-    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
 #endif
 }
 
@@ -54,18 +67,24 @@ __device__ __forceinline__ unsigned w32_ballot(int pred) {
 }
 
 __device__ __forceinline__ float w32_reduce_max(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, w32_shfl_xor(v, o));
+    v = fmaxf(v, w32_shfl_xor_f32<16>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<8>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<4>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<2>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<1>(v));
     return v;
 }
 
 __device__ __forceinline__ float w32_reduce_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += w32_shfl_xor(v, o);
+    v += w32_shfl_xor_f32<16>(v);
+    v += w32_shfl_xor_f32<8>(v);
+    v += w32_shfl_xor_f32<4>(v);
+    v += w32_shfl_xor_f32<2>(v);
+    v += w32_shfl_xor_f32<1>(v);
     return v;
 }
 
-__global__ void accept_kernel(const int* __restrict__ am, const int* __restrict__ ids, int N, int* __restrict__ keep) {
+__global__ void __launch_bounds__(32) accept_kernel(const int* __restrict__ am, const int* __restrict__ ids, int N, int* __restrict__ keep) {
     if (threadIdx.x != 0) return;
     int k = 1;
     while (k < N && am[k - 1] == ids[k]) ++k;
@@ -74,7 +93,7 @@ __global__ void accept_kernel(const int* __restrict__ am, const int* __restrict_
 __device__ __forceinline__ float siluf2(float x) { return x / (1.0f + expf(-x)); }
 
 // grid (ceil(ch/256), N): element (t, ch); identical to ple_conv_kernel of q4_glue.cu
-__global__ void ple_conv_only_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,
+__global__ void __launch_bounds__(256) ple_conv_only_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,
                                      int N, int ch, int K, int dil) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= ch) return;
@@ -127,20 +146,36 @@ __global__ void __launch_bounds__(256) ple_conv_only_w32_kernel(float* __restric
     reinterpret_cast<float4*>(h)[at4] = hv;
 }
 
-__global__ void ple_hist_keep_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, const int* __restrict__ keep, int ch, int H) {
+__global__ void __launch_bounds__(256) ple_hist_keep_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, const int* __restrict__ keep, int ch, int H) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ch * H) return;
     const int c = i / H, k = i % H;
     const int p = *keep + k - H;
     out[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
 }
-__global__ void refresh_ids_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, int n, int* __restrict__ out) {
+// In-place per-channel PLE history shift (H <= 16): eliminates scratch traffic and D2D memcpy launch.
+__global__ void __launch_bounds__(256) ple_hist_keep_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist, const int* __restrict__ keep, int ch, int H) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    const int kv = *keep;
+    float tmp[16];
+#pragma unroll 4
+    for (int k = 0; k < H; ++k) {
+        const int p = kv + k - H;
+        tmp[k] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
+    }
+#pragma unroll 4
+    for (int k = 0; k < H; ++k) {
+        hist[static_cast<size_t>(c) * H + k] = tmp[k];
+    }
+}
+__global__ void __launch_bounds__(32) refresh_ids_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, int n, int* __restrict__ out) {
     const int i = threadIdx.x;
     if (i >= n) return;
     const int k = *keep;
     out[i] = i < k - 1 ? win[i + 1] : (i == k - 1 ? am[k - 1] : 0);
 }
-__global__ void select_row_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int HD, float* __restrict__ out) {
+__global__ void __launch_bounds__(256) select_row_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int HD, float* __restrict__ out) {
     const int row = keep ? *keep - 1 : n - 1;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < HD; i += gridDim.x * blockDim.x) out[i] = R[static_cast<size_t>(row) * HD + i];
 }
@@ -151,10 +186,10 @@ __global__ void __launch_bounds__(256) select_row_w32_kernel(const float* __rest
     float4* dst4 = reinterpret_cast<float4*>(out);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hd4; i += gridDim.x * blockDim.x) dst4[i] = src4[i];
 }
-__global__ void scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
+__global__ void __launch_bounds__(32) scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
     if (threadIdx.x == 0) *dst = *a + (b ? *b : 0) + add;
 }
-__global__ void pack_report_kernel(const int* keep, const int* am, const int* dr, const float* conf, int* report) {
+__global__ void __launch_bounds__(32) pack_report_kernel(const int* keep, const int* am, const int* dr, const float* conf, int* report) {
     const int i = threadIdx.x;
     if (i == 0) report[0] = *keep;
     if (i < 16) report[1 + i] = am[i];
@@ -162,16 +197,16 @@ __global__ void pack_report_kernel(const int* keep, const int* am, const int* dr
     if (i < 8) report[25 + i] = __float_as_int(conf[i]);
 }
 // out = the largest softmax probability of one logits row of n values (the draft head's confidence in its argmax); one block of 1024 threads
-__global__ void top1_prob_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
+__global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
     __shared__ float sh[32];
     float mx = -3.0e38f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) mx = fmaxf(mx, lg[i]);
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    mx = w32_reduce_max(mx);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
     __syncthreads();
     if (threadIdx.x < 32) {
         float v = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : -3.0e38f;
-        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        v = w32_reduce_max(v);
         if (threadIdx.x == 0) sh[0] = v;
     }
     __syncthreads();
@@ -179,13 +214,13 @@ __global__ void top1_prob_kernel(const float* __restrict__ lg, int n, float* __r
     __syncthreads();
     float sum = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf(lg[i] - mx);
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    sum = w32_reduce_sum(sum);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = sum;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float t = 0.f;
-        for (int w = 0; w < (blockDim.x >> 5); ++w) t += sh[w];
-        *out = 1.0f / t;
+    if (threadIdx.x < 32) {
+        float t = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : 0.f;
+        t = w32_reduce_sum(t);
+        if (threadIdx.x == 0) *out = 1.0f / t;
     }
 }
 
@@ -234,7 +269,7 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
 
 // the drafter's tail refresh: of the `*keep` kept rows of an N-row window only the last T are fed to the drafter (--mtp-tail).  grid (ceil(HD / 256), T).
 // s = max(0, keep - T); row i of the tail is window row s + i (clamped for the padding rows past keep); ids as build_refresh_ids; aux[0] = p0 + s, aux[1] = keep - s
-__global__ void tail_prep_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int HD,
+__global__ void __launch_bounds__(256) tail_prep_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int HD,
                                  const int* __restrict__ p0, int* __restrict__ ids_out, float* __restrict__ R_out, int* __restrict__ aux) {
     const int k = *keep;
     const int s = k > T ? k - T : 0;
@@ -284,6 +319,11 @@ void ple_conv_only(float* h, const float* gv, const float* gvn, const float* w, 
 }
 void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* keep, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
+    static const bool legacy_copy = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
+    if (!legacy_copy && H > 0 && H <= 16) {
+        ple_hist_keep_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, keep, ch, H);
+        return;
+    }
     ple_hist_keep_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, keep, ch, H);
     cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
@@ -297,7 +337,7 @@ void select_row(const float* R, const int* keep, int n, int HD, float* out, cuda
 }
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s) { scalar_sum_kernel<<<1, 32, 0, s>>>(dst, a, b, add); }
 void pack_report(const int* keep, const int* am, const int* dr, const float* conf, int* report, cudaStream_t s) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, conf, report); }
-__global__ void logits_filter_rows_kernel(const float* __restrict__ lg, int V, float margin, FilteredLogitsRow* __restrict__ out) {
+__global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* __restrict__ lg, int V, float margin, FilteredLogitsRow* __restrict__ out) {
     __shared__ float sh_max[32];
     __shared__ int sh_cnt;
     __shared__ int sh_nan;
@@ -313,20 +353,22 @@ __global__ void logits_filter_rows_kernel(const float* __restrict__ lg, int V, f
     __syncthreads();
 
     float mx = -3.402823466e38f;
+    int has_nan = 0;
     for (int base_i = 0; base_i < V; base_i += blockDim.x) {
         const int i = base_i + tid;
         if (i < V) {
             const float x = row_lg[i];
-            if (x != x) atomicOr(&sh_nan, 1);
+            has_nan |= (x != x);
             mx = fmaxf(mx, x);
         }
     }
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (w32_ballot(has_nan) != 0u && lane == 0) atomicOr(&sh_nan, 1);
+    mx = w32_reduce_max(mx);
     if (lane == 0) sh_max[warp] = mx;
     __syncthreads();
     if (tid < 32) {
         float v = tid < nwarps ? sh_max[tid] : -3.402823466e38f;
-        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        v = w32_reduce_max(v);
         if (tid == 0) sh_max[0] = v;
     }
     __syncthreads();
@@ -343,12 +385,12 @@ __global__ void logits_filter_rows_kernel(const float* __restrict__ lg, int V, f
         const int i = base_i + tid;
         const float x = (i < V) ? row_lg[i] : 0.0f;
         const int pass = (i < V && x >= thresh) ? 1 : 0;
-        const unsigned mask = __ballot_sync(0xffffffffu, pass);
+        const unsigned mask = w32_ballot(pass);
         if (mask != 0u) {
             const int wcnt = __popc(mask);
             int base = 0;
             if (lane == 0) base = atomicAdd(&sh_cnt, wcnt);
-            base = __shfl_sync(0xffffffffu, base, 0);
+            base = w32_bcast0(base);
             if (pass) {
                 const int pos = base + __popc(mask & lower_mask);
                 if (pos < kLogitsFilterCap) {
@@ -421,7 +463,7 @@ __global__ void __launch_bounds__(512) logits_filter_rows_w32_kernel(const float
                 const int wcnt = __popc(mask);
                 int base = 0;
                 if (lane == 0) base = atomicAdd(&sh_cnt, wcnt);
-                base = w32_shfl(base, 0);
+                base = w32_bcast0(base);
                 if (pass) {
                     const int pos = base + __popc(mask & lower_mask);
                     if (pos < kLogitsFilterCap) {
@@ -453,6 +495,91 @@ void logits_filter_rows(const float* lg, int N, int V, float margin, FilteredLog
         return;
     }
     logits_filter_rows_kernel<<<N, 1024, 0, s>>>(lg, V, margin, out);
+}
+
+// Wave 8: coalesced scalar init kernels (values passed directly in kernarg packet, zero tiny H2D DMA overhead)
+__global__ void __launch_bounds__(1) spec_prime_init_kernel(float* __restrict__ d_conf, int* __restrict__ d_pn, int* __restrict__ d_dr,
+                                       float conf0, int pn, int d1) {
+    if (threadIdx.x == 0) {
+        *d_conf = conf0;
+        *d_pn = pn;
+        *d_dr = d1;
+    }
+}
+
+__global__ void __launch_bounds__(1) spec_commit_init_kernel(int* __restrict__ d_keep, int* __restrict__ d_next_tok_slot,
+                                        int keep, int next_tok) {
+    if (threadIdx.x == 0) {
+        *d_keep = keep;
+        *d_next_tok_slot = next_tok;
+    }
+}
+
+__global__ void __launch_bounds__(1) write_scalar_i32_kernel(int* __restrict__ dst, int val) {
+    if (threadIdx.x == 0) {
+        *dst = val;
+    }
+}
+
+struct GatherRowIdx32 {
+    int idx[32];
+};
+
+__global__ void __launch_bounds__(256) gather_rows_f32_vec4_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    GatherRowIdx32 rows, int n_rows, int D4) {
+    const int r = blockIdx.y;
+    if (r >= n_rows) return;
+    const int src_row = rows.idx[r];
+    const float4* s4 = reinterpret_cast<const float4*>(src) + static_cast<size_t>(src_row) * D4;
+    float4* d4 = reinterpret_cast<float4*>(dst) + static_cast<size_t>(r) * D4;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D4; i += gridDim.x * blockDim.x) {
+        d4[i] = s4[i];
+    }
+}
+
+__global__ void __launch_bounds__(256) gather_rows_f32_scalar_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    GatherRowIdx32 rows, int n_rows, int D) {
+    const int r = blockIdx.y;
+    if (r >= n_rows) return;
+    const int src_row = rows.idx[r];
+    const float* sr = src + static_cast<size_t>(src_row) * D;
+    float* dr = dst + static_cast<size_t>(r) * D;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D; i += gridDim.x * blockDim.x) {
+        dr[i] = sr[i];
+    }
+}
+
+void spec_prime_init(float* d_conf, int* d_pn, int* d_dr, float conf0, int pn, int d1, cudaStream_t s) {
+    spec_prime_init_kernel<<<1, 1, 0, s>>>(d_conf, d_pn, d_dr, conf0, pn, d1);
+}
+
+void spec_commit_init(int* d_keep, int* d_next_tok_slot, int keep, int next_tok, cudaStream_t s) {
+    spec_commit_init_kernel<<<1, 1, 0, s>>>(d_keep, d_next_tok_slot, keep, next_tok);
+}
+
+void write_scalar_i32(int* dst, int val, cudaStream_t s) {
+    write_scalar_i32_kernel<<<1, 1, 0, s>>>(dst, val);
+}
+
+void gather_rows_f32(const float* src, float* dst, const int* h_row_idx, int n_rows, int D, cudaStream_t s) {
+    if (n_rows <= 0 || D <= 0) return;
+    const bool vec4 = ((D & 3) == 0) && is_aligned16(src) && is_aligned16(dst);
+    const int D4 = D >> 2;
+    for (int base = 0; base < n_rows; base += 32) {
+        const int chunk = (n_rows - base < 32) ? (n_rows - base) : 32;
+        GatherRowIdx32 rows{};
+        for (int j = 0; j < chunk; ++j) rows.idx[j] = h_row_idx[base + j];
+        float* dst_chunk = dst + static_cast<size_t>(base) * D;
+        if (vec4) {
+            const int gx = (D4 + 255) / 256;
+            gather_rows_f32_vec4_kernel<<<dim3(gx, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D4);
+        } else {
+            const int gx = (D + 255) / 256;
+            gather_rows_f32_scalar_kernel<<<dim3(gx, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D);
+        }
+    }
 }
 
 }  // namespace strata::q4lite::gpu

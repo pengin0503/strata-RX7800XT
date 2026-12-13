@@ -39,4 +39,11 @@ static_assert(sizeof(FilteredLogitsRow) == 2112, "FilteredLogitsRow layout (8 ro
 
 void logits_filter_rows(const float* lg, int N, int V, float margin, FilteredLogitsRow* out, cudaStream_t s);
 
+// Wave 8/11: coalesced scalar init kernels replacing tiny 4B host-to-device cudaMemcpyAsync calls
+void spec_prime_init(float* d_conf, int* d_pn, int* d_dr, float conf0, int pn, int d1, cudaStream_t s);
+void spec_commit_init(int* d_keep, int* d_next_tok_slot, int keep, int next_tok, cudaStream_t s);
+void write_scalar_i32(int* dst, int val, cudaStream_t s);
+// Wave 8: single-launch batched row gather for segmented logits (chunked up to 32 rows per kernarg packet, zero H2D alloc)
+void gather_rows_f32(const float* src, float* dst, const int* h_row_idx, int n_rows, int D, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

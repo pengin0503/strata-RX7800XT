@@ -32,6 +32,7 @@ import math
 import os
 import struct
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -128,6 +129,53 @@ BUILD_SPECS: Dict[str, Dict[str, Any]] = {
         "experts_gb_max": 33.00,
     },
 }
+
+
+def _empty_gpu_cache() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        torch.save(obj, tmp_name)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_ridge_solve(G: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    try:
+        return torch.linalg.solve(G, B)
+    except RuntimeError:
+        return torch.linalg.lstsq(G, B).solution
 
 
 def codes_for_rank(build: str, rank: int) -> Tuple[str, str]:
@@ -289,7 +337,7 @@ def _encode_expert_worker(
     H_gu_layer_h64 = H_gu_layer_h64_cpu.to(dev)
     H_dn_mean = H_dn_layer_mean_cpu.to(dev)
     s_in = s_in_cpu.to(dev)
-    inv_s_in = 1.0 / s_in
+    inv_s_in = 1.0 / s_in.clamp(min=1e-6)
     s_in_outer = s_in.unsqueeze(1) * s_in.unsqueeze(0)
 
     layer_dir = out_dir / "encoded_layers" / f"layer_{layer_idx:02d}"
@@ -352,8 +400,8 @@ def _encode_expert_worker(
         else:
             H_dn = H_dn_mean
         s_dn = compute_macaq_smooth_scale(torch.diag(H_dn), W_dn.abs().amax(dim=0), alpha=0.5)
-        s_dn_f16 = s_dn.to(torch.float16)
-        s_dn_eff = s_dn_f16.to(torch.float32)
+        s_dn_f16 = s_dn.clamp(min=1e-4, max=65504.0).to(torch.float16)
+        s_dn_eff = s_dn_f16.to(torch.float32).clamp(min=1e-4)
         W_dn_t_all[li] = (W_dn * s_dn_eff.unsqueeze(0)).to(torch.bfloat16)
         H_dn_all[li] = H_dn / (s_dn_eff.unsqueeze(1) * s_dn_eff.unsqueeze(0))
         sb = s_dn_f16.cpu().numpy().tobytes()
@@ -397,13 +445,10 @@ def _encode_expert_worker(
             assert pad_len >= 0
             fname = f"{b}_e{e:03d}.bin"
             fpath = layer_dir / fname
-            with open(fpath, "wb") as f:
-                f.write(raw_body)
-                if pad_len:
-                    f.write(b"\x00" * pad_len)
+            _atomic_write_bytes(fpath, raw_body + (b"\x00" * pad_len if pad_len else b""))
             saved_meta[(b, e)] = (cg, cd, aligned_b, dn_off, str(fpath))
 
-    torch.cuda.empty_cache()
+    _empty_gpu_cache()
     return {"saved": saved_meta}
 
 
@@ -448,7 +493,7 @@ def _macaq_r_compensate_worker(
         gu = F.linear(ze, w_gu)
         g, u = gu[:, :1536].to(torch.float32), gu[:, 1536:].to(torch.float32)
         h = torch.clamp(F.silu(g), max=10.0) * torch.clamp(u, min=-10.0, max=10.0)
-        h_s = (h / sq_xd_dn.unsqueeze(0)).to(torch.bfloat16)
+        h_s = (h / sq_xd_dn.clamp(min=1e-6).unsqueeze(0)).to(torch.bfloat16)
         ye = F.linear(h_s, w_dn).to(torch.float32)
         z_q.index_add_(0, tm, ye * we)
 
@@ -458,10 +503,11 @@ def _macaq_r_compensate_worker(
     # 1. Solve damped ridge regression for routed_expert_up_proj: (W_rup + dW) @ z_q ≈ W_rup @ z_ref
     R1 = (z_ref - z_q) @ w_rup.T  # [T, 3072]
     G_z = z_q.T @ z_q             # [1536, 1536]
-    lam1 = max(float(torch.diag(G_z).mean().item()) * 0.08, 1e-4)
+    diag1 = float(torch.diag(G_z).mean().item())
+    lam1 = max(diag1 * 0.08, 1e-4) if math.isfinite(diag1) else 1e-4
     idx_1536 = torch.arange(1536, device=dev)
     G_z[idx_1536, idx_1536] += lam1
-    dW_rup = torch.linalg.solve(G_z, z_q.T @ R1).T * 0.65  # [3072, 1536], conservative 0.65 damping
+    dW_rup = _safe_ridge_solve(G_z, z_q.T @ R1).T * 0.65  # [3072, 1536], conservative 0.65 damping
     w_rup_comp = w_rup + dW_rup
 
     # 2. Absorb remaining correlated residual into Q8 shared_experts.down_proj!
@@ -472,16 +518,18 @@ def _macaq_r_compensate_worker(
     s_d = s_d_cpu.to(dev, dtype=torch.float32)
     h_sh = (F.silu(F.linear(cur, s_g).to(torch.float32)) * F.linear(cur, s_u).to(torch.float32))  # [T, 1536]
     G_sh = h_sh.T @ h_sh
-    lam2 = max(float(torch.diag(G_sh).mean().item()) * 0.12, 1e-4)
+    diag2 = float(torch.diag(G_sh).mean().item())
+    lam2 = max(diag2 * 0.12, 1e-4) if math.isfinite(diag2) else 1e-4
     G_sh[idx_1536, idx_1536] += lam2
-    dW_sd = torch.linalg.solve(G_sh, h_sh.T @ R2).T * 0.50  # [3072, 1536]
+    dW_sd = _safe_ridge_solve(G_sh, h_sh.T @ R2).T * 0.50  # [3072, 1536]
     s_d_comp = s_d + dW_sd
 
     err_after = float((R2 - h_sh @ dW_sd.T).pow(2).mean().item())
-    torch.save(w_rup_comp.cpu().to(torch.bfloat16), macaq_dir / f"layer_{layer_idx:02d}_{build}_rup.pt")
-    torch.save(s_d_comp.cpu().to(torch.bfloat16), macaq_dir / f"layer_{layer_idx:02d}_{build}_shexp_down.pt")
-    torch.cuda.empty_cache()
-    return {"err_before": err_before, "err_after": err_after, "reduction_pct": 100.0 * (1.0 - err_after / max(err_before, 1e-12))}
+    _atomic_torch_save(w_rup_comp.cpu().to(torch.bfloat16), macaq_dir / f"layer_{layer_idx:02d}_{build}_rup.pt")
+    _atomic_torch_save(s_d_comp.cpu().to(torch.bfloat16), macaq_dir / f"layer_{layer_idx:02d}_{build}_shexp_down.pt")
+    _empty_gpu_cache()
+    red_pct = 100.0 * (1.0 - err_after / max(err_before, 1e-12)) if (math.isfinite(err_before) and math.isfinite(err_after)) else 0.0
+    return {"err_before": err_before, "err_after": err_after, "reduction_pct": red_pct}
 
 
 def run_stream_encode(
@@ -495,6 +543,8 @@ def run_stream_encode(
 ) -> None:
     """Single-pass layer-streamed BF16 capture + 4-GPU parallel in-HBM encode across all 42 layers!"""
     t_start = time.time()
+    if not torch.cuda.is_available():
+        raise RuntimeError("No CUDA/ROCm GPU detected (torch.cuda.is_available() is False)")
     n_gpus = max(1, torch.cuda.device_count())
     print(f"[Pipeline] Starting stream-encode on {n_gpus} GPU(s) | builds={builds} | n_cal_seqs={n_cal_seqs} | max_flips={max_flips}", flush=True)
 
@@ -503,6 +553,8 @@ def run_stream_encode(
     seqs = cal_data["seqs"][:n_cal_seqs]
     seq_len = int(cal_data["seq_len"])
     n_seqs = len(seqs)
+    if n_seqs == 0:
+        raise ValueError("calibration.json contains no sequences")
     total_tokens = n_seqs * seq_len
     print(f"[Pipeline] Loaded {n_seqs} calibration sequences x {seq_len} = {total_tokens:,} tokens", flush=True)
 
@@ -523,7 +575,7 @@ def run_stream_encode(
 
     sec2_bytes, engram_sha = build_section2_hot_engram_seed(engram_q8_path, engram_counts, meta)
     sec2_path = work_dir / "section2_hot_engram.bin"
-    sec2_path.write_bytes(sec2_bytes)
+    _atomic_write_bytes(sec2_path, sec2_bytes)
     print(f"[Pipeline] Built 64 MiB Section 2 hot-Engram seed (engram_sha={engram_sha.hex()[:16]}...)", flush=True)
 
     # Embed all calibration sequences on host RAM: [n_seqs, seq_len, 4, 3072] BF16
@@ -536,7 +588,7 @@ def run_stream_encode(
         e0 = F.embedding(tok_t, emb_w)  # [T, 3072]
         X_host[idx] = e0.unsqueeze(1).expand(seq_len, 4, 3072).cpu()
     del emb_w
-    torch.cuda.empty_cache()
+    _empty_gpu_cache()
 
     pos = torch.arange(seq_len, device="cuda:0", dtype=torch.int64)
     rank_maps: Dict[int, List[int]] = {}
@@ -548,7 +600,7 @@ def run_stream_encode(
 
     # Check resume state (completed layers)
     done_layers_file = work_dir / "done_layers.json"
-    done_layers = json.loads(done_layers_file.read_text()) if done_layers_file.is_file() else {}
+    done_layers = json.loads(done_layers_file.read_text(encoding="utf-8")) if done_layers_file.is_file() else {}
 
     for il in range(model.n_layers):
         t_l = time.time()
@@ -627,7 +679,7 @@ def run_stream_encode(
 
             # Accumulate layer-wide latent Hessian once per seq
             w_tok_sum = (topk_w * topk_w).sum(dim=-1)  # [T]
-            zf_all = z.to(torch.float32) * torch.sqrt(w_tok_sum).unsqueeze(-1)
+            zf_all = z.to(torch.float32) * torch.sqrt(w_tok_sum.clamp(min=0.0)).unsqueeze(-1)
             H_gu_layer.add_(zf_all.T @ zf_all)
 
             for e in torch.unique(topk_idx).tolist():
@@ -646,7 +698,7 @@ def run_stream_encode(
 
                 # Accumulate per-expert Hessians in HBM (only 9.66 GB total for all 512 experts!)
                 # Keep per-expert H_dn on CPU/GPU cleanly (on 96 GB GPU: 512 * 9.44 MB = 4.83 GB fits easily!)
-                sw = torch.sqrt(w2).unsqueeze(-1)
+                sw = torch.sqrt(w2.clamp(min=0.0)).unsqueeze(-1)
                 hf = h * sw
                 h_cov = hf.T @ hf
                 H_dn_sum.add_(h_cov)
@@ -692,7 +744,7 @@ def run_stream_encode(
         w_rdown_f = w_rdown.to(torch.float32) * s_in.unsqueeze(1)  # [1536, 3072]
         w_rdown_folded = torch.einsum("ab,nbc->nac", H64, w_rdown_f.reshape(24, 64, 3072)).reshape(1536, 3072)
         folded_path = macaq_dir / f"layer_{il:02d}_routed_down_folded.pt"
-        torch.save(w_rdown_folded.cpu().to(torch.bfloat16), folded_path)
+        _atomic_torch_save(w_rdown_folded.cpu().to(torch.bfloat16), folded_path)
 
         # Compute folded latent activations z_folded_res for MACaQ-R
         cur_res_cpu = torch.cat(res_cur_list, dim=0)
@@ -716,7 +768,7 @@ def run_stream_encode(
         del gu_all, dn_all, H_gu_per_e, H_dn_per_e, H_gu_layer, H_dn_sum, H_dn_mean, w_router, b_corr, w_rdown, w_rup, s_g, s_u, s_d
         model.loader.clear_gpu_cache()
         model.loader.cache_enabled = False
-        torch.cuda.empty_cache()
+        _empty_gpu_cache()
 
         t_enc = time.time()
         print(f"[Layer {il:02d}/41] Capture done ({t_enc-t_l:.1f}s, {n_active}/512 experts hit). Encoding 512 experts across {n_gpus} GPUs...", flush=True)
@@ -802,10 +854,10 @@ def run_stream_encode(
         )
 
     # Save metadata for packing & Scale-QAT
-    (work_dir / "rank_maps.json").write_text(json.dumps(rank_maps), encoding="utf-8")
-    (work_dir / "latent_scales.json").write_text(json.dumps(latent_scales), encoding="utf-8")
-    (work_dir / "expert_meta.json").write_text(json.dumps(all_expert_meta), encoding="utf-8")
-    (work_dir / "engram_sha.txt").write_text(engram_sha.hex(), encoding="utf-8")
+    _atomic_write_text(work_dir / "rank_maps.json", json.dumps(rank_maps))
+    _atomic_write_text(work_dir / "latent_scales.json", json.dumps(latent_scales))
+    _atomic_write_text(work_dir / "expert_meta.json", json.dumps(all_expert_meta))
+    _atomic_write_text(work_dir / "engram_sha.txt", engram_sha.hex())
     print(f"\n[Pipeline] STREAM-ENCODE COMPLETE for ALL 42 layers in {(time.time()-t_start)/60:.1f} min!", flush=True)
 
 
@@ -832,10 +884,10 @@ def pack_single_build(
     idx = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
     wm = idx["weight_map"]
     meta_engram = compute_engram_metadata(model_dir)
-    engram_sha = bytes.fromhex((work_dir / "engram_sha.txt").read_text().strip())
+    engram_sha = bytes.fromhex((work_dir / "engram_sha.txt").read_text(encoding="utf-8").strip())
     sec2_bytes = (work_dir / "section2_hot_engram.bin").read_bytes()
-    expert_meta = json.loads((work_dir / "expert_meta.json").read_text())[build]
-    rank_maps = json.loads((work_dir / "rank_maps.json").read_text())
+    expert_meta = json.loads((work_dir / "expert_meta.json").read_text(encoding="utf-8"))[build]
+    rank_maps = json.loads((work_dir / "rank_maps.json").read_text(encoding="utf-8"))
     macaq_dir = work_dir / "macaq_patches"
 
     # Build Section 1 (Contiguous GPU Trunk Arena: Layer 0..41 non-routed + 5-layer DFly2 + embed + head)
@@ -867,111 +919,120 @@ def pack_single_build(
     handles: Dict[str, Any] = {}
     trunk_index = []
 
-    writer = StrataWriter(str(out_path), profile=PROFILE_TIERED, engram_shard_sha256=engram_sha)
+    tmp_out_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    try:
+        writer = StrataWriter(str(tmp_out_path), profile=PROFILE_TIERED, engram_shard_sha256=engram_sha)
 
-    # First write Section 1 streaming so we never duplicate 6 GB in RAM
-    # Wait: Section 0 manifest must include trunk_index, so we write Sections 1..5 first and manifest (Sec 0) at end,
-    # which is 100% valid in .strata v1.0 since Section 0 entry in the 4 KiB header frame records its exact file_offset!
-    sec1 = writer.begin_streaming_section(section_id=1)
-    for k in trunk_keys:
-        # Priority: Scale-QAT override -> MACaQ folded routed_down -> MACaQ-R compensated routed_up/shared_down -> BF16
-        if k in qat_overrides:
-            t = qat_overrides[k]
-        elif k.endswith(".mlp.routed_expert_down_proj.weight"):
-            il = int(k.split(".")[2])
-            t = torch.load(macaq_dir / f"layer_{il:02d}_routed_down_folded.pt", map_location="cpu", weights_only=True)
-        elif k.endswith(".mlp.routed_expert_up_proj.weight") and (macaq_dir / f"layer_{int(k.split('.')[2]):02d}_{build}_rup.pt").is_file():
-            il = int(k.split(".")[2])
-            t = torch.load(macaq_dir / f"layer_{il:02d}_{build}_rup.pt", map_location="cpu", weights_only=True)
-        elif k.endswith(".mlp.shared_experts.down_proj.weight") and (macaq_dir / f"layer_{int(k.split('.')[2]):02d}_{build}_shexp_down.pt").is_file():
-            il = int(k.split(".")[2])
-            t = torch.load(macaq_dir / f"layer_{il:02d}_{build}_shexp_down.pt", map_location="cpu", weights_only=True)
-        else:
-            fname = wm[k]
-            if fname not in handles:
-                if len(handles) >= 6:
-                    handles.clear()
-                handles[fname] = safe_open(str(model_dir / fname), framework="pt", device="cpu")
-            t = handles[fname].get_tensor(k)
-        raw, fmt = encode_trunk_tensor(k, t, spec["mla_code"], spec["dense0_code"], spec["dfly_code"])
-        # 64-byte align each tensor inside Section 1
-        rem = sec1.length % 64
-        if rem:
-            sec1.write(b"\x00" * (64 - rem))
-        off = sec1.write(raw)
-        trunk_index.append({"name": k, "format": fmt, "shape": list(t.shape), "offset": off, "bytes": len(raw)})
-    handles.clear()
-    sec1_ent = sec1.finish()
-    print(f"[Pack {build}] Section 1 GPU Trunk: {sec1_ent.byte_length/1e9:.2f} GB ({len(trunk_index)} tensors)", flush=True)
+        # First write Section 1 streaming so we never duplicate 6 GB in RAM
+        # Wait: Section 0 manifest must include trunk_index, so we write Sections 1..5 first and manifest (Sec 0) at end,
+        # which is 100% valid in .strata v1.0 since Section 0 entry in the 4 KiB header frame records its exact file_offset!
+        sec1 = writer.begin_streaming_section(section_id=1)
+        for k in trunk_keys:
+            # Priority: Scale-QAT override -> MACaQ folded routed_down -> MACaQ-R compensated routed_up/shared_down -> BF16
+            if k in qat_overrides:
+                t = qat_overrides[k]
+            elif k.endswith(".mlp.routed_expert_down_proj.weight"):
+                il = int(k.split(".")[2])
+                t = torch.load(macaq_dir / f"layer_{il:02d}_routed_down_folded.pt", map_location="cpu", weights_only=True)
+            elif k.endswith(".mlp.routed_expert_up_proj.weight") and (macaq_dir / f"layer_{int(k.split('.')[2]):02d}_{build}_rup.pt").is_file():
+                il = int(k.split(".")[2])
+                t = torch.load(macaq_dir / f"layer_{il:02d}_{build}_rup.pt", map_location="cpu", weights_only=True)
+            elif k.endswith(".mlp.shared_experts.down_proj.weight") and (macaq_dir / f"layer_{int(k.split('.')[2]):02d}_{build}_shexp_down.pt").is_file():
+                il = int(k.split(".")[2])
+                t = torch.load(macaq_dir / f"layer_{il:02d}_{build}_shexp_down.pt", map_location="cpu", weights_only=True)
+            else:
+                fname = wm[k]
+                if fname not in handles:
+                    if len(handles) >= 6:
+                        handles.clear()
+                    handles[fname] = safe_open(str(model_dir / fname), framework="pt", device="cpu")
+                t = handles[fname].get_tensor(k)
+            raw, fmt = encode_trunk_tensor(k, t, spec["mla_code"], spec["dense0_code"], spec["dfly_code"])
+            # 64-byte align each tensor inside Section 1
+            rem = sec1.length % 64
+            if rem:
+                sec1.write(b"\x00" * (64 - rem))
+            off = sec1.write(raw)
+            trunk_index.append({"name": k, "format": fmt, "shape": list(t.shape), "offset": off, "bytes": len(raw)})
+        handles.clear()
+        sec1_ent = sec1.finish()
+        print(f"[Pack {build}] Section 1 GPU Trunk: {sec1_ent.byte_length/1e9:.2f} GB ({len(trunk_index)} tensors)", flush=True)
 
-    # Section 2: 64 MiB Embedded Hot-Engram Seed Cache
-    sec2_ent = writer.write_section_bytes(2, sec2_bytes)
+        # Section 2: 64 MiB Embedded Hot-Engram Seed Cache
+        sec2_ent = writer.write_section_bytes(2, sec2_bytes)
 
-    # Section 3 (Rank Map & Expert Directory) + Section 4 (Rank-Ordered Expert Body Arena)
-    # Build directory entries with exact sequential offsets inside Section 4
-    dir_entries: List[StrataExpertEntry] = []
-    cur_off = 0
-    for item in expert_meta:
-        ent = StrataExpertEntry(
-            expert_id=int(item["expert_id"]),
-            gu_code_id=CODE_IDS[item["gu_code"]],
-            dn_code_id=CODE_IDS[item["dn_code"]],
-            cluster_id=0,
-            flags=0,
-            body_offset=cur_off,
-            body_bytes=int(item["body_bytes"]),
-            dn_offset=int(item["dn_offset"]),
+        # Section 3 (Rank Map & Expert Directory) + Section 4 (Rank-Ordered Expert Body Arena)
+        # Build directory entries with exact sequential offsets inside Section 4
+        dir_entries: List[StrataExpertEntry] = []
+        cur_off = 0
+        for item in expert_meta:
+            ent = StrataExpertEntry(
+                expert_id=int(item["expert_id"]),
+                gu_code_id=CODE_IDS[item["gu_code"]],
+                dn_code_id=CODE_IDS[item["dn_code"]],
+                cluster_id=0,
+                flags=0,
+                body_offset=cur_off,
+                body_bytes=int(item["body_bytes"]),
+                dn_offset=int(item["dn_offset"]),
+            )
+            dir_entries.append(ent)
+            cur_off += int(item["body_bytes"])
+
+        sec3_bytes = b"".join(e.pack() for e in dir_entries)
+        sec3_ent = writer.write_section_bytes(3, sec3_bytes)
+
+        sec4 = writer.begin_streaming_section(section_id=4)
+        for item in expert_meta:
+            data = Path(item["bin_path"]).read_bytes()
+            assert len(data) == int(item["body_bytes"])
+            sec4.write(data)
+        sec4_ent = sec4.finish()
+        exp_gb = sec4_ent.byte_length / 1e9
+        print(
+            f"[Pack {build}] Section 4 Routed Experts: {exp_gb:.2f} GB ({sec4_ent.byte_length/(1024**3):.2f} GiB) "
+            f"[Cap: {spec['experts_gb_max']:.2f} GB]",
+            flush=True,
         )
-        dir_entries.append(ent)
-        cur_off += int(item["body_bytes"])
+        assert exp_gb <= spec["experts_gb_max"], f"{build} exceeded expert cap: {exp_gb:.2f} > {spec['experts_gb_max']}"
 
-    sec3_bytes = b"".join(e.pack() for e in dir_entries)
-    sec3_ent = writer.write_section_bytes(3, sec3_bytes)
+        # Section 5: Golden Self-Check Vectors
+        pairs = [(b[2], b[3]) for b in spec["bands"]]
+        sec5_bytes = pack_selfcheck_section(pairs)
+        sec5_ent = writer.write_section_bytes(5, sec5_bytes)
 
-    sec4 = writer.begin_streaming_section(section_id=4)
-    for item in expert_meta:
-        data = Path(item["bin_path"]).read_bytes()
-        assert len(data) == int(item["body_bytes"])
-        sec4.write(data)
-    sec4_ent = sec4.finish()
-    exp_gb = sec4_ent.byte_length / 1e9
-    print(
-        f"[Pack {build}] Section 4 Routed Experts: {exp_gb:.2f} GB ({sec4_ent.byte_length/(1024**3):.2f} GiB) "
-        f"[Cap: {spec['experts_gb_max']:.2f} GB]",
-        flush=True,
-    )
-    assert exp_gb <= spec["experts_gb_max"], f"{build} exceeded expert cap: {exp_gb:.2f} > {spec['experts_gb_max']}"
+        # Section 0: ZSTD-compressed Manifest (graph params, engram maps, tokenizer, chat template, trunk index)
+        tok_json = (model_dir / "tokenizer.json").read_text(encoding="utf-8") if (model_dir / "tokenizer.json").is_file() else ""
+        chat_tmpl = (model_dir / "chat_template.jinja").read_text(encoding="utf-8") if (model_dir / "chat_template.jinja").is_file() else ""
+        manifest = {
+            "format": "strata/1.0",
+            "build": build,
+            "model_repo": "tencent/Hy4-flash",
+            "model_revision": "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
+            "config": cfg,
+            "engram_meta": meta_engram,
+            "default_engram_shard": "Hy4-Flash-Engram-Q8.strata",
+            "default_engram_shard_sha256": engram_sha.hex(),
+            "s_xform": {"gate_up": 2, "down": 1, "folded_into_routed_down": True},
+            "trunk_tensors": trunk_index,
+            "n_moe_layers": 41,
+            "n_experts_per_layer": 512,
+            "chat_template": chat_tmpl,
+            "tokenizer_json": tok_json,
+        }
+        writer.write_manifest(manifest)
+        writer.finalize()
 
-    # Section 5: Golden Self-Check Vectors
-    pairs = [(b[2], b[3]) for b in spec["bands"]]
-    sec5_bytes = pack_selfcheck_section(pairs)
-    sec5_ent = writer.write_section_bytes(5, sec5_bytes)
-
-    # Section 0: ZSTD-compressed Manifest (graph params, engram maps, tokenizer, chat template, trunk index)
-    tok_json = (model_dir / "tokenizer.json").read_text(encoding="utf-8") if (model_dir / "tokenizer.json").is_file() else ""
-    chat_tmpl = (model_dir / "chat_template.jinja").read_text(encoding="utf-8") if (model_dir / "chat_template.jinja").is_file() else ""
-    manifest = {
-        "format": "strata/1.0",
-        "build": build,
-        "model_repo": "tencent/Hy4-flash",
-        "model_revision": "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
-        "config": cfg,
-        "engram_meta": meta_engram,
-        "default_engram_shard": "Hy4-Flash-Engram-Q8.strata",
-        "default_engram_shard_sha256": engram_sha.hex(),
-        "s_xform": {"gate_up": 2, "down": 1, "folded_into_routed_down": True},
-        "trunk_tensors": trunk_index,
-        "n_moe_layers": 41,
-        "n_experts_per_layer": 512,
-        "chat_template": chat_tmpl,
-        "tokenizer_json": tok_json,
-    }
-    writer.write_manifest(manifest)
-    writer.finalize()
-
+        verify_strata_file(str(tmp_out_path), verify_hashes=False)
+        os.replace(tmp_out_path, out_path)
+    except BaseException:
+        try:
+            tmp_out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     total_b = os.path.getsize(out_path)
     print(f"[Pack {build}] Verifying header & 4 KiB alignment -> {total_b/1e9:.2f} GB ({total_b/(1024**3):.2f} GiB) in {time.time()-t0:.1f}s", flush=True)
-    verify_strata_file(str(out_path), verify_hashes=False)
     return out_path
 
 

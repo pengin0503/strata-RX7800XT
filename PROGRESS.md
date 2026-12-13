@@ -449,6 +449,52 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 
 ---
 
+# Thinking-Budget Quality Harness & Sweep (`task_quality_harness` + `think_budget_sweep`)
+
+### Step A — Extend `tools/task_quality_harness.py`
+- Added CLI flags `--reasoning-budget`, `--temperature`, `--seed`, `--repeats`.
+- Added per-item fields `finish_reason`, `answer_truncated`, `completion_tokens`, `decode_tok_s_approx` (plus `repeat` and `pass_rate` when `repeats > 1`).
+- Added summary fields `conditions` (including `server_auto_cap` and `dataset_sha256`), `answer_truncation_rate`, `think_truncation_rate`, `think_tokens_median`, `answer_tokens_median`, `aggregate_output_tok_s`, `overall_pass`, `overall_pass_rate`, `ja_pass_at_1`, `category_pass_counts`, and `item_pass_rates` (when `repeats > 1`), while preserving all existing summary keys and GOLD/SILVER/REJECT grade logic.
+- Added loud startup warning when no `--reasoning-budget` is set and `max_tokens >= 1024`.
+- Fixed `run_code_tests` isolated (`-I`) runner to insert temp dir into `sys.path` so `from solution import *` works under Python 3.12 `-I`.
+- Verified: `python3 tools/task_quality_harness.py --self-test` -> `task_quality_harness self-test OK`.
+
+### Step B & C — Create `tools/think_budget_sweep.py` and Run Mock Proof
+- Created `tools/think_budget_sweep.py` (stdlib-only) with 5 default arms (`server_reserve_2048`, `app_default_8192`, `budget768`, `budget2048`, `budget4096`), `--arms` subsetting, `--mock` ephemeral localhost stub server (SSE + JSON), and outputs `<arm>.json`, `sweep.json`, and `sweep.md`.
+- Proof command:
+  ```bash
+  python3 tools/think_budget_sweep.py --mock --repeats 1 --out-dir bench-proof
+  ```
+- Verified `bench-proof/sweep.json` and `bench-proof/sweep.md` exist with all 5 arms. Head of `bench-proof/sweep.md` (mock plumbing proof only):
+  ```markdown
+  # Thinking-Budget Sweep Summary
+
+  > **MOCK MODE**: Results below were generated against the local stub server (plumbing proof only, not real GPU/model measurements).
+
+  > **Caution**: 18 items means 1 item = 5.6pp; treat small deltas as noise and prefer `repeats >= 3` for decisions.
+
+  | Arm | Overall Pass % | JA Score Mean | Code Pass | Reason Pass | Answer Trunc % | Think Trunc % | Median Think Tok | Total Wall (s) | Aggregate Output (tok/s) |
+  | --- | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: |
+  | `server_reserve_2048` | 5.6% | 66.7 | 0/6 | 0/6 | 0.0% | 0.0% | 90.0 | 0.06 | 37741.94 |
+  | `app_default_8192` | 5.6% | 66.7 | 0/6 | 0/6 | 0.0% | 0.0% | 150.0 | 0.05 | 65769.23 |
+  | `budget768` | 5.6% | 66.7 | 0/6 | 0/6 | 0.0% | 0.0% | 120.0 | 0.05 | 53333.33 |
+  | `budget2048` | 5.6% | 66.7 | 0/6 | 0/6 | 0.0% | 0.0% | 120.0 | 0.05 | 57600.00 |
+  | `budget4096` | 5.6% | 66.7 | 0/6 | 0/6 | 0.0% | 0.0% | 120.0 | 0.05 | 55384.62 |
+  ```
+
+### Step D — Win11 Runner & How-To Doc
+- Created `tools/RUN-THINK-BUDGET-SWEEP-WIN11.ps1` (default `-Port 8095`, `-Repeats 3`, enforces Win11 WDDM invariants, writes to `bench-results/think-budget-sweep/<yyyyMMdd-HHmmss>/`).
+- Created `docs/research/think-budget-sweep-howto.md` covering arm definitions, `answer_room` interaction, PC run instructions, and table reading order.
+
+### Step E — Unit Tests & Self-Test
+- Created `tools/test_task_quality_harness.py` (payload `reasoning_budget_tokens` inclusion/omission, `compute_server_auto_cap` for 2048 -> 1536 and 8192 -> 6144, and summary truncation rates / medians / repeats aggregation).
+- Created `tools/test_think_budget_sweep.py` (`render_sweep_md` columns & arm order + `--mock` end-to-end 5-arm smoke test on ephemeral port).
+- Test results:
+  - `python3 -m pytest ...` -> `No module named pytest` in `/usr/bin/python3`; ran `python3 -m unittest tools/test_task_quality_harness.py tools/test_think_budget_sweep.py -v` -> **Ran 5 tests in 5.010s, OK**.
+  - `python3 tools/task_quality_harness.py --self-test` -> **task_quality_harness self-test OK**.
+
+---
+
 # App control sliders (feat/app-control-sliders, BRIEF.md 2026-12-10)
 
 ## Session start (starting)

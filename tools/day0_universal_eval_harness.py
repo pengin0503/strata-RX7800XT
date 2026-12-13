@@ -37,10 +37,13 @@ import ctypes
 import datetime as dt
 import json
 import math
+import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -257,18 +260,38 @@ def evaluate_roofline(
     hw: roofline_mod.Gfx1101HardwareSpec = RX7800XT_SPEC,
 ) -> Dict[str, Any]:
     """Evaluate measured decode/prefill tok/s against RX 7800 XT physical roofline."""
-    if meas.decode_tok_s < 0 or meas.prefill_tok_s < 0:
-        raise ValueError("Measured decode_tok_s and prefill_tok_s must be >= 0")
+    if (
+        not math.isfinite(meas.decode_tok_s)
+        or not math.isfinite(meas.prefill_tok_s)
+        or meas.decode_tok_s < 0
+        or meas.prefill_tok_s < 0
+    ):
+        raise ValueError("Measured decode_tok_s and prefill_tok_s must be finite and >= 0")
 
     decode_mb = model.decode_traffic_mb_per_tok()
     prefill_gflops = model.prefill_gflops_per_tok()
+    if not math.isfinite(decode_mb) or decode_mb <= 0.0:
+        raise ValueError(f"decode_traffic_mb_per_tok must be finite and > 0, got {decode_mb}")
+    if not math.isfinite(prefill_gflops) or prefill_gflops <= 0.0:
+        raise ValueError(f"prefill_gflops_per_tok must be finite and > 0, got {prefill_gflops}")
+    for _hw_name, _hw_val in (
+        ("peak_bw_gb_s", hw.peak_bw_gb_s),
+        ("sustained_bw_gb_s", hw.sustained_bw_gb_s),
+        ("fp16_wmma_peak_tflops", hw.fp16_wmma_peak_tflops),
+        ("fp16_wmma_212w_tflops", hw.fp16_wmma_212w_tflops),
+    ):
+        if not math.isfinite(_hw_val) or _hw_val <= 0.0:
+            raise ValueError(f"Hardware spec {_hw_name} must be finite and > 0, got {_hw_val}")
 
     # Physical ceilings
     decode_ar_peak_ceiling = (hw.peak_bw_gb_s * 1000.0) / decode_mb
     decode_ar_sustained_ceiling = (hw.sustained_bw_gb_s * 1000.0) / decode_mb
 
+    mtp_factor = 1.0
     if model.mtp_accepted_length > 1.0:
         mtp_factor = model.mtp_accepted_length * model.mtp_efficiency
+        if not math.isfinite(mtp_factor) or mtp_factor <= 0.0:
+            raise ValueError(f"Invalid MTP factor: {mtp_factor}")
         decode_eff_peak_ceiling = decode_ar_peak_ceiling * mtp_factor
         decode_eff_sustained_ceiling = decode_ar_sustained_ceiling * mtp_factor
     else:
@@ -279,11 +302,7 @@ def evaluate_roofline(
     prefill_212w_ceiling = (hw.fp16_wmma_212w_tflops * 1000.0) / prefill_gflops
 
     # Achieved hardware utilization
-    effective_mb_per_tok = (
-        decode_mb / (model.mtp_accepted_length * model.mtp_efficiency)
-        if model.mtp_accepted_length > 1.0
-        else decode_mb
-    )
+    effective_mb_per_tok = decode_mb / mtp_factor
     achieved_decode_bw_gb_s = (meas.decode_tok_s * effective_mb_per_tok) / 1000.0
     decode_peak_bw_util_pct = (achieved_decode_bw_gb_s / hw.peak_bw_gb_s) * 100.0
     decode_sustained_bw_util_pct = (achieved_decode_bw_gb_s / hw.sustained_bw_gb_s) * 100.0
@@ -360,7 +379,7 @@ def _parse_float_or_none(val: Any) -> Optional[float]:
 
 def load_adlx_json(json_path: Path) -> List[telem_mod.PowerSample]:
     """Load AMD ADLX JSON telemetry samples into win11_hwinfo_telemetry.PowerSample list."""
-    raw = json.loads(json_path.read_text(encoding="utf-8"))
+    raw = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
     if isinstance(raw, dict):
         rows = raw.get("samples") or raw.get("telemetry") or raw.get("metrics") or []
     elif isinstance(raw, list):
@@ -394,7 +413,7 @@ def load_adlx_json(json_path: Path) -> List[telem_mod.PowerSample]:
         samples.append(
             telem_mod.PowerSample(
                 t_mono=t_val,
-                poll_time=int(row.get("poll_time", idx + 1)),
+                poll_time=int(row["poll_time"]) if row.get("poll_time") is not None else (idx + 1),
                 sclk_mhz=_parse_float_or_none(row.get("sclk_mhz", row.get("gpu_clock_mhz"))),
                 mclk_mhz=_parse_float_or_none(row.get("mclk_mhz", row.get("vram_clock_mhz"))),
                 temp_hotspot_c=_parse_float_or_none(row.get("temp_hotspot_c", row.get("gpu_hotspot_temp_c"))),
@@ -444,9 +463,18 @@ def load_adlx_csv(csv_path: Path) -> List[telem_mod.PowerSample]:
                 raw_t = row[c_time].strip()
                 for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%H:%M:%S.%f", "%H:%M:%S"):
                     try:
-                        t_val = dt.datetime.strptime(raw_t, fmt).timestamp()
+                        parsed_dt = dt.datetime.strptime(raw_t, fmt)
+                        if fmt.startswith("%H:"):
+                            t_val = (
+                                parsed_dt.hour * 3600.0
+                                + parsed_dt.minute * 60.0
+                                + parsed_dt.second
+                                + parsed_dt.microsecond / 1e6
+                            )
+                        else:
+                            t_val = parsed_dt.timestamp()
                         break
-                    except ValueError:
+                    except (ValueError, OSError):
                         continue
             if t_val is None:
                 t_val = float(idx)
@@ -478,6 +506,8 @@ def build_synthetic_samples(
     pagefile_pct: Optional[float] = None,
 ) -> List[telem_mod.PowerSample]:
     """Create a 2-point constant-power PowerSample pair for synthetic/mock evaluation."""
+    if not (math.isfinite(gpu_w) and math.isfinite(cpu_pkg_w) and math.isfinite(duration_s)):
+        raise ValueError("Synthetic power sample parameters must be finite")
     dur = max(0.001, duration_s)
     return [
         telem_mod.PowerSample(
@@ -528,8 +558,16 @@ def evaluate_power_telemetry(
     gpu_energy_j = ec["gpu_energy_wh"] * 3600.0
     sys_ac_energy_j = ec["sys_ac_energy_wh"] * 3600.0
 
-    gpu_tok_per_j = (meas.tokens_out / gpu_energy_j) if gpu_energy_j > 0 else 0.0
-    sys_ac_tok_per_j = (meas.tokens_out / sys_ac_energy_j) if sys_ac_energy_j > 0 else 0.0
+    gpu_tok_per_j = (
+        (meas.tokens_out / gpu_energy_j)
+        if (math.isfinite(gpu_energy_j) and gpu_energy_j > 0.0)
+        else 0.0
+    )
+    sys_ac_tok_per_j = (
+        (meas.tokens_out / sys_ac_energy_j)
+        if (math.isfinite(sys_ac_energy_j) and sys_ac_energy_j > 0.0)
+        else 0.0
+    )
 
     return {
         "source": telemetry_source,
@@ -614,11 +652,11 @@ def build_wddm_snapshot(
 ) -> WddmMemorySnapshot:
     """Assemble a WddmMemorySnapshot from overrides, telemetry samples, and OS probe."""
     vram_candidates: List[float] = []
-    if override_vram_mib is not None:
+    if override_vram_mib is not None and math.isfinite(override_vram_mib):
         vram_candidates.append(override_vram_mib)
-    if meas.peak_vram_mib is not None:
+    if meas.peak_vram_mib is not None and math.isfinite(meas.peak_vram_mib):
         vram_candidates.append(meas.peak_vram_mib)
-    sample_vrams = [s.vram_used_mib for s in samples if s.vram_used_mib is not None]
+    sample_vrams = [s.vram_used_mib for s in samples if s.vram_used_mib is not None and math.isfinite(s.vram_used_mib)]
     if sample_vrams:
         vram_candidates.append(max(sample_vrams))
     peak_vram_mib = max(vram_candidates) if vram_candidates else None
@@ -632,11 +670,11 @@ def build_wddm_snapshot(
             probe_src = "win32_global_memory_status_ex"
 
     ram_candidates: List[float] = []
-    if override_ram_mib is not None:
+    if override_ram_mib is not None and math.isfinite(override_ram_mib):
         ram_candidates.append(override_ram_mib)
-    if meas.peak_ram_mib is not None:
+    if meas.peak_ram_mib is not None and math.isfinite(meas.peak_ram_mib):
         ram_candidates.append(meas.peak_ram_mib)
-    if probe_ram_mib is not None:
+    if probe_ram_mib is not None and math.isfinite(probe_ram_mib):
         ram_candidates.append(probe_ram_mib)
     peak_ram_mib = max(ram_candidates) if ram_candidates else None
 
@@ -690,29 +728,43 @@ def evaluate_wddm_compliance(
     peak_ram_gib = (snap.peak_ram_mib / 1024.0) if snap.peak_ram_mib is not None else None
 
     vram_ok = True
-    if snap.peak_vram_mib is not None and snap.peak_vram_mib > limits.max_vram_mib + 1e-6:
-        vram_ok = False
-        violations.append(
-            f"VRAM_EXCEEDED: {peak_vram_gib:.3f} GiB ({snap.peak_vram_mib:.1f} MiB) > "
-            f"{limits.max_vram_gib:.2f} GiB ({limits.max_vram_mib:.0f} MiB)"
-        )
+    if snap.peak_vram_mib is not None:
+        if not math.isfinite(snap.peak_vram_mib):
+            vram_ok = False
+            violations.append(f"VRAM_INVALID: non-finite peak_vram_mib={snap.peak_vram_mib!r}")
+        elif snap.peak_vram_mib > limits.max_vram_mib + 1e-6:
+            vram_ok = False
+            violations.append(
+                f"VRAM_EXCEEDED: {peak_vram_gib:.3f} GiB ({snap.peak_vram_mib:.1f} MiB) > "
+                f"{limits.max_vram_gib:.2f} GiB ({limits.max_vram_mib:.0f} MiB)"
+            )
 
     ram_ok = True
-    if snap.peak_ram_mib is not None and snap.peak_ram_mib > limits.max_ram_mib + 1e-6:
-        ram_ok = False
-        violations.append(
-            f"RAM_EXCEEDED: {peak_ram_gib:.3f} GiB ({snap.peak_ram_mib:.1f} MiB) > "
-            f"{limits.max_ram_gib:.2f} GiB ({limits.max_ram_mib:.0f} MiB)"
-        )
+    if snap.peak_ram_mib is not None:
+        if not math.isfinite(snap.peak_ram_mib):
+            ram_ok = False
+            violations.append(f"RAM_INVALID: non-finite peak_ram_mib={snap.peak_ram_mib!r}")
+        elif snap.peak_ram_mib > limits.max_ram_mib + 1e-6:
+            ram_ok = False
+            violations.append(
+                f"RAM_EXCEEDED: {peak_ram_gib:.3f} GiB ({snap.peak_ram_mib:.1f} MiB) > "
+                f"{limits.max_ram_gib:.2f} GiB ({limits.max_ram_mib:.0f} MiB)"
+            )
 
-    shared_spill_ok = snap.shared_vram_spill_mib <= limits.max_shared_vram_spill_mib + 1e-6
+    shared_spill_ok = (
+        math.isfinite(snap.shared_vram_spill_mib)
+        and snap.shared_vram_spill_mib <= limits.max_shared_vram_spill_mib + 1e-6
+    )
     if not shared_spill_ok:
         violations.append(
             f"WDDM_SHARED_VRAM_SPILL: {snap.shared_vram_spill_mib:.2f} MiB > "
             f"{limits.max_shared_vram_spill_mib:.2f} MiB"
         )
 
-    ssd_read_ok = snap.ssd_read_mb_decode <= limits.max_ssd_read_mb_decode + 1e-6
+    ssd_read_ok = (
+        math.isfinite(snap.ssd_read_mb_decode)
+        and snap.ssd_read_mb_decode <= limits.max_ssd_read_mb_decode + 1e-6
+    )
     if not ssd_read_ok:
         violations.append(
             f"WDDM_SSD_DECODE_READ: {snap.ssd_read_mb_decode:.2f} MB > "
@@ -726,11 +778,15 @@ def evaluate_wddm_compliance(
         )
 
     pf_delta_ok = True
-    if snap.pagefile_delta_pct is not None and snap.pagefile_delta_pct > limits.max_pagefile_delta_pct + 1e-6:
-        pf_delta_ok = False
-        violations.append(
-            f"WDDM_PAGEFILE_DELTA: +{snap.pagefile_delta_pct:.3f}% > +{limits.max_pagefile_delta_pct:.2f}%"
-        )
+    if snap.pagefile_delta_pct is not None:
+        if not math.isfinite(snap.pagefile_delta_pct):
+            pf_delta_ok = False
+            violations.append(f"WDDM_PAGEFILE_DELTA_INVALID: non-finite {snap.pagefile_delta_pct!r}")
+        elif snap.pagefile_delta_pct > limits.max_pagefile_delta_pct + 1e-6:
+            pf_delta_ok = False
+            violations.append(
+                f"WDDM_PAGEFILE_DELTA: +{snap.pagefile_delta_pct:.3f}% > +{limits.max_pagefile_delta_pct:.2f}%"
+            )
 
     zero_ssd_ok = shared_spill_ok and ssd_read_ok and hard_faults_ok and pf_delta_ok
     passed = vram_ok and ram_ok and zero_ssd_ok
@@ -785,13 +841,20 @@ def parse_benchmark_output(stdout_text: str, *, fallback_tokens_out: int = 512, 
     stripped = stdout_text.strip()
     if stripped.startswith("{"):
         data = json.loads(stripped)
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object in benchmark output, got {type(data).__name__}")
+        dec_val = _parse_float_or_none(data.get("decode_tok_s", data.get("tg_tok_s", 0.0)))
+        pf_val = _parse_float_or_none(data.get("prefill_tok_s", data.get("pp_tok_s", 0.0)))
+        dur_val = _parse_float_or_none(data.get("duration_s", elapsed_s))
+        if dec_val is None or pf_val is None or dur_val is None:
+            raise ValueError("Benchmark JSON contains non-finite decode_tok_s, prefill_tok_s, or duration_s")
         return BenchmarkMeasurement(
-            decode_tok_s=float(data.get("decode_tok_s", data.get("tg_tok_s", 0.0))),
-            prefill_tok_s=float(data.get("prefill_tok_s", data.get("pp_tok_s", 0.0))),
+            decode_tok_s=dec_val,
+            prefill_tok_s=pf_val,
             tokens_out=int(data.get("tokens_out", fallback_tokens_out)),
             tokens_in_uncached=int(data.get("tokens_in_uncached", data.get("tokens_in", 0))),
             tokens_in_cached=int(data.get("tokens_in_cached", 0)),
-            duration_s=float(data.get("duration_s", elapsed_s)),
+            duration_s=dur_val,
             ttft_ms=_parse_float_or_none(data.get("ttft_ms")),
             peak_vram_mib=_parse_float_or_none(data.get("peak_vram_mib")),
             peak_ram_mib=_parse_float_or_none(data.get("peak_ram_mib")),
@@ -815,23 +878,145 @@ def parse_benchmark_output(stdout_text: str, *, fallback_tokens_out: int = 512, 
     )
 
 
+MAX_BENCH_OUTPUT_BYTES: int = 4 * 1024 * 1024
+
+
+def _read_pipe_bounded(stream: Any, limit: int, out_buf: List[bytes]) -> None:
+    if stream is None:
+        return
+    collected = bytearray()
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            if len(collected) < limit:
+                rem = limit - len(collected)
+                collected.extend(chunk[:rem])
+                if len(chunk) > rem:
+                    truncated = True
+            else:
+                truncated = True
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    if truncated:
+        collected.extend(b"\n...[truncated]...\n")
+    out_buf.append(bytes(collected))
+
+
+def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+DEFAULT_BENCH_TIMEOUT_S = 1800.0
+
+
+def _run_bounded_shell(
+    cmd: str,
+    *,
+    timeout_s: Optional[float] = DEFAULT_BENCH_TIMEOUT_S,
+    max_output_bytes: int = MAX_BENCH_OUTPUT_BYTES,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=(os.name != "nt"),
+    )
+    out_chunks: List[bytes] = []
+    err_chunks: List[bytes] = []
+    t_out = threading.Thread(
+        target=_read_pipe_bounded, args=(proc.stdout, max_output_bytes, out_chunks), daemon=True
+    )
+    t_err = threading.Thread(
+        target=_read_pipe_bounded, args=(proc.stderr, max_output_bytes, err_chunks), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Benchmark command timed out after {timeout_s}s") from None
+    finally:
+        if proc.poll() is None:
+            _kill_proc_group(proc)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    stdout_text = (out_chunks[0] if out_chunks else b"").decode("utf-8", errors="replace")
+    stderr_text = (err_chunks[0] if err_chunks else b"").decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout_text, stderr_text)
+
+
 def run_benchmark_command(
     cmd: str,
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     fallback_tokens_out: int = 512,
-    timeout_s: Optional[float] = None,
+    timeout_s: Optional[float] = DEFAULT_BENCH_TIMEOUT_S,
 ) -> BenchmarkMeasurement:
     """Execute a benchmark command (injectable `runner` for CI mocking) and parse metrics."""
     t0 = time.perf_counter()
-    proc = runner(
-        cmd,
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
+    if runner is subprocess.run:
+        proc = _run_bounded_shell(cmd, timeout_s=timeout_s)
+    else:
+        proc = runner(
+            cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
     elapsed_s = time.perf_counter() - t0
     if proc.returncode != 0:
         raise RuntimeError(
@@ -889,6 +1074,10 @@ def evaluate_kld_pillar(
         }
 
     if precomputed_kl is not None:
+        if not math.isfinite(precomputed_kl) or precomputed_kl < 0.0:
+            raise ValueError(f"precomputed_kl must be finite and >= 0, got {precomputed_kl}")
+        if not (math.isfinite(gold_max) and math.isfinite(silver_max)):
+            raise ValueError("KLD thresholds must be finite")
         grade = kld_mod.grade_kld(precomputed_kl, gold_max=gold_max, silver_max=silver_max)
         return {
             "status": "PRECOMPUTED",
@@ -953,6 +1142,8 @@ def run_day0_evaluation(
         failure_reasons.extend(wddm["violations"])
 
     if min_decode_bw_pct is not None:
+        if not math.isfinite(min_decode_bw_pct):
+            raise ValueError(f"min_decode_bw_pct must be finite, got {min_decode_bw_pct}")
         achieved_pct = roofline["decode"]["peak_bw_util_pct"]
         if achieved_pct < min_decode_bw_pct:
             failure_reasons.append(
@@ -960,6 +1151,8 @@ def run_day0_evaluation(
             )
 
     if max_yen_per_1m_out_tok is not None:
+        if not math.isfinite(max_yen_per_1m_out_tok):
+            raise ValueError(f"max_yen_per_1m_out_tok must be finite, got {max_yen_per_1m_out_tok}")
         yen_1m = power["efficiency"]["sys_ac_yen_per_1m_out_tok"]
         if yen_1m > max_yen_per_1m_out_tok:
             failure_reasons.append(
@@ -1043,8 +1236,13 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
 def load_model_spec(args: argparse.Namespace) -> ModelSpec:
     """Resolve ModelSpec from --model-profile JSON, --preset, and explicit CLI overrides."""
     if args.model_profile is not None:
-        raw = json.loads(args.model_profile.read_text(encoding="utf-8"))
-        base = ModelSpec(**raw)
+        raw = json.loads(args.model_profile.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Model profile JSON must be an object in {args.model_profile}")
+        try:
+            base = ModelSpec(**raw)
+        except TypeError as exc:
+            raise ValueError(f"Invalid model profile fields in {args.model_profile}: {exc}") from exc
     else:
         base = MODEL_PRESETS[args.preset]
 
@@ -1167,6 +1365,12 @@ def build_parser() -> argparse.ArgumentParser:
     # Pillar 2: Benchmark / Roofline
     bg = p.add_argument_group("Pillar 2: Benchmark & RX 7800 XT Roofline")
     bg.add_argument("--bench-cmd", type=str, help="Command to execute and parse tok/s metrics from.")
+    bg.add_argument(
+        "--bench-timeout-s",
+        type=float,
+        default=DEFAULT_BENCH_TIMEOUT_S,
+        help="Timeout in seconds for --bench-cmd (default 1800s; <= 0 disables).",
+    )
     bg.add_argument("--bench-json", type=Path, help="Pre-recorded benchmark JSON file.")
     bg.add_argument("--decode-tok-s", type=float, default=None)
     bg.add_argument("--prefill-tok-s", type=float, default=None)
@@ -1212,6 +1416,32 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _atomic_write_text(dest: Path, content: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    fd_owned = True
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def main(
     argv: Optional[Sequence[str]] = None,
     *,
@@ -1232,21 +1462,26 @@ def main(
         live_samples: List[telem_mod.PowerSample] = []
         sampler: Optional[telem_mod.PowerSamplerThread] = None
         reader: Optional[Any] = None
-        if args.live_hwinfo_sm2 and args.bench_cmd:
-            reader = hwinfo_reader_factory()
-            sampler = telem_mod.PowerSamplerThread(reader, interval_s=max(0.05, args.interval_ms / 1000.0))
-            sampler.start()
-
         try:
+            if args.live_hwinfo_sm2 and args.bench_cmd:
+                reader = hwinfo_reader_factory()
+                sampler = telem_mod.PowerSamplerThread(reader, interval_s=max(0.05, args.interval_ms / 1000.0))
+                sampler.start()
             if args.bench_cmd:
+                bench_timeout = (
+                    args.bench_timeout_s
+                    if args.bench_timeout_s is not None and math.isfinite(args.bench_timeout_s) and args.bench_timeout_s > 0
+                    else None
+                )
                 meas = run_benchmark_command(
                     args.bench_cmd,
                     runner=bench_runner,
                     fallback_tokens_out=args.tokens_out,
+                    timeout_s=bench_timeout,
                 )
             elif args.bench_json is not None:
                 meas = parse_benchmark_output(
-                    args.bench_json.read_text(encoding="utf-8"),
+                    args.bench_json.read_text(encoding="utf-8", errors="replace"),
                     fallback_tokens_out=args.tokens_out,
                 )
             else:
@@ -1346,14 +1581,16 @@ def main(
         return 2
 
     md_text = render_markdown_report(report)
-    json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+    json_text = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
-    if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json_text, encoding="utf-8")
-    if args.out_md is not None:
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md_text, encoding="utf-8")
+    try:
+        if args.out_json is not None:
+            _atomic_write_text(args.out_json, json_text)
+        if args.out_md is not None:
+            _atomic_write_text(args.out_md, md_text)
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     if not args.quiet:
         sys.stdout.write(json_text if args.json else md_text)

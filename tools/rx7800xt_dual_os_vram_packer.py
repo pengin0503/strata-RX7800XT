@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
@@ -36,6 +37,8 @@ PHYSICAL_VRAM_MIB: float = 16_384.0  # 16.00 GiB GDDR6
 PHYSICAL_RAM_GIB: float = 32.00      # 32.00 GiB DDR5-5600
 MALL_CAPACITY_MIB: float = 64.000    # RDNA 3 Infinity Cache (4 x 16 MiB MCD)
 PCIE4_X16_EFFECTIVE_MIB_PER_S: float = 24_576.0  # 24.0 GiB/s sustained DMA
+SECONDARY_RTX3060_PHYSICAL_MIB: float = 12_288.0  # 12.00 GiB GDDR6 (CUDA sm_86)
+SECONDARY_RTX3060_SAFE_CAP_MIB: float = 11_264.0  # 11.00 GiB safe CUDA cap
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,8 @@ class Qwen4ModelSpec:
 
     def kv_cache_mib(self, context_tokens: int) -> float:
         """Exact MiB required for Tier-0 VRAM KV cache at `context_tokens`."""
+        if isinstance(context_tokens, bool) or context_tokens < 0:
+            raise ValueError(f"context_tokens must be >= 0, got {context_tokens!r}")
         total_bytes = context_tokens * self.kv_bytes_per_token
         return round(total_bytes / (1024.0 * 1024.0), 6)
 
@@ -427,6 +432,8 @@ def evaluate_allocation(
     model: Qwen4ModelSpec = QWEN4_SPEC,
 ) -> SimulationResult:
     """Compute exact VRAM, DDR5 RAM, MALL MRCS, PCIe impact, and invariant proofs."""
+    if not math.isfinite(profile.vram_cap_mib) or profile.vram_cap_mib <= 0.0:
+        raise ValueError(f"profile.vram_cap_mib must be finite and > 0, got {profile.vram_cap_mib!r}")
     extra_layer_experts = plan.extra_full_pinned_layers * model.experts_per_layer
     total_extra_experts = extra_layer_experts + plan.extra_zipf_hot_experts
     extra_hot_moe_mib = round(total_extra_experts * model.expert_size_iq3_xxs_mib, 6)
@@ -512,7 +519,7 @@ def evaluate_allocation(
 
     pinned_full_layers = model.base_pinned_layer_count + plan.extra_full_pinned_layers
     unpinned_layers = max(0, model.total_layers - pinned_full_layers)
-    effective_hit_rate = min(1.0, model.base_unpinned_zipf_hit_rate + plan.extra_zipf_hit_rate_gain)
+    effective_hit_rate = max(0.0, min(1.0, model.base_unpinned_zipf_hit_rate + plan.extra_zipf_hit_rate_gain))
     pcie_mib_per_tok = (
         unpinned_layers
         * model.active_experts_per_token
@@ -645,8 +652,52 @@ def simulate_profile(profile_id: str, model: Qwen4ModelSpec = QWEN4_SPEC) -> Dic
     }
 
 
-def build_report(profile_selector: str = "all", model: Qwen4ModelSpec = QWEN4_SPEC) -> Dict[str, Any]:
+def evaluate_heterogeneous_pool(
+    profile: OSProfile,
+    secondary_vram_mib: float = SECONDARY_RTX3060_SAFE_CAP_MIB,
+    secondary_name: str = "NVIDIA GeForce RTX 3060 12 GiB (CUDA sm_86)",
+    model: Qwen4ModelSpec = QWEN4_SPEC,
+) -> Dict[str, Any]:
+    """Evaluate optional heterogeneous ROCm (RX 7800 XT) + CUDA (RTX 3060) VRAM pool."""
+    if isinstance(secondary_vram_mib, bool) or not math.isfinite(secondary_vram_mib) or secondary_vram_mib < 0.0:
+        raise ValueError(f"secondary_vram_mib must be finite and >= 0, got {secondary_vram_mib!r}")
+    combined_safe_mib = round(profile.vram_cap_mib + secondary_vram_mib, 2)
+    extra_experts_fit = (
+        int(secondary_vram_mib // model.expert_size_iq3_xxs_mib)
+        if model.expert_size_iq3_xxs_mib > 0.0
+        else 0
+    )
+    extra_full_layers_fit = (
+        extra_experts_fit // model.experts_per_layer
+        if model.experts_per_layer > 0
+        else 0
+    )
+    return {
+        "primary_profile_id": profile.profile_id,
+        "primary_safe_vram_mib": profile.vram_cap_mib,
+        "secondary_gpu": secondary_name,
+        "secondary_safe_vram_mib": round(secondary_vram_mib, 2),
+        "combined_safe_vram_mib": combined_safe_mib,
+        "combined_safe_vram_gib": round(combined_safe_mib / 1024.0, 2),
+        "extra_routed_experts_capacity": extra_experts_fit,
+        "extra_full_moe_layers_capacity": extra_full_layers_fit,
+        "p2p_supported": False,
+        "isolation_note": (
+            "Heterogeneous AMD ROCm (HIP_VISIBLE_DEVICES=0) + NVIDIA CUDA (CUDA_VISIBLE_DEVICES=0) "
+            "requires host-staged PCIe transfers; keep OS profile caps strictly separated."
+        ),
+    }
+
+
+def build_report(
+    profile_selector: str = "all",
+    model: Qwen4ModelSpec = QWEN4_SPEC,
+    *,
+    secondary_gpu_vram_mib: float = 0.0,
+) -> Dict[str, Any]:
     """Generate the full Dual-OS VRAM/RAM packing & mathematical proof report."""
+    if isinstance(secondary_gpu_vram_mib, bool) or not math.isfinite(secondary_gpu_vram_mib) or secondary_gpu_vram_mib < 0.0:
+        raise ValueError(f"secondary_gpu_vram_mib must be finite and >= 0, got {secondary_gpu_vram_mib!r}")
     separation_check = assert_strict_profile_separation()
     win11_guard = verify_win11_rejects_linux_expansions(model=model)
 
@@ -660,7 +711,7 @@ def build_report(profile_selector: str = "all", model: Qwen4ModelSpec = QWEN4_SP
         and all(entry["all_strategies_passed"] for entry in profiles_out.values())
     )
 
-    return {
+    report: Dict[str, Any] = {
         "schema_version": "1.0.0",
         "target_hardware": {
             "gpu": "AMD Radeon RX 7800 XT 16 GiB (gfx1101, 60 CUs, 64 MiB MALL)",
@@ -686,6 +737,14 @@ def build_report(profile_selector: str = "all", model: Qwen4ModelSpec = QWEN4_SP
         "profiles": profiles_out,
         "all_invariants_passed": all_passed,
     }
+    if secondary_gpu_vram_mib > 0.0:
+        report["heterogeneous_secondary_gpu"] = {
+            pid: evaluate_heterogeneous_pool(
+                OS_PROFILES[pid], secondary_vram_mib=secondary_gpu_vram_mib, model=model
+            )
+            for pid in selected_ids
+        }
+    return report
 
 
 def _format_human_summary(report: Mapping[str, Any]) -> str:
@@ -728,15 +787,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Target OS profile to simulate (default: all)",
     )
     parser.add_argument(
+        "--secondary-gpu-vram-mib",
+        type=float,
+        default=0.0,
+        help="Optional secondary GPU safe VRAM cap in MiB (e.g. 11264 for RTX 3060 12 GiB CUDA sm_86)",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON comparison report",
     )
     args = parser.parse_args(argv)
-    report = build_report(profile_selector=args.profile)
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+    report = build_report(
+        profile_selector=args.profile,
+        secondary_gpu_vram_mib=args.secondary_gpu_vram_mib,
+    )
 
     if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(_format_human_summary(report))
     return 0 if report["all_invariants_passed"] else 1

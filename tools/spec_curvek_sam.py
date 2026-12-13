@@ -19,8 +19,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 import json
 import math
+import os
 from pathlib import Path
 import struct
+import tempfile
 from typing import Any, Iterable, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
@@ -102,6 +104,22 @@ def context_length_to_bucket(context_len: int) -> int:
     return 3
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def pav_isotonic_nondecreasing(values: Sequence[float]) -> list[float]:
     """Pool Adjacent Violators (PAV) isotonic regression for non-decreasing order.
 
@@ -109,7 +127,10 @@ def pav_isotonic_nondecreasing(values: Sequence[float]) -> list[float]:
     """
     blocks: list[list[float]] = []  # [sum_val, count]
     for v in values:
-        blocks.append([float(v), 1.0])
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"pav_isotonic_nondecreasing requires finite values, got {v}")
+        blocks.append([fv, 1.0])
         while len(blocks) >= 2:
             prev_avg = blocks[-2][0] / blocks[-2][1]
             curr_avg = blocks[-1][0] / blocks[-1][1]
@@ -158,14 +179,16 @@ class CurveKEvictController:
         huber_delta_fraction: float = 0.10,
         accept_ema_alpha: float = 0.12,
     ) -> None:
-        if not (0.0 < ema_alpha <= 1.0):
-            raise ValueError("ema_alpha must be in (0, 1]")
-        if not (0.0 < clip_fraction <= 1.0):
-            raise ValueError("clip_fraction must be in (0, 1]")
-        if huber_delta_fraction <= 0.0:
-            raise ValueError("huber_delta_fraction must be > 0")
-        if draft_step_ms < 0.0:
-            raise ValueError("draft_step_ms must be >= 0")
+        if not (math.isfinite(ema_alpha) and 0.0 < ema_alpha <= 1.0):
+            raise ValueError("ema_alpha must be finite in (0, 1]")
+        if not (math.isfinite(clip_fraction) and 0.0 < clip_fraction <= 1.0):
+            raise ValueError("clip_fraction must be finite in (0, 1]")
+        if not (math.isfinite(huber_delta_fraction) and huber_delta_fraction > 0.0):
+            raise ValueError("huber_delta_fraction must be finite > 0")
+        if not (math.isfinite(draft_step_ms) and draft_step_ms >= 0.0):
+            raise ValueError("draft_step_ms must be finite >= 0")
+        if not (math.isfinite(accept_ema_alpha) and 0.0 < accept_ema_alpha <= 1.0):
+            raise ValueError("accept_ema_alpha must be finite in (0, 1]")
 
         src = initial_lut_ms if initial_lut_ms is not None else DEFAULT_VERIFY_LUT_MS
         if len(src) != CURVEK_CTX_BUCKETS or any(len(r) != CURVEK_LUT_WIDTH for r in src):
@@ -255,7 +278,8 @@ class CurveKEvictController:
         exp_len = 1.0
         surv = 1.0
         for idx in range(min(k, len(probs))):
-            p = min(max(float(probs[idx]), 0.0), 1.0)
+            raw_p = float(probs[idx])
+            p = min(max(raw_p, 0.0), 1.0) if math.isfinite(raw_p) else 0.0
             surv *= p
             exp_len += surv
         return exp_len
@@ -273,6 +297,8 @@ class CurveKEvictController:
         ctx_bucket = context_length_to_bucket(context_len)
         k_cap = max(0, min(int(max_k), CURVEK_MAX_K))
         d_ms = self.draft_step_ms if draft_step_ms_override is None else float(draft_step_ms_override)
+        if not math.isfinite(d_ms) or d_ms < 0.0:
+            raise ValueError(f"draft_step_ms must be finite >= 0, got {d_ms}")
 
         best_k = 0
         best_ratio = -1.0
@@ -320,6 +346,8 @@ class CurveKEvictController:
                 f"Expected {WARM_STATE_LUT_BYTES} bytes, got {len(blob)}"
             )
         vals = struct.unpack("<28d28d", blob)
+        if any(not math.isfinite(v) or v < 0.0 for v in vals):
+            raise ValueError("Warm state blob contains non-finite or negative values")
         lut_flat = vals[:28]
         cnt_flat = vals[28:]
         self.verify_lut_ms = [
@@ -363,6 +391,10 @@ class DegenerateCircuitBreaker:
     ) -> None:
         if window_steps <= 0:
             raise ValueError("window_steps must be > 0")
+        if not (math.isfinite(min_pos1_accept) and 0.0 <= min_pos1_accept <= 1.0):
+            raise ValueError("min_pos1_accept must be finite in [0, 1]")
+        if initial_backoff < 1 or max_backoff < initial_backoff:
+            raise ValueError("initial_backoff >= 1 and max_backoff >= initial_backoff required")
         self.window_steps = int(window_steps)
         self.min_pos1_accept = float(min_pos1_accept)
         self.initial_backoff = int(initial_backoff)
@@ -782,10 +814,9 @@ class FRSpec48KBuilder:
         """Write assistant_tok_hist.bin (vocab_size * uint32 = ~0.947 MiB for Qwen4)."""
         if len(counts) != self.vocab_size:
             raise ValueError(f"Expected {self.vocab_size} histogram entries, got {len(counts)}")
-        path.parent.mkdir(parents=True, exist_ok=True)
         arr = array("I", (max(0, int(c)) & 0xFFFFFFFF for c in counts))
         blob = arr.tobytes()
-        path.write_bytes(blob)
+        _atomic_write_bytes(path, blob)
         return len(blob)
 
     def read_histogram_bin(self, path: Path) -> array:
@@ -856,9 +887,8 @@ class FRSpec48KBuilder:
             raise ValueError("token_ids must not be empty")
         if ids[0] < 0 or ids[-1] >= self.vocab_size:
             raise ValueError(f"Token IDs must be in [0, {self.vocab_size})")
-        path.parent.mkdir(parents=True, exist_ok=True)
         blob = struct.pack(f"<{len(ids)}I", *ids)
-        path.write_bytes(blob)
+        _atomic_write_bytes(path, blob)
         return len(blob)
 
     @staticmethod
@@ -912,7 +942,7 @@ class FRSpec48KBuilder:
         draft_mib = draft_bytes / (1024 * 1024)
         mall_mib = self.mall_budget_bytes / (1024 * 1024)
         mall_resident = draft_bytes < self.mall_budget_bytes
-        dram_reduction_pct = (1.0 - (draft_bytes / upstream_bytes)) * 100.0
+        dram_reduction_pct = (1.0 - (draft_bytes / upstream_bytes)) * 100.0 if upstream_bytes > 0 else 0.0
         vram_saved_mib = (upstream_bytes - draft_bytes) / (1024 * 1024)
 
         cov_ja = self.compute_coverage(draft_set, ja_eval)

@@ -12,13 +12,31 @@ strata-RX7800XT — License Notice and Additional Permissions
    into the repository root if not yet materialized.
 
 2. Upstream MIT Components Preserved
-   - Upstream Strata (Niko1221 and Strata contributors): MIT License (see LICENSE).
+   - Upstream Strata (Niko1221 and Strata contributors): MIT License (see LICENSES/MIT.txt).
    - ggml / llama.cpp: MIT License.
    - Components under notices/ or third_party/: retain their respective original licenses.
    All original copyright and permission notices from upstream MIT components are
-   preserved intact.
+   preserved intact. Subcomponents that remain MIT under this section stay MIT;
+   any per-package MIT metadata is for that subpackage's own upstream MIT parts
+   only and does not change the LGPL-3.0-or-later licensing of the combined work
+   or of this fork's original additions and modifications (Section 1).
 
-3. Additional Permission under GNU GPL v3 Section 7 (Vendor Math & OS Runtimes)
+3. XeStrata / MIX1 Components (MistVVK)
+   Copyright 2026 MistVVK and the XeStrata contributors. The MIX1 / mix-s
+   loader and decoder components in this fork derived from MistVVK's XeStrata
+   (and llm-weight-tools) are LGPL-3.0-or-later.
+   The following mix files are dual-licensed 0BSD AND LGPL-3.0-or-later; their
+   per-file SPDX headers govern:
+   - engine/include/strata/artifact/mix1_reader.hpp
+   - engine/include/strata/core/mix1_gpu_model.hpp
+   - engine/include/strata/kernels/mix_mad1_gfx1101.hpp
+   - engine/src/kernels/cuda/mix_mad1_gfx1101.cu
+   - engine/src/mix/mix_main.cpp
+   - engine/src/mix/mix_mtp_drafter.hpp
+   - engine/tests/mix1_full40l_vram_bench.cpp
+   - engine/tests/mix1_gfx1101_parity_bench.cpp
+
+4. Additional Permission under GNU GPL v3 Section 7 (Vendor Math & OS Runtimes)
    As a special exception under Section 7 of the GNU General Public License
    version 3 (as incorporated by the GNU Lesser General Public License version 3),
    permission is granted to link strata-RX7800XT with GPU and CPU vendor compute

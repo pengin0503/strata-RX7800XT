@@ -18,6 +18,7 @@ Pure functions, no I/O: setup.py, strata_cli/launch and tools/strata_mcp.py impo
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 DENSE_GB = 5.0                 # = native-fit.ts DENSE_GB
@@ -33,8 +34,29 @@ SSD_MIN_RAM_LRU_GB = 1.0       # minimum bounded RAM LRU cache for CPU+SSD Only 
 SPLIT_PROMPT_GAIN = "about 20% faster"   # setup.py's own words for prompts read on two cards (docs/MULTI_GPU.md)
 
 
+def _finite_float(x: Any, default: float = 0.0) -> float:
+    if isinstance(x, bool) or x is None:
+        return default
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def _safe_int(x: Any, default: int = 0) -> int:
+    if isinstance(x, bool) or x is None:
+        return default
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return default
+    return int(v) if math.isfinite(v) else default
+
+
 def _round1(x: float) -> float:
-    return round(float(x) * 10) / 10
+    v = _finite_float(x, 0.0)
+    return round(v * 10.0) / 10.0
 
 
 # ---- one engine, one vendor -----------------------------------------------------------------------------------------------
@@ -52,8 +74,13 @@ def vendor_of_backend(backend: str | None) -> str | None:
 
 
 def _vendor(card: dict) -> str | None:
+    if not isinstance(card, dict):
+        return None
     v = card.get("vendor")
-    return str(v).lower() if v else None
+    if not v:
+        return None
+    s = str(v).strip().lower()
+    return s or None
 
 
 def pick_vendor(cards: list[dict], backend: str | None = None) -> str | None:
@@ -124,41 +151,49 @@ def other_vendor_note(cards: list[dict], vendor: str | None) -> str | None:
     intel = [c for c in others if _vendor(c) == "intel"]
     if intel:
         # Intel Arc cards beside another make: always said (the engine for one make runs at a time; the person chooses which), never refused
-        total = sum(float(c.get("vram_gb") or 0) for c in intel)
-        cards = (f"{len(intel)} Intel Arc cards ({total:.0f} GB together)" if len(intel) > 1
-                 else f"an {_short_name(intel[0], 'intel')} ({total:.0f} GB)")
-        return (f"This computer also has {cards}. Strata uses the {VENDOR_NAME.get(vendor, vendor)} card; to use the Intel card"
+        total = sum(max(0.0, _finite_float(c.get("vram_gb"), 0.0)) for c in intel)
+        cards_desc = (f"{len(intel)} Intel Arc cards ({total:.0f} GB together)" if len(intel) > 1
+                      else f"an {_short_name(intel[0], 'intel')} ({total:.0f} GB)")
+        return (f"This computer also has {cards_desc}. Strata uses the {VENDOR_NAME.get(vendor, vendor)} card; to use the Intel card"
                 f"{'s' if len(intel) > 1 else ''} instead, add --backend intel (it is remembered; --backend auto goes back).")
     if vendor == "intel":
-        names = ", ".join(sorted({_short_name(c, _vendor(c)) for c in others}))
+        names = ", ".join(sorted({_short_name(c, _vendor(c) or "") for c in others}))
         return (f"This computer also has {names}. Strata uses the Intel cards; --backend auto goes back to the PC's own choice "
                 "(NVIDIA first).")
-    best = max(others, key=lambda c: float(c.get("vram_gb") or 0))
-    mine_best = max((float(c.get("vram_gb") or 0) for c in mine), default=0.0)
-    if float(best.get("vram_gb") or 0) <= mine_best:
+    best = max(others, key=lambda c: max(0.0, _finite_float(c.get("vram_gb"), 0.0)))
+    mine_best = max((max(0.0, _finite_float(c.get("vram_gb"), 0.0)) for c in mine), default=0.0)
+    best_vram = max(0.0, _finite_float(best.get("vram_gb"), 0.0))
+    if best_vram <= mine_best:
         return None
-    other = _vendor(best)
-    return (f"This computer also has an {_short_name(best, other)} ({float(best.get('vram_gb') or 0):.0f} GB). "
+    other = _vendor(best) or "other"
+    return (f"This computer also has an {_short_name(best, other)} ({best_vram:.0f} GB). "
             f"The {VENDOR_NAME.get(other, other.title())} build of Strata can use it — it fits bigger models.")
 
 
 def memory_needed(variant: dict) -> float:
     """RAM + VRAM the model asks for (native-fit.ts memoryNeeded)."""
-    if isinstance(variant.get("memory_gb"), (int, float)):
-        return float(variant["memory_gb"])
-    if variant.get("mem_total") and isinstance(variant.get("ram_needed_gb"), (int, float)):
-        return float(variant["ram_needed_gb"])
-    return _round1(float(variant.get("experts_gb") or variant.get("ram_needed_gb") or 0) + DENSE_EXTRA_GB)
+    if not isinstance(variant, dict):
+        return _round1(DENSE_EXTRA_GB)
+    mem_gb = variant.get("memory_gb")
+    if isinstance(mem_gb, (int, float)) and not isinstance(mem_gb, bool) and math.isfinite(float(mem_gb)):
+        return max(0.0, float(mem_gb))
+    ram_needed = variant.get("ram_needed_gb")
+    if variant.get("mem_total") and isinstance(ram_needed, (int, float)) and not isinstance(ram_needed, bool) and math.isfinite(float(ram_needed)):
+        return max(0.0, float(ram_needed))
+    base = _finite_float(variant.get("experts_gb"), 0.0) or _finite_float(ram_needed, 0.0)
+    return _round1(max(0.0, base) + DENSE_EXTRA_GB)
 
 
 def fit(memory_gb: float, ram_gb: float | None, vram_gb: float) -> dict[str, Any]:
     """native-fit.ts `fitOn` for a given memory need: where the weights go. Keys: vram_use_gb, ram_use_gb, spill_gb, spare_ram_gb, known."""
-    vram = float(vram_gb or 0)
-    if not ram_gb or ram_gb <= 0:
+    mem = max(0.0, _finite_float(memory_gb, 0.0))
+    vram = max(0.0, _finite_float(vram_gb, 0.0))
+    ram = _finite_float(ram_gb, 0.0)
+    if ram <= 0.0:
         return {"vram_use_gb": 0.0, "ram_use_gb": 0.0, "spill_gb": 0.0, "spare_ram_gb": 0.0, "known": False}
-    experts = max(0.0, memory_gb - DENSE_EXTRA_GB)
+    experts = max(0.0, mem - DENSE_EXTRA_GB)
     on_gpu = max(0.0, min(experts, vram - DENSE_GB))
-    ram_room = max(0.0, float(ram_gb) - SYSTEM_ROOM_GB)
+    ram_room = max(0.0, ram - SYSTEM_ROOM_GB)
     spill = max(0.0, experts - on_gpu - ram_room)
     in_ram = max(0.0, experts - on_gpu - spill)
     return {"vram_use_gb": _round1(min(vram, DENSE_GB + on_gpu) if vram > 0 else 0.0),
@@ -185,11 +220,12 @@ def usable_cards(cards: list[dict]) -> tuple[list[dict], list[dict]]:
 
     A chip that shares the system memory is ignored when the computer has a card with memory of its own (it adds nothing to it); when it is
     the only device (a Mac, a Strix Halo PC) it is the one that counts. A card under MIN_CARD_GB cannot hold the dense weights."""
-    flagged = [c for c in (cards or []) if c.get("usable") is not False]
-    has_real = any(not _shares_memory(c) and float(c.get("vram_gb") or 0) >= MIN_CARD_GB for c in flagged)
+    raw_cards = [c for c in (cards or []) if isinstance(c, dict)]
+    flagged = [c for c in raw_cards if c.get("usable") is not False]
+    has_real = any(not _shares_memory(c) and _finite_float(c.get("vram_gb"), 0.0) >= MIN_CARD_GB for c in flagged)
     keep, ignored = [], []
-    for c in cards or []:
-        vram = float(c.get("vram_gb") or 0)
+    for c in raw_cards:
+        vram = max(0.0, _finite_float(c.get("vram_gb"), 0.0))
         why = None
         if c.get("usable") is False:
             why = c.get("problem") or "Strata cannot use this card"
@@ -202,7 +238,10 @@ def usable_cards(cards: list[dict]) -> tuple[list[dict], list[dict]]:
             ignored.append({**c, "why_ignored": why})
         else:
             keep.append(c)
-    keep.sort(key=lambda c: (-round(float(c.get("vram_gb") or c.get("unified_gb") or 0)), c.get("index", 0)))
+    keep.sort(key=lambda c: (
+        -round(max(0.0, _finite_float(c.get("vram_gb"), 0.0) or _finite_float(c.get("unified_gb"), 0.0))),
+        _safe_int(c.get("index"), 0),
+    ))
     return keep, ignored
 
 
@@ -217,9 +256,11 @@ def own_memory_gb(c: dict) -> float:
     """The graphics memory a card adds BESIDE the RAM.  A discrete card: its VRAM.  A chip that shares the system memory (Strix Halo, an APU): only
     its BIOS carve-out (`dedicated_gb`; 0 when the report does not give it) - its "shared" pool is the RAM itself, and counting it as VRAM as well as
     as RAM made a model look like it fit twice (setup.py low_ram_vram does the same)."""
+    if not isinstance(c, dict):
+        return 0.0
     if c.get("uma") or c.get("integrated"):
-        return float(c.get("dedicated_gb") or 0)
-    return float(c.get("vram_gb") or 0)
+        return max(0.0, _finite_float(c.get("dedicated_gb"), 0.0))
+    return max(0.0, _finite_float(c.get("vram_gb"), 0.0))
 
 
 def _option(key: str, cards: list[dict], memory_gb: float, ram_gb: float | None) -> dict[str, Any]:
@@ -230,7 +271,7 @@ def _option(key: str, cards: list[dict], memory_gb: float, ram_gb: float | None)
     v = verdict(f)
     names = " + ".join(_name(c) for c in cards)
     label = f"{names} + RAM" if n == 1 else f"{names} + RAM (layer split)"
-    have = (eff + max(0.0, float(ram_gb or 0) - SYSTEM_ROOM_GB))
+    have = (eff + max(0.0, _finite_float(ram_gb, 0.0) - SYSTEM_ROOM_GB))
     if v == "unknown":
         words = "memory of this computer unknown"
     elif v == "spills":
@@ -242,8 +283,8 @@ def _option(key: str, cards: list[dict], memory_gb: float, ram_gb: float | None)
     notes = []
     if n >= 2:
         notes.append(f"prompts are read {SPLIT_PROMPT_GAIN}; the cards share the layers (docs/MULTI_GPU.md)")
-        small = [c for c in cards[1:] if float(c.get("vram_gb") or 0) < SPLIT_PROMPT_VRAM_GB - 0.5]
-        if small and float(cards[0].get("vram_gb") or 0) >= SPLIT_PROMPT_VRAM_GB - 0.5:
+        small = [c for c in cards[1:] if _finite_float(c.get("vram_gb"), 0.0) < SPLIT_PROMPT_VRAM_GB - 0.5]
+        if small and _finite_float(cards[0].get("vram_gb"), 0.0) >= SPLIT_PROMPT_VRAM_GB - 0.5:
             notes.append(f"{_name(small[0])} is small: it can make prompts slower than the first card alone")
     return {"key": key, "cards": [c.get("index") for c in cards], "label": label, "verdict": v, "summary": f"{label}: {words}",
             "words": words, "vram_gb": _round1(total), "spill_gb": f["spill_gb"], "ram_use_gb": f["ram_use_gb"],
@@ -251,6 +292,33 @@ def _option(key: str, cards: list[dict], memory_gb: float, ram_gb: float | None)
 
 
 _RANK = {"fits": 0, "tight": 1, "unknown": 2, "spills": 3}
+
+
+def vendor_budgets(cards: list[dict]) -> dict[str, Any]:
+    """Per-vendor discrete VRAM inventory for heterogeneous multi-GPU hosts (e.g. AMD RX 7800 XT 16 GiB + NVIDIA RTX 3060 12 GiB).
+
+    Groups usable cards cleanly by vendor without assuming a single homogeneous vendor, preserving one-vendor-per-engine budgeting
+    while exposing aggregate visibility across all installed discrete GPUs.
+    """
+    keep, ignored = usable_cards(cards)
+    by_vendor: dict[str, dict[str, Any]] = {}
+    for c in keep:
+        v = _vendor(c) or "unknown"
+        vram = own_memory_gb(c)
+        entry = by_vendor.setdefault(v, {"cards": [], "count": 0, "total_vram_gb": 0.0, "max_vram_gb": 0.0})
+        entry["cards"].append(c)
+        entry["count"] += 1
+        entry["total_vram_gb"] = _round1(entry["total_vram_gb"] + vram)
+        if vram > entry["max_vram_gb"]:
+            entry["max_vram_gb"] = _round1(vram)
+    known_vendors = [v for v in by_vendor if v != "unknown"]
+    total_vram = _round1(sum(e["total_vram_gb"] for e in by_vendor.values()))
+    return {
+        "vendors": by_vendor,
+        "heterogeneous": len(known_vendors) > 1,
+        "total_vram_gb": total_vram,
+        "ignored": ignored,
+    }
 
 
 def options(memory_gb: float, ram_gb: float | None, cards: list[dict], vendor: str | None = None) -> dict[str, Any]:
@@ -272,7 +340,7 @@ def options(memory_gb: float, ram_gb: float | None, cards: list[dict], vendor: s
     names = [str(c.get("name")) for c in keep]
     keep = [{**c, "_dup": names.count(str(c.get("name"))) > 1} for c in keep]       # two cards of one model: told apart by their number
     opts = [_option("single", [keep[0]], memory_gb, ram_gb)]
-    share = [c for c in keep if float(c.get("vram_gb") or 0) >= SPLIT_MIN_VRAM_GB - 0.5]
+    share = [c for c in keep if _finite_float(c.get("vram_gb"), 0.0) >= SPLIT_MIN_VRAM_GB - 0.5]
     if len(share) >= 2:
         opts.append(_option("split", share[:2], memory_gb, ram_gb))
         if len(share) > 2:
@@ -308,9 +376,10 @@ def ssd_streaming_plan(memory_gb: float, ram_gb: float | None, vram_gb: float | 
       - `gpu_ram_ssd`: 3-tier hybrid (GPU + bounded RAM LRU + NVMe streaming).
       - `in_memory`: fits cleanly in VRAM + RAM without SSD streaming.
     """
-    vram = float(vram_gb or 0.0)
-    ram = float(ram_gb or 0.0)
-    f = fit(memory_gb, ram if ram > 0 else None, vram)
+    mem = max(0.0, _finite_float(memory_gb, 0.0))
+    vram = max(0.0, _finite_float(vram_gb, 0.0))
+    ram = max(0.0, _finite_float(ram_gb, 0.0))
+    f = fit(mem, ram if ram > 0 else None, vram)
     if not f["known"]:
         return {
             "mode": "unknown", "runnable": True, "label": "memory unknown",
@@ -332,7 +401,7 @@ def ssd_streaming_plan(memory_gb: float, ram_gb: float | None, vram_gb: float | 
                 "mode": "gpu_ssd_only", "runnable": True,
                 "label": f"GPU + SSD (low RAM, ~{bounce:g} GB DMA ring)",
                 "vram_use_gb": f["vram_use_gb"], "ram_use_gb": bounce,
-                "ssd_gb": _round1(max(0.0, memory_gb - f["vram_use_gb"])),
+                "ssd_gb": _round1(max(0.0, mem - f["vram_use_gb"])),
                 "bounce_ring_gb": bounce,
                 "flags": ["--ssd-experts", "--ram-experts-gb", "0"],
             }
@@ -350,7 +419,7 @@ def ssd_streaming_plan(memory_gb: float, ram_gb: float | None, vram_gb: float | 
         "mode": "cpu_ssd_only", "runnable": True,
         "label": f"CPU + SSD (no GPU, {lru_gb:g} GB RAM LRU)",
         "vram_use_gb": 0.0, "ram_use_gb": lru_gb,
-        "ssd_gb": _round1(max(0.0, memory_gb - lru_gb)),
+        "ssd_gb": _round1(max(0.0, mem - lru_gb)),
         "bounce_ring_gb": 0.0,
         "flags": ["--cpu", "--ssd-experts", "--ram-experts-gb", f"{lru_gb:g}"],
     }
@@ -413,14 +482,15 @@ def unsloth_kv_default(vram_gb: float, ctx: int, uma: bool = False, explicit_kv:
     """
     if explicit_kv:
         return str(explicit_kv)
-    vram = float(vram_gb or 0.0)
+    vram = max(0.0, _finite_float(vram_gb, 0.0))
+    c = max(0, _safe_int(ctx, 0))
     if uma:
         return "int8"
     if 0.0 < vram <= 16.5:
         return "int8"
-    if 0.0 < vram <= 24.5 and int(ctx) >= 65536:
+    if 0.0 < vram <= 24.5 and c >= 65536:
         return "int8"
-    return "int8" if int(ctx) > 8192 else "fp16"
+    return "int8" if c > 8192 else "fp16"
 
 
 def unsloth_kv_resident_default(vram_gb: float, ram_gb: float, ctx: int, kv: str = "int8", uma: bool = False,
@@ -437,10 +507,11 @@ def unsloth_kv_resident_default(vram_gb: float, ram_gb: float, ctx: int, kv: str
     Disabled on UMA (shared memory gains nothing from copying RAM->RAM) and on < 16 GB RAM hosts.
     """
     if explicit_kv_resident is not None:
-        return int(explicit_kv_resident) if int(explicit_kv_resident) > 0 else None
-    vram = float(vram_gb or 0.0)
-    ram = float(ram_gb or 0.0)
-    c = int(ctx)
+        ev = _safe_int(explicit_kv_resident, 0)
+        return ev if ev > 0 else None
+    vram = max(0.0, _finite_float(vram_gb, 0.0))
+    ram = max(0.0, _finite_float(ram_gb, 0.0))
+    c = max(0, _safe_int(ctx, 0))
     if uma or vram <= 0.0 or ram < 16.0:
         return None
     if vram <= 4.5:
@@ -469,8 +540,8 @@ def adaptive_cache_defaults(live_slots: int, total_pairs: int = UNSLOTH_TOTAL_EX
     UD-Q4_K_XL, Q8_0, UD-IQ4_XS, UD-IQ3_XXS, or NVFP4), default to the faster 2 / 192 / 0.92 curve (+8% cache hit
     rate, +10% decode tok/s). Explicit user overrides are never overwritten.
     """
-    slots = max(0, int(live_slots))
-    total = max(1, int(total_pairs))
+    slots = max(0, _safe_int(live_slots, 0))
+    total = max(1, _safe_int(total_pairs, UNSLOTH_TOTAL_EXPERT_PAIRS))
     cov = min(1.0, float(slots) / float(total))
     if slots <= 0 or slots >= total:
         def_every, def_swaps, def_decay, mode = 0, 0, 0.7, ("all_resident" if slots >= total else "zero_slot")
@@ -490,11 +561,12 @@ def adaptive_cache_defaults(live_slots: int, total_pairs: int = UNSLOTH_TOTAL_EX
 
 
 def _discrete_tier_name(vram_gb: float) -> str:
+    v = max(0.0, _finite_float(vram_gb, 0.0))
     for bound, label in ((4.5, "4gb"), (6.5, "6gb"), (8.5, "8gb"), (10.5, "10gb"),
                          (12.5, "12gb"), (16.5, "16gb"), (24.5, "24gb"), (32.5, "32gb")):
-        if vram_gb <= bound:
+        if v <= bound:
             return f"discrete_{label}"
-    return f"discrete_{int(round(vram_gb))}gb"
+    return f"discrete_{int(round(v))}gb"
 
 
 def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 32768, backend: str = "cuda",
@@ -510,15 +582,15 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
     spec = UNSLOTH_QUANTS.get(model)
     if spec is None:
         raise ValueError(f"Unknown Unsloth quant: {model!r}")
-    vram = float(vram_gb or 0.0)
-    ram = float(ram_gb or 0.0)
-    c = int(ctx)
-    be = str(backend or "cuda").lower()
+    vram = max(0.0, _finite_float(vram_gb, 0.0))
+    ram = max(0.0, _finite_float(ram_gb, 0.0))
+    c = max(0, _safe_int(ctx, 32768))
+    be = str(backend or "cuda").strip().lower() or "cuda"
     card = {"name": gpu_name, "arch": arch, "vendor": vendor_of_backend(be), "uma": uma, "vram_gb": vram}
-    arena_gb = float(spec["arena_gb"])
-    avg_mib = float(spec["avg_expert_mib"])
-    max_mib = float(spec["max_expert_mib"])
-    dense_gb = float(spec["dense_gb"])
+    arena_gb = max(0.0, _finite_float(spec.get("arena_gb"), 0.0))
+    avg_mib = max(0.01, _finite_float(spec.get("avg_expert_mib"), 1.0))
+    max_mib = max(0.01, _finite_float(spec.get("max_expert_mib"), UNSLOTH_MAX_EXPERT_MIB))
+    dense_gb = max(0.0, _finite_float(spec.get("dense_gb"), 0.0))
     notes: list[str] = []
     flags: list[str] = []
 

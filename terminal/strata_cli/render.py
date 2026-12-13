@@ -141,12 +141,12 @@ def _line(text: str, width: int) -> str:
 
 
 def _queue_wait(row: dict, sampled_at: Any) -> float | None:
-    queued = row.get("queued_at")
-    if not isinstance(queued, (int, float)) or isinstance(queued, bool) or not math.isfinite(queued):
+    queued = _finite_num(row.get("queued_at"))
+    if queued is None:
         return None
-    admitted = row.get("admitted_at")
-    end = admitted if isinstance(admitted, (int, float)) and not isinstance(admitted, bool) and math.isfinite(admitted) else sampled_at
-    if not isinstance(end, (int, float)) or isinstance(end, bool) or not math.isfinite(end):
+    admitted = _finite_num(row.get("admitted_at"))
+    end = admitted if admitted is not None else _finite_num(sampled_at)
+    if end is None:
         return None
     return max(0.0, end - queued)
 
@@ -189,8 +189,8 @@ def _recent_detail(row: dict, width: int) -> list[str]:
 def request_rows(snapshot: dict, filter_text: str = "", *, limit: int | None = None) -> tuple[list[dict], list[dict]]:
     """One selection order for the interactive shell and all renderer widths."""
     work = snapshot.get("work") or {}
-    live = (work.get("requests") or [])[:limit]
-    recent = (snapshot.get("recent") or [])[:limit]
+    live = [row for row in (work.get("requests") or []) if isinstance(row, dict)][:limit]
+    recent = [row for row in (snapshot.get("recent") or []) if isinstance(row, dict)][:limit]
     needle = filter_text.lower()
     if needle:
         # what the screen calls the row counts too: LIVE for a request in flight, DONE for a finished one
@@ -214,10 +214,21 @@ def activity_rows(snapshot: dict, filter_text: str = "") -> list[dict]:
                                       " " + safe(row.get("outcome"))).lower())]
 
 
+def _finite_num(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _nonneg_num(value: Any) -> float | None:
+    num = _finite_num(value)
+    return num if num is not None and num >= 0 else None
+
+
 def activity_label(row: dict, width: int) -> str:
-    at = row.get("at")
+    at = _finite_num(row.get("at"))
     try:
-        clock = time.strftime("%H:%M:%S", time.localtime(at)) if isinstance(at, (int, float)) else "--:--:--"
+        clock = time.strftime("%H:%M:%S", time.localtime(at)) if at is not None else "--:--:--"
     except (OverflowError, OSError, ValueError):
         clock = "--:--:--"
     event = safe(row.get("event"), 16)
@@ -231,7 +242,7 @@ def short_gpu(name: str | None) -> str:
     is the plain-text one that `strata status` runs on stdlib alone, and overview.py needs rich (it imports this name from here)."""
     if not name:
         return "graphics card"
-    for prefix in ("NVIDIA GeForce ", "NVIDIA ", "AMD Radeon ", "AMD ", "Intel(R) ", "Intel "):
+    for prefix in ("NVIDIA GeForce ", "NVIDIA ", "AMD Radeon(TM) ", "AMD Radeon ", "AMD ", "Intel(R) ", "Intel "):
         if name.startswith(prefix):
             name = name[len(prefix):]
     return name
@@ -247,9 +258,9 @@ def shares_memory(name: object) -> bool:
 def _device(row: dict, width: int) -> str:
     idx = row.get("index")
     label = f"GPU {idx if idx is not None else '?'}"
-    used, total = row.get("mem_used"), row.get("mem_total")
+    used, total = _nonneg_num(row.get("mem_used")), _nonneg_num(row.get("mem_total"))
     unified = shares_memory(row.get("name")) and used is None and total is None      # S8: no "--/--" for a chip that has no memory of its own
-    mem = "shared memory" if unified else f"{number(used / 2**30 if isinstance(used, (int, float)) else None, '', 1)}/{number(total / 2**30 if isinstance(total, (int, float)) else None, ' GiB', 1)}"
+    mem = "shared memory" if unified else f"{number(used / 2**30 if used is not None else None, '', 1)}/{number(total / 2**30 if total is not None else None, ' GiB', 1)}"
     if width < 80:
         return _line(f"{label:<7} {mem:<17} util {number(row.get('util'), '%')}", width)
     name = short_gpu(row.get("name")) if row.get("name") else None
@@ -258,7 +269,7 @@ def _device(row: dict, width: int) -> str:
             f"  {number(row.get('power'), ' W'):>7}")
     # an 80-column terminal has no room for a capped card's second number: the width the card runs at is the one that
     # matters there, and dropping "of x16" beats the line's own crop cutting it mid-word (the detail pane below keeps both)
-    if link and len(link) > width - len(base) - 2:
+    if link and display_width(link) > width - display_width(base) - 2:
         link = card_link(row, gap=False)
     return _line(base + (f"  {link:>8}" if link else ""), width)
 
@@ -266,19 +277,21 @@ def _device(row: dict, width: int) -> str:
 def _device_stage(topology: dict, index: Any, width: int) -> str:
     if str(topology.get("mode") or "").startswith("replicas"):
         for row in topology.get("replica_devices") or []:
-            if index in row.get("devices", []):
+            if not isinstance(row, dict) or "replica" not in row:
+                continue
+            if index in (row.get("devices") or []):
                 replica = row["replica"]
                 plan = next((entry for entry in topology.get("replica_stages") or []
-                             if entry["replica"] == replica), None)
-                assigned = [stage for stage in plan["stages"] if stage.get("device_index") == index] if plan else []
+                             if isinstance(entry, dict) and entry.get("replica") == replica), None)
+                assigned = [stage for stage in (plan.get("stages") or []) if isinstance(stage, dict) and stage.get("device_index") == index] if plan else []
                 if assigned:
-                    ranges = ", ".join(f"{stage['stage']}:{stage['layer_start']}-{stage['layer_end']}"
+                    ranges = ", ".join(f"{number(stage.get('stage'))}:{number(stage.get('layer_start'))}-{number(stage.get('layer_end'))}"
                                        for stage in assigned)
                     return _line(f"Replica R{replica} stage/layers {ranges} [engine log]", width)
-                cards = ",".join(str(device) for device in row["devices"])
+                cards = ",".join(str(device) for device in (row.get("devices") or []))
                 return _line(f"Replica R{replica} [configured cards {cards}; stage map unavailable]", width)
         return "Replica card assignment unavailable"
-    stages = topology.get("stages") or []
+    stages = [row for row in (topology.get("stages") or []) if isinstance(row, dict)]
     if topology.get("resolved") is True and stages:
         assigned = [row for row in stages if row.get("device_index") == index]
         if assigned:
@@ -291,7 +304,7 @@ def _device_stage(topology: dict, index: Any, width: int) -> str:
 
 
 def _batch_window(work: dict, width: int) -> str:
-    replica_batches = work.get("replica_batches") or []
+    replica_batches = [row for row in (work.get("replica_batches") or []) if isinstance(row, dict) and type(row.get("replica")) is int]
     if replica_batches:
         shown = sorted(replica_batches, key=lambda row: row["replica"])[:2]
         parts = [f"R{row['replica']} {number(row.get('effective_rows_window'), '', 1)}/"
@@ -301,8 +314,8 @@ def _batch_window(work: dict, width: int) -> str:
         extra = max(0, len(replica_batches) - len(shown))
         return _line("Batch rows/window processed/active " + "  ".join(parts)
                      + (f" +{extra} replicas" if extra else ""), width)
-    rows = work.get("effective_rows_window")
-    if not isinstance(rows, (int, float)):
+    rows = _finite_num(work.get("effective_rows_window"))
+    if rows is None:
         return _line("Batch rows/window --" if width < 60 else
                      "Batch rows/window -- [no engine batch sample]", width)
     active = work.get("batch_active_rows_window")
@@ -316,32 +329,32 @@ def _batch_window(work: dict, width: int) -> str:
 
 
 def _stage_in_flight(work: dict, width: int) -> str:
-    replica_samples = work.get("replica_stage_samples") or []
+    replica_samples = [row for row in (work.get("replica_stage_samples") or []) if isinstance(row, dict) and "replica" in row]
     if replica_samples:
         parts = []
         for row in replica_samples[:2]:
-            stages = row.get("stage_in_flight") or []
-            values = " ".join(f"S{stage['stage']} {number(stage['percent'], '%', 0)}"
+            stages = [s for s in (row.get("stage_in_flight") or []) if isinstance(s, dict)]
+            values = " ".join(f"S{number(stage.get('stage'))} {number(stage.get('percent'), '%', 0)}"
                               for stage in stages)
             parts.append(f"R{row['replica']} {values or '--'}")
         extra = max(0, len(replica_samples) - 2)
         return _line("Replica host span " + "  ".join(parts)
                      + (f" +{extra} see Engine" if extra else "") + " [not GPU util]", width)
-    stages = work.get("stage_in_flight") or []
+    stages = [row for row in (work.get("stage_in_flight") or []) if isinstance(row, dict)]
     if not stages:
         return _line("Stage in-flight -- [no pipeline sample]", width)
-    values = " ".join(f"S{row['stage']} {number(row['percent'], '%', 0)}" for row in stages)
+    values = " ".join(f"S{number(row.get('stage'))} {number(row.get('percent'), '%', 0)}" for row in stages)
     if width < 60:
-        compact = "/".join(number(row["percent"], "", 0) for row in stages)
+        compact = "/".join(number(row.get("percent"), "", 0) for row in stages)
         return _line(f"Stages {compact}% in-flight [host]", width)
     span, age = work.get("stage_sample_span_s"), work.get("stage_sample_age_s")
     return _line(f"Stage in-flight {values} [host, {number(span, 's', 1)}, {number(age, 's', 1)} old]", width)
 
 
 def _device_detail(row: dict, topology: dict, width: int) -> list[str]:
-    used, total = row.get("mem_used"), row.get("mem_total")
-    used_gib = used / 2**30 if isinstance(used, (int, float)) else None
-    total_gib = total / 2**30 if isinstance(total, (int, float)) else None
+    used, total = _nonneg_num(row.get("mem_used")), _nonneg_num(row.get("mem_total"))
+    used_gib = used / 2**30 if used is not None else None
+    total_gib = total / 2**30 if total is not None else None
     unified = shares_memory(row.get("name"))
     return ["DEVICE DETAIL  (read only)",
             _line(f"GPU {number(row.get('index'))}   {safe(row.get('name'), 30)}", width),
@@ -374,20 +387,21 @@ def _row_window(rows: list[dict], selected: int, capacity: int) -> tuple[int, in
 def _wide_serving(lines: list[str], snapshot: dict, width: int, height: int,
                   filter_text: str, selected: int, connect: bool = False) -> str:
     work, rates = snapshot.get("work") or {}, snapshot.get("rates") or {}
-    topology, devices = snapshot.get("topology") or {}, snapshot.get("devices") or []
-    recent = snapshot.get("recent") or []
+    topology = snapshot.get("topology") or {}
+    devices = [d for d in (snapshot.get("devices") or []) if isinstance(d, dict)]
+    recent = [r for r in (snapshot.get("recent") or []) if isinstance(r, dict)]
     lines += [f"Topology {safe(topology.get('mode'))}  |  Requested {number(work.get('slots_requested'))} / effective {number(work.get('slots_effective'))} slots  |  Groups {number(work.get('groups'))}",
               f"Outside slots {number(work.get('outside_slots'))}    Total output {number(rates.get('aggregate_output_tok_s'), ' tok/s', 1)} [common sample]    Disconnect cancels {number(work.get('client_disconnect_cancels'))}",
               f"Admission {number(work.get('admission_reserved'))}/{number(work.get('admission_limit'))} reserved/limit    Queue cap {number(work.get('max_queue'))}    Rejected {number(work.get('admission_rejected'))}    Timed out {number(work.get('queue_timeouts'))}",
               f"Wait limit {number(work.get('queue_timeout_s'), 's', 1)}    Oldest wait {number(work.get('oldest_queue_s'), 's', 1)}",
-              f"First engine token {number(recent[0].get('first_engine_token_s') if recent else None, ' s', 3)} [last completed, since queue entry]",
+              f"First engine token {number(recent[0].get('first_engine_token_s') if recent and isinstance(recent[0], dict) else None, ' s', 3)} [last completed, since queue entry]",
               _batch_window(work, width),
               _stage_in_flight(work, width),
               "-" * min(width, 110)]
     left_width = max(56, width - 47)
     left = ["REQUEST FLOW  (no-slot first; wait = queue time)"]
     # When height is scarce, preserve pressure outside the batch window; slot rows remain in the Groups pane.
-    all_requests = work.get("requests") or []
+    all_requests = [row for row in (work.get("requests") or []) if isinstance(row, dict)]
     requests = sorted((row for row in all_requests if not filter_text or
                        filter_text.lower() in (safe(row.get("id")) + " " + safe(row.get("state")) + " live").lower()),
                       key=lambda row: row.get("slot") is not None)
@@ -399,22 +413,22 @@ def _wide_serving(lines: list[str], snapshot: dict, width: int, height: int,
         left.append(no_requests_text(filter_text) if filter_text else "No matching request summaries")
     else:
         left.append("Request identity unavailable; showing engine slots")
-        for row in work.get("slots") or []:
+        for row in (r for r in (work.get("slots") or []) if isinstance(r, dict)):
             left.append(_line(f"{_replica_short(row)}slot {number(row.get('slot')):<2} group {number(row.get('group')):<2} {field(row.get('state'), 10)} in {number(row.get('prompt_tokens')):<7} {_request_work(row)}", left_width))
     # Reserve space for group occupancy, mapping provenance and the footer at standard 30-row terminals.
     count = min(max(len(left), len(devices) + 1), max(1, height - len(lines) - 8))
     right = ["GPU SENSORS  (per card)"]
     if devices:
         capacity = max(1, count - 1)
-        _, start, end = _row_window(devices, selected, capacity)
+        index, start, end = _row_window(devices, selected, capacity)
         if start:
             right[0] = f"GPU SENSORS  ({start + 1}-{end}/{len(devices)})"
         for i in range(start, end):
             row = devices[i]
-            used, total = row.get("mem_used"), row.get("mem_total")
+            used, total = _nonneg_num(row.get("mem_used")), _nonneg_num(row.get("mem_total"))
             memory = ("shared" if shares_memory(row.get("name")) and used is None and total is None else           # S8
-                      f"{number(used / 2**30 if isinstance(used, (int, float)) else None, '', 1)}/{number(total / 2**30 if isinstance(total, (int, float)) else None, '', 1)}G")
-            right.append(_line(f"{'>' if i == selected else ' '} GPU {number(row.get('index')):<2} {field(row.get('name'), 8)} {memory:<11} {number(row.get('util'), '%'):>4} {number(row.get('temp'), 'C'):>4} {number(row.get('power'), 'W'):>5}", width-left_width-2))
+                      f"{number(used / 2**30 if used is not None else None, '', 1)}/{number(total / 2**30 if total is not None else None, '', 1)}G")
+            right.append(_line(f"{'>' if i == index else ' '} GPU {number(row.get('index')):<2} {field(row.get('name'), 8)} {memory:<11} {number(row.get('util'), '%'):>4} {number(row.get('temp'), 'C'):>4} {number(row.get('power'), 'W'):>5}", width-left_width-2))
     else:
         right.append("Per-device sensors unavailable")
     lines += [f"{field(left[i] if i < len(left) else '', left_width)}  {_line(right[i] if i < len(right) else '', width-left_width-2)}".rstrip()
@@ -427,19 +441,21 @@ def _wide_serving(lines: list[str], snapshot: dict, width: int, height: int,
                    if groups is not None else "Occupied slots by group -- (slot report incomplete)")]
     if topology.get("resolved") is True:
         ranges = "  ".join(f"GPU {number(row.get('device_index'))}: {number(row.get('layer_start'))}-{number(row.get('layer_end'))}"
-                           for row in topology.get("stages") or [])
+                           for row in (topology.get("stages") or []) if isinstance(row, dict))
         lines += [_line(f"Engine stage layers [start log]  {ranges}", width)]
-    elif any(entry.get("stages") for entry in topology.get("replica_stages") or []):
+    elif any(isinstance(entry, dict) and entry.get("stages") for entry in (topology.get("replica_stages") or [])):
         ranges = "  ".join(
-            f"R{entry['replica']} GPU {number(stage.get('device_index'))}: "
+            f"R{entry.get('replica')} GPU {number(stage.get('device_index'))}: "
             f"{number(stage.get('layer_start'))}-{number(stage.get('layer_end'))}"
-            for entry in topology["replica_stages"] for stage in entry["stages"])
+            for entry in (topology.get("replica_stages") or []) if isinstance(entry, dict)
+            for stage in (entry.get("stages") or []) if isinstance(stage, dict))
         lines += [_line(f"Replica stage layers [start log]  {ranges}", width)]
     elif topology.get("stages"):
         lines += ["Engine stage ranges reported; card mapping unavailable"]
     else:
         lines += ["Stage/layer mapping unavailable; groups are not GPU assignments"]
-    age = time.time() - snapshot["sampled_at"] if isinstance(snapshot.get("sampled_at"), (int, float)) else None
+    sampled_at = _finite_num(snapshot.get("sampled_at"))
+    age = time.time() - sampled_at if sampled_at is not None else None
     lines += ["", f"Sample age {number(age, ' s', 1)}  |  Source {safe(snapshot.get('source'))}",
               f"{nav.keys(connect)} views   / filter   Space freeze   r refresh   t theme   ? help   q quit"]
     return "\n".join(_line(x, width) for x in lines[:height])
@@ -473,11 +489,11 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
     work = snapshot.get("work") or {}
     rates = snapshot.get("rates") or {}
     topology = snapshot.get("topology") or {}
-    devices = snapshot.get("devices") or []
-    recent = snapshot.get("recent") or []
+    devices = [d for d in (snapshot.get("devices") or []) if isinstance(d, dict)]
+    recent = [r for r in (snapshot.get("recent") or []) if isinstance(r, dict)]
     totals = snapshot.get("totals") or {}
-    sampled = snapshot.get("sampled_at")
-    age = time.time() - sampled if isinstance(sampled, (int, float)) else None
+    sampled = _finite_num(snapshot.get("sampled_at"))
+    age = time.time() - sampled if sampled is not None else None
     if (snapshot.get("quality") or {}).get("telemetry") == "unavailable":
         connection_state = "telemetry_unavailable" if connection_state in (None, "connected") else connection_state
     if connection_state is None:
@@ -503,7 +519,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
             marker = f"[{labels[state]}]"
     lines = [f"STRATA  {view.title():<10} {safe(connection, max(0, width - 42))} {marker}"]
     if tiny:       # a small window: the tabs (names kept, the selected one marked) and, under them, the keys that matter
-        lines += [nav.plain(VIEWS.index(view), width, connect), f"{nav.keys(connect)} views  q quit  ? help"[:width]]
+        lines += [nav.plain(VIEWS.index(view), width, connect), _line(f"{nav.keys(connect)} views  q quit  ? help", width)]
     else:
         quit_hint = "  q quit"
         tab_line = nav.plain(VIEWS.index(view), width - len(quit_hint), connect) if width < 80 else nav.plain(VIEWS.index(view), width, connect)
@@ -569,7 +585,8 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
                 if serving_pane == "devices":
                     lines.append(_device(row, width))
                     if detail:
-                        lines += [f"VRAM {number(row.get('mem_used') / 2**30 if isinstance(row.get('mem_used'), (int, float)) else None, ' GiB', 1)}",
+                        mem_used_v = _nonneg_num(row.get('mem_used'))
+                        lines += [f"VRAM {number(mem_used_v / 2**30 if mem_used_v is not None else None, ' GiB', 1)}",
                                   f"Util {number(row.get('util'), '%')}  Temp {number(row.get('temp'), ' C')}  Power {number(row.get('power'), ' W')}",
                                   _device_stage(topology, row.get("index"), width)]
                 else:
@@ -622,7 +639,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
     if view == "overview":
         lines += [f"Answer speed  {number(rates.get('answer_tok_s'), ' tok/s', 1)} [engine, {number(rates.get('answer_window_s'), ' s', 1)} window]",
                   f"Prompt reading {number(rates.get('prefill_tok_s'), ' tok/s', 1)} [reported mean]",
-                  f"First engine token {number(recent[0].get('first_engine_token_s') if recent else None, ' s', 3)} [last completed, since queue entry]",
+                  f"First engine token {number(recent[0].get('first_engine_token_s') if recent and isinstance(recent[0], dict) else None, ' s', 3)} [last completed, since queue entry]",
                   f"Completed     {number(totals.get('requests'))} [server lifetime]",
                   "", "Hardware"]
         lines += [_device(d, width) for d in devices[:4]] or ["Per-device readings unavailable"]
@@ -640,36 +657,36 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
             lines.append(_stage_in_flight(work, width))
         lines.append(f"Pane: {serving_pane.title()}   Tab switches Devices / Requests / Groups")
         if not detail and serving_pane == "requests":
-            lines.insert(-1, f"First engine token {number(recent[0].get('first_engine_token_s') if recent else None, ' s', 3)} [last completed, since queue entry]")
+            lines.insert(-1, f"First engine token {number(recent[0].get('first_engine_token_s') if recent and isinstance(recent[0], dict) else None, ' s', 3)} [last completed, since queue entry]")
         if not work.get("stage_in_flight") and not (detail and serving_pane == "requests"):
             lines.append("")
         if serving_pane == "requests":
-            rows = [r for r in (work.get("requests") or []) if not filter_text or
-                    filter_text.lower() in (safe(r.get("id")) + " " + safe(r.get("state")) + " live").lower()]
+            rows = [r for r in (work.get("requests") or []) if isinstance(r, dict) and (not filter_text or
+                    filter_text.lower() in (safe(r.get("id")) + " " + safe(r.get("state")) + " live").lower())]
             capacity = max(1, height - len(lines) - (10 if detail and rows else 4))
-            start = min(max(0, selected - capacity // 2), max(0, len(rows) - capacity))
-            lines += [f"Requests {start + 1 if rows else 0}-{min(start + capacity, len(rows))} of {len(rows)}  (Up/Down scroll; wait is queue time)"]
-            for i, row in enumerate(rows[start:start + capacity], start):
+            index, start, end = _row_window(rows, selected, capacity)
+            lines += [f"Requests {start + 1 if rows else 0}-{end} of {len(rows)}  (Up/Down scroll; wait is queue time)"]
+            for i, row in enumerate(rows[start:end], start):
                 wait = _queue_wait(row, sampled)
-                cursor = ">" if i == selected else " "
+                cursor = ">" if i == index else " "
                 lines.append(_line(f"{cursor}{field(row.get('id'), 12)} {_replica_short(row)}s{number(row.get('slot')):<3} g{number(row.get('group')):<3} {field(row.get('state'), 9)} wait {number(wait, ' s', 1):<8} {_request_work(row)}", width))
             if not rows:
                 lines.append("Request correlation unavailable")
             elif detail:
-                lines += _request_detail(rows[min(selected, len(rows) - 1)], sampled, width)
+                lines += _request_detail(rows[index], sampled, width)
         elif serving_pane == "groups":
-            rows = work.get("slots") or []
+            rows = [r for r in (work.get("slots") or []) if isinstance(r, dict)]
             capacity = max(1, height - len(lines) - (10 if detail else 4))
-            start = min(max(0, selected - capacity // 2), max(0, len(rows) - capacity))
+            index, start, end = _row_window(rows, selected, capacity)
             scope = "replica / pipeline group" if str(topology.get("mode") or "").startswith("replicas") else "pipeline group"
-            lines += [f"Slot / {scope} {start + 1 if rows else 0}-{min(start + capacity, len(rows))} of {len(rows)}  (occupancy is not rows/window)"]
-            for i, row in enumerate(rows[start:start + capacity], start):
-                cursor = ">" if i == selected else " "
+            lines += [f"Slot / {scope} {start + 1 if rows else 0}-{end} of {len(rows)}  (occupancy is not rows/window)"]
+            for i, row in enumerate(rows[start:end], start):
+                cursor = ">" if i == index else " "
                 lines.append(_line(f"{cursor}{_replica_short(row)}slot {number(row.get('slot')):<3} group {number(row.get('group')):<3} {field(row.get('state'), 11)} req {field(row.get('request_id'), 12)} in {number(row.get('prompt_tokens')):<7} {_request_work(row)} {number(row.get('tok_s'), ' tok/s', 1)}", width))
             if not rows:
                 lines.append("Slot detail unavailable")
             elif detail:
-                lines += _slot_detail(rows[min(max(0, selected), len(rows) - 1)], width)
+                lines += _slot_detail(rows[index], width)
         else:
             lines += ["Per-card sensors; each request stays within one replica" if
                       str(topology.get("mode") or "").startswith("replicas") else
@@ -718,33 +735,34 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
         if topology.get("replica_stages"):
             lines.append("Replica layers [engine log]; in-flight [host span]; groups are not GPU assignments")
             sampled_replicas = {row["replica"]: {stage["stage"]: stage
-                                for stage in row.get("stage_in_flight") or []}
-                                for row in work.get("replica_stage_samples") or []}
-            sample_meta = {row["replica"]: row for row in work.get("replica_stage_samples") or []}
-            for entry in topology["replica_stages"]:
+                                for stage in (row.get("stage_in_flight") or []) if isinstance(stage, dict) and "stage" in stage}
+                                for row in (work.get("replica_stage_samples") or []) if isinstance(row, dict) and "replica" in row}
+            sample_meta = {row["replica"]: row for row in (work.get("replica_stage_samples") or []) if isinstance(row, dict) and "replica" in row}
+            for entry in [e for e in (topology.get("replica_stages") or []) if isinstance(e, dict) and "replica" in e]:
                 meta = sample_meta.get(entry["replica"], {})
                 if meta.get("stage_in_flight"):
                     lines.append(_line(f"R{entry['replica']} host sample "
                                        f"{number(meta.get('stage_sample_span_s'), 's', 1)} span, "
                                        f"{number(meta.get('stage_sample_age_s'), 's', 1)} old", width))
-                if not entry["stages"]:
+                entry_stages = [s for s in (entry.get("stages") or []) if isinstance(s, dict)]
+                if not entry_stages:
                     lines.append(f"R{entry['replica']} stage ranges unavailable")
-                for stage in entry["stages"]:
-                    sample = sampled_replicas.get(entry["replica"], {}).get(stage["stage"])
+                for stage in entry_stages:
+                    sample = sampled_replicas.get(entry["replica"], {}).get(stage.get("stage"))
                     lines.append(_line(f"R{entry['replica']} Stage {number(stage.get('stage'))}  "
                                        f"Device {number(stage.get('device_index'))}  "
                                        f"Layers {number(stage.get('layer_start'))}-{number(stage.get('layer_end'))}  "
                                        f"In-flight {number(sample.get('percent') if sample else None, '%', 0)}", width))
         elif topology.get("stages"):
             lines.append("Layer allocation [engine start log]; stage in-flight [host scheduling]")
-            sampled = {row["stage"]: row for row in work.get("stage_in_flight") or []}
-            for stage in topology["stages"]:
+            sampled = {row["stage"]: row for row in (work.get("stage_in_flight") or []) if isinstance(row, dict) and "stage" in row}
+            for stage in [s for s in (topology.get("stages") or []) if isinstance(s, dict)]:
                 row = sampled.get(stage.get("stage"))
                 lines.append(_line(f"Stage {number(stage.get('stage'))}  Engine GPU {number(stage.get('engine_ordinal'))}  Device {number(stage.get('device_index'))}  Layers {number(stage.get('layer_start'))}-{number(stage.get('layer_end'))}  In-flight {number(row.get('percent') if row else None, '%', 0)}", width))
         else:
             lines.append("Stage/layer mapping unavailable")
         lines.append("In-flight includes host poll delay; GPU kernel occupancy unavailable" if
-                     work.get("stage_in_flight") or any(row.get("stage_in_flight") for row in
+                     work.get("stage_in_flight") or any(isinstance(row, dict) and row.get("stage_in_flight") for row in
                      work.get("replica_stage_samples") or [])
                      else "Live stage in-flight and GPU kernel occupancy unavailable")
     elif view == "hardware":
@@ -760,8 +778,8 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
         else:
             lines.append("No per-device sensor readings")
         ram = snapshot.get("ram") or {}
-        used, total = ram.get("used"), ram.get("total")
-        lines += ["", f"RAM {number(used / 2**30 if isinstance(used, (int, float)) else None, ' GiB', 1)} / {number(total / 2**30 if isinstance(total, (int, float)) else None, ' GiB', 1)}"]
+        used, total = _nonneg_num(ram.get("used")), _nonneg_num(ram.get("total"))
+        lines += ["", f"RAM {number(used / 2**30 if used is not None else None, ' GiB', 1)} / {number(total / 2**30 if total is not None else None, ' GiB', 1)}"]
     else:
         activity = snapshot.get("activity") or {}
         lines += ["Recent request activity (redacted; no prompt or tool content)", ""]
@@ -771,7 +789,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
             events = activity_rows(snapshot, filter_text)
             last_seq = activity.get("last_seq")
             retained = len(activity.get("events") or [])
-            older = " | older omitted" if isinstance(last_seq, int) and last_seq > retained else ""
+            older = " | older omitted" if type(last_seq) is int and last_seq > retained else ""
             lines.append(f"Recent {len(events)}/{retained} retained | sequence {number(last_seq)}{older}")
             notice = activity_continuity_notice(snapshot)
             if notice:

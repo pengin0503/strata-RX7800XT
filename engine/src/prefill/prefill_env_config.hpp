@@ -2,6 +2,8 @@
 //
 // Preserves 100% of existing default-ON / default-OFF invariants and parsing semantics across all
 // repeated std::getenv flags in engine/src/prefill/prefill.cpp.
+// IMPORTANT: Never `static const`-cache std::getenv() results here — unit tests and runtime toggles
+// mutate environment variables dynamically between calls.
 #ifndef STRATA_PREFILL_ENV_CONFIG_HPP
 #define STRATA_PREFILL_ENV_CONFIG_HPP
 
@@ -32,6 +34,16 @@ inline bool flag_default_off_atoi(const char* name) {
 }
 
 // ---- Repeated prefill & MoE flags ----
+
+// STRATA_HC_Q8 (default OFF: preserves STRATA_HC_Q8=0; atoi != 0 enables Q8 hyper-connection)
+inline bool hc_q8_enabled() {
+    return flag_default_off_atoi("STRATA_HC_Q8");
+}
+
+// STRATA_KV_FP8 (default OFF: preserves STRATA_KV_FP8=0; atoi != 0 enables FP8 KV cache)
+inline bool kv_fp8_enabled() {
+    return flag_default_off_atoi("STRATA_KV_FP8");
+}
 
 // STRATA_PREFILL_GROUP_GATHER (default ON; =0 disables grouped gather)
 inline bool prefill_group_gather() {

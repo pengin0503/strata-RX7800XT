@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import sys
+from typing import Iterator
 
 OS_CHOICES: tuple[str, ...] = ("linux-headless", "linux-display", "win11")
 VERDICT_CHOICES: tuple[str, ...] = ("WIN", "NEUTRAL", "REGRESSION", "DEAD-END")
@@ -121,7 +124,7 @@ class ExperimentRecord:
         )
         swap_cell = f"{self.swap_bytes} B"
         notes_cell = _escape_md_cell(self.notes) if self.notes else "—"
-        experiment_cell = _escape_md_cell(self.experiment)
+        experiment_cell = _escape_md_cell(self.experiment).replace("`", "'")
 
         return (
             f"| {date_str} | {self.ledger_tag} | `{experiment_cell}` | **{self.verdict}** "
@@ -250,11 +253,49 @@ def validate_and_build_record(
     )
 
 
+@contextmanager
+def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire a cross-platform (POSIX flock / Windows msvcrt) exclusive lock."""
+    lock_fh = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_fh.seek(0)
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_fh.seek(0)
+                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_fh.close()
+
+
 def append_jsonl(record: ExperimentRecord, log_path: Path) -> None:
-    """Append a single validated ExperimentRecord as one JSON line."""
+    """Atomically append a single validated ExperimentRecord as one JSON line with file locking."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(record.to_json() + "\n")
+    lock_path = log_path.with_name(f".{log_path.name}.lock")
+    payload = (record.to_json() + "\n").encode("utf-8")
+    with _exclusive_file_lock(lock_path):
+        with log_path.open("a+b") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() > 0:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    payload = b"\n" + payload
+                fh.seek(0, os.SEEK_END)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -353,7 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point. Returns 0 on success, 2 on validation failure."""
+    """CLI entry point. Returns 0 on success, 2 on validation failure, 1 on I/O failure."""
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -382,7 +423,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(record.to_json())
         return 0
 
-    append_jsonl(record, args.log_path)
+    try:
+        append_jsonl(record, args.log_path)
+    except OSError as exc:
+        print(f"I/O ERROR writing {args.log_path}: {exc}", file=sys.stderr)
+        return 1
     print(markdown_row)
     return 0
 

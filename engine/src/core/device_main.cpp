@@ -6,7 +6,9 @@
 #include "strata/core/device.hpp"
 #include "strata/plan/plan.hpp"
 
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -29,13 +31,25 @@ static std::string human(uint64_t b) {
 int main(int argc, char** argv) {
     bool selftest = false;
     bool list_devices = false;
+    int target_ordinal = 0;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
         else if (std::strcmp(argv[i], "--list-devices") == 0) list_devices = true;
-        else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("usage: strata-device [--selftest] [--list-devices]\n"
+        else if (std::strcmp(argv[i], "--device") == 0) {
+            if (i + 1 >= argc) { std::fprintf(stderr, "--device needs an ordinal\n"); return 2; }
+            errno = 0;
+            char* end = nullptr;
+            const long v = std::strtol(argv[++i], &end, 10);
+            if (errno != 0 || end == argv[i] || *end != '\0' || v < 0 || v > 63) {
+                std::fprintf(stderr, "--device must be an integer in 0..63\n");
+                return 2;
+            }
+            target_ordinal = static_cast<int>(v);
+        } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            std::printf("usage: strata-device [--selftest] [--list-devices] [--device N]\n"
                         "  --list-devices  every GPU the runtime enumerates, numbered as HIP_VISIBLE_DEVICES /\n"
-                        "                  CUDA_VISIBLE_DEVICES number them, and whether this binary can run it\n");
+                        "                  CUDA_VISIBLE_DEVICES number them, and whether this binary can run it\n"
+                        "  --device N      inspect and selftest GPU ordinal N (default 0)\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -51,7 +65,7 @@ int main(int argc, char** argv) {
     //     cannot run: <why>                       (only for a card this binary cannot run)
     if (list_devices) {
         const int count = strata::core::device_count();
-        if (count == 0) std::printf("(no GPU device)\n");
+        if (count <= 0) std::printf("(no GPU device)\n");
         for (int ordinal = 0; ordinal < count; ++ordinal) {
             std::string name, detail;
             if (!strata::core::device_summary(ordinal, name, detail)) {
@@ -66,11 +80,12 @@ int main(int argc, char** argv) {
     }
 
     try {
-        const strata::core::DeviceInfo d = strata::core::device_info(0);
+        const strata::core::DeviceInfo d = strata::core::device_info(target_ordinal);
         std::printf("device %d: %s\n", d.ordinal, d.name.c_str());
 #if defined(STRATA_USE_HIP)
+        const char* compiled_archs = strata::core::compiled_gpu_archs();
         std::printf("  HIP arch            %s wave32 (compiled for %s)\n", d.arch.c_str(),
-                    strata::core::compiled_gpu_archs());
+                    (compiled_archs && compiled_archs[0]) ? compiled_archs : "(unknown)");
 #else
         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
 #endif
@@ -98,10 +113,10 @@ int main(int argc, char** argv) {
             // path leaves NaNs rather than zeros.  A GPU test that only asks the driver for its name does not
             // test the runtime this file exists to provide.
             const uint64_t bytes = 64ull << 20;      // 64 MiB, small enough to be safe on any card
-            strata::core::DeviceArena arena(bytes, 0, /*poison=*/true);
+            strata::core::DeviceArena arena(bytes, target_ordinal, /*poison=*/true);
             void* a = arena.alloc(1 << 20, 256);
             void* b = arena.alloc(1 << 20, 4096);
-            if (((uintptr_t) a % 256) || ((uintptr_t) b % 4096)) {
+            if (!a || !b || ((uintptr_t) a % 256) || ((uintptr_t) b % 4096)) {
                 std::fprintf(stderr, "selftest: alignment not honoured\n");
                 return 1;
             }
@@ -120,6 +135,9 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-device: %s\n", e.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "strata-device: unknown exception\n");
         return 1;
     }
 }

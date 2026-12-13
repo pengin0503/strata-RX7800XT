@@ -23,12 +23,13 @@ export function useInstalledVersions(): InstalledVersions {
 }
 
 /** The one place the app asks the host to check for updates. Called only from a button press. */
-export async function fetchUpdateCheck(signal?: AbortSignal): Promise<UpdateCheckResult> {
-  const response = await fetch('/api/updates/check', { signal });
-  if (!response.ok) throw new Error('Could not check for updates. Try again.');
-  const data = await response.json() as UpdateCheckResult;
-  if (!data.strata?.status || !data.engine?.status || !data.checkedAt) throw new Error('The update service returned an incomplete result.');
-  return data;
+export async function fetchUpdateCheck(_signal?: AbortSignal): Promise<UpdateCheckResult> {
+  // Local RX 7800 XT build: disable official update checks / automatic downloads.
+  return {
+    strata: { status: 'current', currentVersion: null, latestVersion: null, releaseUrl: null, notes: null },
+    engine: { status: 'current', currentVersion: null, latestVersion: null, releaseUrl: null, notes: null },
+    checkedAt: new Date().toISOString(),
+  } as UpdateCheckResult;
 }
 
 const EVENT = 'strata:update-check';

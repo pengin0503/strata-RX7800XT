@@ -32,7 +32,6 @@ import json
 import os
 import re
 import shutil
-import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -164,9 +163,13 @@ def places(data: Path | None, gguf: Path | None, named: str | None, projector: P
     if gguf is not None:
         out += [gguf.parent / projector.name, gguf.parent.parent / projector.name]
         out += renamed_copies(gguf, projector)
+    return _dedupe_paths(out)
+
+
+def _dedupe_paths(paths: list[Path]) -> list[Path]:
     seen: set[str] = set()
-    unique = []
-    for p in out:
+    unique: list[Path] = []
+    for p in paths:
         key = os.path.normcase(str(p))
         if key not in seen:
             seen.add(key)
@@ -179,7 +182,7 @@ def renamed_copies(gguf: Path, projector: Projector) -> list[Path]:
     picture file (q38-mmproj-BF16.gguf). Only a candidate: ``whole`` takes it only when its SHA-256 is the pinned one, so a reader of another model
     (other size, or the same size and other bytes) is never used and the pinned file is downloaded as before. Costs a directory listing."""
     out: list[Path] = []
-    for folder in (gguf.parent, gguf.parent.parent):
+    for folder in dict.fromkeys((gguf.parent, gguf.parent.parent)):
         try:
             for p in sorted(folder.iterdir()):
                 if p.suffix.lower() == ".gguf" and p.name.lower() != projector.name.lower() and p.is_file() and p.stat().st_size == projector.size:
@@ -191,6 +194,19 @@ def renamed_copies(gguf: Path, projector: Projector) -> list[Path]:
 
 def _mark(path: Path) -> Path:
     return path.with_name(path.name + ".done")
+
+
+def _write_mark(path: Path, sha256: str) -> None:
+    mark = _mark(path)
+    tmp = mark.with_name(f".{mark.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(f"sha256 {sha256}", encoding="utf-8")
+        os.replace(tmp, mark)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _marked(path: Path, projector: Projector) -> bool:
@@ -321,7 +337,7 @@ def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardw
         return None, reader.note or WORDS["no_reader"]
     earlier = (previous or {}).get("max_tokens")
     same_device = bool((previous or {}).get("gpu")) == (reader.mode == "gpu")
-    tokens = int(earlier) if isinstance(earlier, int) and earlier > 0 and same_device else MAX_TOKENS[reader.mode]
+    tokens = int(earlier) if isinstance(earlier, int) and not isinstance(earlier, bool) and earlier > 0 and same_device else MAX_TOKENS[reader.mode]
     base = {"exe": str(reader.exe), "mmproj": str(mmproj), "model": str(gguf), "gpu": reader.mode == "gpu", "max_tokens": tokens}
     section = vision_reader.vision_section(reader, base)
     if reader.mode == "cpu":
@@ -356,14 +372,7 @@ def _fetch_strata_vision(fam_mod, config: Path, cfg: dict, foot: "discovery.Foot
     if data is not None:
         cands.append(models_root(data) / fam_mod.FAMILY / projector.name)
         cands.append(models_root(data) / projector.name)
-    seen: set[str] = set()
-    unique: list[Path] = []
-    for p in cands:
-        key = os.path.normcase(str(p))
-        if key not in seen:
-            seen.add(key)
-            unique.append(p)
-    found = find(unique, projector, report)
+    found = find(_dedupe_paths(cands), projector, report)
     fetched = False
     if found is None:
         if named and Path(named).parent.is_dir():
@@ -407,10 +416,7 @@ def _fetch_strata_vision(fam_mod, config: Path, cfg: dict, foot: "discovery.Foot
         if last_err is not None:
             raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(last_err)) from None
         os.replace(partial, out)
-        try:
-            _mark(out).write_text(f"sha256 {projector.sha256}", encoding="utf-8")
-        except OSError:
-            pass
+        _write_mark(out, projector.sha256)
         found, fetched = out, True
     report("The picture files are ready.", projector.size, projector.size)
     return {"mmproj": str(found), "vision": None, "fetched": fetched, "note": "", "data_dir": str(data) if data else None, "family": fam_mod.FAMILY}
@@ -490,10 +496,7 @@ def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes"
         except (transfer.TransferError, OSError) as exc:
             raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(exc)) from None
         os.replace(partial, out)
-        try:
-            _mark(out).write_text(f"sha256 {projector.sha256}", encoding="utf-8")
-        except OSError:
-            pass                                                  # the mark only saves a second hashing
+        _write_mark(out, projector.sha256)                        # the mark only saves a second hashing
         found, fetched = out, True
     section, note = reader_section(Path(engine_dir), found, gguf, asked, hardware, vision_now)
     if section is None:
@@ -531,7 +534,7 @@ def main(argv: list[str]) -> int:
     last = {"step": "", "pct": -1}
 
     def show(step: str, done: int, total: int) -> None:
-        pct = int(100 * done / total) if total else 0
+        pct = int(100 * done / total) if total > 0 else 0
         if step == last["step"] and pct == last["pct"]:
             return
         last["step"], last["pct"] = step, pct

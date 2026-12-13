@@ -1,0 +1,119 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-10",
+  "purpose": "Conflict-free 10-subagent parallel dispatch templates for agy (Neon) with strictly disjoint file ownership.",
+  "global_rules": [
+    "Every subagent edits ONLY its assigned write_scope paths to prevent merge conflicts.",
+    "Never modify protected_kernel_paths (engine/src/mix/, kernels/, q4lite/, split/, inkling2/) without explicit user approval.",
+    "All real-HW benchmark runs must execute sequentially on the single RX 7800 XT GPU (never run two GPU benchmarks concurrently).",
+    "Code/design/test/ISA-analysis lanes can run 10x in parallel before serialized GPU verification."
+  ],
+  "swarms": {
+    "swarm_a_desktop_and_serve_hw_free": {
+      "description": "Hardware-free integration wave immediately after PR #25 merge.",
+      "lanes": [
+        {
+          "lane": 1,
+          "role": "Serve Hotfix",
+          "write_scope": ["terminal/serve/server.py"],
+          "task": "Fix missing import random (HTTP 500 on temp>0, seed=None) and verify test_internal_error_500.py."
+        },
+        {
+          "lane": 2,
+          "role": "Serve Adapter Wiring",
+          "write_scope": ["terminal/serve/server_parts/engines.py", "terminal/serve/server_parts/http_api.py"],
+          "task": "Wire mix_serve_adapter.py into engine launch/lifecycle and enforce strict prefix-extension check on RESUME n."
+        },
+        {
+          "lane": 3,
+          "role": "Desktop Last-Model Reload",
+          "write_scope": ["app/host/src/components/NativeModels.tsx", "app/host/src/components/ChatModelPicker.tsx"],
+          "task": "Hook saveLastLoadedModel/loadLastLoadedModel from mixServeDesktopBridge.mjs for one-click reload."
+        },
+        {
+          "lane": 4,
+          "role": "Desktop Thinking Panel",
+          "write_scope": ["app/host/src/components/ReasoningBlock.tsx"],
+          "task": "Mount Rx7800XtThinkingPanel with live token counter and +512 / 2x extend callbacks."
+        },
+        {
+          "lane": 5,
+          "role": "Ubuntu Launcher & Tauri Packaging",
+          "write_scope": ["tools/LAUNCH-TAURI-DESKTOP-LINUX.sh", "app/desktop/src-tauri/src/rx7800xt/"],
+          "task": "Add Ubuntu ~/.local/share/applications/strata-rx7800xt.desktop generator and verify Tauri Linux build hooks."
+        },
+        {
+          "lane": 6,
+          "role": "Hardware-Free Parity Tests",
+          "write_scope": ["tests/test_mix_serve_desktop_parity.py", "tests/rx7800xt-*.test.mjs"],
+          "task": "Expand unit/parity coverage for reload persistence, ThinkingPanel, and RESUME guard; run ci_hardware_free_all.py."
+        }
+      ]
+    },
+    "swarm_b_phase_c_10lane_rdna3": {
+      "description": "10-subagent parallel research, kernel engineering, ISA audit, and test wave for Phase C on gfx1101.",
+      "lanes": [
+        {
+          "lane": 1,
+          "role": "Prefill WMMA & LDS Engineer (Track 1)",
+          "write_scope": ["engine/src/prefill/wmma_gemm.cu", "engine/src/prefill/wmma_gemm.h", "engine/src/prefill/gemm.cu"],
+          "task": "Implement 64x32 RDNA3 v_wmma_f32_16x16x16_f16 prefill GEMM with on-the-fly LDS dequant and BK+8=40 halfs padding."
+        },
+        {
+          "lane": 2,
+          "role": "Dynamic Prefill Chunk & QSA Engineer (Track 1/7)",
+          "write_scope": ["engine/src/prefill/prefill.cpp", "engine/src/prefill/prefill_env_config.hpp", "engine/src/prefill/qsa_nr_parity.cu"],
+          "task": "Implement dynamic prefill chunk cap keeping model + k8v4 KV + workspace <= safe_ceiling at 192K/256K."
+        },
+        {
+          "lane": 3,
+          "role": "GDN Fusion & Chunked BF16 Engineer (Track 3)",
+          "write_scope": ["engine/src/prefill/gdn_chunk.cu", "engine/src/prefill/gdn_tc.cuh", "engine/src/prefill/gdn_wmma12.inc"],
+          "task": "Reduce GDN kernel launches (53->39) and evaluate chunked BF16 / channels-major GDN."
+        },
+        {
+          "lane": 4,
+          "role": "MoE MMQ & Dedup Engineer (Track 4)",
+          "write_scope": ["engine/src/prefill/moe_fused.cu", "engine/src/prefill/moe_fused_iq.cu", "engine/src/prefill/mmq_resident_sort.hpp"],
+          "task": "Optimize MoE tiling/MMQ and T=1..8 expert dedup for 60 CU / 64 MiB MALL locality."
+        },
+        {
+          "lane": 5,
+          "role": "60-CU Autotuner Engineer (Track 5)",
+          "write_scope": ["engine/src/core/arch_defaults.cpp", "engine/src/prefill/hipblaslt_tuning.hpp", "engine/src/prefill/rocblas_tuning.hpp"],
+          "task": "Eliminate experts.gate_up 1.07 WG/CU tail effect via per-shape 60-CU / 30-WGP grid tuning."
+        },
+        {
+          "lane": 6,
+          "role": "Composite Drafter Engineer (Track 6)",
+          "write_scope": ["engine/src/core/mtp.cpp", "engine/src/core/dflash2.cpp", "engine/src/spec/draft_policy.cpp", "engine/src/spec/suffix_drafter.cpp"],
+          "task": "Implement MTP + Auto-SAM/suffix-v3 + DFlash2 cost model and exact rejection sampling for temperature > 0."
+        },
+        {
+          "lane": 7,
+          "role": "Think Loop Guard & Serve Pacer (Track 6/9)",
+          "write_scope": ["terminal/serve/thinking_budget_v2.py", "terminal/serve/oomd_pacer.py"],
+          "task": "Harden <think> loop detection/recovery and verify 0-SSD RAM pacing margins on 32 GB DDR5."
+        },
+        {
+          "lane": 8,
+          "role": "ROCm 10.2 ISA & Roofline Auditor (Track 8)",
+          "write_scope": ["tools/audit_rdna3_roofline.py"],
+          "task": "Run llvm-objdump -d --mcpu=gfx1101 checks (0 scratch spills, VGPR/SGPR occupancy, WMMA density, b128 coalescing)."
+        },
+        {
+          "lane": 9,
+          "role": "Parity & KLD Gate Engineer",
+          "write_scope": ["tests/test_phase_c_wave8_11_gates.py", "tools/agy_kld_regression_guard.py"],
+          "task": "Maintain automated KLD <= 0.005, Needle 3/3, and 0-SSD verification harness."
+        },
+        {
+          "lane": 10,
+          "role": "Ledger & Artifact Integrator",
+          "write_scope": ["docs/RX7800XT_MEASURED_LEDGER.md", "docs/AGY_LAST_HANDOFF.md"],
+          "task": "Record serialized real-HW A/B results using docs/agy/BENCHMARK_RECORD_SCHEMA.json and update handoff state."
+        }
+      ]
+    }
+  }
+}

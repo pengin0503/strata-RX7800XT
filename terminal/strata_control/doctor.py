@@ -5,8 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
-import platform
 from strata_control import sysinfo
 import re
 import shutil
@@ -235,7 +235,7 @@ def _nvidia_cards() -> tuple[list[dict] | None, str | None]:
     try:
         result = subprocess.run(
             [tool, "--query-gpu=index,name,uuid,memory.total,driver_version",
-             "--format=csv,noheader,nounits"], capture_output=True, text=True, errors="replace", timeout=5, check=False,
+             "--format=csv,noheader,nounits"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
         )
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return None, "nvidia-smi could not complete within five seconds"
@@ -246,6 +246,8 @@ def _nvidia_cards() -> tuple[list[dict] | None, str | None]:
     cards = []
     try:
         for row in csv.reader(io.StringIO(result.stdout)):
+            if not row or all(not part.strip() for part in row):
+                continue
             if len(row) != 5 or len(cards) >= 64:
                 raise ValueError("invalid field count")
             index_raw, name, uuid, memory_raw, driver = [part.strip() for part in row]
@@ -266,6 +268,200 @@ def _nvidia_cards() -> tuple[list[dict] | None, str | None]:
     return cards, None
 
 
+def _parse_vram_mib(value: object, unit: str = "") -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(str(value).strip())
+    except ValueError:
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    u = unit.strip().upper()
+    if u in ("GB", "GIB"):
+        return int(round(num * 1024))
+    if u in ("B", "BYTES"):
+        return int(num // (1024 * 1024)) or None
+    if u in ("KB", "KIB"):
+        return int(num // 1024) or None
+    return int(round(num))
+
+
+def _rocm_cards_from_amd_smi(tool: str) -> tuple[list[dict] | None, str | None]:
+    try:
+        result = subprocess.run(
+            [tool, "static", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None, "amd-smi could not complete within five seconds"
+    if result.returncode != 0:
+        return None, "amd-smi returned an error"
+    if len(result.stdout) > 65536:
+        return None, "amd-smi output exceeded the size limit"
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return None, "amd-smi returned invalid JSON"
+    entries = data.get("gpu_data") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return None, "amd-smi returned an unrecognized card list"
+    cards = []
+    for pos, entry in enumerate(entries):
+        if not isinstance(entry, dict) or len(cards) >= 64:
+            continue
+        raw_idx = entry.get("gpu", pos)
+        if not isinstance(raw_idx, int) or isinstance(raw_idx, bool) or not 0 <= raw_idx <= 1023:
+            continue
+        asic = entry.get("asic") if isinstance(entry.get("asic"), dict) else {}
+        vram = entry.get("vram") if isinstance(entry.get("vram"), dict) else {}
+        drv = entry.get("driver") if isinstance(entry.get("driver"), dict) else {}
+        name = str(asic.get("market_name") or asic.get("asic_name") or asic.get("subsystem_name") or "AMD GPU").strip()[:128]
+        uuid = str(asic.get("guid") or asic.get("uuid") or entry.get("bdf") or f"amd-{raw_idx}").strip()[:128]
+        driver = str(drv.get("version") or "rocm").strip()[:64]
+        vram_size = vram.get("size")
+        if isinstance(vram_size, dict):
+            mem_mib = _parse_vram_mib(vram_size.get("value"), str(vram_size.get("unit") or "MB"))
+        else:
+            mem_mib = _parse_vram_mib(vram_size, "MB") if vram_size is not None else None
+        cards.append({"index": raw_idx, "name": name or "AMD GPU", "uuid": uuid or f"amd-{raw_idx}",
+                      "memory_mib": mem_mib, "driver_version": driver or "rocm"})
+    if not cards or len({c["index"] for c in cards}) != len(cards):
+        return None, "amd-smi returned no cards or duplicate device indices"
+    return cards, None
+
+
+def _rocm_cards_from_rocm_smi(tool: str) -> tuple[list[dict] | None, str | None]:
+    try:
+        result = subprocess.run(
+            [tool, "--showproductname", "--showmeminfo", "vram", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None, "rocm-smi could not complete within five seconds"
+    if result.returncode != 0:
+        return None, "rocm-smi returned an error"
+    if len(result.stdout) > 65536:
+        return None, "rocm-smi output exceeded the size limit"
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return None, "rocm-smi returned invalid JSON"
+    if not isinstance(data, dict):
+        return None, "rocm-smi returned an unrecognized card list"
+    parsed_entries = []
+    for key, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        m = re.fullmatch(r"card([0-9]{1,4})", str(key).strip().lower())
+        if not m:
+            continue
+        parsed_entries.append((int(m.group(1)), entry))
+    parsed_entries.sort(key=lambda item: item[0])
+    cards = []
+    for idx, entry in parsed_entries:
+        if len(cards) >= 64:
+            break
+        if not 0 <= idx <= 1023:
+            continue
+        name = str(entry.get("Card Series") or entry.get("Card Model") or entry.get("Marketing Name") or "AMD GPU").strip()[:128]
+        uuid = str(entry.get("Unique ID") or entry.get("Serial Number") or f"amd-{idx}").strip()[:128]
+        vram_raw = entry.get("VRAM Total Memory (B)")
+        mem_mib = _parse_vram_mib(vram_raw, "B") if vram_raw is not None else None
+        cards.append({"index": idx, "name": name or "AMD GPU", "uuid": uuid or f"amd-{idx}",
+                      "memory_mib": mem_mib, "driver_version": "rocm"})
+    if not cards or len({c["index"] for c in cards}) != len(cards):
+        return None, "rocm-smi returned no cards or duplicate device indices"
+    return cards, None
+
+
+def _rocm_cards_from_sysfs(sysfs_root: str = "/sys/class/drm") -> tuple[list[dict] | None, str | None]:
+    if not sys.platform.startswith("linux"):
+        return None, "AMD sysfs inventory is only available on Linux"
+    try:
+        entries = sorted(Path(sysfs_root).glob("card[0-9]*"), key=lambda p: (len(p.name), p.name))
+    except OSError:
+        return None, "could not read /sys/class/drm"
+    driver_ver = "amdgpu"
+    try:
+        ver_text = Path("/sys/module/amdgpu/version").read_text(encoding="utf-8", errors="replace").strip()
+        if ver_text:
+            driver_ver = ver_text[:64]
+    except OSError:
+        pass
+    cards = []
+    for card in entries:
+        if "-" in card.name or len(cards) >= 64:
+            continue
+        dev = card / "device"
+        try:
+            if (dev / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower() != "0x1002":
+                continue
+        except OSError:
+            continue
+        mem_mib: int | None = None
+        try:
+            vram_bytes = int((dev / "mem_info_vram_total").read_text(encoding="utf-8", errors="replace").strip(), 0)
+            if vram_bytes > 0:
+                mem_mib = vram_bytes // (1024 * 1024)
+        except (OSError, ValueError):
+            pass
+        name = "AMD GPU"
+        for fname in ("product_name", "device"):
+            try:
+                txt = (dev / fname).read_text(encoding="utf-8", errors="replace").strip()
+                if txt:
+                    name = txt[:128]
+                    break
+            except OSError:
+                continue
+        uuid = f"amd-{len(cards)}"
+        try:
+            uid = (dev / "unique_id").read_text(encoding="utf-8", errors="replace").strip()
+            if uid:
+                uuid = uid[:128]
+        except OSError:
+            pass
+        cards.append({"index": len(cards), "name": name, "uuid": uuid,
+                      "memory_mib": mem_mib, "driver_version": driver_ver})
+    if not cards:
+        return None, "no AMD GPUs found in /sys/class/drm"
+    return cards, None
+
+
+def _rocm_cards() -> tuple[list[dict] | None, str | None]:
+    """Bounded, read-only AMD ROCm host query via amd-smi, rocm-smi, or Linux sysfs."""
+    last_reason = "neither amd-smi nor rocm-smi is installed or on PATH"
+    amd_smi = shutil.which("amd-smi")
+    if amd_smi is not None:
+        cards, reason = _rocm_cards_from_amd_smi(amd_smi)
+        if cards is not None:
+            return cards, None
+        last_reason = reason or last_reason
+    rocm_smi = shutil.which("rocm-smi")
+    if rocm_smi is not None:
+        cards, reason = _rocm_cards_from_rocm_smi(rocm_smi)
+        if cards is not None:
+            return cards, None
+        last_reason = reason or last_reason
+    cards, reason = _rocm_cards_from_sysfs()
+    if cards is not None:
+        return cards, None
+    return None, last_reason if (amd_smi or rocm_smi) else (reason or last_reason)
+
+
+def _coexisting_gpu_info(primary_vendor: str) -> tuple[list[dict], list[dict]]:
+    """Detect secondary-vendor GPUs in heterogeneous multi-GPU hosts (e.g. RX 7800 XT + RTX 3060)."""
+    other_cards, _ = _nvidia_cards() if primary_vendor == "amd" else _rocm_cards()
+    if not other_cards:
+        return [], []
+    other_label = "NVIDIA" if primary_vendor == "amd" else "AMD ROCm"
+    total_mib = sum(c["memory_mib"] for c in other_cards if isinstance(c.get("memory_mib"), int))
+    summary = ", ".join(f"{c['name']} ({c['memory_mib']} MiB)" if isinstance(c.get("memory_mib"), int) else c["name"] for c in other_cards)
+    msg = f"coexisting {other_label} GPU(s) detected: {summary}" + (f" (total {total_mib} MiB)" if total_mib > 0 else "")
+    return other_cards, [{"code": "HETEROGENEOUS_MULTI_GPU", "severity": "info", "message": msg}]
+
+
 def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
     try:
         selected = _selected_indices(cfg.get("gpu"))
@@ -274,6 +470,24 @@ def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
                 [{"code": "GPU_SELECTION_INVALID", "severity": "error", "message": str(exc)}])
     if backend == "cpu" and selected is None:
         return {"status": "not_applicable", "selected_indices": None, "cards": []}, []
+    if backend == "hip":
+        cards, reason = _rocm_cards()
+        if cards is None:
+            return ({"status": "unavailable", "selected_indices": selected, "cards": [], "reason": reason},
+                    [{"code": "LIVE_GPU_PROBE_UNAVAILABLE", "severity": "error", "message": reason}])
+        available = {card["index"] for card in cards}
+        missing = [index for index in selected or [] if index not in available]
+        issues = ([{"code": "GPU_NOT_VISIBLE", "severity": "error", "message":
+                    "selected AMD ROCm device indices are not visible: " + ", ".join(map(str, missing))}]
+                  if missing else [])
+        other_cards, hetero_issues = _coexisting_gpu_info("amd")
+        issues.extend(hetero_issues)
+        probe = {"status": "missing_selected" if missing else ("ok" if selected is not None else "selection_unverified"),
+                 "selected_indices": selected, "cards": cards,
+                 "scope": "host AMD ROCm card inventory only; engine execution, ROCm compatibility and topology unverified"}
+        if other_cards:
+            probe["coexisting_cards"] = other_cards
+        return probe, issues
     if backend not in ("cuda", "cuda_or_cpu_unverified", "cpu"):
         return ({"status": "unverified", "selected_indices": selected, "cards": [],
                  "reason": f"{backend} device numbering needs a qualified live probe"},
@@ -289,9 +503,14 @@ def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
     issues = ([{"code": "GPU_NOT_VISIBLE", "severity": "error", "message":
                 "selected NVIDIA device indices are not visible: " + ", ".join(map(str, missing))}]
               if missing else [])
-    return ({"status": "missing_selected" if missing else ("ok" if selected is not None else "selection_unverified"),
+    other_cards, hetero_issues = _coexisting_gpu_info("nvidia")
+    issues.extend(hetero_issues)
+    probe = {"status": "missing_selected" if missing else ("ok" if selected is not None else "selection_unverified"),
              "selected_indices": selected, "cards": cards,
-             "scope": "host card inventory only; engine execution, CUDA compatibility and topology unverified"}, issues)
+             "scope": "host card inventory only; engine execution, CUDA compatibility and topology unverified"}
+    if other_cards:
+        probe["coexisting_cards"] = other_cards
+    return probe, issues
 
 
 def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bool = False) -> dict:
@@ -332,7 +551,7 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
             report["issues"].append({"code": "LOCAL_ENGINE_BUILD", "severity": "info",
                                      "message": "the engine is a local build from this computer, not signed by Strata "
                                                 "(`strata components use newest` goes back to the released engines)"})
-    except (_ec.ComponentProblem, OSError):
+    except Exception:                                    # noqa: BLE001
         pass
     build = exe.parent / "BUILD.json"
     if build.is_file():
@@ -349,7 +568,7 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     for child in ("vocab.json", "merges.txt", "token_type.json"):
         components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
 
-    args = cfg["args"]
+    args = cfg.get("args") or []
     for index, arg in enumerate(args):
         kind = PATH_FLAGS.get(arg)
         if kind is None:
@@ -389,9 +608,12 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
             components.append(_item("vision/mmproj", _location(args[vi + 1], cfg, config_path, active_engine_dir=active_engine_dir), "file"))
 
     components.append(_monitor_component())
-    driver_name = "rocminfo" if cfg.get("backend") == "hip" else "nvidia-smi"
+    if cfg.get("backend") == "hip":
+        driver_tool = shutil.which("amd-smi") or shutil.which("rocm-smi") or shutil.which("rocminfo")
+    else:
+        driver_tool = shutil.which("nvidia-smi")
     components.append({"name": "gpu_driver_probe", "status": "unverified", "kind": "external_tool",
-                       "required": False, "tool": shutil.which(driver_name),
+                       "required": False, "tool": driver_tool,
                        "reason": "device/driver compatibility needs a live probe on the target host"})
     for item in components:
         if item["status"] in ("missing", "invalid") and item["required"]:
@@ -417,13 +639,18 @@ def _device_access_issue(backend: str | None, dev_root: str = "/dev") -> dict | 
     cannot apply (other OS, other backend) or there is no such device node at all."""
     if backend not in ("sycl", "hip") or not sys.platform.startswith("linux"):
         return None
-    nodes = sorted(Path(dev_root, "dri").glob("renderD*"))
-    if backend == "hip" and Path(dev_root, "kfd").exists():
-        nodes.append(Path(dev_root, "kfd"))
-    if not nodes or any(os.access(node, os.R_OK | os.W_OK) for node in nodes):
+    render_nodes = sorted(Path(dev_root, "dri").glob("renderD*"))
+    blocked: list[Path] = []
+    if render_nodes and not any(os.access(node, os.R_OK | os.W_OK) for node in render_nodes):
+        blocked.extend(render_nodes)
+    if backend == "hip":
+        kfd = Path(dev_root, "kfd")
+        if kfd.exists() and not os.access(kfd, os.R_OK | os.W_OK):
+            blocked.append(kfd)
+    if not blocked:
         return None
     return {"code": "GPU_DEVICE_ACCESS", "severity": "warning",
-            "message": f"this user cannot open {', '.join(str(n) for n in nodes)}; the {backend} engine will not see the card. "
+            "message": f"this user cannot open {', '.join(str(n) for n in blocked)}; the {backend} engine will not see the card. "
                        "Add the user to the `render` group (and `video` for some distributions), then log in again"}
 
 
@@ -448,9 +675,15 @@ def _cpu_pack_issue(cfg: dict, config_path: Path, cpuinfo: str = "/proc/cpuinfo"
     start on any other CPU with "this CPU cannot run the expert kernel". An i-quant, NVFP4 or Unsloth pack (native_experts.txt) runs on AVX2
     CPUs. None when it is fine, cannot apply (a pack of another engine, a CPU whose flags cannot be read) or there is no such pack."""
     args = cfg.get("args") or []
-    if "--pack" not in args or args.index("--pack") + 1 >= len(args):
+    if not isinstance(args, (list, tuple)):
         return None
-    pack = _location(args[args.index("--pack") + 1], cfg, config_path)
+    try:
+        pack_idx = args.index("--pack")
+    except ValueError:
+        return None
+    if pack_idx + 1 >= len(args):
+        return None
+    pack = _location(args[pack_idx + 1], cfg, config_path)
     if not (pack / "index.txt").is_file() or (pack / "native_experts.txt").exists() or (pack / "ds4.txt").exists():
         return None
     flags = _cpu_flags(cpuinfo)

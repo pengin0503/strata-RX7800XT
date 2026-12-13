@@ -20,7 +20,14 @@ export interface ActivityGroup { id: string; closed: boolean; line: string; adde
 export type MessageBlock = { kind: 'text'; text: string } | ({ kind: 'group' } & ActivityGroup);
 
 const KINDS = ['html', 'markdown', 'pdf', 'csv', 'image', 'code', 'text', 'other'];
-const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const num = (v: unknown) => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+};
 
 export function readDeliverable(raw: unknown): Deliverable | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -42,26 +49,29 @@ export function readGroup(raw: unknown): ActivityGroup | null {
     return d ? [{ path: d.path, name: d.name, kind: d.kind, status: d.status, added: d.added, removed: d.removed }] : [];
   }) : [];
   const liveRaw = g.live && typeof g.live === 'object' ? g.live as Record<string, unknown> : null;
-  const last = (text: string) => text.trim().split(/\r?\n/).at(-1)!.slice(0, 200);
+  const last = (text: string) => (text.trim().split(/\r?\n/).at(-1) ?? '').slice(0, 200);
   const live: GroupLive | undefined = liveRaw && g.closed !== true ? { ...(typeof liveRaw.label === 'string' && liveRaw.label ? { label: liveRaw.label.slice(0, 160) } : {}), ...(typeof liveRaw.output === 'string' && liveRaw.output.trim() ? { output: last(liveRaw.output) } : {}) } : undefined;
   return { id: g.id, closed: g.closed === true, line: typeof g.line === 'string' ? g.line : '', added: num(g.added), removed: num(g.removed), files, ...(live && (live.label || live.output) ? { live } : {}) };
 }
 
 /** The `skills-used` frame: the skills this reply used, each with the name the person gave it and a one-line description. */
 export function readSkills(raw: unknown): { name: string; description: string }[] {
-  const list = (raw as { skills?: unknown } | null)?.skills;
+  if (!raw || typeof raw !== 'object') return [];
+  const list = (raw as { skills?: unknown }).skills;
   if (!Array.isArray(list)) return [];
   return list.flatMap(x => {
+    if (!x || typeof x !== 'object') return [];
     const s = x as Record<string, unknown>;
-    return typeof s?.name === 'string' && s.name ? [{ name: s.name, description: typeof s.description === 'string' ? s.description : '' }] : [];
+    return typeof s.name === 'string' && s.name ? [{ name: s.name, description: typeof s.description === 'string' ? s.description : '' }] : [];
   }).slice(0, 20);
 }
 
 /** Add streamed text to the reply's ordered pieces: it continues the last text piece, or starts a new one after an activity line. */
 export function appendText(blocks: MessageBlock[] | undefined, text: string): MessageBlock[] {
+  const safeText = typeof text === 'string' ? text : '';
   const list = blocks ?? [], last = list.at(-1);
-  if (last?.kind === 'text') return [...list.slice(0, -1), { kind: 'text', text: tidyAnswer(last.text + text) }];
-  return [...list, { kind: 'text', text: tidyAnswer(text) }];
+  if (last?.kind === 'text') return [...list.slice(0, -1), { kind: 'text', text: tidyAnswer((last.text ?? '') + safeText) }];
+  return [...list, { kind: 'text', text: tidyAnswer(safeText) }];
 }
 
 /** A group frame is re-sent while it grows: the same id replaces its line; a new id goes after what came before. */
@@ -74,10 +84,10 @@ export function upsertGroup(blocks: MessageBlock[] | undefined, group: ActivityG
 /** The same file may be written more than once in a run: one card per path, with its latest numbers. */
 export function mergeDeliverable(list: Deliverable[] | undefined, file: Deliverable): Deliverable[] {
   const have = list ?? [], at = have.findIndex(f => f.path === file.path);
-  const order = have.reduce((n, f) => Math.max(n, f.order ?? 0), 0) + 1;
+  const order = have.reduce((n, f) => Math.max(n, typeof f.order === 'number' && Number.isFinite(f.order) ? f.order : 0), 0) + 1;
   if (at < 0) return [...have, { ...file, order }];
   const old = have[at];
-  return have.map((f, i) => (i === at ? { ...file, order, status: old.status === 'created' ? 'created' : file.status, added: old.added + file.added, removed: old.removed + file.removed } : f));
+  return have.map((f, i) => (i === at ? { ...file, order, status: old.status === 'created' ? 'created' : file.status, added: num(old.added) + num(file.added), removed: num(old.removed) + num(file.removed) } : f));
 }
 
 /** The kinds the sidebar preview shows and a finished run may open by itself: pages, markdown, PDFs, pictures, tables and plain text (not code or unknown files). */
@@ -88,23 +98,30 @@ export const SIDEBAR_KINDS: DeliverableKind[] = ['html', 'markdown', 'pdf', 'ima
  * written last. Only kinds the sidebar can show count, so a run that made a script and a page opens the page, and several files open one.
  */
 export function mainResult(files: Deliverable[] | undefined, answer: string): Deliverable | null {
-  const shown = (files ?? []).filter(f => SIDEBAR_KINDS.includes(f.kind));
+  const shown = (files ?? []).filter(f => f && SIDEBAR_KINDS.includes(f.kind));
   if (!shown.length) return null;
-  const text = answer.toLowerCase();
+  const text = (typeof answer === 'string' ? answer : '').toLowerCase();
   let named: Deliverable | null = null, at = -1;
   for (const f of shown) {
-    const mention = Math.max(text.lastIndexOf(f.name.toLowerCase()), text.lastIndexOf(f.path.toLowerCase()));
+    const nameMention = typeof f.name === 'string' && f.name ? text.lastIndexOf(f.name.toLowerCase()) : -1;
+    const pathMention = typeof f.path === 'string' && f.path ? text.lastIndexOf(f.path.toLowerCase()) : -1;
+    const mention = Math.max(nameMention, pathMention);
     if (mention > at) { at = mention; named = f; }
   }
   if (named) return named;
-  return shown.reduce((best, f) => ((f.order ?? 0) >= (best.order ?? 0) ? f : best));
+  return shown.reduce((best, f) => ((typeof f.order === 'number' && Number.isFinite(f.order) ? f.order : 0) >= (typeof best.order === 'number' && Number.isFinite(best.order) ? best.order : 0) ? f : best));
 }
 
 /** Past this many files a run's results are one compact summary (the two folders and a count that opens the list) instead of one card per file. */
 export const COMPACT_FILES_FROM = 6;
 
 /** The folder part of a path inside the chat's folder, with forward slashes ('' for a file that sits directly in it). */
-export const dirOf = (path: string): string => { const parts = path.replace(/\\/g, '/').split('/').filter(Boolean); parts.pop(); return parts.join('/'); };
+export const dirOf = (path: string): string => {
+  if (typeof path !== 'string' || !path) return '';
+  const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
+  parts.pop();
+  return parts.join('/');
+};
 
 /**
  * The folder a run delivered to, relative to the chat's folder ('' means the chat's folder itself): the folder of the run's main result (the file the
@@ -116,9 +133,11 @@ export function deliveryFolder(files: Deliverable[] | undefined, answer: string)
   if (main) return dirOf(main.path);
   const counts = new Map<string, { n: number; last: number }>();
   for (const f of list) {
+    if (!f) continue;
     const top = dirOf(f.path).split('/')[0] ?? '';
     const c = counts.get(top) ?? { n: 0, last: 0 };
-    counts.set(top, { n: c.n + 1, last: Math.max(c.last, f.order ?? 0) });
+    const order = typeof f.order === 'number' && Number.isFinite(f.order) ? f.order : 0;
+    counts.set(top, { n: c.n + 1, last: Math.max(c.last, order) });
   }
   let best = '', at: { n: number; last: number } | null = null;
   for (const [dir, c] of counts) if (!at || c.n > at.n || (c.n === at.n && c.last > at.last)) { best = dir; at = c; }
@@ -127,44 +146,51 @@ export function deliveryFolder(files: Deliverable[] | undefined, answer: string)
 
 /** The chat's folder on disk, worked out from a file's absolute and relative paths (for a host that does not say it). */
 export function rootOf(file: { abs: string; path: string } | undefined): string {
-  if (!file) return '';
+  if (!file || typeof file.abs !== 'string' || typeof file.path !== 'string') return '';
   const abs = file.abs.replace(/\\/g, '/'), rel = file.path.replace(/\\/g, '/').replace(/^\.?\//, '');
+  if (!abs || !rel) return '';
   return abs.endsWith('/' + rel) ? abs.slice(0, abs.length - rel.length - 1) : '';
 }
 
 export const fileTypeLabel = (d: { kind: DeliverableKind; name: string }) => {
-  const ext = d.name.includes('.') ? d.name.split('.').at(-1)!.toUpperCase() : '';
-  return d.kind === 'markdown' ? 'MD' : d.kind === 'html' ? 'HTML' : d.kind === 'csv' ? 'CSV' : d.kind === 'pdf' ? 'PDF' : ext && ext.length <= 10 ? ext : d.kind.toUpperCase();
+  const name = typeof d?.name === 'string' ? d.name : '';
+  const kind = typeof d?.kind === 'string' ? d.kind : 'other';
+  const ext = name.includes('.') ? (name.split('.').at(-1) ?? '').toUpperCase() : '';
+  return kind === 'markdown' ? 'MD' : kind === 'html' ? 'HTML' : kind === 'csv' ? 'CSV' : kind === 'pdf' ? 'PDF' : ext && ext.length <= 10 ? ext : kind.toUpperCase();
 };
 
 export function fileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-const csvText = (rows: string[][]) => rows.map(r => r.map(c => (/[",\n]/.test(c) ? `"${c.replace(/"/g, '""')}"` : c)).join(',')).join('\n');
+const csvText = (rows: string[][]) => rows.map(r => (Array.isArray(r) ? r : []).map(cell => {
+  const c = cell == null ? '' : String(cell);
+  return /[",\n\r]/.test(c) ? `"${c.replace(/"/g, '""')}"` : c;
+}).join(',')).join('\n');
 
 interface PreviewAnswer { kind: DeliverableKind; name: string; path: string; size: number; mtime?: number; url?: string; text?: string; rows?: string[][]; rawUrl?: string; note?: string }
 
 /** The sidebar preview of a file: the host reads it (only inside the chat's folder) and the page draws it as a website, markdown, table, picture, PDF or code. */
 export async function previewOf(sessionId: string, file: { path: string; name: string }): Promise<PreviewArtifact> {
   const a = await api.get<PreviewAnswer>(`/api/files/preview?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(file.path)}`);
-  const id = `file:${a.path}`, title = a.name || file.name, at = Date.now(), version = a.mtime !== undefined ? `${a.mtime}:${a.size}` : undefined;
+  if (!a || typeof a !== 'object') throw new Error('This file has no preview. Open it in its own app.');
+  const id = `file:${a.path || file.path}`, title = a.name || file.name, at = Date.now(), version = a.mtime !== undefined ? `${a.mtime}:${a.size}` : undefined;
   if (a.kind === 'image' && a.rawUrl) return { id, kind: 'image', title, url: a.rawUrl, version, at };
   if (a.kind === 'pdf' && a.rawUrl) return { id, kind: 'pdf', title, url: a.rawUrl, version, at };
   if (a.kind === 'html' && a.text !== undefined) return { id, kind: 'website', title, content: a.text, at };
   if (a.kind === 'markdown' && a.text !== undefined) return { id, kind: 'markdown', title, content: a.text, at };
-  if (a.kind === 'csv' && a.rows) return { id, kind: 'table', title, content: csvText(a.rows), at };
+  if (a.kind === 'csv' && Array.isArray(a.rows)) return { id, kind: 'table', title, content: csvText(a.rows), at };
   if (a.text !== undefined) return { id, kind: 'code', title, content: a.text, at };
   throw new Error(a.note || 'This file has no preview. Open it in its own app.');
 }
 
 export const fileAction = {
   open: (sessionId: string, path: string, how: 'browser' | 'app' | 'folder') => api.post('/api/files/open', { sessionId, path, how }),
-  fullPath: async (sessionId: string, path: string) => (await api.get<{ path: string }>(`/api/files/path?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path)}`)).path,
+  fullPath: async (sessionId: string, path: string) => (await api.get<{ path?: string }>(`/api/files/path?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path)}`))?.path ?? '',
   attach: (sessionId: string, path: string) => api.post('/api/chat/attachments', { sessionId, path }),
 };
 
 export const rawUrlOf = (sessionId: string, path: string) => `/api/files/raw?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path)}`;
-

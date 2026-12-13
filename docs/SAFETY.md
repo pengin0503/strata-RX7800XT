@@ -191,7 +191,7 @@ The agent runs on a loopback address with a random token, so other programs on t
 
 ## Open source and reporting a problem
 
-Strata is MIT-licensed and the whole code is at [github.com/Niko1221/Strata](https://github.com/Niko1221/Strata). Read it, build
+Strata is LGPL-3.0-or-later (combined work; upstream components remain MIT — see [NOTICE](../NOTICE)) and the whole code is at [github.com/pengin0503/strata-RX7800XT](https://github.com/pengin0503/strata-RX7800XT). Read it, build
 it and compare. Strata has not had an outside security audit yet.
 
 To report a security problem, use GitHub's private reporting (the repository's **Security** tab), as described in

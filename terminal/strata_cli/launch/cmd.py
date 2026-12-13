@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -542,6 +543,16 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
         return None
 
 
+def _card_index(card: dict, default: int) -> int:
+    raw = card.get("index") if isinstance(card, dict) else None
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
     """Cards of another make than the engine drives: never offered, never mixed into a split. Said in plain words: a named card of the other
     make is refused with the reason, and a better card of the other make is mentioned once (recommend, never force)."""
@@ -549,12 +560,12 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
     out: list[S.Notice] = []
     vendor = comp.engine_vendor
     if s.gpus and vendor:
-        mine = {int(g.get("index", -1)) for g in comp.usable_gpus}
+        mine = {_card_index(g, -1) for g in comp.usable_gpus}
         others = [g for g in gpu_fit.for_vendor(comp.gpus, vendor)[1] if gpu_fit.usable_cards([g])[0]]
         for idx in s.gpus:
             if int(idx) in mine:
                 continue
-            other = next((g for g in others if int(g.get("index", -2)) == int(idx)), None)
+            other = next((g for g in others if _card_index(g, -2) == int(idx)), None)
             make = gpu_fit.VENDOR_NAME.get(vendor, vendor)
             if other is not None:
                 omake = gpu_fit.VENDOR_NAME.get(str(other.get("vendor")), str(other.get("vendor")))
@@ -564,7 +575,7 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
                                     "build of Strata to use that card."))
     if s.gpu_roles and vendor:
         from strata_control import gpu_roles
-        have = {int(c.get("index", -1)): c for c in gpu_roles.rows(comp.gpus, vendor)}
+        have = {_card_index(c, -1): c for c in gpu_roles.rows(comp.gpus, vendor)}
         for k in s.gpu_roles:
             if int(k) not in have:
                 out.append(S.Notice("error", f"There is no card {k} that this build of Strata can use.",
@@ -591,9 +602,25 @@ def _engine_log_of(config) -> str:
         return ""
 
 
+def _safe_write(stream, text: str) -> None:
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "utf-8"
+        stream.write(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+    stream.flush()
+
+
 def _say(line: str = "") -> None:
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    _safe_write(sys.stdout, str(line) + "\n")
+
+
+def _say_json(payload: object) -> None:
+    try:
+        text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        text = json.dumps(payload, ensure_ascii=False)
+    _safe_write(sys.stdout, text + "\n")
 
 
 def _interrupted_move_notice() -> None:
@@ -616,10 +643,10 @@ def _printer(quiet: bool = False):
         if quiet:
             return
         text = ev.text
-        if ev.pct is not None and ev.stage in ("model", "engine", "tune"):
+        if (isinstance(ev.pct, (int, float)) and not isinstance(ev.pct, bool)
+                and math.isfinite(ev.pct) and ev.stage in ("model", "engine", "tune")):
             if isatty:
-                sys.stdout.write(f"\r  {text}  {ev.pct:.0f}%   " + ("\n" if ev.pct >= 100 else ""))
-                sys.stdout.flush()
+                _safe_write(sys.stdout, f"\r  {text}  {ev.pct:.0f}%   " + ("\n" if ev.pct >= 100 else ""))
                 return
             key = text.rsplit(":", 1)[0]                     # the sentence without its figure: a new sentence is always shown
             if ev.pct < 100 and ev.pct < state["pct"] + 10 and state["stage"] == ev.stage and key == state["key"]:
@@ -852,7 +879,7 @@ def run_launch(a: argparse.Namespace) -> int:
 
     def fail(text: str, code: int = 2) -> int:
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": code, "message": text}}))
+            _say_json({"schema_version": 1, "ok": False, "error": {"code": code, "message": text}})
         else:
             print(f"strata: {text}", file=sys.stderr)
         return code
@@ -861,7 +888,7 @@ def run_launch(a: argparse.Namespace) -> int:
         if a.list_presets:
             items = store.list_presets()
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, "presets": [i.to_dict(with_key=False) for i in items]}))
+                _say_json({"schema_version": 1, "ok": True, "presets": [i.to_dict(with_key=False) for i in items]})
             elif not items:
                 _say("No saved presets yet. Save one with: strata launch --model ... --save-preset NAME")
             else:
@@ -884,11 +911,12 @@ def run_launch(a: argparse.Namespace) -> int:
         if a.status:
             rows = running_launches()
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, "running": rows}))
+                _say_json({"schema_version": 1, "ok": True, "running": rows})
             elif not rows:
                 _say("Nothing from `strata launch` is running.")
-            for r in rows:
-                _say(f"{r['name']}: {r['state']} at {r['url']}")
+            else:
+                for r in rows:
+                    _say(f"{r['name']}: {r['state']} at {r['url']}")
             return 0
         if a.show_key:
             info = launch_info(a.preset)
@@ -994,11 +1022,12 @@ def run_launch(a: argparse.Namespace) -> int:
             plan = runner.plan()
             plan["warnings"] = [n.line() for n in notes]
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, "plan": plan}))
+                _say_json({"schema_version": 1, "ok": True, "plan": plan})
             else:
                 _say(f"Plan for '{s.name}':")
                 m = plan.get("model") or {}
-                size = f", {m['model_gb']:.0f} GB" if m.get("model_gb") else ""
+                mgb = m.get("model_gb")
+                size = f", {mgb:.0f} GB" if isinstance(mgb, (int, float)) and not isinstance(mgb, bool) and math.isfinite(mgb) and mgb > 0 else ""
                 if s.model_path:
                     _say(f"  model     {m.get('title') or 'your model files'}{size}   (your files in {s.model_path})")
                 else:
@@ -1064,22 +1093,23 @@ def run_launch(a: argparse.Namespace) -> int:
             store.touch_used(a.preset)                      # flags next to --preset change this start only
         if not result.serving:
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, "serving": False, "name": s.name, "profile": result.profile,
-                                  "engine_problem": result.engine_problem, "message": result.final_text}))
+                _say_json({"schema_version": 1, "ok": True, "serving": False, "name": s.name, "profile": result.profile,
+                           "engine_problem": result.engine_problem, "message": result.final_text})
             else:
                 _say("")
                 _say(result.final_text)
             return 0
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": True, "name": s.name, "profile": result.profile, "urls": result.urls, "reused": result.reused,
-                              "api_key": "set" if result.key else None, "tuned": result.tune_word,
-                              "notices": result.notices + [n.line() for n in notes] + ([runner.key_written_notice] if runner.key_written_notice and runner.key_written else [])}))
+            _say_json({"schema_version": 1, "ok": True, "name": s.name, "profile": result.profile, "urls": result.urls, "reused": result.reused,
+                       "api_key": "set" if result.key else None, "tuned": result.tune_word,
+                       "notices": result.notices + [n.line() for n in notes] + ([runner.key_written_notice] if runner.key_written_notice and runner.key_written else [])})
             return 0
         _say("")
         _say("Already serving these choices; nothing was restarted." if result.reused else "Strata is serving.")
         for u in result.urls:
+            host_part = u.split("://", 1)[1] if "://" in u else u
             label = ("This computer" if "127.0.0.1" in u else "Cloudflare" if "trycloudflare" in u else
-                     "Tailscale" if ("ts.net" in u or u.split("//")[1].startswith("100.")) else "Network")
+                     "Tailscale" if ("ts.net" in u or host_part.startswith("100.")) else "Network")
             _say(f"  {label:<14} {u}/v1")
         if result.urls:
             _say(f"  {'Anthropic apps':<14} {result.urls[0]}   (Claude Code: ANTHROPIC_BASE_URL, no /v1 at the end)")
@@ -1121,7 +1151,7 @@ def _connect_write(harness, out, a, machine: bool):
         return [], 0, "Nothing to write for this app."
     dry_run = bool(getattr(a, "dry_run", False))
     if not a.yes and not dry_run:
-        if not sys.stdin.isatty():
+        if sys.stdin is None or not sys.stdin.isatty():
             return [], 2, "--write asks first; run it in a terminal or add --yes."
         ask = "\nWrite these files now? A file that exists is copied to a backup first. [y/N] "
         if machine:                                   # stdout stays one JSON object
@@ -1153,7 +1183,7 @@ def run_connect(a: argparse.Namespace) -> int:
     if not a.harness:
         rows = [{"id": h.id, "title": h.title, "speaks": h.speaks, "status": h.status, "vendor_tested": h.tested or None} for h in harness.HARNESSES]
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": True, "harnesses": rows}))
+            _say_json({"schema_version": 1, "ok": True, "harnesses": rows})
         else:
             _say(f"{'App':<20}{'Works with':<22}Vendor tested")
             for r in rows:
@@ -1189,7 +1219,7 @@ def run_connect(a: argparse.Namespace) -> int:
             from strata_cli.launch import check
             results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
             passed = all(r.ok for r in results)
-            payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1)} for r in results]
+            payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1) if isinstance(r.seconds, (int, float)) and math.isfinite(r.seconds) else None} for r in results]
             payload["checked_server"] = tgt.url
             payload["ok"] = passed
             if not passed:
@@ -1201,7 +1231,7 @@ def run_connect(a: argparse.Namespace) -> int:
                                     + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok)}
                 if a.write:
                     payload["write"] = {"written": []}
-                print(json.dumps(payload))
+                _say_json(payload)
                 return 1
         if a.write or getattr(a, "dry_run", False):   # the JSON path writes too (or previews with --dry-run), and reports each file
             written, code, message = _connect_write(harness, out, a, True)
@@ -1209,11 +1239,11 @@ def run_connect(a: argparse.Namespace) -> int:
             if code:
                 payload["ok"] = False
                 payload["error"] = {"code": code, "message": message}
-                print(json.dumps(payload))
+                _say_json(payload)
                 return code
             if message:
                 payload["write"]["note"] = message
-        print(json.dumps(payload))
+        _say_json(payload)
         return 0
     _say(f"{h.title}  ({h.speaks}; {h.status})")
     if not info.get("running") and not a.url:
@@ -1248,7 +1278,8 @@ def run_connect(a: argparse.Namespace) -> int:
         _say("Checking: one prompt and one tool call, sent the way this app sends them (this can take a minute).")
         results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
         for r in results:
-            _say(f"{'PASS' if r.ok else 'FAIL'} {r.name}: {r.detail} ({r.seconds:.0f} s)")
+            sec_txt = f"{r.seconds:.0f} s" if isinstance(r.seconds, (int, float)) and math.isfinite(r.seconds) else "-- s"
+            _say(f"{'PASS' if r.ok else 'FAIL'} {r.name}: {r.detail} ({sec_txt})")
         if not all(r.ok for r in results):
             return 1
     if a.write or getattr(a, "dry_run", False):

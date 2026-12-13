@@ -21,31 +21,60 @@ bool check(cudaError_t status, std::string& err) {
     return false;
 }
 
-__global__ void reduce_experts(const float* parts, const ReduceMeta* meta, float* sum) {
-    const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= H) return;
-    float v = 0.0f;
-    for (int j = 0; j < K; ++j) {
-        const int i = t * K + j, r = meta->row[i];
-        if (r >= 0) v += parts[(int64_t) r * H + c] * meta->weight[i];
+static_assert(H % 4 == 0, "remote_expert_opt requires H divisible by 4");
+
+__global__ __launch_bounds__(256)
+void reduce_experts(const float4* __restrict__ parts, const ReduceMeta* __restrict__ meta,
+                    float4* __restrict__ sum) {
+    const int t = blockIdx.y;
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ int32_t s_row[K];
+    __shared__ float s_weight[K];
+    if (threadIdx.x < K) {
+        const int i = t * K + threadIdx.x;
+        s_row[threadIdx.x] = meta->row[i];
+        s_weight[threadIdx.x] = meta->weight[i];
     }
-    sum[(int64_t) t * H + c] = v;
+    __syncthreads();
+    constexpr int64_t H4 = H / 4;
+    if (c4 >= H4) return;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int r = s_row[j];
+        if (r >= 0) {
+            const float w = s_weight[j];
+            const float4 p = parts[(int64_t) r * H4 + c4];
+            acc.x = fmaf(p.x, w, acc.x);
+            acc.y = fmaf(p.y, w, acc.y);
+            acc.z = fmaf(p.z, w, acc.z);
+            acc.w = fmaf(p.w, w, acc.w);
+        }
+    }
+    sum[(int64_t) t * H4 + c4] = acc;
 }
 
 // Like the upstream mapped-row copy, also skip rows returned in the remote sum.
-__global__ void copy_cpu_rows(float4* dst, const volatile float4* src, const int32_t* mask,
-                              const int32_t* hit_rows, const int32_t* count) {
+__global__ __launch_bounds__(128)
+void copy_cpu_rows(float4* __restrict__ dst, const volatile float4* src, const int32_t* __restrict__ mask,
+                   const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count) {
     const int row = blockIdx.x;
     __shared__ int skip;
     if (threadIdx.x == 0) {
         int s = mask[row];
-        for (int i = 0; i < *count; ++i) s |= hit_rows[i] == row;
+        if (!s) {
+            const int cnt = *count;
+            for (int i = 0; i < cnt; ++i) {
+                if (hit_rows[i] == row) { s = 1; break; }
+            }
+        }
         skip = s;
     }
     __syncthreads();
     const int64_t start = (int64_t) row * (H / 4);
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int i = threadIdx.x; i < H / 4; i += blockDim.x)
-        dst[start + i] = skip ? make_float4(0, 0, 0, 0) : const_cast<const float4*>(src)[start + i];
+        dst[start + i] = skip ? zero : const_cast<const float4*>(src)[start + i];
 }
 } // namespace
 
@@ -98,21 +127,32 @@ void RemoteExpertOpt::prepare(const RemoteExperts& remote, void* metadata) const
 }
 
 bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::string& err) {
-    const auto& p = *std::find_if(peers_.begin(), peers_.end(), [&](const Peer& p) { return p.remote == &remote; });
+    const auto it = std::find_if(peers_.begin(), peers_.end(), [&](const Peer& peer) { return peer.remote == &remote; });
+    if (it == peers_.end()) {
+        err = "remote expert decode optimization: unattached remote peer";
+        return false;
+    }
+    const auto& p = *it;
     // finish() synchronizes this stream before the host reads h_out_. When mapped output is available,
     // write the reduced rows there directly, avoiding a separate device-to-host copy for every layer.
     float* sum = remote.zero_copy_ ? remote.z_out_ : p.sum;
-    reduce_experts<<<dim3((H + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
-        remote.d_out_, (const ReduceMeta*) metadata, sum);
+    reduce_experts<<<dim3(((H / 4) + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
+        reinterpret_cast<const float4*>(remote.d_out_), (const ReduceMeta*) metadata,
+        reinterpret_cast<float4*>(sum));
     if (remote.zero_copy_) return check(cudaGetLastError(), err);
     return check(cudaMemcpyAsync(remote.h_out_, p.sum, tokens_ * H * sizeof(float),
                                   cudaMemcpyDeviceToHost, remote.stream_), err);
 }
 
 void RemoteExpertOpt::accumulate(const RemoteExperts& remote) {
-    for (int64_t i = 0; i < tokens_ * H; ++i) h_sum_[token_begin_ * H + i] += remote.h_out_[i];
-    for (int i = 0; i < tokens_ * K; ++i)
-        h_mask_[token_begin_ * K + i] |= remote.owned_[(size_t) i] != 0;
+    float* __restrict__ dst = h_sum_ + (int64_t) token_begin_ * H;
+    const float* __restrict__ src = remote.h_out_;
+    const int64_t total = (int64_t) tokens_ * H;
+    for (int64_t i = 0; i < total; ++i) dst[i] += src[i];
+    int32_t* __restrict__ mask = h_mask_ + token_begin_ * K;
+    const uint8_t* __restrict__ owned = remote.owned_.data();
+    const int nk = tokens_ * K;
+    for (int i = 0; i < nk; ++i) mask[i] |= owned[i] != 0;
 }
 
 void RemoteExpertOpt::copy_rows(float* dst, const float* src, int token_begin, int tokens,
@@ -143,7 +183,8 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
                      ExpertSource& source) {
     if (max_swaps <= 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    std::vector<uint8_t> resident(primary.size(), 0);
+    thread_local std::vector<uint8_t> resident;
+    resident.assign(primary.size(), 0);
     for (size_t i = 0; i < primary.size(); ++i) resident[i] = primary[i] >= 0;
     for (const auto& [i, slot] : pending) resident[(size_t) i] = 1;
     for (const auto& p : peers_) {
@@ -156,8 +197,11 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     std::string err;
     for (auto& p : peers_) {
         auto& r = *p.remote;
-        std::vector<Swap> swaps;
-        std::vector<std::pair<float, int32_t>> candidates, victims;
+        thread_local std::vector<Swap> swaps;
+        thread_local std::vector<std::pair<float, int32_t>> candidates, victims;
+        swaps.clear();
+        if (candidates.capacity() < (size_t) r.n_expert_) candidates.reserve((size_t) r.n_expert_);
+        if (victims.capacity() < (size_t) r.n_expert_) victims.reserve((size_t) r.n_expert_);
         for (int32_t l = 0; l < (int32_t) r.layers_present_.size(); ++l) {
             candidates.clear(); victims.clear();
             const size_t base = (size_t) l * r.n_expert_;

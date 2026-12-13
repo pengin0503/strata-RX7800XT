@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import shlex
@@ -29,6 +30,7 @@ HIP_SAFE_CAP_DISPLAY_MIB = 15360
 WIN11_ANCHOR_LOW_MS = 11.86
 WIN11_ANCHOR_HIGH_MS = 12.01
 MTP_BUDGET_MS = 3.0
+DEFAULT_RUN_TIMEOUT_S = 600.0
 
 BUCKETS: tuple[str, ...] = (
     "GDN",
@@ -360,7 +362,11 @@ def _parse_number(raw: str | None) -> float:
     text = raw.strip().replace(",", "")
     if not text:
         return 0.0
-    return float(text)
+    try:
+        val = float(text)
+    except ValueError:
+        return 0.0
+    return val if math.isfinite(val) else 0.0
 
 
 def parse_scratch_csv(path: str | Path) -> ScratchReport:
@@ -583,12 +589,17 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
 
 
 def _find_latest_file(directory: Path, pattern: str) -> Path | None:
-    matches = sorted(
-        directory.glob(pattern),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    return matches[0] if matches else None
+    candidates: list[tuple[float, Path]] = []
+    for p in directory.glob(pattern):
+        try:
+            if p.is_file():
+                candidates.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -658,6 +669,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional *_scratch_memory_trace.csv to enforce the 0 B flat-scratch spill invariant.",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_RUN_TIMEOUT_S,
+        help="Timeout in seconds for --run rocprofv3 execution (default: %(default)s).",
+    )
+    parser.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -713,7 +730,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         run_env = os.environ.copy()
         run_env.setdefault(HIP_SAFE_CAP_ENV, str(cap.effective_mib))
-        proc = subprocess.run(cmd_argv, env=run_env, check=False)
+        timeout_s = (
+            args.timeout
+            if isinstance(args.timeout, (int, float)) and math.isfinite(args.timeout) and args.timeout > 0
+            else DEFAULT_RUN_TIMEOUT_S
+        )
+        try:
+            proc = subprocess.run(cmd_argv, env=run_env, timeout=timeout_s, check=False)
+        except subprocess.TimeoutExpired:
+            print(f"[ERR] rocprofv3 timed out after {timeout_s:g}s", file=sys.stderr)
+            return 124
         if proc.returncode != 0:
             return proc.returncode
 

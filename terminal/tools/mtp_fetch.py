@@ -29,7 +29,7 @@ import hashlib
 import json
 import os
 import struct
-import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -55,7 +55,6 @@ PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION 
 if (os.environ.get("STRATA_SOURCE") or "").strip().lower() in ("ms", "modelscope"):
     MS_ENDPOINT = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
     REPO = PINNED = MS_ENDPOINT + "/models/Qwen/Qwen3.8-Flash-Next/resolve/master/"
-DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
 BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
 NO_ANSWER = 4                                       # the server did not answer (the [X] lines say so; setup does not run it again)
 OFFLINE = 5                                         # this computer has no connection at all: setup goes on without the draft layer, the model starts (offline users)
@@ -211,6 +210,31 @@ class Progress:
                   file=self.out, flush=True)
 
 
+def _atomic_write_text(path, text):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".%s." % os.path.basename(path), suffix=".tmp", dir=parent)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd_owned = False
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def lock_folder(out, wait=900.0):
     """Only one fetch writes a folder: a second one (a retry while the first still runs, #3257) waits for the first and then finds
     its tensors done.  Returns the open lock file (keep it open), or exits when the first does not end in `wait` seconds."""
@@ -218,23 +242,27 @@ def lock_folder(out, wait=900.0):
     f = open(os.path.join(out, ".mtp_fetch.lock"), "a+b")
     end = time.monotonic() + wait
     told = False
-    while True:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return f
-        except OSError:
-            if time.monotonic() > end:
-                sys.exit("another MTP download is still writing %s: wait for it or end it (Task Manager: python.exe), then try again" % out)
-            if not told:
-                print("another MTP download is writing %s: waiting for it to end" % out, file=sys.stderr, flush=True)
-                told = True
-            time.sleep(2)
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
+            except OSError:
+                if time.monotonic() > end:
+                    sys.exit("another MTP download is still writing %s: wait for it or end it (Task Manager: python.exe), then try again" % out)
+                if not told:
+                    print("another MTP download is writing %s: waiting for it to end" % out, file=sys.stderr, flush=True)
+                    told = True
+                time.sleep(2)
+    except BaseException:
+        f.close()
+        raise
 
 
 def exit_with_parent():
@@ -309,16 +337,21 @@ def ranged(url, start, last, chunk, workers):
     # the next ranges meanwhile (up to `depth` ahead, at most ~512 MiB in memory) instead of waiting for it
     depth = max(workers, min(3 * workers, (512 << 20) // max(chunk, 1)))
     with concurrent.futures.ThreadPoolExecutor(min(workers, len(spans))) as ex:
-        for a, b in todo:
-            window.append(ex.submit(get, url, a, b))
-            if len(window) >= depth:
-                break
-        while window:
-            data = window.popleft().result()
+        try:
             for a, b in todo:
                 window.append(ex.submit(get, url, a, b))
-                break
-            yield data
+                if len(window) >= depth:
+                    break
+            while window:
+                data = window.popleft().result()
+                for a, b in todo:
+                    window.append(ex.submit(get, url, a, b))
+                    break
+                yield data
+        except BaseException:
+            for fut in window:
+                fut.cancel()
+            raise
 
 
 def check_range(status, content_range, start, end):
@@ -367,6 +400,8 @@ def resolve_repo():
 def shard_header(shard):
     url = REPO + shard
     n = struct.unpack("<Q", get(url, 0, 7))[0]
+    if n == 0 or n > (100 << 20):
+        raise IOError("invalid safetensors header length %d in %s" % (n, shard))
     header = json.loads(get(url, 8, 8 + n - 1))
     return 8 + n, header
 
@@ -391,15 +426,13 @@ def inventory(out):
         sys.exit("tensors named in the index but absent from their shard headers: %s" % missing)
     rows.sort(key=lambda r: r["name"])
     os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "mtp-inventory.json"), "w", encoding="utf-8") as f:
-        json.dump(dict(repo=REPO, total_bytes=total, tensors=rows), f, indent=1)
+    _atomic_write_text(os.path.join(out, "mtp-inventory.json"), json.dumps(dict(repo=REPO, total_bytes=total, tensors=rows), indent=1))
     lines = ["# MTP block in the BF16 checkpoint", "", "%d tensors, %.3f GB, in %d shards." % (len(rows), total / 1e9, len(set(r["shard"] for r in rows))), "",
              "| tensor | dtype | shape | MB |", "|---|---|---|---:|"]
     for r in rows:
         lines.append("| `%s` | %s | %s | %.1f |" % (r["name"], r["dtype"], "x".join(map(str, r["shape"])), r["bytes"] / 1e6))
     text = "\n".join(lines) + "\n"
-    with open(os.path.join(out, "mtp-inventory.md"), "w", encoding="utf-8") as f:
-        f.write(text)
+    _atomic_write_text(os.path.join(out, "mtp-inventory.md"), text)
     print(text)
     return rows
 
@@ -423,6 +456,10 @@ def fetch(out, only):
     workers = connections()
     chunk = (16 if workers > 1 else 64) << 20
     todo = [r for r in rows if not only or only in r["name"]]
+    for r in todo:
+        name = r.get("name", "")
+        if not name or "/" in name or "\\" in name or ".." in name:
+            sys.exit("unsafe tensor name in inventory: %r" % (name,))
     have_all = 0
     for r in todo:
         tp = os.path.join(tdir, r["name"] + ".bin")
@@ -465,7 +502,8 @@ def fetch(out, only):
             digest = sha256_of(path)
             if want is None or digest == want:
                 break
-            progress.done -= os.path.getsize(path)
+            with progress.lock:
+                progress.done = max(0, progress.done - os.path.getsize(path))
             os.remove(path)                         # wrong bytes (#327): the whole tensor again, once
             attempt += 1
             if attempt > 1:
@@ -475,8 +513,7 @@ def fetch(out, only):
         manifest.append(dict(r, file=os.path.relpath(path, out), sha256=digest))
         print("%s done" % r["name"], file=sys.stderr, flush=True)
     progress.show(force=True)
-    with open(os.path.join(out, "mtp-manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=1)
+    _atomic_write_text(os.path.join(out, "mtp-manifest.json"), json.dumps(manifest, indent=1))
 
 
 def verify(out):
@@ -505,8 +542,7 @@ def verify(out):
             continue
         good[name] = key
     try:
-        with open(stamp_path, "w", encoding="utf-8") as f:
-            json.dump(good, f, indent=1)
+        _atomic_write_text(stamp_path, json.dumps(good, indent=1))
     except OSError:
         pass
     return bad
@@ -537,8 +573,9 @@ def main():
         print("  [X]  " + e.headline("the draft layer"), file=sys.stderr)
         print("       " + e.next_step(), file=sys.stderr)
         sys.exit(OFFLINE if e.kind == "offline" else NO_ANSWER)
-    if lock:
-        lock.close()
+    finally:
+        if lock:
+            lock.close()
 
 
 if __name__ == "__main__":

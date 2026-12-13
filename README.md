@@ -125,6 +125,17 @@ the stock upstream release is the right choice for almost everyone.
 
 ## License
 
-MIT, the same as upstream. The original copyright belongs to Niko1221 and
-the Strata contributors (see [LICENSE](LICENSE)); the fork's modifications
-are released under the same license.
+This fork as a whole is **LGPL-3.0-or-later**: the combined work and this
+fork's original additions and modifications are released under the GNU
+Lesser General Public License v3 or later (see [NOTICE](NOTICE),
+[COPYING.LESSER](COPYING.LESSER), and [COPYING](COPYING)).
+
+Upstream components remain MIT under their original notices, preserved
+unchanged: Strata (Niko1221 and contributors — the [LICENSES/MIT.txt](LICENSES/MIT.txt)
+is that upstream MIT text), ggml, and llama.cpp.
+
+The mix/MIX1 components derived from MistVVK's XeStrata /
+llm-weight-tools are **0BSD AND LGPL-3.0-or-later**; the per-file
+`SPDX-License-Identifier` headers in those files govern.
+
+Components under `notices/` and `third_party/` keep their own licenses.

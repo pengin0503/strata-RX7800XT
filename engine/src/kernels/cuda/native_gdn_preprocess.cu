@@ -53,10 +53,19 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_gdn_preprocess RDNA3/RDNA4 
 #endif
 
 __device__ __forceinline__ float warp_sum(float value) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x168, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x164, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x162, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x161, 0xF, 0xF, false));
+    return value;
+#else
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
         value += __shfl_xor_sync(kWarpFullMask, value, offset, 32);
     return value;
+#endif
 }
 
 __device__ __forceinline__ float norm_sum(float value, float* sums) {

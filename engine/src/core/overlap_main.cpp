@@ -14,7 +14,10 @@
 
 #include <cuda_runtime.h>
 
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,10 +34,15 @@ void check(cudaError_t e, const char* what) {
     }
 }
 
-struct Timing {
-    double seconds = 0;
-    const char* name = "";
-};
+bool parse_pos_int(const char* s, int min_v, int max_v, int& out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < min_v || v > max_v) return false;
+    out = static_cast<int>(v);
+    return true;
+}
 
 }  // namespace
 
@@ -49,14 +57,33 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--file") path = val();
-        else if (a == "--experts") experts = std::atoi(val());
-        else if (a == "--tpr") threads_per_row = std::atoi(val());
-        else {
+        else if (a == "--experts") {
+            if (!parse_pos_int(val(), 1, 1000000, experts)) {
+                std::fprintf(stderr, "--experts must be an integer in 1..1000000\n");
+                return 2;
+            }
+        } else if (a == "--tpr") {
+            if (!parse_pos_int(val(), 1, 1024, threads_per_row)) {
+                std::fprintf(stderr, "--tpr must be an integer in 1..1024\n");
+                return 2;
+            }
+        } else if (a == "--help" || a == "-h") {
+            std::printf("usage: strata-overlap --file experts.bin [--experts N] [--tpr N]\n");
+            return 0;
+        } else {
             std::fprintf(stderr, "usage: strata-overlap --file experts.bin [--experts N] [--tpr N]\n");
             return 2;
         }
     }
     if (path.empty()) { std::fprintf(stderr, "--file is required\n"); return 2; }
+
+    int dev_count = 0;
+    const cudaError_t dev_err = cudaGetDeviceCount(&dev_count);
+    if (dev_err != cudaSuccess || dev_count <= 0) {
+        std::fprintf(stderr, "no usable GPU device: %s\n",
+                     dev_err != cudaSuccess ? cudaGetErrorString(dev_err) : "device count is 0");
+        return 1;
+    }
 
     // One ROLE's worth of S2 weights: gate is [n_embd 2560] x [ff 640] = 1,638,400 weights = 460,800 B of
     // codes at 4 codes per byte, plus 40 scales per row.
@@ -74,9 +101,14 @@ int main(int argc, char** argv) {
         // take the first `experts` blobs' worth of CODE bytes, pretending each is a role's plane: the bytes
         // are real Q2_0 codes, so the kernel decodes real data and no cache-friendly pattern is invented
         for (int i = 0; i < experts; ++i) {
-            f.seekg((std::streamoff) i * 1382400);
-            f.read((char*) arena.data() + (uint64_t) i * role_codes, (std::streamsize) role_codes);
-            if ((uint64_t) f.gcount() != role_codes) {
+            f.seekg(static_cast<std::streamoff>(i) * 1382400);
+            if (!f) {
+                std::fprintf(stderr, "seek failed on expert %d\n", i);
+                return 1;
+            }
+            f.read(reinterpret_cast<char*>(arena.data()) + static_cast<uint64_t>(i) * role_codes,
+                   static_cast<std::streamsize>(role_codes));
+            if (!f || static_cast<uint64_t>(f.gcount()) != role_codes) {
                 std::fprintf(stderr, "short read on expert %d\n", i);
                 return 1;
             }
@@ -98,8 +130,8 @@ int main(int argc, char** argv) {
     check(cudaMemcpy(d_scales, hs.data(), hs.size() * sizeof(float), cudaMemcpyHostToDevice), "copy scales");
 
     cudaStream_t s_copy{}, s_comp{};
-    check(cudaStreamCreate(&s_copy), "stream copy");
-    check(cudaStreamCreate(&s_comp), "stream compute");
+    check(cudaStreamCreateWithFlags(&s_copy, cudaStreamNonBlocking), "stream copy");
+    check(cudaStreamCreateWithFlags(&s_comp, cudaStreamNonBlocking), "stream compute");
     const strata::kernels::SForm form{2, -1, 64, strata::kernels::Codebook::Affine, false};
 
     // ---- SERIAL: the same operations on the SAME stream, so the GPU runs them one after another ----
@@ -118,19 +150,24 @@ int main(int argc, char** argv) {
         strata::kernels::s_gemv_split_async(d_x, d_codes[0], d_scales, nullptr, d_y, n_in, n_out, form,
                                             threads_per_row, (void*) (cudaStream_t) 0);
     }
+    check(cudaGetLastError(), "serial gemv launch");
     check(cudaStreamSynchronize(0), "serial final sync");
     const double serial = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     // ---- OVERLAPPED: copy the next one while computing on the current one ----
     check(cudaStreamSynchronize(0), "pre sync 2");
-    cudaEvent_t ev[2];
-    for (int b = 0; b < 2; ++b) check(cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming), "event");
+    cudaEvent_t ev[2], done[2];
+    for (int b = 0; b < 2; ++b) {
+        check(cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming), "event");
+        check(cudaEventCreateWithFlags(&done[b], cudaEventDisableTiming), "done event");
+    }
     t0 = std::chrono::steady_clock::now();
     check(cudaMemcpyAsync(d_codes[0], arena.data(), role_codes, cudaMemcpyHostToDevice, s_copy), "prologue");
     check(cudaEventRecord(ev[0], s_copy), "prologue event");
     for (int i = 0; i < experts; ++i) {
         const int cur = i & 1, nxt = (i + 1) & 1;
         if (i + 1 < experts) {
+            if (i >= 1) check(cudaStreamWaitEvent(s_copy, done[nxt], 0), "wait buffer free");
             check(cudaMemcpyAsync(d_codes[nxt], arena.data() + (uint64_t) (i + 1) * role_codes, role_codes,
                                   cudaMemcpyHostToDevice, s_copy),
                   "overlap copy");
@@ -141,7 +178,9 @@ int main(int argc, char** argv) {
         // a hand-written launch so it goes on s_comp; `s_gemv` synchronises on the default stream
         strata::kernels::s_gemv_split_async(d_x, d_codes[cur], d_scales, nullptr, d_y, n_in, n_out, form,
                                             threads_per_row, (void*) s_comp);
+        check(cudaEventRecord(done[cur], s_comp), "done event record");
     }
+    check(cudaGetLastError(), "overlap gemv launch");
     check(cudaStreamSynchronize(s_comp), "final sync");
     check(cudaStreamSynchronize(s_copy), "final sync 2");
     const double overlap = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -150,7 +189,8 @@ int main(int argc, char** argv) {
                 serial * 1e6 / experts);
     std::printf("  overlapped %8.3f ms for %d experts  (%.1f us/expert)\n", overlap * 1000, experts,
                 overlap * 1e6 / experts);
-    std::printf("  ratio      %.3f  (1.00 = no overlap at all, <1.00 = overlap)\n", overlap / serial);
+    std::printf("  ratio      %.3f  (1.00 = no overlap at all, <1.00 = overlap)\n",
+                serial > 0.0 ? overlap / serial : 0.0);
     std::printf("\nNOTE: the OVERLAPPED loop launches on `s_comp` without synchronising, so the copy and the\n"
                 "      compute really are concurrent; the serial loop waits after each step.  What this does NOT\n"
                 "      model is the CPU expert path, the router, or the fact that a real token has 1440 roles to\n"
@@ -159,6 +199,7 @@ int main(int argc, char** argv) {
     for (int b = 0; b < 2; ++b) {
         cudaFree(d_codes[b]);
         cudaEventDestroy(ev[b]);
+        cudaEventDestroy(done[b]);
     }
     cudaFree(d_x);
     cudaFree(d_scales);

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
 import { cancelQueued, planEdit, planReject, queuedWhen, stepsDone, usePlan, useQueue, type Plan, type QueuedMessage } from '../lib/plan';
 import { approvePlan, pushToast, startPlanGoal, useStore } from '../lib/store';
@@ -13,7 +13,7 @@ export function PlanSteps({ plan }: { plan: Plan }) {
   return <ol className="plan__steps">
     {plan.steps.map((s, i) => <li key={s.id} className="plan__step" data-state={s.state}>
       <span className="plan__no" aria-hidden="true">{s.state === 'done' ? <Icon name="check" size={12}/> : s.state === 'failed' ? <Icon name="x" size={12}/> : i + 1}</span>
-      <span className="plan__text">{s.text}{s.state === 'done' && s.summary ? <small>{s.summary}</small> : s.detail ? <small>{s.detail}</small> : null}<span className="sr-only"> ({tr(STEP_WORDS[s.state])})</span></span>
+      <span className="plan__text">{s.text}{s.state === 'done' && s.summary ? <small>{s.summary}</small> : s.detail ? <small>{s.detail}</small> : null}<span className="sr-only"> ({tr(STEP_WORDS[s.state] ?? s.state)})</span></span>
     </li>)}
   </ol>;
 }
@@ -33,14 +33,24 @@ export function PlanCard({ chatId, planId }: { chatId: string | null | undefined
   const plan = usePlan(chatId);
   const streaming = useStore(s => s.streaming);
   const [editing, setEditing] = useState(false), [draft, setDraft] = useState<string[]>([]), [busy, setBusy] = useState(false);
+  const mounted = useRef(true);
+  const busyRef = useRef(false);
   const ime = useImeKeys();
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { setEditing(false); }, [chatId, plan?.id]);
   if (!chatId || !plan || plan.id !== planId) return null;
   const run = async (fn: () => Promise<unknown>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try { await fn(); }
     catch (e) { pushToast('error', tr("The plan was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message); }
-    finally { setBusy(false); }
+    finally { busyRef.current = false; if (mounted.current) setBusy(false); }
+  };
+  const saveDraft = () => {
+    const steps = draft.map(t => t.trim()).filter(Boolean);
+    if (!steps.length || busyRef.current) return;
+    void run(async () => { await planEdit(chatId, plan, steps); if (mounted.current) setEditing(false); });
   };
   const proposed = plan.state === 'proposed';
   if (editing) return <section className="plan" aria-label={tr("Edit the plan")}>
@@ -50,7 +60,7 @@ export function PlanCard({ chatId, planId }: { chatId: string | null | undefined
         <span className="plan__no" aria-hidden="true">{i + 1}</span>
         <input className="st-input plan__input" value={text} aria-label={tr("Step {0}", [i + 1])} onChange={e => setDraft(d => d.map((t, j) => j === i ? e.target.value : t))} {...ime.events} onKeyDown={e => {
           if (ime.owns(e)) return;
-          if (e.key === 'Enter' && !e.shiftKey && draft.some(t => t.trim()) && !busy) { e.preventDefault(); void run(async () => { await planEdit(chatId, plan, draft.map(t => t.trim()).filter(Boolean)); setEditing(false); }); }
+          if (e.key === 'Enter' && !e.shiftKey && draft.some(t => t.trim()) && !busy) { e.preventDefault(); saveDraft(); }
           else if (e.key === 'Escape') { e.preventDefault(); setEditing(false); }
         }}/>
         <IconBtn name="x" size={15} title={tr("Remove this step")} disabled={draft.length < 2} onClick={() => setDraft(d => d.filter((_, j) => j !== i))}/>
@@ -58,7 +68,7 @@ export function PlanCard({ chatId, planId }: { chatId: string | null | undefined
       <Btn size="sm" icon="plus" onClick={() => setDraft(d => [...d, ''])}>{tr("Add a step")}</Btn>
     </div>
     <div className="plan__acts">
-      <Btn size="sm" variant="primary" disabled={busy || !draft.some(t => t.trim())} onClick={() => void run(async () => { await planEdit(chatId, plan, draft.map(t => t.trim()).filter(Boolean)); setEditing(false); })}>{tr("Save plan")}</Btn>
+      <Btn size="sm" variant="primary" disabled={busy || !draft.some(t => t.trim())} onClick={saveDraft}>{tr("Save plan")}</Btn>
       <Btn size="sm" variant="ghost" onClick={() => setEditing(false)}>{tr("Cancel")}</Btn>
     </div>
   </section>;

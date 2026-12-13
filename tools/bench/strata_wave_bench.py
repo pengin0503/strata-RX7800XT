@@ -18,14 +18,15 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
-import json
+import math
 import os
 import platform
 import re
 import subprocess
 import sys
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -120,13 +121,16 @@ def sample_system_used_ram_bytes() -> int:
         if _kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
             return int(ms.ullTotalPhys - ms.ullAvailPhys)
     elif Path("/proc/meminfo").exists():
-        info = {}
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                info[parts[0].rstrip(":")] = int(parts[1]) * 1024
-        if "MemTotal" in info and "MemAvailable" in info:
-            return info["MemTotal"] - info["MemAvailable"]
+        try:
+            info = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+            if "MemTotal" in info and "MemAvailable" in info:
+                return info["MemTotal"] - info["MemAvailable"]
+        except OSError:
+            return 0
     return 0
 
 
@@ -149,18 +153,21 @@ def sample_process_metrics(proc: subprocess.Popen) -> Tuple[int, int, int]:
     # Linux /proc fallback for sandbox testing
     peak_ws = r_bytes = w_bytes = 0
     pid = proc.pid
-    p_stat = Path(f"/proc/{pid}/status")
-    if p_stat.exists():
-        for line in p_stat.read_text(encoding="utf-8", errors="ignore").splitlines():
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("VmHWM:"):
                 peak_ws = int(line.split()[1]) * 1024
-    p_io = Path(f"/proc/{pid}/io")
-    if p_io.exists():
-        for line in p_io.read_text(encoding="utf-8", errors="ignore").splitlines():
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        for line in Path(f"/proc/{pid}/io").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("read_bytes:"):
                 r_bytes = int(line.split()[1])
             elif line.startswith("write_bytes:"):
                 w_bytes = int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
     return peak_ws, r_bytes, w_bytes
 
 
@@ -218,6 +225,7 @@ def execute_case(
     env_overrides: Dict[str, str],
     needle: Optional[str] = None,
     poll_interval_s: float = 0.15,
+    timeout_s: Optional[float] = None,
 ) -> RunResult:
     env = os.environ.copy()
     env.update(W9_FINAL_ENV)
@@ -239,23 +247,49 @@ def execute_case(
         errors="replace",
     )
 
+    chunks: List[str] = []
+
+    def _drain_stdout() -> None:
+        if proc.stdout is None:
+            return
+        try:
+            for chunk in iter(lambda: proc.stdout.read(65536), ""):
+                chunks.append(chunk)
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+
     peak_ws = 0
     peak_sys = sample_system_used_ram_bytes()
     max_r = 0
     max_w = 0
+    timed_out = False
     while proc.poll() is None:
         ws, rb, wb = sample_process_metrics(proc)
         peak_ws = max(peak_ws, ws)
         max_r = max(max_r, rb)
         max_w = max(max_w, wb)
         peak_sys = max(peak_sys, sample_system_used_ram_bytes())
+        if timeout_s is not None and (time.perf_counter() - t0) >= timeout_s:
+            timed_out = True
+            proc.kill()
+            break
         time.sleep(poll_interval_s)
 
     ws, rb, wb = sample_process_metrics(proc)
     peak_ws = max(peak_ws, ws)
     max_r = max(max_r, rb)
     max_w = max(max_w, wb)
-    stdout_all, _ = proc.communicate()
+    proc.wait()
+    reader.join(timeout=5.0)
+    stdout_all = "".join(chunks)
+    if timed_out:
+        stdout_all += f"\n[TIMEOUT] Process killed after {timeout_s:.1f}s\n"
     wall_s = time.perf_counter() - t0
 
     parsed = parse_strata_output(stdout_all, needle=needle)
@@ -293,7 +327,7 @@ def format_markdown_report(
     ]
     for base, cand in pairs:
         def fmt_delta(b: Optional[float], c: Optional[float], unit: str = "") -> str:
-            if b is None or c is None:
+            if b is None or c is None or not (math.isfinite(b) and math.isfinite(c)):
                 return "-"
             pct = ((c - b) / b * 100.0) if b != 0 else 0.0
             return f"{b:.2f} -> **{c:.2f}** ({pct:+.1f}%){unit}"
@@ -380,7 +414,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report = format_markdown_report("w9_final", args.cand_label, [(base_res, cand_res)])
     print(report)
     if args.out_md:
-        args.out_md.write_text(report, encoding="utf-8")
+        args.out_md.parent.mkdir(parents=True, exist_ok=True)
+        tmp_md = args.out_md.with_name(f".{args.out_md.name}.{os.getpid()}.tmp")
+        try:
+            tmp_md.write_text(report, encoding="utf-8")
+            os.replace(tmp_md, args.out_md)
+        except BaseException:
+            try:
+                tmp_md.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         print(f"[OK] Saved Markdown report to {args.out_md}")
     return 0
 

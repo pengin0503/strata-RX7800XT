@@ -6,7 +6,9 @@
 #include "strata/core/phase_sampling.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -481,12 +483,27 @@ struct Options {
     std::string script_ban_file;
 };
 
+/// Returns `v` clamped to `[lo, hi]` when finite, or `fallback` when `v` is NaN/Inf
+/// (avoids UB in `std::clamp(NaN, lo, hi)`).
+inline double clamp_finite_or(double v, double lo, double hi, double fallback) {
+    if (lo > hi) std::swap(lo, hi);
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+}
+
+inline float clamp_finite_or_f(float v, float lo, float hi, float fallback) {
+    if (lo > hi) std::swap(lo, hi);
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+}
+
 inline bool load_script_ban_file(const std::string& path, int64_t n_vocab, std::vector<float>& out,
                           int64_t& banned_count, std::string& err) {
     out.clear();
     banned_count = 0;
     if (path.empty()) return true;
-    if (n_vocab <= 0) { err = "invalid vocabulary size"; return false; }
+    if (n_vocab <= 0 || static_cast<uint64_t>(n_vocab) > (std::numeric_limits<size_t>::max)() / sizeof(float)) {
+        err = "invalid vocabulary size";
+        return false;
+    }
     std::ifstream in(path);
     if (!in) { err = "cannot open '" + path + "'"; return false; }
     std::vector<float> bias((size_t) n_vocab, 0.0f);
@@ -494,6 +511,12 @@ inline bool load_script_ban_file(const std::string& path, int64_t n_vocab, std::
     int64_t lineno = 0;
     while (std::getline(in, line)) {
         ++lineno;
+        if (lineno == 1 && line.size() >= 3 &&
+            static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
+        }
         const size_t hash = line.find('#');
         if (hash != std::string::npos) line.resize(hash);
         const char* p = line.c_str();
@@ -501,8 +524,10 @@ inline bool load_script_ban_file(const std::string& path, int64_t n_vocab, std::
             while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') ++p;
             if (*p == '\0') break;
             char* end = nullptr;
+            errno = 0;
             const long long id = std::strtoll(p, &end, 10);
-            if (end == p || (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n' && *end != ',') ||
+            if (errno == ERANGE || end == p ||
+                (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n' && *end != ',') ||
                 id < 0 || id >= n_vocab) {
                 err = "invalid token ID at " + path + ":" + std::to_string(lineno);
                 return false;
@@ -514,6 +539,7 @@ inline bool load_script_ban_file(const std::string& path, int64_t n_vocab, std::
             p = end;
         }
     }
+    if (in.bad()) { err = "read error while reading '" + path + "'"; return false; }
     if (banned_count == n_vocab) { err = "script-ban-file bans the entire vocabulary"; return false; }
     if (banned_count > 0) out = std::move(bias);
     return true;

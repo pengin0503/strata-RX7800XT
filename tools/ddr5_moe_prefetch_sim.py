@@ -363,8 +363,10 @@ def build_zipf_layer_distributions(
     layers (i % 4 == 3) are slightly flatter, matching Qwen4-35B-A3B routing
     priors in vram_ram_packer_512k.py.
     """
-    if base_alpha < 0.0:
-        raise ValueError(f"zipf_alpha must be >= 0.0, got {base_alpha}")
+    if not math.isfinite(base_alpha) or base_alpha < 0.0:
+        raise ValueError(f"zipf_alpha must be finite and >= 0.0, got {base_alpha}")
+    if num_layers <= 0 or experts_per_layer <= 0:
+        raise ValueError(f"num_layers ({num_layers}) and experts_per_layer ({experts_per_layer}) must be > 0")
     distributions: list[list[float]] = []
     for layer_idx in range(num_layers):
         if layer_idx <= 2:
@@ -394,6 +396,22 @@ def allocate_nonuniform_hot_experts(
     experts_per_layer = len(layer_probs[0]) if num_layers else 0
     total_experts = num_layers * experts_per_layer
     clamped = max(0, min(int(total_slots), total_experts))
+
+    if total_experts == 0:
+        return PinPlan(
+            num_layers=num_layers,
+            experts_per_layer=experts_per_layer,
+            total_experts=0,
+            pinned_slots=0,
+            cold_slots=0,
+            residency_pct=0.0,
+            layer_slots=tuple([0] * num_layers),
+            min_layer_slots=0,
+            max_layer_slots=0,
+            is_nonuniform=False,
+            sdma_staging_vram_mib=round(sdma_staging_vram_mib, 2),
+            analytical_hot_hit_rate=0.0,
+        )
 
     if clamped == total_experts:
         layer_slots = tuple([experts_per_layer] * num_layers)
@@ -497,6 +515,8 @@ def compute_layer_compute_times_ms(
     and 10 QSA layers (i % 4 == 3) at RX 7800 XT sustained VRAM BW (510 GB/s),
     plus WDDM dispatch floor overhead.
     """
+    if not math.isfinite(hw.vram_sustained_bw_gb_s) or hw.vram_sustained_bw_gb_s <= 0.0:
+        raise ValueError(f"vram_sustained_bw_gb_s must be finite and > 0, got {hw.vram_sustained_bw_gb_s}")
     model_spec = MODEL_QUANTS[model_quant]
     traffic = compute_decode_traffic_mb(ctx_k)
     scale = model_spec.traffic_scale
@@ -541,6 +561,10 @@ def pcie_transfer_time_ms(
     """Compute PCIe 4.0 x16 H2D SDMA transfer time (ms) for `num_experts` cold experts."""
     if num_experts <= 0:
         return 0.0
+    if not math.isfinite(hw.pcie_h2d_bw_gb_s) or hw.pcie_h2d_bw_gb_s <= 0.0:
+        raise ValueError(f"pcie_h2d_bw_gb_s must be finite and > 0, got {hw.pcie_h2d_bw_gb_s}")
+    if not math.isfinite(expert_mib) or expert_mib < 0.0:
+        raise ValueError(f"expert_mib must be finite and >= 0, got {expert_mib}")
     transfer_bytes = float(num_experts) * expert_mib * BYTES_PER_MIB
     # bytes / (GB/s * 1e9) * 1000 = transfer_bytes / (bw_gb_s * 1e6)
     dma_ms = transfer_bytes / (hw.pcie_h2d_bw_gb_s * 1e6)
@@ -554,14 +578,19 @@ def _sample_top_k_without_replacement(
     rng: random.Random,
 ) -> list[int]:
     """Efraimidis-Spirakis weighted sampling without replacement for top-k routing."""
+    if k <= 0 or not probs:
+        return []
     keys: list[tuple[float, int]] = []
     for idx, p in enumerate(probs):
+        if not math.isfinite(p) or p <= 0.0:
+            keys.append((float("-inf"), idx))
+            continue
         u = rng.random()
         if u <= 1e-12:
             u = 1e-12
         # Maximize u^(1/p) <=> maximize log(u)/p
         keys.append((math.log(u) / p, idx))
-    top = heapq.nlargest(k, keys)
+    top = heapq.nlargest(min(k, len(keys)), keys)
     return [idx for _, idx in top]
 
 
@@ -585,12 +614,16 @@ def simulate_prefetch(
         raise ValueError(
             f"sdma_inflight={cfg.sdma_inflight} violates WDDM-safe bounds [1, {hw.max_sdma_inflight}]"
         )
-    if not (0.0 <= cfg.router_lookahead_accuracy <= 1.0):
+    if not math.isfinite(cfg.zipf_alpha) or cfg.zipf_alpha < 0.0:
+        raise ValueError(f"zipf_alpha must be finite and >= 0.0, got {cfg.zipf_alpha}")
+    if not math.isfinite(cfg.router_lookahead_accuracy) or not (0.0 <= cfg.router_lookahead_accuracy <= 1.0):
         raise ValueError(
-            f"router_lookahead_accuracy must be in [0.0, 1.0], got {cfg.router_lookahead_accuracy}"
+            f"router_lookahead_accuracy must be finite and in [0.0, 1.0], got {cfg.router_lookahead_accuracy}"
         )
     if cfg.num_tokens < 1:
         raise ValueError(f"num_tokens must be >= 1, got {cfg.num_tokens}")
+    if cfg.checkpoints < 0:
+        raise ValueError(f"checkpoints must be >= 0, got {cfg.checkpoints}")
 
     model_spec = MODEL_QUANTS[cfg.model_quant]
     ple_spec = PLE_QUANTS[cfg.ple_quant]
@@ -804,7 +837,7 @@ def simulate_prefetch(
     avg_active_per_tok = float(NUM_MOE_LAYERS * TOP_K_ACTIVE_EXPERTS)
     avg_hot_hits = total_hot_hits / n_tok
     avg_cold_misses = total_cold_misses / n_tok
-    empirical_hit_rate = avg_hot_hits / avg_active_per_tok
+    empirical_hit_rate = avg_hot_hits / avg_active_per_tok if avg_active_per_tok > 0.0 else 0.0
 
     avg_pcie_mib = avg_cold_misses * model_spec.expert_mib
     sync_stall_ms = total_sync_stall_ms / n_tok
@@ -816,9 +849,11 @@ def simulate_prefetch(
         min(1.0, overlapped_ms_per_tok / sync_stall_ms) if sync_stall_ms > 0.0 else 1.0
     )
 
-    vram_only_tok_s = 1000.0 / gpu_compute_ms_per_tok
-    sync_tok_s = 1000.0 / (gpu_compute_ms_per_tok + sync_stall_ms)
-    lookahead_tok_s = 1000.0 / (gpu_compute_ms_per_tok + lookahead_stall_ms)
+    vram_only_tok_s = 1000.0 / gpu_compute_ms_per_tok if gpu_compute_ms_per_tok > 0.0 else 0.0
+    sync_denom = gpu_compute_ms_per_tok + sync_stall_ms
+    sync_tok_s = 1000.0 / sync_denom if sync_denom > 0.0 else 0.0
+    lookahead_denom = gpu_compute_ms_per_tok + lookahead_stall_ms
+    lookahead_tok_s = 1000.0 / lookahead_denom if lookahead_denom > 0.0 else 0.0
     speedup_vs_sync_x = lookahead_tok_s / sync_tok_s if sync_tok_s > 0.0 else 1.0
 
     sdma_inflight_ok = max_observed_inflight <= cfg.sdma_inflight <= hw.max_sdma_inflight

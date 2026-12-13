@@ -1,0 +1,54 @@
+name: Hardware-Free CI Tests
+
+on:
+  push:
+    branches:
+      - rx7800xt-opt
+  pull_request:
+    branches:
+      - rx7800xt-opt
+  workflow_dispatch:
+
+jobs:
+  hardware-free-tests:
+    name: Shell, Python, C++ ASan/UBSan & Schema Checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check shell script syntax
+        run: bash -n tools/*.sh
+
+      - name: Run Python hardware-free unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Compile and run C++ unit tests (ASan + UBSan)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cpp_tests_bin
+          for src in tests/test_*.cpp; do
+            bin="/tmp/cpp_tests_bin/$(basename "${src%.cpp}")"
+            echo "=== Compiling ${src} ==="
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+              -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I. -Iengine/include -Iengine/src/mix "${src}" -o "${bin}"
+            echo "=== Running ${bin} ==="
+            "${bin}"
+          done
+
+      - name: Validate gfx1101 Mix-1 Shape LUT template
+        run: |
+          python3 tools/gfx1101_shape_lut_autotuner.py validate \
+            --lut configs/gfx1101_mix1_shape_lut.template.json
+
+      - name: Run ledger and bilingual needle smoke checks
+        run: |
+          python3 tools/benchmark_record_ledger.py --smoke
+          python3 tools/bilingual_needle_512k_suite.py --smoke

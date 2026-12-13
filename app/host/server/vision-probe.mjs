@@ -6,6 +6,7 @@
  * always tick "This model reads pictures" in the model's settings: that answer wins over anything asked here.
  */
 const TTL_MS = 5 * 60_000;
+const MAX_CACHE_ENTRIES = 256;
 
 /** True / false / null (the row does not say) from one entry of a server's model list. */
 export function modelReadsPictures(row) {
@@ -44,9 +45,19 @@ export function effectiveVision(model, asked) {
   return asked;
 }
 
+async function fetchJson(fetcher, url, headers) {
+  const res = await fetcher(url, { headers, signal: AbortSignal.timeout(4000) });
+  if (!res) return null;
+  if (!res.ok) {
+    res.body?.cancel?.()?.catch?.(() => {});
+    return null;
+  }
+  return res.json();
+}
+
 export function createVisionProbe({ fetcher = fetch, now = Date.now } = {}) {
-  const cache = new Map();   // key -> { at, value }
-  const keyOf = (conn, modelId) => `${conn.id}|${modelId}`;
+  const cache = new Map();   // key -> { at, value, thinks }
+  const keyOf = (conn, modelId) => `${conn?.id ?? ''}|${modelId ?? ''}`;
   return {
     /** Last known answer for a model (true / false), or undefined when never asked. */
     known: (conn, modelId) => { const e = cache.get(keyOf(conn, modelId)); return e ? e.value : undefined; },
@@ -54,25 +65,27 @@ export function createVisionProbe({ fetcher = fetch, now = Date.now } = {}) {
     knownThinks: (conn, modelId) => { const e = cache.get(keyOf(conn, modelId)); return e ? e.thinks : undefined; },
     /** Ask now (at most once per TTL per model). Answers true / false / null (the server did not say). */
     async check(conn, modelId) {
+      if (!conn?.baseUrl) return null;
       const k = keyOf(conn, modelId); const hit = cache.get(k);
       if (hit && now() - hit.at < TTL_MS) return hit.value;
       let value = null, thinks = null;
       const base = String(conn.baseUrl).replace(/\/+$/, '');
       const headers = conn.apiKey ? { authorization: `Bearer ${conn.apiKey}` } : {};
-      const get = async path => { const res = await fetcher(base + path, { headers, signal: AbortSignal.timeout(4000) }); return res.ok ? res.json() : null; };
       try {
-        const list = (await get('/models'))?.data ?? [];
+        const rawList = (await fetchJson(fetcher, base + '/models', headers))?.data;
+        const list = Array.isArray(rawList) ? rawList : [];
         const row = list.find(m => m?.id === modelId) ?? (list.length === 1 ? list[0] : null);
         value = modelReadsPictures(row);
         thinks = modelSupportsReasoning(row);
         if (value === null) {            // the list did not say: a llama-server tells in /props (next to /v1, not under it)
           try {
-            const props = await (async () => { const res = await fetcher(base.replace(/\/v1$/, '') + '/props', { headers, signal: AbortSignal.timeout(4000) }); return res.ok ? res.json() : null; })();
+            const props = await fetchJson(fetcher, base.replace(/\/v1$/, '') + '/props', headers);
             value = props?.modalities?.vision === true ? true : props?.modalities?.vision === false ? false : null;
           } catch { /* no /props: not a llama-server */ }
         }
       } catch { value = null; }
       cache.set(k, { at: now(), value, thinks });
+      if (cache.size > MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value);
       return value;
     },
   };

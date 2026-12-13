@@ -5,13 +5,11 @@ and Hy4-Flash-Vision.strata (0.62 GB SigLIP2-400M ViT + perceive projector) from
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import struct
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 import numpy as np
 import torch
@@ -29,7 +27,6 @@ ENGRAM_SEED_STRIDE = 10007
 ENGRAM_ROW_DIM = 96
 ENGRAM_ROW_BYTES = 100   # 4 B float32 per-row scale + 96 B F8_E4M3
 ROWS_PER_4K_PAGE = 40    # floor(4096 / 100) = 40 whole rows/page (4000 B + 96 B zero pad)
-FP8_E4M3_MAX = 448.0
 
 
 def compute_engram_metadata(model_dir: Path) -> Dict:
@@ -60,7 +57,8 @@ def compute_engram_metadata(model_dir: Path) -> Dict:
         st_file = model_dir / wm[lt_key]
         with safe_open(str(st_file), framework="pt", device="cpu") as f:
             table = f.get_tensor(lt_key).to(torch.int64).numpy()
-        compressed = int(table.max()) + 1
+        compressed = int(table.max()) + 1 if table.size else 1
+    compressed = max(1, compressed)
 
     token_map = [int(x) for x in table]
     if len(token_map) < vocab_size:
@@ -112,14 +110,15 @@ def quantize_engram_rows_gpu(rows_bf16: torch.Tensor) -> np.ndarray:
     """Convert [M, 96] BF16/FP32 tensor -> uint8 [M, 100] (4 B f32 scale + 96 B symmetric int8).
     18x lower quantization error than FP8_E4M3 (cos=0.999981 vs 0.999668) at identical 100 B/row (40 rows/4K page)!
     """
-    x = rows_bf16.to(torch.float32)
-    amax = x.abs().amax(dim=-1, keepdim=True)  # [M, 1]
-    scale = (amax / 127.0).clamp(min=1e-12)
-    q_i8 = torch.clamp(torch.round(x / scale), -127, 127).to(torch.int8)
-    q_u8 = q_i8.view(torch.uint8)              # [M, 96]
-    s_u8 = scale.squeeze(-1).contiguous().view(torch.uint8).reshape(-1, 4)  # [M, 4]
-    packed = torch.cat([s_u8, q_u8], dim=1)    # [M, 100]
-    return packed.cpu().numpy()
+    with torch.no_grad():
+        x = torch.nan_to_num(rows_bf16.to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        amax = x.abs().amax(dim=-1, keepdim=True)  # [M, 1]
+        scale = (amax / 127.0).clamp(min=1e-12)
+        q_i8 = torch.clamp(torch.round(x / scale), -127, 127).to(torch.int8)
+        q_u8 = q_i8.view(torch.uint8)              # [M, 96]
+        s_u8 = scale.squeeze(-1).contiguous().view(torch.uint8).reshape(-1, 4)  # [M, 4]
+        packed = torch.cat([s_u8, q_u8], dim=1)    # [M, 100]
+        return packed.cpu().numpy()
 
 
 def pack_engram_q8(model_dir: Path, out_path: Path, device: str = "cuda", chunk_rows: int = 400_000) -> Dict:
@@ -129,68 +128,74 @@ def pack_engram_q8(model_dir: Path, out_path: Path, device: str = "cuda", chunk_
     wm = index["weight_map"]
 
     assert chunk_rows % ROWS_PER_4K_PAGE == 0
-    use_dev = device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu"
+    norm_dev = (device or "cuda").strip()
+    if norm_dev.startswith("hip"):
+        norm_dev = "cuda" + norm_dev[3:]
+    use_dev = norm_dev if (norm_dev.startswith("cuda") and torch.cuda.is_available()) else "cpu"
+    use_gpu = use_dev.startswith("cuda")
     print(f"[Engram-Q8] Packing {meta['total_rows']:,} rows ({meta['total_pages']:,} 4K pages) on {use_dev} -> {out_path}")
 
-    writer = StrataWriter(str(out_path), profile=PROFILE_ENGRAM_SHARD)
-    writer.write_manifest(meta)
-    sec = writer.begin_streaming_section(section_id=4)  # Section 4 holds the 4K-page-framed Engram table
-
     carry = np.empty((0, ENGRAM_ROW_BYTES), dtype=np.uint8)
-    page_pad = np.zeros((1, PAGE_SIZE - ROWS_PER_4K_PAGE * ENGRAM_ROW_BYTES), dtype=np.uint8)
+    page_data_bytes = ROWS_PER_4K_PAGE * ENGRAM_ROW_BYTES
+    page_buf = np.zeros((chunk_rows // ROWS_PER_4K_PAGE + 1, PAGE_SIZE), dtype=np.uint8)
     rows_written = 0
     pages_written = 0
 
-    for mod_idx, lid0 in enumerate(meta["ple_layers"]):
-        key = f"model.layers.{lid0}.engram_layer.multi_head_embedding.embedding.weight"
-        st_path = model_dir / wm[key]
-        print(f"  Module {mod_idx} (layer {lid0}): streaming {st_path.name} ...")
-        with safe_open(str(st_path), framework="pt", device="cpu") as f:
-            sl = f.get_slice(key)
-            n_rows = sl.get_shape()[0]
-            assert n_rows == meta["module_row_counts"][mod_idx], (
-                f"Module {mod_idx} row count mismatch: tensor={n_rows} vs config={meta['module_row_counts'][mod_idx]}"
-            )
-            for start in range(0, n_rows, chunk_rows):
-                end = min(start + chunk_rows, n_rows)
-                t_chunk = sl[start:end].to(use_dev, non_blocking=True)
-                packed = quantize_engram_rows_gpu(t_chunk)  # [M, 100]
-                if carry.shape[0] > 0:
-                    packed = np.concatenate([carry, packed], axis=0)
-                n_full_pages = packed.shape[0] // ROWS_PER_4K_PAGE
-                if n_full_pages > 0:
-                    full_rows = n_full_pages * ROWS_PER_4K_PAGE
-                    pages_view = packed[:full_rows].reshape(n_full_pages, ROWS_PER_4K_PAGE * ENGRAM_ROW_BYTES)
-                    pad_block = np.broadcast_to(page_pad, (n_full_pages, page_pad.shape[1]))
-                    full_4k = np.ascontiguousarray(np.concatenate([pages_view, pad_block], axis=1))
-                    sec.write(memoryview(full_4k))
-                    pages_written += n_full_pages
-                    rows_written += full_rows
-                    carry = packed[full_rows:]
-                else:
-                    carry = packed
-                if (end == n_rows) or ((start // chunk_rows) % 40 == 0):
-                    dt = time.time() - t0
-                    gb = (pages_written * PAGE_SIZE) / 1e9
-                    print(f"    layer {lid0}: {end:,}/{n_rows:,} rows | total {gb:.2f} GB ({gb/max(dt,1e-3):.2f} GB/s)", flush=True)
+    with StrataWriter(str(out_path), profile=PROFILE_ENGRAM_SHARD) as writer:
+        writer.write_manifest(meta)
+        sec = writer.begin_streaming_section(section_id=4)  # Section 4 holds the 4K-page-framed Engram table
 
-    # Flush final partial page
-    if carry.shape[0] > 0:
-        last_page = np.zeros(PAGE_SIZE, dtype=np.uint8)
-        raw_tail = carry.reshape(-1)
-        last_page[: raw_tail.size] = raw_tail
-        sec.write(memoryview(last_page))
-        pages_written += 1
-        rows_written += carry.shape[0]
+        for mod_idx, lid0 in enumerate(meta["ple_layers"]):
+            key = f"model.layers.{lid0}.engram_layer.multi_head_embedding.embedding.weight"
+            st_path = model_dir / wm[key]
+            print(f"  Module {mod_idx} (layer {lid0}): streaming {st_path.name} ...")
+            with safe_open(str(st_path), framework="pt", device="cpu") as f:
+                sl = f.get_slice(key)
+                n_rows = sl.get_shape()[0]
+                assert n_rows == meta["module_row_counts"][mod_idx], (
+                    f"Module {mod_idx} row count mismatch: tensor={n_rows} vs config={meta['module_row_counts'][mod_idx]}"
+                )
+                for start in range(0, n_rows, chunk_rows):
+                    end = min(start + chunk_rows, n_rows)
+                    t_chunk = sl[start:end].to(use_dev, non_blocking=use_gpu)
+                    packed = quantize_engram_rows_gpu(t_chunk)  # [M, 100]
+                    if carry.shape[0] > 0:
+                        packed = np.concatenate([carry, packed], axis=0)
+                    n_full_pages = packed.shape[0] // ROWS_PER_4K_PAGE
+                    if n_full_pages > 0:
+                        full_rows = n_full_pages * ROWS_PER_4K_PAGE
+                        if n_full_pages > page_buf.shape[0]:
+                            page_buf = np.zeros((n_full_pages, PAGE_SIZE), dtype=np.uint8)
+                        full_4k = page_buf[:n_full_pages]
+                        full_4k[:, :page_data_bytes] = packed[:full_rows].reshape(n_full_pages, page_data_bytes)
+                        sec.write(memoryview(full_4k))
+                        pages_written += n_full_pages
+                        rows_written += full_rows
+                        carry = packed[full_rows:]
+                    else:
+                        carry = packed
+                    if (end == n_rows) or ((start // chunk_rows) % 40 == 0):
+                        dt = time.time() - t0
+                        gb = (pages_written * PAGE_SIZE) / 1e9
+                        print(f"    layer {lid0}: {end:,}/{n_rows:,} rows | total {gb:.2f} GB ({gb/max(dt,1e-3):.2f} GB/s)", flush=True)
 
-    assert rows_written == meta["total_rows"], f"Wrote {rows_written} != {meta['total_rows']}"
-    assert pages_written == meta["total_pages"], f"Pages {pages_written} != {meta['total_pages']}"
-    entry = sec.finish()
-    writer.finalize()
+        # Flush final partial page
+        if carry.shape[0] > 0:
+            last_page = np.zeros(PAGE_SIZE, dtype=np.uint8)
+            raw_tail = carry.reshape(-1)
+            last_page[: raw_tail.size] = raw_tail
+            sec.write(memoryview(last_page))
+            pages_written += 1
+            rows_written += carry.shape[0]
+
+        assert rows_written == meta["total_rows"], f"Wrote {rows_written} != {meta['total_rows']}"
+        assert pages_written == meta["total_pages"], f"Pages {pages_written} != {meta['total_pages']}"
+        entry = sec.finish()
+        writer.finalize()
     dt = time.time() - t0
     sz = os.path.getsize(out_path)
     print(f"[Engram-Q8] DONE in {dt:.1f}s: {sz/1e9:.2f} GB ({sz/(1024**3):.2f} GiB), section4_sha256={entry.sha256.hex()}")
-    info = verify_strata_file(str(out_path), verify_hashes=False)
+    verify_strata_file(str(out_path), verify_hashes=False)
     return {"path": str(out_path), "size_bytes": sz, "section4_sha256": entry.sha256.hex(), "pages": pages_written}
 
 
@@ -227,9 +232,9 @@ def pack_vision_shard(model_dir: Path, out_path: Path) -> Dict:
                 if rem:
                     blobs.extend(b"\x00" * (64 - rem))
                 off = len(blobs)
-                raw = t_out.view(torch.uint8).numpy().tobytes()
-                blobs.extend(raw)
-                tensor_index.append({"name": k, "dtype": dt_str, "shape": list(t_out.shape), "offset": off, "bytes": len(raw)})
+                raw_view = memoryview(t_out.view(torch.uint8).numpy()).cast("B")
+                blobs.extend(raw_view)
+                tensor_index.append({"name": k, "dtype": dt_str, "shape": list(t_out.shape), "offset": off, "bytes": len(raw_view)})
 
     manifest = {
         "model_type": "hy_v4_flash_vision",
@@ -241,10 +246,10 @@ def pack_vision_shard(model_dir: Path, out_path: Path) -> Dict:
         "image_newline_token_id": cfg.get("image_newline_token_id", 120121),
         "tensors": tensor_index,
     }
-    writer = StrataWriter(str(out_path), profile=PROFILE_VISION_SHARD)
-    writer.write_manifest(manifest)
-    writer.write_section_bytes(1, bytes(blobs))
-    writer.finalize()
+    with StrataWriter(str(out_path), profile=PROFILE_VISION_SHARD) as writer:
+        writer.write_manifest(manifest)
+        writer.write_section_bytes(1, bytes(blobs))
+        writer.finalize()
     verify_strata_file(str(out_path), verify_hashes=True)
     sz = os.path.getsize(out_path)
     print(f"[Vision] DONE in {time.time()-t0:.1f}s: {sz/1e9:.3f} GB ({sz/(1024**3):.3f} GiB), {len(tensor_index)} tensors verified.")

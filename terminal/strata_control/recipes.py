@@ -139,12 +139,19 @@ def create(profile: str, name: str, kind: str) -> tuple[dict, str]:
             descriptor = os.open(path, flags, 0o600)
         except FileExistsError:
             raise ProfileError(f"recipe {name!r} already exists") from None
+        fd_owned = True
         try:
             with os.fdopen(descriptor, "wb") as stream:
+                fd_owned = False
                 stream.write(_bytes(value))
                 stream.flush()
                 os.fsync(stream.fileno())
         except BaseException:
+            if fd_owned:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
             path.unlink(missing_ok=True)
             raise
     return load(profile, name)
@@ -227,7 +234,7 @@ def save(profile: str, name: str, proposed: dict, expected_revision: str) -> tup
         backup = history_dir / f"{revision}.json"
         if backup.exists() or backup.is_symlink():
             details = backup.lstat()
-            if not stat.S_ISREG(details.st_mode) or (os.name == "posix" and
+            if not stat.S_ISREG(details.st_mode) or details.st_size != len(old) or (os.name == "posix" and
                     (posix_owner.owner_only_wrong(backup, details))) or \
                     backup.read_bytes() != old:
                 raise ProfileError("recipe history conflicts with the saved revision", 5)
@@ -243,8 +250,14 @@ def history(profile: str, name: str) -> list[dict]:
     entries = []
     if directory.exists():
         for path in directory.glob("*.json"):
-            if re.fullmatch(r"[0-9a-f]{16}", path.stem) and path.is_file() and not path.is_symlink():
-                entries.append({"revision": path.stem, "saved_at": path.stat().st_mtime})
+            if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
+                continue
+            try:
+                details = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(details.st_mode):
+                entries.append({"revision": path.stem, "saved_at": details.st_mtime})
     return [{"revision": current, "current": True},
             *sorted((item for item in entries if item["revision"] != current),
                     key=lambda item: item["saved_at"], reverse=True)]
@@ -264,7 +277,7 @@ def rollback(profile: str, name: str, target_revision: str) -> tuple[dict, str, 
         data = path.read_bytes()
         if profiles._revision(data) != target_revision:
             raise ProfileError("recipe history content does not match its revision", 5)
-        proposed = _validate(json.loads(data.decode("utf-8")), profile, name)
+        proposed = _validate(json.loads(data.decode("utf-8-sig")), profile, name)
     except FileNotFoundError:
         raise ProfileError(f"recipe revision {target_revision} was not found", 5) from None
     except (OSError, UnicodeError, ValueError) as exc:
@@ -301,20 +314,35 @@ def edit(profile: str, name: str) -> tuple[dict, str, str]:
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
     if not editor:
         raise ProfileError("set VISUAL or EDITOR, or use strata ops set")
-    command = shlex.split(editor, posix=os.name != "nt")
+    try:
+        command = shlex.split(editor, posix=os.name != "nt")
+    except ValueError as exc:
+        raise ProfileError(f"VISUAL or EDITOR is invalid ({exc})") from None
     if not command:
         raise ProfileError("VISUAL or EDITOR is empty")
     descriptor, temporary = tempfile.mkstemp(prefix=f".{name}-edit-", suffix=".json", dir=_directory(profile))
     keep = False
+    fd_owned = True
     try:
         with os.fdopen(descriptor, "wb") as stream:
+            fd_owned = False
             stream.write(_bytes(current))
-        result = subprocess.run([*command, temporary], check=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            result = subprocess.run([*command, temporary], check=False)
+        except OSError as exc:
+            keep = True
+            raise ProfileError(f"cannot start editor ({exc}); draft kept at {temporary}", 6) from None
         if result.returncode:
             keep = True
             raise ProfileError(f"editor exited with status {result.returncode}; draft kept at {temporary}", 6)
         try:
-            proposed = json.loads(Path(temporary).read_text(encoding="utf-8-sig"))
+            temp_path = Path(temporary)
+            details = temp_path.lstat()
+            if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_BYTES:
+                raise ProfileError("recipe must be a regular file under 64 KiB", 5)
+            proposed = json.loads(temp_path.read_text(encoding="utf-8-sig"))
             saved, new_revision = save(profile, name, proposed, revision)
         except (OSError, ValueError) as exc:
             keep = True
@@ -322,6 +350,11 @@ def edit(profile: str, name: str) -> tuple[dict, str, str]:
             raise ProfileError(f"invalid recipe edit ({exc}); draft kept at {temporary}", code) from None
         return saved, revision, new_revision
     finally:
+        if fd_owned:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         if not keep:
             Path(temporary).unlink(missing_ok=True)
 
@@ -413,6 +446,8 @@ def run(profile: str, name: str, *, exclusive_ack: bool = False,
         elif kind == "engine.calibrate.measure":
             from strata_control import calibration
             directory = Path(recipe["params"]["report_dir"])
+            if directory.is_symlink():
+                raise ProfileError("report_dir must be a directory, not a symlink", 5)
             _private_mkdir(directory, exist_ok=True)
             if not stat.S_ISDIR(directory.lstat().st_mode):
                 raise ProfileError("report_dir must be a directory, not a symlink", 5)

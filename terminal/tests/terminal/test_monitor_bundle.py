@@ -49,11 +49,11 @@ class MonitorBundleTests(unittest.TestCase):
         return destination
 
     def test_crlf_license_checkout_still_verifies(self):
-        """A Windows checkout (autocrlf) ships LICENSE with CRLF; the bundle must still verify."""
+        """A Windows checkout (autocrlf) ships LICENSES/MIT.txt with CRLF; the bundle must still verify."""
         real_copy = BUILDER_MODULE.shutil.copyfile
 
         def crlf_license(src, dst, *args, **kwargs):
-            if Path(src).name != "LICENSE":
+            if Path(src).name != "MIT.txt":
                 return real_copy(src, dst, *args, **kwargs)
             text = Path(src).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
             Path(dst).write_bytes(text)

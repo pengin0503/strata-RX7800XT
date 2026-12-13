@@ -21,11 +21,14 @@ export function VersionMemoryTooltip({ id, anchor, text, onClose, onEnter, onLea
         setPosition({ left: left / scale, top: top / scale });
     }, [anchor, text]);
     useEffect(() => {
-        const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            onClose();
-        } };
+        const escape = (event: KeyboardEvent) => {
+            if (event.isComposing || event.keyCode === 229) return;
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                onClose();
+            }
+        };
         document.addEventListener('keydown', escape, true);
         window.addEventListener('scroll', onClose, true);
         window.addEventListener('resize', onClose);

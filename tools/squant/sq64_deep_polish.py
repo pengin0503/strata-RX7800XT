@@ -24,6 +24,7 @@ import math
 import mmap
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -80,6 +81,42 @@ CHAT_TRAIN_SAMPLES = [
     ("Write a bash one-liner to find the 10 largest files under /var/log sorted by human-readable size.",
      "```bash\nfind /var/log -type f -exec du -h {} + 2>/dev/null | sort -hr | head -n 10\n```"),
 ]
+
+
+def _empty_gpu_cache(device: str = "cuda:0") -> None:
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_torch_save(obj, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        torch.save(obj, tmp_name)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def format_chat_prompt(user_msg: str, assistant_msg: Optional[str] = None) -> str:
@@ -203,7 +240,7 @@ def batched_bf16_capture(
             del w_router, b_corr, w_rdown, w_rup, s_g, s_u, s_d, comb_norm, post_attn_ln, gu_all, dn_all
             model.loader.clear_gpu_cache()
             model.loader.cache_enabled = False
-            torch.cuda.empty_cache()
+            _empty_gpu_cache(device)
 
         if (il + 1) % 7 == 0 or il == 41:
             print(f"  [Capture] Layer {il:02d}/41 done ({time.time()-t_l:.1f}s | elapsed {time.time()-t0:.1f}s)", flush=True)
@@ -240,12 +277,12 @@ def batched_bf16_capture(
             test_logits.append(logits.to(torch.float16).cpu())
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(train_recs, teacher_p)
-    torch.save(dev_logits, dev_ref_p)
-    torch.save(test_logits, test_ref_p)
+    _atomic_torch_save(train_recs, teacher_p)
+    _atomic_torch_save(dev_logits, dev_ref_p)
+    _atomic_torch_save(test_logits, test_ref_p)
     del model, X_list, lm_head
     gc.collect()
-    torch.cuda.empty_cache()
+    _empty_gpu_cache(device)
     print(f"[Capture] COMPLETE in {time.time()-t0:.1f}s -> {teacher_p.name}, {dev_ref_p.name}, {test_ref_p.name}", flush=True)
     return teacher_p, dev_ref_p, test_ref_p
 
@@ -257,25 +294,32 @@ class DeepScaleQATModule(nn.Module):
         super().__init__()
         self.device = device
         self.strata_path = Path(strata_path)
-        self.fp = open(self.strata_path, "rb")
-        self.mm = mmap.mmap(self.fp.fileno(), 0, access=mmap.ACCESS_READ)
-        _, self.profile, self.sections, self.engram_sha = parse_header_frame(self.mm[:PAGE_SIZE])
-        s0 = self.sections[0]
-        self.manifest = json.loads(zstd.ZstdDecompressor().decompress(self.mm[s0.file_offset : s0.file_offset + s0.byte_length]).decode("utf-8"))
-        self.tc = self.manifest["config"]["text_config"]
-        self.trunk_map = {t["name"]: t for t in self.manifest["trunk_tensors"]}
-        self.sec1_off = self.sections[1].file_offset
-        self.sec4_off = self.sections[4].file_offset
+        self.fp = None
+        self.mm = None
+        self.engram = None
+        try:
+            self.fp = open(self.strata_path, "rb")
+            self.mm = mmap.mmap(self.fp.fileno(), 0, access=mmap.ACCESS_READ)
+            _, self.profile, self.sections, self.engram_sha = parse_header_frame(self.mm[:PAGE_SIZE])
+            s0 = self.sections[0]
+            self.manifest = json.loads(zstd.ZstdDecompressor().decompress(self.mm[s0.file_offset : s0.file_offset + s0.byte_length]).decode("utf-8"))
+            self.tc = self.manifest["config"]["text_config"]
+            self.trunk_map = {t["name"]: t for t in self.manifest["trunk_tensors"]}
+            self.sec1_off = self.sections[1].file_offset
+            self.sec4_off = self.sections[4].file_offset
 
-        s3 = self.sections[3]
-        s3_bytes = self.mm[s3.file_offset : s3.file_offset + s3.byte_length]
-        n_ent = len(s3_bytes) // EXPERT_ENTRY_SIZE
-        self.expert_dir: Dict[Tuple[int, int], StrataExpertEntry] = {}
-        for i in range(n_ent):
-            ent = StrataExpertEntry.unpack(s3_bytes[i * EXPERT_ENTRY_SIZE : (i + 1) * EXPERT_ENTRY_SIZE])
-            self.expert_dir[(i // 512, ent.expert_id)] = ent
+            s3 = self.sections[3]
+            s3_bytes = self.mm[s3.file_offset : s3.file_offset + s3.byte_length]
+            n_ent = len(s3_bytes) // EXPERT_ENTRY_SIZE
+            self.expert_dir: Dict[Tuple[int, int], StrataExpertEntry] = {}
+            for i in range(n_ent):
+                ent = StrataExpertEntry.unpack(s3_bytes[i * EXPERT_ENTRY_SIZE : (i + 1) * EXPERT_ENTRY_SIZE])
+                self.expert_dir[(i // 512, ent.expert_id)] = ent
 
-        self.engram = EngramTableReader(model_dir, engram_q8_path=engram_q8_path)
+            self.engram = EngramTableReader(model_dir, engram_q8_path=engram_q8_path)
+        except BaseException:
+            self.close()
+            raise
         self.engram_layers = {l: i for i, l in enumerate(self.engram.ple_layers)}
         self.n_layers = int(self.tc["num_hidden_layers"])
         self.hidden_size = int(self.tc["hidden_size"])
@@ -306,7 +350,7 @@ class DeepScaleQATModule(nn.Module):
             t = decode_trunk_tensor(raw, meta["format"], meta["shape"], device)
             is_f32 = meta["format"] == "F32"
             self.trunk_cpu[name] = t.to(torch.float32 if is_f32 else torch.bfloat16).cpu()
-        torch.cuda.empty_cache()
+        _empty_gpu_cache(device)
         print(f"[DeepQAT] Pre-decoded {len(self.trunk_cpu)} trunk tensors in {time.time()-t0:.1f}s", flush=True)
 
         # Register ALL 42-layer trainable Scale-QAT parameters in FP32 on GPU!
@@ -347,6 +391,35 @@ class DeepScaleQATModule(nn.Module):
 
         n_params = sum(p.numel() for p in self.tuned.parameters())
         print(f"[DeepQAT] Registered {len(self.tuned)} trainable 42-layer parameter tensors ({n_params:,} FP32 params)", flush=True)
+
+    def close(self) -> None:
+        engram = getattr(self, "engram", None)
+        if engram is not None:
+            try:
+                engram.close()
+            except Exception:
+                pass
+            self.engram = None
+        mm = getattr(self, "mm", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+            self.mm = None
+        fp = getattr(self, "fp", None)
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+            self.fp = None
+
+    def __enter__(self) -> "DeepScaleQATModule":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def p(self, key: str, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         pk = key.replace(".", "__")
@@ -494,7 +567,7 @@ class DeepScaleQATModule(nn.Module):
                 gu = F.linear(ze, w_gu)
                 g, u = gu[:, :1536].to(torch.float32), gu[:, 1536:].to(torch.float32)
                 h = torch.clamp(F.silu(g), max=self.swiglu_limit) * torch.clamp(u, min=-self.swiglu_limit, max=self.swiglu_limit)
-                ye = F.linear((h / sq_xd_dn.unsqueeze(0)).to(torch.bfloat16), w_dn).to(torch.float32)
+                ye = F.linear((h / sq_xd_dn.clamp(min=1e-6).unsqueeze(0)).to(torch.bfloat16), w_dn).to(torch.float32)
                 z_out = z_out.index_add(0, tm, ye * we)
 
             # Learnable per-channel LatentMoE & shared-expert scales (folded zero-cost into Section 1 on repack!)
@@ -533,7 +606,7 @@ class DeepScaleQATModule(nn.Module):
         reg = torch.tensor(0.0, device=self.device)
         for pk, param in self.tuned.items():
             reg = reg + (param - self.orig_anchor[pk]).pow(2).mean()
-        return reg / len(self.tuned)
+        return reg / max(1, len(self.tuned))
 
     def export_folded_overrides(self) -> Dict[str, torch.Tensor]:
         """Export Section 1 overrides with moe_alpha & shexp_beta cleanly folded into Q8 projections!"""
@@ -558,55 +631,64 @@ def repack_section1_fast(orig_strata: Path, out_strata: Path, overrides: Dict[st
     t0 = time.time()
     spec = BUILD_SPECS[build]
     out_strata.parent.mkdir(parents=True, exist_ok=True)
-    with open(orig_strata, "rb") as fin:
-        _, profile, sections, engram_sha = parse_header_frame(fin.read(PAGE_SIZE))
-        s0 = sections[0]
-        fin.seek(s0.file_offset)
-        manifest = json.loads(zstd.ZstdDecompressor().decompress(fin.read(s0.byte_length)).decode("utf-8"))
-        s1_off = sections[1].file_offset
+    tmp_strata = out_strata.with_name(f".{out_strata.name}.{os.getpid()}.tmp")
+    try:
+        with open(orig_strata, "rb") as fin:
+            _, profile, sections, engram_sha = parse_header_frame(fin.read(PAGE_SIZE))
+            s0 = sections[0]
+            fin.seek(s0.file_offset)
+            manifest = json.loads(zstd.ZstdDecompressor().decompress(fin.read(s0.byte_length)).decode("utf-8"))
+            s1_off = sections[1].file_offset
 
-        writer = StrataWriter(str(out_strata), profile=profile, engram_shard_sha256=engram_sha)
-        sec1 = writer.begin_streaming_section(section_id=1)
-        new_trunk_index = []
-        for meta in manifest["trunk_tensors"]:
-            name = meta["name"]
-            if name in overrides:
-                t = overrides[name]
-                raw, fmt = encode_trunk_tensor(name, t, spec["mla_code"], spec["dense0_code"], spec["dfly_code"])
-            else:
-                fin.seek(s1_off + meta["offset"])
-                raw = fin.read(meta["bytes"])
-                fmt = meta["format"]
-            rem = sec1.length % 64
-            if rem:
-                sec1.write(b"\x00" * (64 - rem))
-            off = sec1.write(raw)
-            new_trunk_index.append({"name": name, "format": fmt, "shape": meta["shape"], "offset": off, "bytes": len(raw)})
-        sec1_ent = sec1.finish()
-        print(f"[Repack {build}] Section 1 repacked ({sec1_ent.byte_length/1e9:.2f} GB, {len(overrides)} polished tensors)", flush=True)
+            writer = StrataWriter(str(tmp_strata), profile=profile, engram_shard_sha256=engram_sha)
+            sec1 = writer.begin_streaming_section(section_id=1)
+            new_trunk_index = []
+            for meta in manifest["trunk_tensors"]:
+                name = meta["name"]
+                if name in overrides:
+                    t = overrides[name]
+                    raw, fmt = encode_trunk_tensor(name, t, spec["mla_code"], spec["dense0_code"], spec["dfly_code"])
+                else:
+                    fin.seek(s1_off + meta["offset"])
+                    raw = fin.read(meta["bytes"])
+                    fmt = meta["format"]
+                rem = sec1.length % 64
+                if rem:
+                    sec1.write(b"\x00" * (64 - rem))
+                off = sec1.write(raw)
+                new_trunk_index.append({"name": name, "format": fmt, "shape": meta["shape"], "offset": off, "bytes": len(raw)})
+            sec1_ent = sec1.finish()
+            print(f"[Repack {build}] Section 1 repacked ({sec1_ent.byte_length/1e9:.2f} GB, {len(overrides)} polished tensors)", flush=True)
 
-        # Stream-copy Sections 2, 3, 4, 5 verbatim in 64 MiB chunks!
-        for sid in (2, 3, 4, 5):
-            ent = sections[sid]
-            sw = writer.begin_streaming_section(section_id=sid)
-            fin.seek(ent.file_offset)
-            rem = ent.byte_length
-            while rem > 0:
-                buf = fin.read(min(rem, 64 * 1024 * 1024))
-                if not buf:
-                    raise EOFError(f"Short read copying section {sid}")
-                sw.write(buf)
-                rem -= len(buf)
-            sw.finish()
-            print(f"[Repack {build}] Copied Section {sid} ({ent.byte_length/1e9:.2f} GB)", flush=True)
+            # Stream-copy Sections 2, 3, 4, 5 verbatim in 64 MiB chunks!
+            for sid in (2, 3, 4, 5):
+                ent = sections[sid]
+                sw = writer.begin_streaming_section(section_id=sid)
+                fin.seek(ent.file_offset)
+                rem = ent.byte_length
+                while rem > 0:
+                    buf = fin.read(min(rem, 64 * 1024 * 1024))
+                    if not buf:
+                        raise EOFError(f"Short read copying section {sid}")
+                    sw.write(buf)
+                    rem -= len(buf)
+                sw.finish()
+                print(f"[Repack {build}] Copied Section {sid} ({ent.byte_length/1e9:.2f} GB)", flush=True)
 
-        manifest["trunk_tensors"] = new_trunk_index
-        manifest["deep_scale_qat_polished"] = True
-        writer.write_manifest(manifest)
-        writer.finalize()
+            manifest["trunk_tensors"] = new_trunk_index
+            manifest["deep_scale_qat_polished"] = True
+            writer.write_manifest(manifest)
+            writer.finalize()
 
+        verify_strata_file(str(tmp_strata), verify_hashes=False)
+        os.replace(tmp_strata, out_strata)
+    except BaseException:
+        try:
+            tmp_strata.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     print(f"[Repack {build}] DONE -> {out_strata} ({out_strata.stat().st_size/1e9:.2f} GB) in {time.time()-t0:.1f}s", flush=True)
-    verify_strata_file(str(out_strata), verify_hashes=False)
     return out_strata
 
 
@@ -626,25 +708,24 @@ def chat_gen_compare(
         ("tool", "Return ONLY a valid JSON tool call to query weather in Tokyo in Celsius using tool name `get_weather`."),
         ("explain", "In 2 clear sentences, explain why KV caching speeds up autoregressive transformer decoding."),
     ]
-    mod = DeepScaleQATModule(strata_path, engram_q8_path, model_dir, device=device)
     outs = {}
     t0 = time.time()
-    for name, u_msg in prompts:
-        ids = tok.encode(format_chat_prompt(u_msg)).ids
-        gen = list(ids)
-        for _ in range(max_new):
-            arr = np.array(gen, dtype=np.int64)
-            eng = mod.pre_gather_engram([arr])[0]
-            logits = mod.forward_seq(arr, eng, use_ckpt=False)
-            nxt = int(logits[-1].argmax().item())
-            gen.append(nxt)
-            if nxt in (120025, 120020):
-                break
-        txt = tok.decode(gen[len(ids):])
-        outs[name] = txt
-        print(f"  [ChatGen {name}] {txt!r}", flush=True)
-    del mod
-    torch.cuda.empty_cache()
+    with DeepScaleQATModule(strata_path, engram_q8_path, model_dir, device=device) as mod:
+        for name, u_msg in prompts:
+            ids = tok.encode(format_chat_prompt(u_msg)).ids
+            gen = list(ids)
+            for _ in range(max_new):
+                arr = np.array(gen, dtype=np.int64)
+                eng = mod.pre_gather_engram([arr])[0]
+                logits = mod.forward_seq(arr, eng, use_ckpt=False)
+                nxt = int(logits[-1].argmax().item())
+                gen.append(nxt)
+                if nxt in (120025, 120020):
+                    break
+            txt = tok.decode(gen[len(ids):])
+            outs[name] = txt
+            print(f"  [ChatGen {name}] {txt!r}", flush=True)
+    _empty_gpu_cache(device)
     print(f"[ChatGen] Finished 4 chat prompts ({max_new} tok max) in {time.time()-t0:.1f}s", flush=True)
     return outs
 
@@ -672,81 +753,92 @@ def run_polish(
     dev_data = json.loads((splits_dir / "development.json").read_text(encoding="utf-8"))
     dev_seqs = [np.array(s[:512], dtype=np.int64) for s in dev_data["seqs"][:8]]
 
-    mod = DeepScaleQATModule(orig_strata, engram_q8, model_dir, device=device)
-    train_seqs_np = [r["tokens"].numpy().astype(np.int64) for r in teacher_recs]
-    train_eng = mod.pre_gather_engram(train_seqs_np)
-    dev_eng = mod.pre_gather_engram(dev_seqs)
+    accum_steps = max(1, int(accum_steps))
+    with DeepScaleQATModule(orig_strata, engram_q8, model_dir, device=device) as mod:
+        train_seqs_np = [r["tokens"].numpy().astype(np.int64) for r in teacher_recs]
+        train_eng = mod.pre_gather_engram(train_seqs_np)
+        dev_eng = mod.pre_gather_engram(dev_seqs)
 
-    @torch.no_grad()
-    def eval_dev_fast() -> Tuple[float, float]:
-        kls, t1s = [], []
-        for si, arr in enumerate(dev_seqs):
-            l_cand = mod.forward_seq(arr, dev_eng[si], use_ckpt=False).cpu()
-            km, _, t1 = kl_divergence(dev_refs[si].float(), l_cand)
-            kls.append(km)
-            t1s.append(t1)
-        return float(np.mean(kls)), float(np.mean(t1s))
+        @torch.no_grad()
+        def eval_dev_fast() -> Tuple[float, float]:
+            kls, t1s = [], []
+            for si, arr in enumerate(dev_seqs):
+                l_cand = mod.forward_seq(arr, dev_eng[si], use_ckpt=False).cpu()
+                km, _, t1 = kl_divergence(dev_refs[si].float(), l_cand)
+                if math.isfinite(km):
+                    kls.append(km)
+                if math.isfinite(t1):
+                    t1s.append(t1)
+            if not kls:
+                return float("nan"), 0.0
+            return float(np.mean(kls)), float(np.mean(t1s)) if t1s else 0.0
 
-    base_dev_kl, base_dev_t1 = eval_dev_fast()
-    print(f"\n[DeepQAT SQ-64] BASELINE Held-Out Dev: mean KL = {base_dev_kl:.5f} | top1 = {base_dev_t1*100:.2f}%", flush=True)
+        base_dev_kl, base_dev_t1 = eval_dev_fast()
+        print(f"\n[DeepQAT SQ-64] BASELINE Held-Out Dev: mean KL = {base_dev_kl:.5f} | top1 = {base_dev_t1*100:.2f}%", flush=True)
 
-    best_dev_kl = base_dev_kl
-    best_overrides = mod.export_folded_overrides()
+        best_dev_kl = base_dev_kl
+        best_overrides = mod.export_folded_overrides()
 
-    opt = torch.optim.AdamW(mod.tuned.parameters(), lr=lr, weight_decay=0.0)
-    total_opt_steps = max(1, (epochs * len(teacher_recs)) // accum_steps)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=lr * 0.1)
+        opt = torch.optim.AdamW(mod.tuned.parameters(), lr=lr, weight_decay=0.0)
+        total_opt_steps = max(1, (epochs * len(teacher_recs)) // accum_steps)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=lr * 0.1)
 
-    for ep in range(epochs):
-        t_ep = time.time()
-        perm = np.random.default_rng(100 + ep).permutation(len(teacher_recs))
-        opt.zero_grad()
-        ep_kls = []
-        for step_i, idx in enumerate(perm.tolist()):
-            rec = teacher_recs[idx]
-            logits = mod.forward_seq(train_seqs_np[idx], train_eng[idx], use_ckpt=True)
-            kl = topk_tail_kl_loss(
-                logits,
-                rec["top_idx"].to(device),
-                rec["top_logp"].to(device),
-                rec["tail_p"].to(device),
-            )
-            reg = 5e-3 * mod.anchor_reg_loss()
-            loss = (kl + reg) / accum_steps
-            loss.backward()
-            ep_kls.append(float(kl.item()))
-
-            if (step_i + 1) % accum_steps == 0 or (step_i + 1) == len(perm):
-                torch.nn.utils.clip_grad_norm_(mod.tuned.parameters(), 1.0)
-                opt.step()
-                sched.step()
-                opt.zero_grad()
-
-            if (step_i + 1) % 12 == 0 or (step_i + 1) == len(perm):
-                print(
-                    f"  [Epoch {ep+1}/{epochs} | seq {step_i+1}/{len(perm)}] "
-                    f"running train KL={np.mean(ep_kls[-12:]):.5f} | lr={sched.get_last_lr()[0]:.2e} | {time.time()-t_ep:.0f}s",
-                    flush=True,
+        for ep in range(epochs):
+            t_ep = time.time()
+            perm = np.random.default_rng(100 + ep).permutation(len(teacher_recs))
+            opt.zero_grad()
+            ep_kls = []
+            for step_i, idx in enumerate(perm.tolist()):
+                rec = teacher_recs[idx]
+                logits = mod.forward_seq(train_seqs_np[idx], train_eng[idx], use_ckpt=True)
+                kl = topk_tail_kl_loss(
+                    logits,
+                    rec["top_idx"].to(device),
+                    rec["top_logp"].to(device),
+                    rec["tail_p"].to(device),
                 )
+                reg = 5e-3 * mod.anchor_reg_loss()
+                loss = (kl + reg) / accum_steps
+                if torch.isfinite(loss):
+                    loss.backward()
+                    ep_kls.append(float(kl.item()))
+                else:
+                    print(f"  [DeepQAT WARN] Non-finite loss at epoch {ep+1} step {step_i+1}; skipping backward", flush=True)
 
-        dev_kl, dev_t1 = eval_dev_fast()
-        improved = dev_kl < best_dev_kl
-        if improved:
-            best_dev_kl = dev_kl
-            best_overrides = mod.export_folded_overrides()
-            torch.save(best_overrides, work_dir / "sq64_deep_polish_best.pt")
-        print(
-            f"[DeepQAT SQ-64] Epoch {ep+1}/{epochs} DONE ({time.time()-t_ep:.0f}s) | "
-            f"Train KL={np.mean(ep_kls):.5f} | Held-Out Dev KL={dev_kl:.5f} (top1={dev_t1*100:.2f}%) "
-            f"{'[NEW BEST!]' if improved else ''}",
-            flush=True,
-        )
+                if (step_i + 1) % accum_steps == 0 or (step_i + 1) == len(perm):
+                    torch.nn.utils.clip_grad_norm_(mod.tuned.parameters(), 1.0)
+                    opt.step()
+                    sched.step()
+                    opt.zero_grad()
 
-    del mod, opt
+                if (step_i + 1) % 12 == 0 or (step_i + 1) == len(perm):
+                    run_kl = float(np.mean(ep_kls[-12:])) if ep_kls else float("nan")
+                    print(
+                        f"  [Epoch {ep+1}/{epochs} | seq {step_i+1}/{len(perm)}] "
+                        f"running train KL={run_kl:.5f} | lr={sched.get_last_lr()[0]:.2e} | {time.time()-t_ep:.0f}s",
+                        flush=True,
+                    )
+
+            dev_kl, dev_t1 = eval_dev_fast()
+            improved = math.isfinite(dev_kl) and (not math.isfinite(best_dev_kl) or dev_kl < best_dev_kl)
+            if improved:
+                best_dev_kl = dev_kl
+                best_overrides = mod.export_folded_overrides()
+                _atomic_torch_save(best_overrides, work_dir / "sq64_deep_polish_best.pt")
+            mean_ep_kl = float(np.mean(ep_kls)) if ep_kls else float("nan")
+            print(
+                f"[DeepQAT SQ-64] Epoch {ep+1}/{epochs} DONE ({time.time()-t_ep:.0f}s) | "
+                f"Train KL={mean_ep_kl:.5f} | Held-Out Dev KL={dev_kl:.5f} (top1={dev_t1*100:.2f}%) "
+                f"{'[NEW BEST!]' if improved else ''}",
+                flush=True,
+            )
+
+        del opt
     gc.collect()
-    torch.cuda.empty_cache()
+    _empty_gpu_cache(device)
 
-    print(f"\n[DeepQAT SQ-64] Best Held-Out Dev KL: {base_dev_kl:.5f} -> {best_dev_kl:.5f} ({100*(base_dev_kl-best_dev_kl)/base_dev_kl:+.1f}%)", flush=True)
+    pct_delta = (100.0 * (base_dev_kl - best_dev_kl) / base_dev_kl) if (math.isfinite(base_dev_kl) and abs(base_dev_kl) > 1e-12) else 0.0
+    print(f"\n[DeepQAT SQ-64] Best Held-Out Dev KL: {base_dev_kl:.5f} -> {best_dev_kl:.5f} ({pct_delta:+.1f}%)", flush=True)
     repack_section1_fast(orig_strata, out_strata, best_overrides, build="SQ-64")
 
     # Full held-out dev + final_test evaluation on the final repacked polished .strata file!
@@ -755,7 +847,7 @@ def run_polish(
 
     # Chat-templated live generation check on polished SQ-64!
     gen_res = chat_gen_compare(out_strata, engram_q8, model_dir, device=device, max_new=40)
-    (work_dir / "sq64_polish_chat_gen.json").write_text(json.dumps(gen_res, indent=2), encoding="utf-8")
+    _atomic_write_text(work_dir / "sq64_polish_chat_gen.json", json.dumps(gen_res, indent=2))
 
     summary = {
         "base_dev_kl": base_dev_kl,
@@ -768,7 +860,7 @@ def run_polish(
         "chat_gen": gen_res,
         "total_minutes": round((time.time() - t_all) / 60.0, 1),
     }
-    (work_dir / "sq64_polish_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    _atomic_write_text(work_dir / "sq64_polish_summary.json", json.dumps(summary, indent=2))
     print(f"\n=== SQ-64 DEEP 42-LAYER POLISH COMPLETE IN {summary['total_minutes']} MIN ===", flush=True)
     print(json.dumps(summary, indent=2), flush=True)
 

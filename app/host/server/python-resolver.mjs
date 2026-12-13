@@ -22,21 +22,29 @@ export function venvPython(repo, platform = process.platform) {
 
 /** Does this interpreter start? A bare name is looked up on PATH by the spawn itself. */
 export function pythonStarts(command, args = []) {
+  if (typeof command !== 'string' || !command.trim()) return false;
+  const extra = Array.isArray(args) ? args : [];
   try {
-    const result = spawnSync(command, [...args, '-c', 'import sys'], { timeout: 15000, windowsHide: true, stdio: 'ignore' });
+    const result = spawnSync(command, [...extra, '-c', 'import sys'], { timeout: 15000, killSignal: 'SIGKILL', windowsHide: true, stdio: 'ignore' });
     return !result.error && result.status === 0;
   } catch { return false; }
 }
 
+const MAX_CACHE_ENTRIES = 64;
 const cache = new Map();
+const cloneResult = entry => ({ command: entry.command, args: [...entry.args], source: entry.source });
 
 export function resolvePython({ repo = null, control = null, env = process.env, platform = process.platform, exists = existsSync, starts = pythonStarts, useCache = true } = {}) {
-  const key = JSON.stringify([repo, control?.python ?? null, env.STRATA_PYTHON, env.STRATA_NATIVE_PYTHON, platform]);
-  if (useCache && cache.has(key)) return cache.get(key);
+  const safeEnv = env && typeof env === 'object' ? env : {};
+  const explicitPy = typeof safeEnv.STRATA_PYTHON === 'string' ? safeEnv.STRATA_PYTHON.trim() : '';
+  const explicitNative = typeof safeEnv.STRATA_NATIVE_PYTHON === 'string' ? safeEnv.STRATA_NATIVE_PYTHON.trim() : '';
+  const controlPy = typeof control?.python === 'string' ? control.python.trim() : '';
+  const key = JSON.stringify([repo, controlPy || null, explicitPy || null, explicitNative || null, platform]);
+  if (useCache && cache.has(key)) return cloneResult(cache.get(key));
   const found = (() => {
-    const explicit = env.STRATA_PYTHON || env.STRATA_NATIVE_PYTHON;
+    const explicit = explicitPy || explicitNative;
     if (explicit) return { command: explicit, args: [], source: 'environment' };
-    if (control?.python) return { command: control.python, args: [], source: 'bundled' };
+    if (controlPy) return { command: controlPy, args: [], source: 'bundled' };
     if (repo) {
       const venv = venvPython(repo, platform);
       if (exists(venv)) return { command: venv, args: [], source: 'venv' };
@@ -52,11 +60,19 @@ export function resolvePython({ repo = null, control = null, env = process.env, 
     return { command: 'python3', args: [], source: 'PATH' };
   })();
   // A failed lookup (the fallback) is not cached: the person may install Python and retry.
-  if (useCache && found.source !== 'fallback') cache.set(key, found);
-  return found;
+  if (useCache && found.source !== 'fallback') {
+    if (cache.size >= MAX_CACHE_ENTRIES) cache.clear();
+    cache.set(key, found);
+  }
+  return cloneResult(found);
 }
 
 /** A shell-ready command prefix such as `"py" -3`, for the few places that run a command string. */
 export function shellPrefix(python) {
-  return [`"${python.command}"`, ...python.args].join(' ');
+  const cmd = String(python?.command ?? '').replace(/"/g, '\\"');
+  const args = (Array.isArray(python?.args) ? python.args : []).map(a => {
+    const s = String(a);
+    return /[\s"'`$&|;<>()]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
+  });
+  return [`"${cmd}"`, ...args].join(' ');
 }

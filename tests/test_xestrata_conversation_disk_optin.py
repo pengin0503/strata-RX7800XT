@@ -1,0 +1,637 @@
+"""Pytest harness compiling & running a C++17 ASan/UBSan test binary for ConversationDisk opt-in port."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+CPP_TEST_SOURCE = r'''
+#include "strata/core/conversation_disk.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace strata::core;
+
+namespace {
+
+int g_checks = 0;
+
+void check(bool cond, const char* msg) {
+    ++g_checks;
+    if (!cond) throw std::runtime_error(msg);
+}
+
+SavedConversation make_image(std::vector<int32_t> ids, size_t cp_tokens = 0, size_t gdn_bytes = 4096,
+                             uint8_t fill_byte = 0x3cu) {
+    SavedConversation img;
+    img.geometry.fill(1);
+    img.live.ids = ids;
+    img.live.gdn.assign(gdn_bytes, fill_byte);
+    img.live.ple.assign(64, 0x11u);
+    img.live.tails.assign(32, 0x22u);
+    img.live.dead.assign(16, 0x33u);
+    img.live.block_pos.assign(16, 0x44u);
+    if (cp_tokens > 0 && cp_tokens <= ids.size()) {
+        ConversationCheckpoint cp;
+        cp.ids.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(cp_tokens));
+        cp.gdn.assign(gdn_bytes / 2, 0x5au);
+        cp.ple.assign(32, 0x66u);
+        cp.tails.assign(16, 0x77u);
+        cp.dead.assign(8, 0x88u);
+        cp.block_pos.assign(8, 0x99u);
+        cp.used = 1;
+        img.checkpoints.push_back(std::move(cp));
+    }
+    ConversationKv kv;
+    kv.format = 1;
+    kv.cells = static_cast<int64_t>(ids.size());
+    kv.heads = 2;
+    kv.head_dim = 64;
+    kv.page_size = 16;
+    kv.k.resize(2048, 0xaau);
+    kv.v.resize(2048, 0xbbu);
+    img.kv.push_back(std::move(kv));
+    return img;
+}
+
+fs::path temp_dir(const char* suffix) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    fs::path p = fs::temp_directory_path() /
+                 ("strata_conv_disk_optin_" + std::string(suffix) + "_" + std::to_string(static_cast<long long>(now)));
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    return p;
+}
+
+size_t count_entries(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) return 0;
+    size_t n = 0;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        ++n;
+    }
+    return n;
+}
+
+void unset_drive_temp() {
+#if !defined(_WIN32)
+    ::unsetenv("STRATA_DRIVE_TEMP");
+#else
+    _putenv_s("STRATA_DRIVE_TEMP", "");
+#endif
+}
+
+void set_drive_temp(const std::string& val) {
+#if !defined(_WIN32)
+    ::setenv("STRATA_DRIVE_TEMP", val.c_str(), 1);
+#else
+    _putenv_s("STRATA_DRIVE_TEMP", val.c_str());
+#endif
+}
+
+void test_default_off_zero_ssd_invariant() {
+    unset_drive_temp();
+
+    // 1a. Default options have opt_in_enabled == false and fail require_explicit_opt_in().
+    ConversationDiskOptions def_opt;
+    check(!def_opt.opt_in_enabled, "default_off: opt_in_enabled must default to false");
+    std::string reason;
+    check(!ConversationDisk::require_explicit_opt_in(def_opt, &reason),
+          "default_off: require_explicit_opt_in must fail when default OFF");
+    check(reason.find("0-SSD") != std::string::npos, "default_off: reason mentions 0-SSD guard");
+
+    // 1b. Attempting open() with default OFF and a non-existent directory creates ZERO dirs/files.
+    const fs::path nonexistent = temp_dir("default_off_nonexistent");
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.dir = nonexistent;
+        opt.fingerprint = "fp-default-off";
+        opt.budget = 64u << 20;
+        // opt.opt_in_enabled intentionally left false!
+        std::string err;
+        check(!disk.open(std::move(opt), err), "default_off: open must refuse when opt_in_enabled=false");
+        check(!err.empty(), "default_off: open sets diagnostic error");
+        check(!disk.enabled(), "default_off: disk remains disabled");
+        check(!fs::exists(nonexistent), "default_off: ZERO directories created");
+
+        // All mutating/query operations perform ZERO I/O and refuse cleanly.
+        std::string why;
+        check(!disk.can_enqueue(4096, 16, &why), "default_off: can_enqueue returns false");
+        check(!disk.enqueue(make_image({1, 2, 3, 4}), "evicted", err), "default_off: enqueue returns false");
+        size_t written = 123;
+        check(!disk.save(make_image({1, 2, 3, 4}), written, err), "default_off: save returns false");
+        check(written == 0, "default_off: save writes 0 bytes");
+        check(disk.expire() == 0, "default_off: expire returns 0");
+        check(disk.size() == 0 && disk.folder_bytes() == 0 && disk.queued_bytes() == 0,
+              "default_off: counters remain zero");
+        const auto m = disk.best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, true);
+        check(m.tokens == 0, "default_off: best returns empty match");
+        SavedConversation out;
+        check(!disk.load(m, out, err), "default_off: load returns false");
+        disk.flush();
+        disk.close();
+        check(!fs::exists(nonexistent), "default_off: directory STILL does not exist after all ops");
+    }
+
+    // 1c. Even with an existing empty directory and STRATA_DRIVE_TEMP set, default OFF writes ZERO files.
+    const fs::path existing = temp_dir("default_off_existing");
+    fs::create_directories(existing);
+    set_drive_temp(existing.string());
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.dir = existing;
+        opt.fingerprint = "fp-default-off-2";
+        opt.budget = 64u << 20;
+        std::string err;
+        check(!disk.open(std::move(opt), err), "default_off_existing: open refused even when STRATA_DRIVE_TEMP set");
+        check(!disk.enabled(), "default_off_existing: disabled");
+        check(count_entries(existing) == 0, "default_off_existing: ZERO files created");
+    }
+    unset_drive_temp();
+    fs::remove_all(existing);
+
+    // 1d. opt_in_enabled == true with empty dir and unset STRATA_DRIVE_TEMP is refused cleanly.
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.fingerprint = "fp-no-dir";
+        opt.budget = 64u << 20;
+        std::string err;
+        check(!disk.open(std::move(opt), err), "opt_in_no_dir: open refused when dir empty and STRATA_DRIVE_TEMP unset");
+        check(!disk.enabled(), "opt_in_no_dir: disabled");
+    }
+
+    // 1e. opt_in_enabled == true with empty dir and STRATA_DRIVE_TEMP set resolves STRATA_DRIVE_TEMP.
+    const fs::path env_dir = temp_dir("opt_in_env_dir");
+    set_drive_temp(env_dir.string());
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.fingerprint = "fp-env-dir";
+        opt.budget = 64u << 20;
+        std::string err;
+        check(disk.open(std::move(opt), err), "opt_in_env_dir: open succeeds using STRATA_DRIVE_TEMP");
+        check(disk.enabled(), "opt_in_env_dir: enabled");
+        check(disk.enqueue(make_image({7, 8, 9, 10}, 2), "evicted", err), "opt_in_env_dir: enqueue succeeds");
+        disk.flush();
+        check(disk.size() == 1, "opt_in_env_dir: persisted 1 file");
+        check(count_entries(env_dir) == 1, "opt_in_env_dir: 1 file in STRATA_DRIVE_TEMP");
+    }
+    unset_drive_temp();
+    fs::remove_all(env_dir);
+}
+
+void test_queue_arithmetic() {
+    check(conversation_queue_takes(0, 0, 0), "queue_takes: zero fits zero");
+    check(!conversation_queue_takes(0, 1, 0), "queue_takes: 1 exceeds 0");
+    check(conversation_queue_takes(100, 50, 150), "queue_takes: exact cap fits");
+    check(!conversation_queue_takes(100, 51, 150), "queue_takes: over cap refused");
+    check(!conversation_queue_takes(UINT64_MAX - 10, 20, UINT64_MAX), "queue_takes: overflow-safe");
+}
+
+void test_async_eviction_and_readback_integrity() {
+    const fs::path dir = temp_dir("async_roundtrip");
+    const std::vector<int32_t> expected_ids{10, 20, 30, 40, 50, 60};
+    std::vector<uint8_t> expected_gdn;
+    std::vector<uint8_t> expected_kv_k(2048, 0xaau);
+    std::vector<uint8_t> expected_kv_v(2048, 0xbbu);
+
+    {
+        ConversationDisk disk;
+        std::atomic<int> done_calls{0};
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-async";
+        opt.budget = 64u << 20;
+        opt.queue_budget = 16u << 20;
+        opt.on_async_done = [&](size_t, const std::string&, size_t written, double, size_t, size_t,
+                                const std::string& err) {
+            if (err.empty() && written > 0) done_calls.fetch_add(1, std::memory_order_relaxed);
+        };
+        std::string err;
+        check(disk.open(std::move(opt), err), "async: open");
+        check(disk.enabled(), "async: enabled");
+
+        auto img = make_image(expected_ids, 4, 4096, 0x5cu);
+        expected_gdn = img.live.gdn;
+        check(disk.enqueue(std::move(img), "evicted", err), "async: enqueue");
+        disk.flush();
+
+        check(disk.queued_bytes() == 0, "async: queued_bytes zero after flush");
+        check(done_calls.load() == 1, "async: on_async_done called once");
+        check(disk.size() == 1, "async: one entry indexed");
+
+        const std::vector<int32_t> q{10, 20, 30, 40, 50, 60, 70};
+        const auto m = disk.best(q, {}, true);
+        check(m.tokens == 6 && m.live && !m.queued && !m.path.empty(), "async: best matches flushed file");
+
+        SavedConversation loaded;
+        check(disk.load(m, loaded, err), "async: load(Match)");
+        check(loaded.live.ids == expected_ids, "async: ids match");
+        check(loaded.live.gdn == expected_gdn, "async: gdn bytes match");
+        check(loaded.checkpoints.size() == 1 && loaded.checkpoints[0].ids.size() == 4, "async: checkpoint intact");
+        check(loaded.kv.size() == 1 && loaded.kv[0].k.size() == 2048 && loaded.kv[0].v.size() == 2048,
+              "async: kv sizes intact");
+        std::vector<uint8_t> k_read(2048), v_read(2048);
+        check(loaded.kv[0].k.read(k_read.data(), 0, 2048) && k_read == expected_kv_k, "async: kv.k bytes intact");
+        check(loaded.kv[0].v.read(v_read.data(), 0, 2048) && v_read == expected_kv_v, "async: kv.v bytes intact");
+
+        disk.touch(m);
+        check(disk.origin(m) != nullptr, "async: origin(Match) valid");
+        const auto st = disk.stats();
+        check(st.written == 1 && st.failed == 0 && st.queued == 1, "async: stats match");
+    }
+
+    // Re-open on same directory and verify persistence across restarts.
+    {
+        ConversationDisk reopened;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-async";
+        opt.budget = 64u << 20;
+        std::string err;
+        check(reopened.open(std::move(opt), err), "reopen: open");
+        check(reopened.size() == 1, "reopen: indexed existing file");
+        const auto m = reopened.best(std::vector<int32_t>{10, 20, 30, 40, 50, 60, 99}, {}, true);
+        check(m.tokens == 6 && m.live, "reopen: best matches persisted file");
+        SavedConversation loaded;
+        check(reopened.load(m, loaded, err), "reopen: load succeeds");
+        check(loaded.live.gdn == expected_gdn, "reopen: gdn matches after restart");
+    }
+
+    fs::remove_all(dir);
+}
+
+void test_zero_io_reclaim_and_supersede_drop() {
+    const fs::path dir = temp_dir("pending_reclaim");
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool in_hook = false;
+    bool release = false;
+
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-pending";
+        opt.budget = 64u << 20;
+        opt.queue_budget = 16u << 20;
+        opt.before_async_write = [&] {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            in_hook = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&] { return release; });
+        };
+        std::string err;
+        check(disk.open(std::move(opt), err), "pending: open");
+
+        // Job 1 enters writer_loop and blocks at before_async_write.
+        check(disk.enqueue(make_image({1, 2, 3, 4}, 2), "evicted", err), "pending: enqueue job 1");
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return in_hook; });
+        }
+
+        // Job 2 sits in queue_ and is reclaimed directly from RAM with 0 disk I/O.
+        check(disk.enqueue(make_image({100, 101, 102, 103, 104}, 3), "evicted", err), "pending: enqueue job 2");
+        const std::vector<int32_t> q2{100, 101, 102, 103, 104, 105};
+        const auto m2 = disk.best(q2, {}, true);
+        check(m2.queued && m2.tokens == 5 && m2.live, "pending: best finds queued job 2");
+        check(disk.load_bytes(m2) == 0, "pending: queued job load_bytes is 0");
+        SavedConversation reclaimed;
+        check(disk.load(m2, reclaimed, err), "pending: zero-IO reclaim succeeds while writer blocked");
+        check(reclaimed.live.ids.size() == 5, "pending: reclaimed ids intact");
+        check(disk.origin(m2) == nullptr, "pending: reclaimed RAM entry has null disk origin");
+
+        // Supersede drop inside pending queue: turn A (cp=4, live=6) then turn B (cp=4, live=8).
+        check(disk.enqueue(make_image({200, 201, 202, 203, 204, 205}, 4), "evicted", err), "pending: enqueue turn A");
+        const uint64_t q_after_a = disk.queued_bytes();
+        check(disk.enqueue(make_image({200, 201, 202, 203, 204, 205, 206, 207}, 4), "evicted", err),
+              "pending: enqueue turn B supersedes A");
+        check(disk.queued_bytes() <= q_after_a + 1024, "pending: superseded turn A dropped from queue");
+
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release = true;
+        }
+        gate_cv.notify_all();
+        disk.flush();
+
+        // Job 1 + Turn B = 2 files persisted (Job 2 reclaimed; Turn A superseded).
+        check(disk.size() == 2, "pending: exactly 2 files persisted (job 1 + turn B)");
+        check(disk.queued_bytes() == 0, "pending: queue drained");
+    }
+
+    fs::remove_all(dir);
+}
+
+void test_backpressure_limits_and_sync_fallback() {
+    const fs::path dir = temp_dir("limits");
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-limits";
+        opt.budget = 64u << 20;
+        opt.queue_budget = 1024;  // smaller than a single image
+        opt.min_tokens = 10;
+        std::string err;
+        check(disk.open(std::move(opt), err), "limits: open");
+
+        check(!disk.can_enqueue(256, 4), "limits: can_enqueue rejects short");
+        check(!disk.enqueue(make_image({1, 2, 3, 4}), "evicted", err), "limits: short conversation skipped");
+        check(disk.stats().skipped_short == 1, "limits: skipped_short incremented");
+
+        auto big_img = make_image({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+        check(!disk.can_enqueue(big_img.bytes(), 11), "limits: can_enqueue rejects over queue_budget");
+        check(!disk.enqueue(std::move(big_img), "evicted", err), "limits: over queue_budget refused");
+        check(disk.stats().refused_queue == 1, "limits: refused_queue incremented");
+
+        check(disk.enqueue(make_image({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}), "exit", err, /*flush_if_full=*/true),
+              "limits: flush_if_full persists even when image exceeds queue_budget");
+        check(disk.size() == 1, "limits: flush_if_full wrote entry");
+    }
+    {
+        ConversationDisk sync_disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-sync";
+        opt.budget = 64u << 20;
+        opt.queue_budget = 0;  // synchronous fallback
+        std::string err;
+        check(sync_disk.open(std::move(opt), err), "sync: open");
+        check(sync_disk.enqueue(make_image({5, 6, 7, 8, 9}, 3), "evicted", err), "sync: enqueue writes sync");
+        check(sync_disk.size() == 1 && sync_disk.queued_bytes() == 0, "sync: persisted synchronously");
+    }
+    fs::remove_all(dir);
+}
+
+void test_error_handling_and_graceful_shutdown() {
+    // 5a. Corrupted file checksum detection and automatic deletion.
+    const fs::path dir = temp_dir("corrupt");
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-corrupt";
+        opt.budget = 64u << 20;
+        std::string err;
+        check(disk.open(std::move(opt), err), "corrupt: open");
+        check(disk.enqueue(make_image({41, 42, 43, 44, 45}, 2), "evicted", err), "corrupt: enqueue");
+        disk.flush();
+        const auto m = disk.best(std::vector<int32_t>{41, 42, 43, 44, 45, 46}, {}, true);
+        check(m.tokens == 5 && !m.path.empty(), "corrupt: best found file");
+
+        // Flip a byte near the end of the body to trigger checksum mismatch.
+        {
+            std::fstream f(m.path, std::ios::in | std::ios::out | std::ios::binary);
+            check(f.good(), "corrupt: opened file for bitflip");
+            f.seekg(0, std::ios::end);
+            const std::streamoff sz = static_cast<std::streamoff>(f.tellg());
+            check(sz > 128, "corrupt: file non-trivial size");
+            f.seekg(sz - 64);
+            char b = 0;
+            f.read(&b, 1);
+            b = static_cast<char>(b ^ 0xff);
+            f.seekp(sz - 64);
+            f.write(&b, 1);
+        }
+
+        SavedConversation loaded;
+        check(!disk.load(m, loaded, err), "corrupt: load rejects damaged file");
+        check(err.find("checksum") != std::string::npos, "corrupt: error mentions checksum");
+        check(!fs::exists(m.path), "corrupt: damaged file automatically deleted");
+        check(disk.size() == 0, "corrupt: entry removed from index");
+    }
+
+    // 5b. discard_bad removes only the bad origin file.
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-discard";
+        opt.budget = 64u << 20;
+        std::string err;
+        check(disk.open(std::move(opt), err), "discard: open");
+        check(disk.enqueue(make_image({11, 12, 13, 14}), "evicted", err), "discard: enqueue 1");
+        check(disk.enqueue(make_image({21, 22, 23, 24}), "evicted", err), "discard: enqueue 2");
+        disk.flush();
+        check(disk.size() == 2, "discard: 2 entries");
+        const auto m1 = disk.best(std::vector<int32_t>{11, 12, 13, 14, 15}, {}, true);
+        const auto orig1 = disk.origin(m1);
+        check(orig1 != nullptr, "discard: origin valid");
+        disk.discard_bad(orig1);
+        check(disk.size() == 1, "discard: only matching entry removed");
+        check(!fs::exists(orig1->path), "discard: matching file deleted");
+    }
+
+    // 5c. Symlink directory rejected by open().
+#if !defined(_WIN32)
+    {
+        const fs::path link_path = temp_dir("symlink_reject");
+        fs::create_symlink(dir, link_path);
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = link_path;
+        opt.fingerprint = "test-fp-sym";
+        opt.budget = 64u << 20;
+        std::string err;
+        check(!disk.open(std::move(opt), err), "symlink: open rejects symlink dir");
+        check(err.find("symbolic link") != std::string::npos, "symlink: error mentions symbolic link");
+        fs::remove(link_path);
+    }
+#endif
+
+    // 5d. Requesting compress=true without c-blosc2 fails cleanly.
+    if (!conversation_disk_can_compress()) {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-noblosc";
+        opt.budget = 64u << 20;
+        opt.compress = true;
+        std::string err;
+        check(!disk.open(std::move(opt), err), "noblosc: open rejects compress=true");
+        check(err.find("c-blosc2") != std::string::npos, "noblosc: error mentions c-blosc2");
+    }
+
+    // 5e. Graceful destructor flush/shutdown with in-flight async writes.
+    {
+        ConversationDisk disk;
+        ConversationDiskOptions opt;
+        opt.opt_in_enabled = true;
+        opt.dir = dir;
+        opt.fingerprint = "test-fp-shutdown";
+        opt.budget = 64u << 20;
+        std::string err;
+        check(disk.open(std::move(opt), err), "shutdown: open");
+        for (int i = 0; i < 4; ++i) {
+            check(disk.enqueue(make_image({300 + i * 10, 301 + i * 10, 302 + i * 10, 303 + i * 10}), "evicted", err),
+                  "shutdown: enqueue");
+        }
+        // Destructor calls close() -> flush() -> join writer thread cleanly.
+    }
+
+    fs::remove_all(dir);
+}
+
+}  // namespace
+
+int main() {
+    try {
+        test_default_off_zero_ssd_invariant();
+        test_queue_arithmetic();
+        test_async_eviction_and_readback_integrity();
+        test_zero_io_reclaim_and_supersede_drop();
+        test_backpressure_limits_and_sync_fallback();
+        test_error_handling_and_graceful_shutdown();
+        std::printf("ALL XESTRATA CONVERSATION_DISK OPT-IN TESTS PASSED (%d checks)\n", g_checks);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "conversation_disk opt-in test FAILED: %s\n", e.what());
+        return 1;
+    }
+}
+'''
+
+
+def _compiler_supports_sanitizers() -> bool:
+    gpp = shutil.which("g++")
+    if not gpp:
+        return False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ext = ".exe" if os.name == "nt" else ""
+        binary = os.path.join(tmpdir, f"san_probe{ext}")
+        proc = subprocess.run(
+            [
+                gpp,
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-x",
+                "c++",
+                "-",
+                "-o",
+                binary,
+            ],
+            input="int main() { return 0; }\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        run = subprocess.run([binary], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        return run.returncode == 0
+
+
+class TestXeStrataConversationDiskOptIn(unittest.TestCase):
+    def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        repo_root = Path(__file__).resolve().parent.parent
+        disk_hpp = repo_root / "engine" / "include" / "strata" / "core" / "conversation_disk.hpp"
+        disk_cpp = repo_root / "engine" / "src" / "core" / "conversation_disk.cpp"
+        self.assertTrue(disk_hpp.is_file(), f"Missing header: {disk_hpp}")
+        self.assertTrue(disk_cpp.is_file(), f"Missing source: {disk_cpp}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            test_cpp = os.path.join(tmpdir, "test_conversation_disk_optin.cpp")
+            with open(test_cpp, "w", encoding="utf-8") as f:
+                f.write(CPP_TEST_SOURCE)
+            ext = ".exe" if os.name == "nt" else ""
+            binary = os.path.join(tmpdir, f"test_conversation_disk_{label}{ext}")
+            compile_cmd = [
+                gpp,
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pthread",
+                *extra_flags,
+                f"-I{repo_root / 'engine' / 'include'}",
+                f"-I{repo_root / 'engine' / 'src' / 'core'}",
+                str(disk_cpp),
+                test_cpp,
+                "-o",
+                binary,
+            ]
+            compile_proc = subprocess.run(
+                compile_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(
+                compile_proc.returncode,
+                0,
+                f"[{label}] g++ compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+            )
+            self.assertEqual(
+                compile_proc.stderr.strip(),
+                "",
+                f"[{label}] Expected zero compiler warnings, got:\n{compile_proc.stderr}",
+            )
+
+            run_proc = subprocess.run(
+                [binary],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(
+                run_proc.returncode,
+                0,
+                f"[{label}] C++ test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+            )
+            self.assertIn("ALL XESTRATA CONVERSATION_DISK OPT-IN TESTS PASSED", run_proc.stdout)
+            print(f"[{label}] {run_proc.stdout.strip()}")
+
+    def test_release_strict_werror(self) -> None:
+        self._compile_and_run(["-O2"], "release_O2_Werror")
+
+    def test_asan_ubsan(self) -> None:
+        if not _compiler_supports_sanitizers():
+            self.skipTest("ASan/UBSan not supported by host g++")
+        self._compile_and_run(
+            ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
+            "asan_ubsan",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,6 +26,7 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -53,6 +54,46 @@ MAX_MESSAGE = 64 * 1024
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 _STARTED_HOSTS: dict[str, subprocess.Popen] = {}
+
+
+def _version_sort_key(name: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", name))
+
+
+def _preserve_rocm_ld_library_path(env: dict[str, str]) -> dict[str, str]:
+    """On Linux, keep ROCm ($ROCM_PATH, /opt/rocm, or latest /opt/rocm-*) and CUDA ($CUDA_HOME, /usr/local/cuda)
+    library directories on LD_LIBRARY_PATH without duplicating or clobbering existing entries."""
+    if not sys.platform.startswith("linux"):
+        return env
+    rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip()
+    if not rocm_root:
+        if os.path.isdir("/opt/rocm"):
+            rocm_root = "/opt/rocm"
+        else:
+            opt = Path("/opt")
+            try:
+                versioned = sorted(
+                    (c for c in opt.glob("rocm-*") if c.is_dir()),
+                    key=lambda c: (_version_sort_key(c.name), c.name),
+                    reverse=True,
+                )
+            except OSError:
+                versioned = []
+            rocm_root = str(versioned[0]) if versioned else "/opt/rocm"
+    extra_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
+    cuda_root = (env.get("CUDA_HOME") or os.environ.get("CUDA_HOME") or env.get("CUDA_PATH") or os.environ.get("CUDA_PATH") or "").strip() or "/usr/local/cuda"
+    for d in (os.path.join(cuda_root, "lib64"), os.path.join(cuda_root, "lib")):
+        if os.path.isdir(d) and d not in extra_dirs:
+            extra_dirs.append(d)
+    if extra_dirs:
+        existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+        merged = existing + [d for d in extra_dirs if d not in existing]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(merged)
+    return env
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 #: what a person reads when the helper process that owns the engine is gone (T21); the launch adds the next step (strata_cli/launch/runner.py)
 HELPER_GONE = "The helper program that runs this model stopped by itself, or does not answer."
@@ -675,7 +716,8 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
         if token is None:
             raise ProfileError("the process to follow with --die-with-pid is not running")
         die_with = (die_with_pid, token)
-    if not 0 <= wait <= MAX_START_WAIT or not 0 <= shutdown_timeout <= 300:
+    if (not _is_finite_number(wait) or not 0 <= wait <= MAX_START_WAIT or
+            not _is_finite_number(shutdown_timeout) or not 0 <= shutdown_timeout <= 300):
         raise ProfileError(f"start wait must be 0..{MAX_START_WAIT} and shutdown timeout 0..300 seconds")
     if expected_profile_revision is not None and (not isinstance(expected_profile_revision, str) or
             not re.fullmatch(r"[0-9a-f]{16}", expected_profile_revision)):
@@ -715,9 +757,13 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
                 command += ["--die-with-pid", str(die_with[0]), "--die-with-token", die_with[1]]
             detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
                       if WINDOWS else {"start_new_session": True})
+            host_env = _preserve_rocm_ld_library_path(arena_env(os.environ.copy()))
             proc = subprocess.Popen(command,
                                     cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
-                                    stderr=subprocess.STDOUT, close_fds=True, env=arena_env(os.environ.copy()), **detach)
+                                    stderr=subprocess.STDOUT, close_fds=True, env=host_env, **detach)
+        for stale_name, stale_proc in list(_STARTED_HOSTS.items()):
+            if stale_name != name and stale_proc.poll() is not None:
+                _STARTED_HOSTS.pop(stale_name, None)
         _STARTED_HOSTS[name] = proc
         deadline = time.monotonic() + max(5.0, wait)
         while _read_state(name, pending_ok=True) is None and proc.poll() is None and time.monotonic() < deadline:
@@ -815,7 +861,7 @@ def plan_stop(name: str) -> dict:
 def stop(name: str, *, timeout: float = 330,
          expected_owner_id: str | None = None,
          expected_instance_id: str | None = None) -> dict:
-    if not 1 <= timeout <= 600:
+    if not _is_finite_number(timeout) or not 1 <= timeout <= 600:
         raise ProfileError("stop wait must be 1..600 seconds")
     name = _name(name)
     if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or
@@ -894,7 +940,7 @@ def cleanup(profile: str | None = None) -> dict:
 def verify(name: str, *, timeout: float = 300, load: bool = False,
            expected_owner_id: str | None = None,
            expected_instance_id: str | None = None) -> dict:
-    if not 1 <= timeout <= 600 or type(load) is not bool:
+    if not _is_finite_number(timeout) or not 1 <= timeout <= 600 or type(load) is not bool:
         raise ProfileError("verify wait must be 1..600 seconds and load must be true or false")
     for label, identity in (("owner", expected_owner_id), ("instance", expected_instance_id)):
         if identity is not None and (not isinstance(identity, str) or
@@ -913,7 +959,8 @@ def restart(name: str, *, timeout: float = 1000, startup_wait: float = 300,
             allow_source_switch: bool = False,
             allow_source_migration: bool = False,
             expected_source_sha256: str | None = None) -> dict:
-    if (not 1 <= timeout <= 1800 or not 1 <= startup_wait <= MAX_START_WAIT or
+    if (not _is_finite_number(timeout) or not 1 <= timeout <= 1800 or
+            not _is_finite_number(startup_wait) or not 1 <= startup_wait <= MAX_START_WAIT or
             type(allow_source_switch) is not bool or type(allow_source_migration) is not bool):
         raise ProfileError(f"restart wait must be 1..1800 and startup wait 1..{MAX_START_WAIT} seconds")
     if expected_source_sha256 is not None and (not isinstance(expected_source_sha256, str) or
@@ -996,7 +1043,16 @@ class Host:
                     started = winproc.process_started(pid)     # one more try: the child may not be queryable yet
                 if started is not None:
                     payload["started"] = started   # tells this process from a later one with the same number
-        profiles._atomic(_child_marker(self.name, self.token), (json.dumps(payload) + "\n").encode())
+        profiles._atomic(_child_marker(self.name, self.token), (json.dumps(payload) + "\n").encode("utf-8"))
+
+    def _host_arg(self) -> str:
+        args = self.args or []
+        for idx, tok in enumerate(args):
+            if tok == "--host" and idx + 1 < len(args):
+                return args[idx + 1]
+            if isinstance(tok, str) and tok.startswith("--host="):
+                return tok.split("=", 1)[1]
+        return "127.0.0.1"
 
     def _plan(self) -> tuple[dict, list[str], Path, bytes]:
         from strata_cli.cli import _launch_plan
@@ -1060,20 +1116,23 @@ class Host:
         log = self.state_path.parent / f"{self.name}.server.log"
         self._mark_child("launching")
         _rotate_log(log)
-        descriptor = os.open(log, flags, 0o600)
         # POSIX: an inherited pipe with one writer (this host). Windows: the server's standard input is that pipe.
         reader, writer = (None, None) if WINDOWS else os.pipe()
-        server_args = [*args, "--ready-file", str(ready),
-                       "--shutdown-timeout", str(self.shutdown_timeout),
-                       "--owner-fd", "0" if WINDOWS else str(reader)]
-        attestation_key = secrets.token_bytes(32)
-        expected_attestation = launch_identity.attestation(attestation_key, source_bytes, server_args)
-        child_env = arena_env(quiet_crash_env(os.environ.copy()))   # no debugger on a user's machine for the server's engine and reader; glibc arenas capped (childenv)
-        child_env["STRATA_OWNER_ATTEST_KEY"] = attestation_key.hex()
-        child_env["STRATA_NO_ACQUIRE"] = "1"      # a managed server never installs or downloads (acquisition.py)
-        child_env["STRATA_RUNTIME_PROFILE"] = self.name   # the records of its engine say which profile they belong to
+        descriptor: int | None = None
         try:
-            with os.fdopen(descriptor, "ab") as stream:
+            server_args = [*args, "--ready-file", str(ready),
+                           "--shutdown-timeout", str(self.shutdown_timeout),
+                           "--owner-fd", "0" if WINDOWS else str(reader)]
+            attestation_key = secrets.token_bytes(32)
+            expected_attestation = launch_identity.attestation(attestation_key, source_bytes, server_args)
+            child_env = _preserve_rocm_ld_library_path(arena_env(quiet_crash_env(os.environ.copy())))   # no debugger on a user's machine for the server's engine and reader; glibc arenas capped (childenv)
+            child_env["STRATA_OWNER_ATTEST_KEY"] = attestation_key.hex()
+            child_env["STRATA_NO_ACQUIRE"] = "1"      # a managed server never installs or downloads (acquisition.py)
+            child_env["STRATA_RUNTIME_PROFILE"] = self.name   # the records of its engine say which profile they belong to
+            descriptor = os.open(log, flags, 0o600)
+            stream = os.fdopen(descriptor, "ab")
+            descriptor = None
+            with stream:
                 if WINDOWS:
                     self.child = subprocess.Popen([sys.executable, "-m", "serve.server", *server_args],
                                                   cwd=ROOT, stdin=subprocess.PIPE, stdout=stream,
@@ -1088,12 +1147,23 @@ class Host:
                                                   stderr=subprocess.STDOUT, close_fds=True,
                                                   pass_fds=(reader,), start_new_session=True, env=child_env)
         except BaseException:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
             if writer is not None:
-                os.close(writer)
+                try:
+                    os.close(writer)
+                except OSError:
+                    pass
             raise
         finally:
             if reader is not None:
-                os.close(reader)
+                try:
+                    os.close(reader)
+                except OSError:
+                    pass
         if WINDOWS:
             self.owner_write = self.child.stdin
         else:
@@ -1104,9 +1174,14 @@ class Host:
         except BaseException:
             # No ownership record means a future start cannot safely reclaim
             # this instance. Stop this child immediately instead.
-            self._kill_child_tree()
-            self.child.wait(timeout=10)
-            self._close_owner_pipe()
+            try:
+                self._kill_child_tree()
+                try:
+                    self.child.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            finally:
+                self._close_owner_pipe()
             raise
         # (the status answer reads these from another thread: the ready path comes last, it is what makes the rest be read)
         self.args, self.source, self.source_bytes, self.revision = list(args), source, source_bytes, revision
@@ -1166,11 +1241,11 @@ class Host:
         if self.ready_path is not None:
             try:
                 ready = json.loads(self.ready_path.read_text(encoding="utf-8"))
-                if _ready_pid_is_child(ready.get("pid"), child.pid) and isinstance(ready.get("instance_id"), str):
+                if isinstance(ready, dict) and _ready_pid_is_child(ready.get("pid"), child.pid) and isinstance(ready.get("instance_id"), str):
                     key = (child.pid, ready["instance_id"])
                     if self.probe_key != key:
                         self.probe_key, self.probe_result = key, None
-                        host = self.args[self.args.index("--host") + 1]
+                        host = self._host_arg()
                         threading.Thread(target=self._verify_ready,
                                          args=(ready, key, host, self.source_bytes,
                                                self.expected_attestation,
@@ -1220,16 +1295,21 @@ class Host:
         if WINDOWS:
             self._close_owner_pipe()             # EOF on the server's stdin: it drains and stops (no SIGTERM here)
         else:
-            child.send_signal(signal.SIGTERM)
+            try:
+                child.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                pass
         try:
             code = child.wait(timeout=self.shutdown_timeout + STOP_KILL_GRACE)
         except subprocess.TimeoutExpired:
             self._kill_child_tree()
             try:
                 child.wait(timeout=STOP_REAP_WAIT)
+            except subprocess.TimeoutExpired:
+                pass
             finally:
                 self.last_teardown_s = round(time.monotonic() - began, 1)
-            self._close_owner_pipe()
+                self._close_owner_pipe()
             return {"ok": False, "state": "failed", "error": "server_stop_deadline_expired", "exit_code": 8}
         self.last_teardown_s = round(time.monotonic() - began, 1)
         self._close_owner_pipe()
@@ -1240,7 +1320,10 @@ class Host:
 
     def _close_owner_pipe(self) -> None:
         if self.owner_write_fd is not None:
-            os.close(self.owner_write_fd)
+            try:
+                os.close(self.owner_write_fd)
+            except OSError:
+                pass
             self.owner_write_fd = None
         if self.owner_write is not None:
             try:
@@ -1259,13 +1342,29 @@ class Host:
         if WINDOWS:
             from serve import winjob
             if not winjob.terminate():
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True)
+                try:
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(child.pid)],
+                        capture_output=True,
+                        stdin=subprocess.DEVNULL,
+                        timeout=10,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
             try:
                 child.kill()
             except OSError:
                 pass
         else:
-            os.killpg(child.pid, signal.SIGKILL)
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
 
     def _restart(self, startup_wait: float, expected_profile_revision: str | None = None,
                  allow_source_switch: bool = False,
@@ -1379,7 +1478,7 @@ class Host:
                 "current_profile_revision": self.revision,
                 "candidate_profile_revision": plan["profile_revision"],
                 "current_source_config": str(self.source), "candidate_source_config": str(source),
-                "current_source_sha256": hashlib.sha256(self.source_bytes).hexdigest(),
+                "current_source_sha256": hashlib.sha256(self.source_bytes or b"").hexdigest(),
                 "candidate_source_sha256": hashlib.sha256(source_bytes).hexdigest(),
                 "source_switch": switched, "source_migration": migrated,
                 "rollback_snapshot_required": migrated,
@@ -1404,7 +1503,7 @@ class Host:
             return self._status()
         if command == "verify":
             timeout, force_load = request.get("wait", 300), request.get("load", False)
-            if type(timeout) not in (int, float) or not 1 <= timeout <= 600 or type(force_load) is not bool:
+            if not _is_finite_number(timeout) or not 1 <= timeout <= 600 or type(force_load) is not bool:
                 return {"ok": False, "error": "invalid_verification_options", "exit_code": 2}
             owner = request.get("expected_owner_id")
             instance = request.get("expected_instance_id")
@@ -1423,9 +1522,11 @@ class Host:
                 return {"ok": False, "state": current["state"], "error": "runtime_not_ready", "exit_code": 6}
             try:
                 ready = json.loads(self.ready_path.read_text(encoding="utf-8"))
+                if not isinstance(ready, dict):
+                    raise readiness.ReadinessError("probe_invalid_ready_file")
                 if not _ready_pid_is_child(ready.get("pid"), self.child.pid) or ready.get("instance_id") != current["instance_id"]:
                     raise readiness.ReadinessError("probe_instance_mismatch")
-                host = self.args[self.args.index("--host") + 1]
+                host = self._host_arg()
                 result = readiness.verify(ready, self.source_bytes, expected_host=host,
                                           expected_instance=current["instance_id"],
                                           expected_attestation=self.expected_attestation, timeout=timeout,
@@ -1458,7 +1559,7 @@ class Host:
             return {**result, "profile": self.name}
         if command == "restart":
             startup_wait = request.get("startup_wait", 300)
-            if type(startup_wait) not in (int, float) or not 1 <= startup_wait <= MAX_START_WAIT:
+            if not _is_finite_number(startup_wait) or not 1 <= startup_wait <= MAX_START_WAIT:
                 return {"ok": False, "error": "invalid_startup_wait", "exit_code": 2}
             revision = request.get("expected_profile_revision")
             if revision is not None and (not isinstance(revision, str) or
@@ -1558,8 +1659,9 @@ class Host:
 
     def serve(self) -> int:
         activity_lease = acquire_activity_lease(shared=True)
-        listener = owner_transport.Listener(self.socket_path, timeout=1.0)
+        listener = None
         try:
+            listener = owner_transport.Listener(self.socket_path, timeout=1.0)
             # `bind()` returns the address the client must use, which differs from the requested one
             # on Windows (the OS assigns the port).
             bound_address = listener.bind()
@@ -1572,7 +1674,7 @@ class Host:
             self._mark_child("no_child")           # (#4250) before the state exists: a host lost from here on, before it starts a server, is recoverable
             self.state_fd = _write_new(self.state_path, (json.dumps({"schema_version": 1, "profile": self.name,
                                                                      "socket": bound_address, "token": self.token,
-                                                                     "host_pid": os.getpid()}) + "\n").encode())
+                                                                     "host_pid": os.getpid()}) + "\n").encode("utf-8"))
             self.starting = True
             threading.Thread(target=self._startup, name="strata-owner-startup", daemon=True).start()
             while self.running:
@@ -1624,7 +1726,7 @@ class Host:
                     except (OSError, ValueError):
                         response = {"ok": False, "error": "invalid_control_request", "exit_code": 2}
                     try:
-                        connection.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode())
+                        connection.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
                     except OSError:
                         pass
         finally:
@@ -1633,32 +1735,61 @@ class Host:
                 if self.child is not None and self.child.poll() is None:
                     self._stop_child()
                 self._close_owner_pipe()
-            listener.close()
+            if listener is not None:
+                try:
+                    listener.close()
+                except OSError:
+                    pass
             if WINDOWS and self.state_fd is not None:
                 # an open file cannot be deleted on Windows: the lease ends just before the state file does
-                _unlock_file(self.state_fd)
-                os.close(self.state_fd)
+                try:
+                    _unlock_file(self.state_fd)
+                except OSError:
+                    pass
+                try:
+                    os.close(self.state_fd)
+                except OSError:
+                    pass
                 self.state_fd = None
             try:
                 current = _read_state(self.name)
                 if current and current.get("token") == self.token:
                     self.state_path.unlink(missing_ok=True)
-            except ProfileError:
+            except (ProfileError, OSError):
                 pass
             if not owner_transport.WINDOWS:
                 # POSIX leaves a socket file behind; Windows leaves nothing (the listener's close
                 # releases the port). `Listener.close()` already unlinks the POSIX path, so this is
                 # a second, defensive attempt for the path the caller recorded.
-                Path(self.socket_path).unlink(missing_ok=True)
+                try:
+                    Path(self.socket_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
             if self.ready_path is not None:
-                self.ready_path.unlink(missing_ok=True)
-            _child_marker(self.name, self.token).unlink(missing_ok=True)
+                try:
+                    self.ready_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                _child_marker(self.name, self.token).unlink(missing_ok=True)
+            except OSError:
+                pass
             for snapshot in tuple(self.rollback_snapshots):
                 self._retire_snapshot(snapshot)
             if self.state_fd is not None:
-                os.close(self.state_fd)
-            _unlock_file(activity_lease)
-            os.close(activity_lease)
+                try:
+                    os.close(self.state_fd)
+                except OSError:
+                    pass
+                self.state_fd = None
+            try:
+                _unlock_file(activity_lease)
+            except OSError:
+                pass
+            try:
+                os.close(activity_lease)
+            except OSError:
+                pass
         return self.exit_status
 
 
@@ -1679,7 +1810,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--die-with-pid", type=int)
     parser.add_argument("--die-with-token")
     args = parser.parse_args(argv)
-    if not 0 <= args.shutdown_timeout <= 300 or not 1 <= args.startup_wait <= MAX_START_WAIT:
+    if (not _is_finite_number(args.shutdown_timeout) or not 0 <= args.shutdown_timeout <= 300 or
+            not _is_finite_number(args.startup_wait) or not 1 <= args.startup_wait <= MAX_START_WAIT):
         parser.error("shutdown timeout must be 0..300")
     if args.expected_profile_revision is not None and not re.fullmatch(r"[0-9a-f]{16}", args.expected_profile_revision):
         parser.error("expected profile revision must be 16 lowercase hex characters")

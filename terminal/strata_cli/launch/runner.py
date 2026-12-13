@@ -13,9 +13,12 @@ tests see the same thing. Nothing here prints or reads the keyboard. The steps r
 
 from __future__ import annotations
 
+import collections
 import json
+import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -205,10 +208,6 @@ def no_gpu_words(names: list[str] | None = None) -> str:
     return NO_GPU_PREFIX
 
 
-def _step_for(reason: str) -> str:
-    return NO_GPU_STEP if reason.startswith(NO_GPU_PREFIX) else NO_ENGINE_STEP
-
-
 def no_engine_warning(reason: str) -> str:
     """The plain warning shown before a model is downloaded on a computer with no engine to run it."""
     reason = reason.strip().rstrip(".")
@@ -229,12 +228,13 @@ def no_engine_final(reason: str, name: str = "") -> str:
 
 def tune_words(result: dict | None, code: int | None = None) -> tuple[str, str]:
     """(short word, plain sentence) for a tuner result: faster / already fastest / busy PC / failed / stopped."""
-    if not result:
+    if not isinstance(result, dict) or not result:
         return "failed", "The tuner did not finish, so the standard settings run. Nothing was changed."
     out = result.get("outcome")
     if out == "improved":
         gain = result.get("gain_pct")
-        return "faster", (f"Done: answers are about {gain:.0f}% faster with the tuned settings." if isinstance(gain, (int, float))
+        gain_ok = isinstance(gain, (int, float)) and not isinstance(gain, bool) and math.isfinite(gain)
+        return "faster", (f"Done: answers are about {gain:.0f}% faster with the tuned settings." if gain_ok
                           else "Done: the tuned settings are faster.")
     if out == "default_confirmed" and result.get("not_tried"):
         n = int(result["not_tried"])          # some candidates were never measured: "already fastest" would be untrue (#5122)
@@ -257,7 +257,10 @@ def runtime_max_wait() -> int:
 
 
 def read_config(path: Path) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must hold a JSON object")
+    return data
 
 
 def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
@@ -503,11 +506,14 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int
             comp = catalog.computer()
             gpus = comp.usable_gpus
             if gpus and (comp.engine_vendor in (None, "nvidia")) and str(s.model or "") in inkling_fit.BUILDS:
-                arch = str(gpus[0].get("arch") or "")
-                # the card's total memory is not what is free: the driver and the desktop keep about 0.75 GiB
-                return inkling_fit.launch_parallel(str(s.model), max(0.0, float(vram_gb or 0.0) - 0.75), float(comp.ram_gb or 0.0),
-                                                   int(s.context or inkling_fit.DEFAULT_CONTEXT),
-                                                   table, backend="cuda", sm=int(arch) if arch.isdigit() else None)
+                nv_gpu = next((g for g in gpus if str(g.get("vendor") or "").lower() == "nvidia"),
+                              gpus[0] if comp.engine_vendor == "nvidia" else None)
+                if nv_gpu is not None:
+                    arch = str(nv_gpu.get("arch") or "")
+                    # the card's total memory is not what is free: the driver and the desktop keep about 0.75 GiB
+                    return inkling_fit.launch_parallel(str(s.model), max(0.0, float(vram_gb or 0.0) - 0.75), float(comp.ram_gb or 0.0),
+                                                       int(s.context or inkling_fit.DEFAULT_CONTEXT),
+                                                       table, backend="cuda", sm=int(arch) if arch.isdigit() else None)
         except Exception:                                    # noqa: BLE001 - the table as before when the plan cannot be made
             return table
         return table
@@ -624,6 +630,9 @@ def take_server_options(a_changes: dict) -> dict:
             number = float(str(value))
         except ValueError:
             raise LaunchError(f"idle-unload={value} is not a number of seconds.",
+                              "Use 0 or 'off' to never unload, or a number of seconds such as 300.")
+        if not math.isfinite(number) or number < 0:
+            raise LaunchError(f"idle-unload={value} is not a valid number of seconds.",
                               "Use 0 or 'off' to never unload, or a number of seconds such as 300.")
         out[key] = int(number) if number.is_integer() else number
     return out
@@ -1058,27 +1067,58 @@ class Runner:
         env.pop("STRATA_NO_ACQUIRE", None)                  # launch is the explicit step that may download
         if self.components_dir:
             env["STRATA_COMPONENTS_DIR"] = self.components_dir
+        if _on_linux():
+            rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip() or "/opt/rocm"
+            rocm_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
+            if rocm_dirs:
+                existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+                env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
         return env
 
     def _spawn(self, argv: list[str], *, env: dict | None = None, cwd: str | None = None) -> subprocess.Popen:
-        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {"start_new_session": True}
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              encoding="utf-8", errors="replace", env=env or self._env(), cwd=cwd, bufsize=1, **kw)
         self.children.append(p)
         return p
 
     def _stop_children(self) -> None:
-        """End only the processes this runner started (by the handles it holds)."""
+        """End only the processes this runner started (by the handles it holds), reaping process groups cleanly."""
+        still_alive: list[subprocess.Popen] = []
         for p in self.children:
             if p.poll() is None:
                 try:
-                    p.terminate()
+                    if not WINDOWS:
+                        try:
+                            os.killpg(p.pid, signal.SIGTERM)
+                        except OSError:
+                            p.terminate()
+                    else:
+                        p.terminate()
                     p.wait(timeout=15)
                 except Exception:                            # noqa: BLE001
                     try:
-                        p.kill()
+                        if not WINDOWS:
+                            try:
+                                os.killpg(p.pid, signal.SIGKILL)
+                            except OSError:
+                                p.kill()
+                        else:
+                            p.kill()
                     except Exception:                        # noqa: BLE001
                         pass
+                    try:
+                        p.wait(timeout=5)
+                    except Exception:                        # noqa: BLE001
+                        pass
+            if getattr(p, "stdout", None) is not None:
+                try:
+                    p.stdout.close()
+                except OSError:
+                    pass
+            if p.poll() is None:
+                still_alive.append(p)
+        self.children = still_alive
 
     def _cli(self, *args: str) -> list[str]:
         return [self.python, str(ROOT / "strata.py"), *args]
@@ -1140,25 +1180,42 @@ class Runner:
                 env[key] = value
         p = self._spawn(argv, env=env)
         last = None
-        tail: list[str] = []
-        for line in p.stdout:                                # type: ignore[union-attr]
-            self.check_cancel()
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                tail.append(line)
-                continue
-            if ev.get("event") == "progress":
-                self.emit("engine", f"Downloading the engine… {ev.get('percent', 0)}%", float(ev.get("percent", 0)))
-            elif ev.get("event") in ("phase", "waiting"):
-                if ev.get("phase") == "warn":
-                    self.emit("engine", str(ev.get("message") or ""), level="warn")
-                else:
-                    self.emit("engine", str(ev.get("message") or ""))
-            last = ev
+        tail_buf: collections.deque[str] = collections.deque(maxlen=200)
+        try:
+            for line in p.stdout:                            # type: ignore[union-attr]
+                self.check_cancel()
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    tail_buf.append(line)
+                    continue
+                if not isinstance(ev, dict):
+                    tail_buf.append(line)
+                    continue
+                if ev.get("event") == "progress":
+                    try:
+                        pct = float(ev.get("percent", 0))
+                        if not math.isfinite(pct):
+                            pct = 0.0
+                    except (TypeError, ValueError):
+                        pct = 0.0
+                    self.emit("engine", f"Downloading the engine… {ev.get('percent', 0)}%", pct)
+                elif ev.get("event") in ("phase", "waiting"):
+                    if ev.get("phase") == "warn":
+                        self.emit("engine", str(ev.get("message") or ""), level="warn")
+                    else:
+                        self.emit("engine", str(ev.get("message") or ""))
+                last = ev
+        finally:
+            if getattr(p, "stdout", None) is not None:
+                try:
+                    p.stdout.close()
+                except OSError:
+                    pass
+        tail = list(tail_buf)
         code = p.wait()
         if stale:
             # an engine is there and was too old: warn, never refuse (round 8, M: 0.1.45.3 was reused although 0.1.47 existed, and Gyro-S failed
@@ -1678,7 +1735,14 @@ class Runner:
             try:
                 for ln in p.stdout:                          # type: ignore[union-attr]
                     q.put(ln)
+            except (OSError, ValueError):
+                pass
             finally:
+                if getattr(p, "stdout", None) is not None:
+                    try:
+                        p.stdout.close()
+                    except OSError:
+                        pass
                 q.put(_END)
         threading.Thread(target=pump, daemon=True).start()
         while True:
@@ -1898,7 +1962,12 @@ class Runner:
             folder = launch_dir()
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{self.name}.setup.log"
-            path.write_text("\n".join(lines[-400:]) + "\n", encoding="utf-8", errors="replace")
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            try:
+                tmp.write_text("\n".join(lines[-400:]) + "\n", encoding="utf-8", errors="replace")
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
             return str(path)
         except (OSError, ValueError):
             return None
@@ -2520,8 +2589,22 @@ class Runner:
         self.stop_own_server_for_tuning()
         self.emit("tune", "Tuning for the best speed. Close other heavy programs while it measures.", 0)
         p = self._spawn(argv)
-        out_lines: list[str] = []
-        reader = threading.Thread(target=lambda: out_lines.extend(p.stdout.readlines()), daemon=True)   # type: ignore[union-attr]
+        out_lines: collections.deque[str] = collections.deque(maxlen=500)
+
+        def _drain_tune_stdout() -> None:
+            try:
+                for ln in p.stdout:                          # type: ignore[union-attr]
+                    out_lines.append(ln)
+            except (OSError, ValueError):
+                pass
+            finally:
+                if getattr(p, "stdout", None) is not None:
+                    try:
+                        p.stdout.close()
+                    except OSError:
+                        pass
+
+        reader = threading.Thread(target=_drain_tune_stdout, daemon=True)
         reader.start()
         while p.poll() is None:
             if self.cancel.is_set():
@@ -2539,8 +2622,10 @@ class Runner:
         result = None
         for line in reversed(out_lines):
             try:
-                result = json.loads(line).get("result")
-                break
+                parsed = json.loads(line)
+                if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict):
+                    result = parsed["result"]
+                    break
             except (ValueError, AttributeError):
                 continue
         self.tune_result = result
@@ -2617,7 +2702,8 @@ class Runner:
 
     def _saved_choices(self, profile: str) -> dict | None:
         try:
-            return json.loads(self._choices_file(profile).read_text(encoding="utf-8"))
+            data = json.loads(self._choices_file(profile).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
         except (OSError, ValueError):
             return None
 
@@ -2961,7 +3047,8 @@ class Runner:
             import urllib.request
             headers = {"Authorization": f"Bearer {self.s.api_key}"} if self.s.api_key else {}
             with urllib.request.urlopen(urllib.request.Request(acc.local_url(self.s) + "/metrics", headers=headers), timeout=4) as resp:
-                info = (json.loads(resp.read().decode("utf-8", "replace")).get("engine") or {})
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+                info = payload.get("engine") if isinstance(payload, dict) and isinstance(payload.get("engine"), dict) else {}
         except Exception:                                    # noqa: BLE001 - the line is a convenience
             return
         self.report_split_fallback(info)
@@ -3339,6 +3426,8 @@ class Runner:
             if not _on_linux() or os.environ.get("STRATA_LASTRUN") == "0":
                 return
             old = json.loads(lastrun.marker_path(self.profile).read_text(encoding="utf-8"))
+            if not isinstance(old, dict):
+                return
             words = lastrun.previous_end_words(old).removeprefix("[strata] ")
         except Exception:                                    # noqa: BLE001 - a nicety, never a reason for a start to fail
             return
@@ -3506,7 +3595,8 @@ from strata_control.models import ISSUE_WORDS, plain_issue   # noqa: E402,F401  
 
 def _read_json(path: Path) -> dict | None:
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -3593,6 +3683,8 @@ def _reader_room_facts(config: Path | None, room: reader_room.NoRoom) -> tuple[i
     the cards its environment shows it, so its number is looked up in the list the server gave it (the config's cards in the engine's order, or the one card
     named by vision.cuda_device); the free memory is read after the failure, when the reader is gone, so it is what the reader had."""
     card = free = None
+    cfg: dict = {}
+    vision: dict = {}
     try:
         cfg = read_config(config) if config else {}
         vision = cfg.get("vision") or {}
@@ -3605,10 +3697,16 @@ def _reader_room_facts(config: Path | None, room: reader_room.NoRoom) -> tuple[i
     except Exception:                                    # noqa: BLE001 - the figures are a convenience; the sentence is complete without them
         card = None
     if card is not None:
+        vis_backend = str(vision.get("backend") or "").lower()
+        is_amd_vis = (vis_backend == "hip") if vis_backend else (cfg.get("backend") == "hip")
         try:
-            from strata_control import split_engine as SE
-            cards = SE.probe_cards([card])
-            free = cards[0].free_mib if cards else None
+            if is_amd_vis:
+                from serve.telemetry import free_vram_mib
+                free = free_vram_mib(card, amd=True)
+            else:
+                from strata_control import split_engine as SE
+                cards = SE.probe_cards([card])
+                free = cards[0].free_mib if cards else None
         except Exception:                                # noqa: BLE001
             free = None
     return card, free

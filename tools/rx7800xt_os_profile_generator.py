@@ -30,10 +30,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import shlex
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -191,6 +193,20 @@ class LinuxHostProbe:
             self._read_text(self.rocm_path / ".info" / "version").strip()
             or self._read_text(self.rocm_path / ".info" / "version-rocm").strip()
         )
+        if not rocm_ver and self.rocm_path == Path("/opt/rocm"):
+            try:
+                opt_dir = Path("/opt")
+                if opt_dir.is_dir():
+                    for cand in sorted(opt_dir.glob("rocm-*"), reverse=True):
+                        ver = (
+                            self._read_text(cand / ".info" / "version").strip()
+                            or self._read_text(cand / ".info" / "version-rocm").strip()
+                        )
+                        if ver:
+                            rocm_ver = ver
+                            break
+            except OSError:
+                pass
 
         soft_kib: Optional[int] = None
         hard_kib: Optional[int] = None
@@ -206,6 +222,11 @@ class LinuxHostProbe:
         swap_raw = self._read_text(Path("/proc/sys/vm/swappiness")).strip()
         swappiness = int(swap_raw) if swap_raw.isdigit() else None
 
+        try:
+            has_kfd = Path("/dev/kfd").exists()
+        except OSError:
+            has_kfd = False
+
         return LinuxHostState(
             proc_version=proc_version.strip(),
             os_id=os_id,
@@ -215,7 +236,7 @@ class LinuxHostProbe:
             memlock_hard_kib=hard_kib,
             thp_enabled_raw=thp_raw,
             swappiness=swappiness,
-            has_dev_kfd=Path("/dev/kfd").exists(),
+            has_dev_kfd=has_kfd,
         )
 
     @staticmethod
@@ -450,6 +471,13 @@ def build_os_profile_config(
     )
 
     if model_key == "gemma5-moe-template":
+        for _pname, _pval in (
+            ("gemma5_total_b", gemma5_total_b),
+            ("gemma5_active_b", gemma5_active_b),
+            ("gemma5_ple_b", gemma5_ple_b),
+        ):
+            if isinstance(_pval, bool) or not isinstance(_pval, (int, float)) or not math.isfinite(_pval) or _pval < 0:
+                raise ValueError(f"{_pname} must be a finite non-negative number, got {_pval!r}")
         model_spec = packer_mod.build_gemma5_moe_spec(
             total_params_b=gemma5_total_b,
             active_params_b=gemma5_active_b,
@@ -486,11 +514,11 @@ def build_os_profile_config(
 
     # Default paths per OS
     if profile_id == PROFILE_WIN11_WDDM:
-        resolved_bin = binary_path or r"K:\Strata\build\Release\strata-server.exe"
+        resolved_bin = binary_path or r"K:\Strata\build\Release\strata.exe"
         resolved_model = model_path or rf"K:\Strata\models\{model_key}-{quant}.gguf"
         resolved_ple = ple_path or (rf"K:\Strata\models\{model_key}-ple-{pack_verdict.ple_quant}.gguf" if pack_verdict.ple_quant else "")
     else:
-        resolved_bin = binary_path or "/opt/strata/build/bin/strata-server"
+        resolved_bin = binary_path or "/opt/strata/build-rocm102-gfx1101/strata"
         resolved_model = model_path or f"/srv/strata/models/{model_key}-{quant}.gguf"
         resolved_ple = ple_path or (f"/srv/strata/models/{model_key}-ple-{pack_verdict.ple_quant}.gguf" if pack_verdict.ple_quant else "")
 
@@ -588,6 +616,33 @@ def build_os_profile_config(
             "script": launch_script,
         },
     }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text (LF newlines) via temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _ps_quote(val: str) -> str:
@@ -741,15 +796,13 @@ def main(
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    json_text = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    json_text = json.dumps(cfg, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     script_text = cfg["launch"]["script"]
 
     if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json_text, encoding="utf-8")
+        _atomic_write_text(args.out_json, json_text)
     if args.out_script is not None:
-        args.out_script.parent.mkdir(parents=True, exist_ok=True)
-        args.out_script.write_text(script_text, encoding="utf-8")
+        _atomic_write_text(args.out_script, script_text)
 
     if not args.quiet:
         sys.stdout.write(json_text if args.json else script_text)

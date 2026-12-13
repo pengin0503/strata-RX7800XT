@@ -24,14 +24,16 @@ export interface Location {
 }
 
 export function parseLocation(hash: string): Location {
-  const raw = hash.replace(/^#\/?/, '');
-  const [pathPart, queryPart] = raw.split('?');
+  const raw = (hash ?? '').replace(/^#\/?/, '');
+  const qIdx = raw.indexOf('?');
+  const pathPart = qIdx === -1 ? raw : raw.slice(0, qIdx);
+  const queryPart = qIdx === -1 ? '' : raw.slice(qIdx + 1);
   const segments = pathPart.split('/').filter(Boolean);
   const first = segments[0] as Route | undefined;
   // Chat is the landing screen; an unknown or retired route (a stale #/launch
   // bookmark) falls back to it rather than rendering nothing.
   const route: Route = first && (ROUTES as readonly string[]).includes(first) ? first : 'chat';
-  const query = new URLSearchParams(queryPart ?? '');
+  const query = new URLSearchParams(queryPart);
   if (route === 'settings') query.set('settings', '1');
   return {
     route: route === 'settings' ? 'chat' : route,
@@ -67,10 +69,14 @@ export function useLocation(): Location {
 function normalise(loc: Location): void {
   const raw = window.location.hash.replace(/^#\/?/, '');
   const first = raw.split('?')[0].split('/').filter(Boolean)[0];
-  if (first === 'settings') {
-    window.history.replaceState(null, '', locationHref(loc));
-  } else if (first && !(ROUTES as readonly string[]).includes(first)) {
-    window.history.replaceState(null, '', `#/${loc.route}`);
+  try {
+    if (first === 'settings') {
+      window.history.replaceState(null, '', locationHref(loc));
+    } else if (first && !(ROUTES as readonly string[]).includes(first)) {
+      window.history.replaceState(null, '', `#/${loc.route}`);
+    }
+  } catch {
+    /* file:// or restricted WebKitGTK shells may forbid replaceState */
   }
 }
 
@@ -100,7 +106,7 @@ export function closeSettings() {
  * 2.52, under Xvfb and on a real NVIDIA/Wayland desktop alike; one startViewTransition call is enough). The route
  * cross-fade is only a nicety, so on that engine a route changes at once.
  */
-export function isWebKitGtk(ua: string = navigator.userAgent): boolean {
+export function isWebKitGtk(ua: string = typeof navigator !== 'undefined' ? navigator.userAgent : ''): boolean {
   return /AppleWebKit/.test(ua) && /Linux|X11/.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|Android/.test(ua);
 }
 
@@ -113,23 +119,31 @@ export function isWebKitGtk(ua: string = navigator.userAgent): boolean {
  * committed the new screen; the deadline covers a route that changes nothing visible.
  */
 export function afterRouteUpdate(done: () => void, timeoutMs = 150): void {
+  const waitMs = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : 150;
   let settled = false;
   let observer: MutationObserver | undefined;
+  let mutTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   const finish = () => {
     if (settled) return;
     settled = true;
     observer?.disconnect();
+    clearTimeout(mutTimer);
+    clearTimeout(deadlineTimer);
     done();
   };
   try {
     if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
-      observer = new MutationObserver(() => setTimeout(finish, 0));
+      observer = new MutationObserver(() => {
+        observer?.disconnect();
+        if (mutTimer === undefined) mutTimer = setTimeout(finish, 0);
+      });
       observer.observe(document.body, { childList: true, subtree: true });
     }
   } catch {
     /* the deadline alone is enough */
   }
-  setTimeout(finish, timeoutMs);
+  deadlineTimer = setTimeout(finish, waitMs);
 }
 
 function navigateHash(next: string, morph = true) {
@@ -141,7 +155,7 @@ function navigateHash(next: string, morph = true) {
     typeof document.startViewTransition === 'function' &&
     !isWebKitGtk() &&
     root.dataset.motion !== 'reduced' &&
-    !window.matchMedia('(prefers-reduced-motion: reduce)').matches &&
+    !(typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) &&
     root.dataset.streaming !== 'true';
 
   if (!mayMorph) {
@@ -149,19 +163,23 @@ function navigateHash(next: string, morph = true) {
     return;
   }
 
-  const transition = document.startViewTransition(
-    () =>
-      new Promise<void>((resolve) => {
-        window.location.hash = next;
-        afterRouteUpdate(resolve);
-      }),
-  );
-  // A transition is *expected* to be skipped when one is already running (rapid
-  // ⌘1…⌘9) or the document is hidden. That is not an error, and the rejected
-  // promises would otherwise surface as unhandled rejections in the console.
-  transition.ready.catch(() => {});
-  transition.updateCallbackDone.catch(() => {});
-  transition.finished.catch(() => {});
+  try {
+    const transition = document.startViewTransition(
+      () =>
+        new Promise<void>((resolve) => {
+          window.location.hash = next;
+          afterRouteUpdate(resolve);
+        }),
+    );
+    // A transition is *expected* to be skipped when one is already running (rapid
+    // ⌘1…⌘9) or the document is hidden. That is not an error, and the rejected
+    // promises would otherwise surface as unhandled rejections in the console.
+    transition.ready.catch(() => {});
+    transition.updateCallbackDone.catch(() => {});
+    transition.finished.catch(() => {});
+  } catch {
+    window.location.hash = next;
+  }
 }
 
 

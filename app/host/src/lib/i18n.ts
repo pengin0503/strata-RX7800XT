@@ -2,7 +2,10 @@ export const LANGUAGES=[{value:'en',label:'English'},{value:'zh',label:'中文�
 export type Language=typeof LANGUAGES[number]['value'];
 type Catalog=Record<string,string>;
 const entities:Record<string,string>={amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:'\u00a0'};
-const decode=(text:string)=>text.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi,(whole,key:string)=>key[0]==='#'?String.fromCodePoint(key[1].toLowerCase()==='x'?parseInt(key.slice(2),16):parseInt(key.slice(1),10)):entities[key]??whole);
+const decode=(text:string)=>text.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi,(whole,key:string)=>{
+ if(key[0]==='#'){const cp=key[1].toLowerCase()==='x'?parseInt(key.slice(2),16):parseInt(key.slice(1),10);return Number.isFinite(cp)&&cp>=0&&cp<=0x10ffff?String.fromCodePoint(cp):whole;}
+ return entities[key.toLowerCase()]??whole;
+});
 const escape=(value:string)=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 interface PatternEntry {id:string;slots:number[];pattern:RegExp;specificity:number}
 /* English is the source text of every tr() call: when language === 'en', tr() needs no dictionary at all. The English reverse-index
@@ -33,8 +36,9 @@ function ensureEnglish():Promise<void>{
   import('../locales/guic-en.json').then(m=>m.default),
   import('../locales/fixa-en.json').then(m=>m.default),
   import('../locales/gtui-en.json').then(m=>m.default),
- ]).then(([en,tune_en,tools_en,fix_en,gh_en,ui_en,engine_en,pick_en,df2_en,upd_en,r3_en,pic_en,gui_en,sav_en,net_en,dmg_en,guic_en,fixa_en,gtui_en])=>{
-  const merged:Catalog={...en,...tune_en,...tools_en,...fix_en,...gh_en,...ui_en,...engine_en,...pick_en,...df2_en,...upd_en,...r3_en,...pic_en,...gui_en,...sav_en,...net_en,...dmg_en,...guic_en,...fixa_en,...gtui_en};
+  import('../locales/rx7800xt-en.json').then(m=>m.default),
+ ]).then(([en,tune_en,tools_en,fix_en,gh_en,ui_en,engine_en,pick_en,df2_en,upd_en,r3_en,pic_en,gui_en,sav_en,net_en,dmg_en,guic_en,fixa_en,gtui_en,rx7800xt_en])=>{
+  const merged:Catalog={...en,...tune_en,...tools_en,...fix_en,...gh_en,...ui_en,...engine_en,...pick_en,...df2_en,...upd_en,...r3_en,...pic_en,...gui_en,...sav_en,...net_en,...dmg_en,...guic_en,...fixa_en,...gtui_en,...rx7800xt_en};
   english=merged;
   ids=new Map(Object.entries(merged).map(([id,value])=>[decode(value),id]));
   patterns=Object.entries(merged).filter(([,value])=>/\{\d+\}/.test(value)).map(([id,value])=>{
@@ -43,7 +47,7 @@ function ensureEnglish():Promise<void>{
    expression+=escape(value.slice(at));
    return{id,slots,pattern:new RegExp('^'+expression+'$'),specificity:value.replace(/\{\d+\}/g,'').length};
   }).sort((a,b)=>b.specificity-a.specificity);
- },()=>{englishLoading=null;});
+ }).catch(()=>{englishLoading=null;});
  return englishLoading;
 }
 const loaders:Record<Exclude<Language,'en'>,()=>Promise<{default:Catalog}>>={zh:()=>import('./catalog-zh'),ja:()=>import('./catalog-ja'),de:()=>import('./catalog-de'),fr:()=>import('./catalog-fr'),es:()=>import('./catalog-es'),ru:()=>import('./catalog-ru'),pt:()=>import('./catalog-pt'),ko:()=>import('./catalog-ko'),he:()=>import('./catalog-he')};
@@ -52,7 +56,7 @@ const loading=new Map<Language,Promise<void>>();
 export const catalogLoaded=(value:Language)=>value==='en'||(!!english&&!!catalogs[value]);
 /** Fetch the strings of a language (once). Resolves when they are in; a failed fetch also resolves, the text then stays English and the next call tries again. */
 export function loadCatalog(value:Language):Promise<void>{
- if(value==='en'||catalogLoaded(value))return Promise.resolve();
+ if(value==='en'||!validLanguage(value)||catalogLoaded(value))return Promise.resolve();
  let request=loading.get(value);
  if(!request){request=Promise.all([ensureEnglish(),loaders[value]().then(module=>{catalogs[value]=module.default;},()=>undefined)]).then(()=>undefined).finally(()=>{loading.delete(value);});loading.set(value,request);}
  return request;
@@ -62,7 +66,7 @@ export const validLanguage=(value:unknown):value is Language=>LANGUAGES.some(ite
 export const currentLanguage=()=>language;
 export const localeTag=()=>language==='zh'?'zh-CN':language;
 /** Switch the language `tr` answers in. The strings of a language that is not loaded yet come in a moment later (English until then): wait on the result before drawing, or use `loadCatalog` first. */
-export function setTranslationLanguage(value:Language):Promise<void>{language=value;return loadCatalog(value);}
+export function setTranslationLanguage(value:Language):Promise<void>{const next:Language=validLanguage(value)?value:'en';language=next;return loadCatalog(next);}
 /** Resolves when the current language's strings are in. */
 export const translationsReady=()=>loadCatalog(language);
 const localizedTemplateSlots:Record<string,number[]>={s1242:[0],s2473:[1,2],s0825:[0,1],s2455:[0],s2456:[0],s7400:[1]};
@@ -70,14 +74,16 @@ const localizedTemplateSlots:Record<string,number[]>={s1242:[0],s2473:[1,2],s082
 /** Translate interface copy only. Non-string React children pass through unchanged. */
 export function tr<T>(value:T,values?:readonly unknown[]):T{
  if(typeof value!=='string')return value;
- if(language==='en'||!english||!ids||!catalogs[language]){
+ const trimmed=value.trim();
+ if(!trimmed)return value;
+ const dictionary=catalogs[language];
+ if(language==='en'||!english||!ids||!dictionary){
   if(!values)return decode(value) as T;
   const leading=value.match(/^\s*/)?.[0]??'',trailing=value.match(/\s*$/)?.[0]??'';
-  const text=decode(value.trim()).replace(/\{(\d+)\}/g,(_,index)=>String(values[Number(index)]??''));
+  const text=decode(trimmed).replace(/\{(\d+)\}/g,(_,index)=>String(values[Number(index)]??''));
   return (leading+text+trailing) as T;
  }
- const leading=value.match(/^\s*/)?.[0]??'',trailing=value.match(/\s*$/)?.[0]??'',key=decode(value.trim());
- const dictionary=catalogs[language]??english;
+ const leading=value.match(/^\s*/)?.[0]??'',trailing=value.match(/\s*$/)?.[0]??'',key=decode(trimmed);
  let id=ids.get(key),slots=values;
  if(!id&&patterns)for(const candidate of patterns){const match=candidate.pattern.exec(key);if(match){id=candidate.id;const found:unknown[]=[];candidate.slots.forEach((slot,index)=>{const captured=match[index+1];found[slot]=localizedTemplateSlots[candidate.id]?.includes(slot)?tr(captured):captured;});slots=found;break;}}
  let text=decode(id?(dictionary[id]??english[id]):key);

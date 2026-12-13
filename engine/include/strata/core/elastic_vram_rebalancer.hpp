@@ -234,7 +234,14 @@ public:
         plan.host_kv_spill_mib = std::max(0.0, req_kv - plan.kv_cache_pool_mib);
 
         const double avail_for_experts = std::max(0.0, elastic_total - plan.kv_cache_pool_mib);
-        const int max_by_vram = static_cast<int>(std::floor(avail_for_experts / cfg_.full_precision_expert_mib));
+        int max_by_vram = 0;
+        if (cfg_.full_precision_expert_mib > 0.0 && std::isfinite(cfg_.full_precision_expert_mib)) {
+            const double raw_cnt = std::floor(avail_for_experts / cfg_.full_precision_expert_mib);
+            if (std::isfinite(raw_cnt) && raw_cnt > 0.0) {
+                const double capped = std::min(raw_cnt, static_cast<double>(plan.total_experts));
+                max_by_vram = static_cast<int>(capped);
+            }
+        }
         plan.resident_experts = std::clamp(max_by_vram, 0, plan.total_experts);
 
         // Strict post-rounding ceiling enforcement: peak VRAM <= effective cap <= 14848 MiB.

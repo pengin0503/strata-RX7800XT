@@ -41,27 +41,31 @@ export function isRx7800Xt(nameOrDevice) {
  * Returns null-valued usage fields when vramUsedGb is unavailable instead of inventing 0.
  */
 export function safeHipCapHeadroom(vramUsedGb, { capMib = RX_7800_XT_SAFE_HIP_CAP_MIB } = {}) {
-  const capGb = Math.round((capMib / 1024) * 100) / 100;
+  const safeCapMib = typeof capMib === 'number' && Number.isFinite(capMib) && capMib >= 0 ? capMib : RX_7800_XT_SAFE_HIP_CAP_MIB;
+  const capGb = Math.round((safeCapMib / 1024) * 100) / 100;
   if (typeof vramUsedGb !== 'number' || !Number.isFinite(vramUsedGb) || vramUsedGb < 0) {
-    return { capMib, capGb, usedMib: null, headroomMib: null, headroomGb: null, utilizationPct: null, overCap: false };
+    return { capMib: safeCapMib, capGb, usedMib: null, headroomMib: null, headroomGb: null, utilizationPct: null, overCap: false };
   }
   const usedMib = Math.round(vramUsedGb * 1024);
-  const headroomMib = capMib - usedMib;
+  const headroomMib = safeCapMib - usedMib;
   return {
-    capMib,
+    capMib: safeCapMib,
     capGb,
     usedMib,
     headroomMib,
     headroomGb: Math.round((headroomMib / 1024) * 100) / 100,
-    utilizationPct: capMib > 0 ? Math.round((usedMib / capMib) * 1000) / 10 : null,
-    overCap: usedMib > capMib,
+    utilizationPct: safeCapMib > 0 ? Math.round((usedMib / safeCapMib) * 1000) / 10 : null,
+    overCap: usedMib > safeCapMib,
   };
 }
 
 /** luid_0x<high>_0x<low> in the spelling of the performance counters, from the registry's 64-bit number. */
 export function luidName(value) {
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
   try {
-    const n = BigInt.asUintN(64, BigInt(String(value)));
+    const n = BigInt.asUintN(64, BigInt(raw));
     const hi = (n >> 32n).toString(16).padStart(8, '0');
     const lo = (n & 0xffffffffn).toString(16).padStart(8, '0');
     return `luid_0x${hi}_0x${lo}`;
@@ -77,11 +81,13 @@ export function parseDxAdapters(raw) {
     for (const r of rows) {
       if (!r?.Description) continue;
       const sw = String(r.Software);
+      const rawVendorId = Number(r.VendorId);
+      const rawBytes = Number(r.Dedicated);
       out.push({
         description: String(r.Description),
-        vendorId: Number(r.VendorId) || 0,
+        vendorId: Number.isFinite(rawVendorId) && rawVendorId > 0 ? rawVendorId : 0,
         luid: luidName(r.Luid),
-        bytes: Number(r.Dedicated) || 0,
+        bytes: Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : 0,
         software: sw === '1' || sw.toLowerCase() === 'true',
       });
     }
@@ -128,10 +134,11 @@ export function parseGpuCounterLine(line) {
   const m = GPU_COUNTER_RE.exec(String(line));
   if (!m) return null;
   const load = Number(m[2]);
+  const memBytes = Number(m[3]);
   return {
     luid: m[1].toLowerCase(),
-    utilizationPct: load < 0 ? 0 : load > 100 ? 100 : load,
-    memoryUsedGb: Number(m[3]) / GIB,
+    utilizationPct: Number.isFinite(load) ? (load < 0 ? 0 : load > 100 ? 100 : load) : 0,
+    memoryUsedGb: Number.isFinite(memBytes) && memBytes >= 0 ? memBytes / GIB : 0,
     temperatureC: d3dkmtTemperatureC(m[4]),
   };
 }
@@ -140,8 +147,9 @@ export function parseGpuCounterLine(line) {
 export const GPU_TEMP_CSHARP = 'using System;using System.Runtime.InteropServices;public static class StrataGpuTemp{[StructLayout(LayoutKind.Sequential)]struct Q{public uint L;public int H;public uint A;}[StructLayout(LayoutKind.Sequential)]struct Info{public uint A;public int T;public IntPtr P;public uint S;}[DllImport("gdi32.dll")]static extern int D3DKMTOpenAdapterFromLuid(ref Q q);[DllImport("gdi32.dll")]static extern int D3DKMTCloseAdapter(ref uint a);[DllImport("gdi32.dll")]static extern int D3DKMTQueryAdapterInfo(ref Info i);public static int Read(int high,uint low){Q q=new Q();q.L=low;q.H=high;if(D3DKMTOpenAdapterFromLuid(ref q)!=0)return -1;IntPtr buf=Marshal.AllocHGlobal(64);try{for(int k=0;k<64;k++)Marshal.WriteByte(buf,k,0);Info i=new Info();i.A=q.A;i.T=62;i.P=buf;i.S=64;if(D3DKMTQueryAdapterInfo(ref i)!=0)return -1;return Marshal.ReadInt32(buf,56);}finally{Marshal.FreeHGlobal(buf);uint a=q.A;D3DKMTCloseAdapter(ref a);}}}';
 
 export function createWindowsGpuReader({ spawnFn, intervalSec = 4, maxStarts = 3, now = Date.now } = {}) {
+  const safeIntervalSec = typeof intervalSec === 'number' && Number.isFinite(intervalSec) && intervalSec > 0 ? Math.max(1, Math.round(intervalSec)) : 4;
   const readings = new Map();
-  const staleMs = 6 * intervalSec * 1000;
+  const staleMs = 6 * safeIntervalSec * 1000;
   const script = utf8Script(
     `$t=$false;try{Add-Type -TypeDefinition '${GPU_TEMP_CSHARP}';$t=$true}catch{};` +
     `while($true){` +
@@ -149,7 +157,7 @@ export function createWindowsGpuReader({ spawnFn, intervalSec = 4, maxStarts = 3
     `$u=@{};foreach($r in $e){if($r.Name -match '(luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)_phys_\\d+_eng_\\d+_engtype_(\\w+)'){$k=$matches[1].ToLower()+'|'+$matches[2];$u[$k]=[double]$u[$k]+[double]$r.UtilizationPercentage}};` +
     `$b=@{};foreach($k in $u.Keys){$l=$k.Split('|')[0];if(-not $b.ContainsKey($l) -or $u[$k] -gt $b[$l]){$b[$l]=$u[$k]}};` +
     `foreach($r in $m){if($r.Name -match '(luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)'){$l=$matches[1].ToLower();$d=-1;if($t){try{$p=$l.Split('_');$d=[StrataGpuTemp]::Read([Convert]::ToInt32($p[1].Substring(2),16),[Convert]::ToUInt32($p[2].Substring(2),16))}catch{}};[Console]::Out.WriteLine('G '+$l+' '+[math]::Round([double]$b[$l],0)+' '+$r.DedicatedUsage+' '+$d)}};` +
-    `[Console]::Out.Flush();Start-Sleep -Seconds ${intervalSec}}`);
+    `[Console]::Out.Flush();Start-Sleep -Seconds ${safeIntervalSec}}`);
   const loop = createPowerShellLoop({ script, spawnFn, maxStarts, onLine: line => {
     const parsed = parseGpuCounterLine(line);
     if (!parsed) return false;
@@ -163,7 +171,7 @@ export function createWindowsGpuReader({ spawnFn, intervalSec = 4, maxStarts = 3
       const r = readings.get(String(luid ?? '').toLowerCase());
       return r && now() - r.at < staleMs ? r : null;
     },
-    stop() { loop.stop(); },
+    stop() { readings.clear(); loop.stop(); },
   };
 }
 

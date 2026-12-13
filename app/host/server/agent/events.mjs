@@ -38,8 +38,8 @@ const clip = (value, max) => {
 };
 
 export function parseArguments(raw) {
-  if (raw && typeof raw === 'object') return raw;
-  try { const v = JSON.parse(String(raw ?? '{}')); return v && typeof v === 'object' ? v : {}; } catch { return {}; }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  try { const v = JSON.parse(String(raw ?? '{}')); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; }
 }
 
 /**
@@ -142,15 +142,16 @@ const BROWSER_PREFIX = 'mcp__browser__', VISUAL_BROWSER_PREFIX = 'mcp__strata-vi
 const ownToolName = name => name.replace(/^mcp__strata-(?:instructions|commands)__/, '').replace(/_/g, ' ');
 /** The three sentences (running, worked, failed) for a tool, and whether this is one the app knows by name. */
 function verbsFor(name) {
-  if (VERBS[name]) return { verbs: VERBS[name], known: true };
-  if (name.startsWith(BROWSER_PREFIX)) return { verbs: BROWSER_VERBS[name.slice(BROWSER_PREFIX.length)] ?? BROWSER_GENERIC, known: true };
-  if (name.startsWith(VISUAL_BROWSER_PREFIX)) {
-    const short = name.slice(VISUAL_BROWSER_PREFIX.length);
+  const s = String(name ?? '');
+  if (Object.hasOwn(VERBS, s)) return { verbs: VERBS[s], known: true };
+  if (s.startsWith(BROWSER_PREFIX)) return { verbs: BROWSER_VERBS[s.slice(BROWSER_PREFIX.length)] ?? BROWSER_GENERIC, known: true };
+  if (s.startsWith(VISUAL_BROWSER_PREFIX)) {
+    const short = s.slice(VISUAL_BROWSER_PREFIX.length);
     return { verbs: BROWSER_VERBS[short] ?? BROWSER_VERBS[`browser_${short}`] ?? BROWSER_GENERIC, known: true };
   }
-  if (name.startsWith(MEMORY_PREFIX)) return { verbs: MEMORY_VERBS[name.slice(MEMORY_PREFIX.length)] ?? GENERIC_VERBS, known: true };
-  if (name.startsWith(INSTRUCTIONS_PREFIX)) return { verbs: ['Reading your instructions', 'Read your instructions', "Couldn't read your instructions"], known: true };
-  if (name.startsWith(COMMANDS_PREFIX)) return { verbs: ['Running your tool', 'Ran your tool', 'Your tool failed'], known: true };
+  if (s.startsWith(MEMORY_PREFIX)) return { verbs: MEMORY_VERBS[s.slice(MEMORY_PREFIX.length)] ?? GENERIC_VERBS, known: true };
+  if (s.startsWith(INSTRUCTIONS_PREFIX)) return { verbs: ['Reading your instructions', 'Read your instructions', "Couldn't read your instructions"], known: true };
+  if (s.startsWith(COMMANDS_PREFIX)) return { verbs: ['Running your tool', 'Ran your tool', 'Your tool failed'], known: true };
   return { verbs: GENERIC_VERBS, known: false };
 }
 
@@ -160,22 +161,33 @@ export function toolVerb(name, state) {
   return state === 'error' ? v[2] : state === 'done' ? v[1] : v[0];
 }
 /** The ToolCall fields the card needs, from one Harness tool call. */
-export function presentTool({ callId, name, args, reason = null }) {
-  const scope = toolScope(name);
-  const words = WORDS[name]?.(args);
-  const preview = scope === 'shell' && !words ? args.command ?? ''
-    : scope === 'write' ? args.file_path ?? args.path ?? args.filePath ?? ''
-      : words ? words[1] ?? '' : name.startsWith(INSTRUCTIONS_PREFIX) || name.startsWith(COMMANDS_PREFIX) ? ownToolName(name) : /^mcp__browser__browser_(evaluate|run_code)$/.test(name) ? '' : args.file_path ?? args.path ?? args.pattern ?? args.url ?? args.element ?? args.query ?? args.text ?? args.action ?? (Object.keys(args).length ? JSON.stringify(args) : '');
-  const effect = reason ?? (words ? words[0] : scope === 'shell' ? (args.description ?? 'Runs a command in the workspace.')
+export function presentTool({ callId, name, args, reason = null } = {}) {
+  const safeName = String(name ?? '');
+  const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const scope = toolScope(safeName);
+  const words = Object.hasOwn(WORDS, safeName) ? WORDS[safeName](safeArgs) : null;
+  const preview = scope === 'shell' && !words ? safeArgs.command ?? ''
+    : scope === 'write' ? safeArgs.file_path ?? safeArgs.path ?? safeArgs.filePath ?? ''
+      : words ? words[1] ?? '' : safeName.startsWith(INSTRUCTIONS_PREFIX) || safeName.startsWith(COMMANDS_PREFIX) ? ownToolName(safeName) : /^mcp__browser__browser_(evaluate|run_code)$/.test(safeName) ? '' : safeArgs.file_path ?? safeArgs.path ?? safeArgs.pattern ?? safeArgs.url ?? safeArgs.element ?? safeArgs.query ?? safeArgs.text ?? safeArgs.action ?? (Object.keys(safeArgs).length ? JSON.stringify(safeArgs) : '');
+  const effect = reason ?? (words ? words[0] : scope === 'shell' ? (safeArgs.description ?? 'Runs a command in the workspace.')
     : scope === 'write' ? 'Changes a file in the workspace.'
       : scope === 'read' ? 'Reads from the workspace.' : 'Uses a connected tool.');
-  return { id: callId, name, args, preview: clip(preview, 600), effect: clip(effect, 400), scope, verb: toolVerb(name, 'running'), target: clip(verbsFor(name).known ? preview : name, 300), ask: askFor(name, args, typeof args.description === 'string' ? args.description : null) };
+  return { id: callId, name: safeName, args: safeArgs, preview: clip(preview, 600), effect: clip(effect, 400), scope, verb: toolVerb(safeName, 'running'), target: clip(verbsFor(safeName).known ? preview : safeName, 300), ask: askFor(safeName, safeArgs, typeof safeArgs.description === 'string' ? safeArgs.description : null) };
 }
 
 /** The tool and its arguments as one string, keys in a fixed order: two cards with the same signature are the same call (#7184). */
 export function callSignature(card) {
-  const sorted = value => Array.isArray(value) ? value.map(sorted)
-    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, sorted(value[k])])) : value;
+  if (!card || typeof card !== 'object') return '\u0000';
+  const seen = new WeakSet();
+  const sorted = value => {
+    if (!value || typeof value !== 'object') return value;
+    if (seen.has(value)) throw new TypeError('Circular structure');
+    seen.add(value);
+    try {
+      return Array.isArray(value) ? value.map(sorted)
+        : Object.fromEntries(Object.keys(value).sort().map(k => [k, sorted(value[k])]));
+    } finally { seen.delete(value); }
+  };
   try { return `${card.name}\u0000${JSON.stringify(sorted(card.args ?? {}))}`; } catch { return `${card.name}\u0000?${card.id}`; }
 }
 
@@ -195,8 +207,9 @@ export function plainToolError(text) {
 
 /** A failed tool's result: the plain sentence first, the original text after it (the card's disclosure is the Details). */
 export function withPlain(raw) {
-  const plain = plainToolError(raw);
-  return plain ? `${plain}\n\nDetails: ${raw.replace(/^Error:\s*/, '')}` : raw;
+  const text = String(raw ?? '');
+  const plain = plainToolError(text);
+  return plain ? `${plain}\n\nDetails: ${text.replace(/^Error:\s*/, '')}` : text;
 }
 
 /** What a launch that printed nothing proves, and no more. */
@@ -211,6 +224,7 @@ const LAUNCH = /(^|[\s;|&(])(start-process|start|invoke-item|ii|explorer(?:\.exe
  * sentence says only what is known.
  */
 export function outcomeText(tool, text, args = {}) {
+  text = String(text ?? '');
   if (tool === 'pwsh' || tool === 'bash') {
     // In the read-only modes PowerShell runs in Constrained Language Mode and complains about the Harness's own output-encoding line:
     // noise appended after a command that worked. It says nothing about the command, so it is not shown.
@@ -247,7 +261,8 @@ export class TurnProjector {
   constructor({ startedAt = Date.now(), policy = 'ask', window = 0, catchUp = false } = {}) {
     this.startedAt = startedAt;
     this.catchUp = catchUp;
-    this.window = Number(window) || 0;   // the model's window, for the figures in the line that says the chat was summarised
+    const win = Number(window);
+    this.window = Number.isFinite(win) && win > 0 ? win : 0;   // the model's window, for the figures in the line that says the chat was summarised
     this.summarizing = false;
     this.policy = policy;
     this.byPolicy = new Set();       // callIds the approval policy rejected without asking
@@ -268,6 +283,32 @@ export class TurnProjector {
     this.composing = new Map();      // callId -> ToolDraft: a tool call the model is still writing (still here at a cut reply = it was lost)
     this.lastOutput = 0;             // tokens the LAST model request produced
     this.running = [];               // callIds of tools that are running, oldest first
+    this._archivedTokens = 0;
+    this._archivedMs = 0;
+  }
+
+  #capTools(max = 500) {
+    if (this.tools.size <= max) return;
+    for (const [id, entry] of this.tools) {
+      if (this.tools.size <= max) break;
+      if (entry.card?.state === 'running' || entry.card?.state === 'proposed') continue;
+      this.tools.delete(id);
+      this.byPolicy.delete(id);
+      this.denied.delete(id);
+      this.blockedSaid?.delete(id);
+    }
+  }
+
+  #capStreams(max = 500) {
+    while (this.streams.size > max) {
+      const oldestKey = this.streams.keys().next().value;
+      const s = this.streams.get(oldestKey);
+      this.streams.delete(oldestKey);
+      if (s) {
+        this._archivedTokens += s.chars / Math.max(1, s.chunks) < 8 ? s.chunks : Math.ceil(s.chars / 4);
+        this._archivedMs += Math.max(0, s.last - s.first);
+      }
+    }
   }
 
   #status(update) { if (this.onStatus) this.onStatus(update); }
@@ -315,25 +356,29 @@ export class TurnProjector {
     const s = this.streams.get(attemptId) ?? { first: now, last: now, chunks: 0, chars: 0 };
     s.last = now; s.chunks += 1; s.chars += text.length;
     this.streams.set(attemptId, s);
+    this.#capStreams();
     if (now - this.lastStats < 400) return;
     const { tokens, seconds } = this.decode();
-    if (seconds < 0.5) return;
+    if (!Number.isFinite(seconds) || seconds < 0.5) return;
+    const tps = Number((tokens / seconds).toFixed(1));
+    if (!Number.isFinite(tps)) return;
     this.lastStats = now;
-    out.push({ type: 'stats', tokensOut: tokens, tps: Number((tokens / seconds).toFixed(1)), source: 'stream' });
+    out.push({ type: 'stats', tokensOut: tokens, tps, source: 'stream' });
   }
 
   decode() {
-    let tokens = 0, ms = 0;
-    for (const s of this.streams.values()) { tokens += s.chars / Math.max(1, s.chunks) < 8 ? s.chunks : Math.ceil(s.chars / 4); ms += s.last - s.first; }
+    let tokens = this._archivedTokens, ms = this._archivedMs;
+    for (const s of this.streams.values()) { tokens += s.chars / Math.max(1, s.chunks) < 8 ? s.chunks : Math.ceil(s.chars / 4); ms += Math.max(0, s.last - s.first); }
     return { tokens, seconds: ms / 1000 };
   }
 
   /** Process one `session/follow` item (event or assistant-stream). Returns frames. */
   consume(item) {
     const out = [];
+    if (!item || typeof item !== 'object') return out;
     if (item.type === 'assistant-stream') {
       const f = item.frame;
-      if (f.type === 'chunk') {
+      if (f?.type === 'chunk' && f.chunk) {
         const c = f.chunk;
         if (c.type === 'text-delta' && c.text) {
           this.firstTokenAt ??= Date.now();
@@ -341,6 +386,7 @@ export class TurnProjector {
           this.emittedAny = true;
           this.#status({ phase: 'answering', code: 'answering', text: 'Writing the answer…' });
           this.emittedText.set(f.attemptId, (this.emittedText.get(f.attemptId) ?? 0) + c.text.length);
+          if (this.emittedText.size > 200) this.emittedText.delete(this.emittedText.keys().next().value);
           out.push({ type: 'delta', text: c.text });
         } else if (c.type === 'reasoning-delta' && c.text) {
           this.firstTokenAt ??= Date.now();
@@ -361,6 +407,7 @@ export class TurnProjector {
           this.#produced(f.attemptId, piece, out);
           call.add(piece);
           this.composing.set(c.id, call);
+          if (this.composing.size > 200) this.composing.delete(this.composing.keys().next().value);
           if (call.name && !NO_CARD.has(call.name)) {
             const target = call.target;
             const args = target ? { file_path: target, url: target } : {};
@@ -373,24 +420,27 @@ export class TurnProjector {
           this.usageSeen = true;
           // The Harness counts input, cache reads and cache writes apart (a prompt the server's conversation cache already held is `cacheReadTokens`,
           // not `inputTokens`): the prompt of a request is all three. Counting only `inputTokens` made a long agent chat look nearly empty (0%).
-          const prompt = (Number(c.usage.inputTokens) || 0) + (Number(c.usage.cacheReadTokens) || 0) + (Number(c.usage.cacheWriteTokens) || 0);
+          const safeTok = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+          const prompt = safeTok(c.usage.inputTokens) + safeTok(c.usage.cacheReadTokens) + safeTok(c.usage.cacheWriteTokens);
+          const outTok = safeTok(c.usage.outputTokens);
           this.tokensIn += prompt;
-          this.tokensOut += Number(c.usage.outputTokens) || 0;
-          this.lastOutput = Number(c.usage.outputTokens) || 0;
-          this.contextTokens = prompt + (Number(c.usage.outputTokens) || 0);
+          this.tokensOut += outTok;
+          this.lastOutput = outTok;
+          this.contextTokens = prompt + outTok;
           out.push({ type: 'context', contextTokens: this.contextTokens, contextMax: this.window || undefined });
         }
       }
       return out;
     }
-    if (item.type !== 'event') return out;
+    if (item.type !== 'event' || !item.event) return out;
     const e = item.event;
     const d = e.data ?? {};
     switch (e.type) {
       case 'assistant/message': {
         // Reconcile a text the live frames did not fully carry (a socket gap), never duplicating it.
         const live = [...this.emittedText.values()].pop() ?? 0;
-        const text = (d.message?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('');
+        const content = Array.isArray(d.message?.content) ? d.message.content : [];
+        const text = content.filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('');
         if (text.length > live && (live > 0 || this.catchUp)) { if (!live) this.emittedAny = true; out.push({ type: 'delta', text: text.slice(live) }); }
         this.emittedText.clear();
         break;
@@ -400,10 +450,12 @@ export class TurnProjector {
         const args = parseArguments(d.arguments);
         const card = { ...presentTool({ callId: d.callId, name: d.name, args }), state: 'running' };
         this.tools.set(d.callId, { card, calledAt: e.time });
+        this.#capTools();
         const draft = this.composing.get(d.callId);
         this.composing.delete(d.callId);
         if (draft && draft.bytes > 0 && !NO_CARD.has(d.name)) out.push(draft.frame({ done: true }));
-        this.running.push(d.callId);
+        if (!this.running.includes(d.callId)) this.running.push(d.callId);
+        if (this.running.length > 200) this.running.splice(0, this.running.length - 200);
         this.#status(toolUpdate('tool', 'tool', d.name, args, {}, { args: { tool: d.name, verb: card.verb, target: card.target } }));
         out.push({ type: 'agent-tool', tool: card });
         break;
@@ -411,6 +463,7 @@ export class TurnProjector {
       case 'approval/asked': {
         if (!d.callId) break;
         this.asked.set(d.id, d.callId);
+        if (this.asked.size > 500) this.asked.delete(this.asked.keys().next().value);
         if (this.policy === 'never') break;
         const entry = this.tools.get(d.callId);
         this.#status({ phase: 'approval', code: 'waiting-approval', text: 'Waiting for your answer…', args: { tool: entry?.card.name ?? '' } });
@@ -420,7 +473,9 @@ export class TurnProjector {
         break;
       }
       case 'approval/decided': {
+        if (d.id === undefined || d.id === null) break;
         const callId = this.asked.get(d.id);
+        this.asked.delete(d.id);
         if (callId && this.policy === 'never' && d.outcome !== 'allowed-once') {
           this.byPolicy.add(callId); this.denied.add(callId);
           const frame = this.#card(callId, { state: 'denied', result: NOT_IN_MODE });
@@ -444,7 +499,7 @@ export class TurnProjector {
           state: denied ? 'denied' : isError ? 'error' : 'done',
           // A card the person (or the mode) refused keeps its plain sentence; the model's own error text ("the user rejected ...") is not for them.
           result: this.byPolicy.has(callId) ? NOT_IN_MODE : denied ? (entry.card.result ?? 'Denied. Nothing ran.') : isError ? withPlain(resultText(d.message)) : outcomeText(entry.card.name, resultText(d.message), entry.card.args),
-          durationMs: Math.max(0, (e.time ?? 0) - entry.calledAt),
+          durationMs: (() => { const endAt = Number(e.time), startAt = Number(entry.calledAt ?? e.time); return Number.isFinite(endAt) && Number.isFinite(startAt) ? Math.max(0, endAt - startAt) : 0; })(),
         });
         if (frame) out.push(frame);
         // #7184: the same call failed earlier in this turn and has now worked: the failed row is no longer true
@@ -472,7 +527,7 @@ export class TurnProjector {
         this.summarizing = false;
         this.#afterTool();
         if (!d.error) {
-          const before = this.window > 0 && this.contextTokens ? Math.min(100, Math.round(100 * this.contextTokens / this.window)) : null;
+          const before = this.window > 0 && Number.isFinite(this.contextTokens) && this.contextTokens > 0 ? Math.min(100, Math.round(100 * this.contextTokens / this.window)) : null;
           const text = before === null ? FIT_TEXT.summarizedShort : FIT_TEXT.summarizedWas;
           const values = before === null ? [] : [before];
           out.push({ type: 'delta', own: true, text: '\n\n' + fill(text, values), key: text, values, noteReason: 'compacted' });
@@ -525,7 +580,7 @@ export class TurnProjector {
 
   #finished({ model, contextMax, engine = null } = {}, cutInfo = null) {
     const reason = this.ended ?? { kind: 'interrupted' };
-    const durationMs = Date.now() - this.startedAt;
+    const durationMs = Math.max(0, Date.now() - this.startedAt);
     const usage = this.usageSeen
       ? { tokensIn: this.tokensIn, tokensOut: this.tokensOut, usageSource: 'reported' }
       : { tokensIn: null, tokensOut: null, usageSource: 'unavailable' };
@@ -535,11 +590,12 @@ export class TurnProjector {
     // Monitor shows) when the bridge could read them; otherwise the stream's own span. A very short reply has almost no span, so its decode time
     // is then the time from its first chunk to the end of the turn (only when no tool ran, so no tool time is in it): the number is still shown.
     let tps = null;
-    if (engine?.tps > 0) tps = engine.tps;
-    else if (generated > 0 && decoded.seconds >= 0.3) tps = Number((generated / decoded.seconds).toFixed(1));
+    if (Number.isFinite(engine?.tps) && engine.tps > 0) tps = engine.tps;
+    else if (generated > 0 && Number.isFinite(decoded.seconds) && decoded.seconds >= 0.3) tps = Number((generated / decoded.seconds).toFixed(1));
     else if (generated > 0 && this.tools.size === 0 && this.firstTokenAt && Date.now() - this.firstTokenAt >= 50) tps = Number((generated / ((Date.now() - this.firstTokenAt) / 1000)).toFixed(1));
-    const promptTps = engine?.promptTps > 0 ? engine.promptTps : null;
-    const base = { durationMs, ttftMs: this.firstTokenAt ? this.firstTokenAt - this.startedAt : null, model, contextMax, tps, ...(promptTps ? { promptTps } : {}), contextTokens: this.contextTokens };
+    if (tps !== null && !Number.isFinite(tps)) tps = null;
+    const promptTps = Number.isFinite(engine?.promptTps) && engine.promptTps > 0 ? engine.promptTps : null;
+    const base = { durationMs, ttftMs: this.firstTokenAt ? Math.max(0, this.firstTokenAt - this.startedAt) : null, model, contextMax, tps, ...(promptTps ? { promptTps } : {}), contextTokens: this.contextTokens };
     switch (reason.kind) {
       case 'completed':
         return [{ type: 'done', ...base, ...usage, finishReason: 'stop' }];

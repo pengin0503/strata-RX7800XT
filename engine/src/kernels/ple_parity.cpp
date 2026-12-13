@@ -90,8 +90,8 @@ long long file_size(const char* path) {
     _fseeki64(f, 0, SEEK_END);
     const long long n = _ftelli64(f);
 #else
-    std::fseek(f, 0, SEEK_END);
-    const long long n = std::ftell(f);
+    fseeko(f, 0, SEEK_END);
+    const long long n = (long long) ftello(f);
 #endif
     std::fclose(f);
     return n;
@@ -105,19 +105,12 @@ std::vector<uint8_t> read_at(const char* path, long long off, size_t n) {
 #if defined(_MSC_VER)
     if (_fseeki64(f, off, SEEK_SET) != 0) { std::fclose(f); return {}; }
 #else
-    if (std::fseek(f, (long) off, SEEK_SET) != 0) { std::fclose(f); return {}; }
+    if (fseeko(f, (off_t) off, SEEK_SET) != 0) { std::fclose(f); return {}; }
 #endif
     const size_t got = std::fread(v.data(), 1, n, f);
     std::fclose(f);
     if (got != n) return {};
     return v;
-}
-
-/// Only used for the pack, which is 5.4 GB rather than 28.8 GB - and even then the caller says which region.
-std::vector<uint8_t> read_path(const char* path) {
-    const long long n = file_size(path);
-    if (n <= 0) return {};
-    return read_at(path, 0, (size_t) n);
 }
 
 /// Dequantize one IQ4_NL row with an INTERLEAVED nibble order, to show the correct split-half order is
@@ -362,7 +355,7 @@ int main(int argc, char** argv) {
     {
         const o::HashCase& hc = o::kHashCases[0];   // the window-direction case, 4 tokens
         const int T = hc.n_tokens, np = k::NGRAM_SIZE - 1, n_heads = k::PLE_N_HEADS;
-        std::vector<uint32_t> xor_v((size_t) T * n_heads), sum_v((size_t) T * n_heads),
+        std::vector<uint32_t> sum_v((size_t) T * n_heads),
             mask_v((size_t) T * n_heads), back_v((size_t) T * n_heads), zero_v((size_t) T * n_heads);
         for (int i = 0; i < T; ++i) {
             int64_t ctx[k::NGRAM_SIZE];
@@ -387,7 +380,6 @@ int main(int argc, char** argv) {
                 const int base = (n - 2) * k::HEADS_PER_NGRAM;
                 for (int g = 0; g < k::HEADS_PER_NGRAM; ++g) {
                     const int h = base + g;
-                    xor_v[(size_t) i * n_heads + h] = (uint32_t) (xr % C.vocab[h] + C.offset[h]);
                     sum_v[(size_t) i * n_heads + h] = (uint32_t) (sum % C.vocab[h] + C.offset[h]);
                     mask_v[(size_t) i * n_heads + h] =
                         (uint32_t) ((xr & (C.vocab[h] - 1)) + C.offset[h]);
@@ -411,7 +403,6 @@ int main(int argc, char** argv) {
                         visible ? "yes" : "*** NO - the fixture cannot see this ***", d, r.v->size());
             if (!visible) ++bad;
         }
-        (void) xor_v;
     }
 
     // ---- the EOS cut DIRECTION, which needs a case where the two directions disagree ----------------
@@ -422,7 +413,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < T; ++i) {
             int64_t f[k::NGRAM_SIZE], b[k::NGRAM_SIZE];
             f[0] = b[0] = hc.tokens[i];
-            bool cf = false, cb = false;
+            bool cf = false;
             for (int s = 1; s < k::NGRAM_SIZE; ++s) {
                 const int32_t fv = hc.prev[i * np + (np - s)];
                 cf = cf || fv < 0 || fv == k::PLE_EOS_TOKEN_ID;
@@ -430,7 +421,6 @@ int main(int argc, char** argv) {
                 // the BACKWARD reading: only the position that IS EOS becomes EOS
                 const int32_t bv = hc.prev[i * np + (np - s)];
                 b[s] = (bv < 0 || bv == k::PLE_EOS_TOKEN_ID) ? k::PLE_EOS_TOKEN_ID : bv;
-                (void) cb;
             }
             for (int n = 2; n <= k::NGRAM_SIZE; ++n) {
                 const uint64_t mf = k::ngram_mixed(f, C.mult, n), mb = k::ngram_mixed(b, C.mult, n);
@@ -654,48 +644,52 @@ int main(int argc, char** argv) {
     const size_t hcd = (size_t) k::NG_HC_DIM, nd = (size_t) k::NG_N_EMBD;
     std::vector<float> dev_key(hcd), dev_value(nd), dev_gate(k::NG_HC), dev_gated(hcd), dev_norm(hcd),
         dev_conv(hcd), dev_res(hcd);
-    float *d_emb = nullptr, *d_hid = nullptr, *d_hist = nullptr, *d_nk = nullptr, *d_nq = nullptr,
-          *d_nc = nullptr, *d_ck = nullptr, *d_cv = nullptr, *d_cn = nullptr, *d_cr = nullptr;
-    uint8_t* d_kc = nullptr;
-    uint16_t *d_vb = nullptr, *d_c1 = nullptr;
-    float *d_g = nullptr, *d_v = nullptr, *d_gd = nullptr, *d_nm = nullptr, *d_co = nullptr;
-    ck(cudaMalloc(&d_emb, nd * 4), "emb");
-    ck(cudaMalloc(&d_hid, hcd * 4), "hid");
-    ck(cudaMalloc(&d_hist, (size_t) k::NG_HIST * hcd * 4), "hist");
-    ck(cudaMalloc(&d_nk, hcd * 4), "nk");
-    ck(cudaMalloc(&d_nq, hcd * 4), "nq");
-    ck(cudaMalloc(&d_nc, hcd * 4), "nc");
-    ck(cudaMalloc(&d_kc, key_codes.size()), "kc");
-    ck(cudaMalloc(&d_vb, value_bf16.size() * 2), "vb");
-    ck(cudaMalloc(&d_c1, conv1d_f16.size() * 2), "c1");
-    ck(cudaMalloc(&d_g, k::NG_HC * 4), "g");
-    ck(cudaMalloc(&d_v, nd * 4), "v");
-    ck(cudaMalloc(&d_gd, hcd * 4), "gd");
-    ck(cudaMalloc(&d_nm, hcd * 4), "nm");
-    ck(cudaMalloc(&d_co, hcd * 4), "co");
-    ck(cudaMalloc(&d_ck, hcd * 4), "ck");
-    ck(cudaMalloc(&d_cv, nd * 4), "cv");
-    ck(cudaMalloc(&d_cn, hcd * 4), "cn");
-    ck(cudaMalloc(&d_cr, hcd * 4), "cr");
+    struct DevPool {
+        std::vector<void*> ptrs;
+        ~DevPool() { for (void* p : ptrs) if (p) (void) cudaFree(p); }
+        template <typename T>
+        T* alloc(size_t bytes, const char* tag) {
+            void* p = nullptr;
+            ck(cudaMalloc(&p, bytes), tag);
+            ptrs.push_back(p);
+            return static_cast<T*>(p);
+        }
+    } dev_pool;
+    float* d_emb = dev_pool.alloc<float>(nd * 4, "emb");
+    float* d_hid = dev_pool.alloc<float>(hcd * 4, "hid");
+    float* d_hist = dev_pool.alloc<float>((size_t) k::NG_HIST * hcd * 4, "hist");
+    float* d_nk = dev_pool.alloc<float>(hcd * 4, "nk");
+    float* d_nq = dev_pool.alloc<float>(hcd * 4, "nq");
+    float* d_nc = dev_pool.alloc<float>(hcd * 4, "nc");
+    uint8_t* d_kc = dev_pool.alloc<uint8_t>(key_codes.size(), "kc");
+    uint16_t* d_vb = dev_pool.alloc<uint16_t>(value_bf16.size() * 2, "vb");
+    uint16_t* d_c1 = dev_pool.alloc<uint16_t>(conv1d_f16.size() * 2, "c1");
+    float* d_g = dev_pool.alloc<float>(k::NG_HC * 4, "g");
+    float* d_v = dev_pool.alloc<float>(nd * 4, "v");
+    float* d_gd = dev_pool.alloc<float>(hcd * 4, "gd");
+    float* d_nm = dev_pool.alloc<float>(hcd * 4, "nm");
+    float* d_co = dev_pool.alloc<float>(hcd * 4, "co");
+    float* d_ck = dev_pool.alloc<float>(hcd * 4, "ck");
+    float* d_cv = dev_pool.alloc<float>(nd * 4, "cv");
+    float* d_cr = dev_pool.alloc<float>(hcd * 4, "cr");
+    float* d_ks = dev_pool.alloc<float>(key_scales.size() * 4, "ks");
+    void* ple_ws = dev_pool.alloc<void>(k::ple_block_scratch_bytes(), "ple_block scratch");
     ck(cudaMemcpy(d_nk, cap.w_nk.data(), hcd * 4, cudaMemcpyHostToDevice), "cnk");
     ck(cudaMemcpy(d_nq, cap.w_nq.data(), hcd * 4, cudaMemcpyHostToDevice), "cnq");
     ck(cudaMemcpy(d_nc, cap.w_nc.data(), hcd * 4, cudaMemcpyHostToDevice), "cnc");
     ck(cudaMemcpy(d_kc, key_codes.data(), key_codes.size(), cudaMemcpyHostToDevice), "ckc");
     ck(cudaMemcpy(d_vb, value_bf16.data(), value_bf16.size() * 2, cudaMemcpyHostToDevice), "cvb");
     ck(cudaMemcpy(d_c1, conv1d_f16.data(), conv1d_f16.size() * 2, cudaMemcpyHostToDevice), "cc1");
+    ck(cudaMemcpy(d_ks, key_scales.data(), key_scales.size() * 4, cudaMemcpyHostToDevice), "cks");
 
     k::PleWeights w{};
     w.key_codes = d_kc;
-    w.key_scales = key_scales.data();   // uploaded per call below so the pointer is a device one
+    w.key_scales = d_ks;
     w.value_bf16 = d_vb;
     w.norm_key = d_nk;
     w.norm_query = d_nq;
     w.norm_conv = d_nc;
     w.conv1d_f16 = d_c1;
-    float* d_ks = nullptr;
-    ck(cudaMalloc(&d_ks, key_scales.size() * 4), "ks");
-    ck(cudaMemcpy(d_ks, key_scales.data(), key_scales.size() * 4, cudaMemcpyHostToDevice), "cks");
-    w.key_scales = d_ks;
 
     // Per-stage comparison.  Each stage the oracle records is a separate line, so a mismatch says WHICH part
     // of the block is wrong rather than only that the sum is.  The oracle writes each array token-major, so
@@ -724,8 +718,6 @@ int main(int argc, char** argv) {
         out.key = d_ck; out.value = d_cv; out.gate = d_g; out.gated = d_gd;
         out.normalized = d_nm; out.conv = d_co; out.result = d_cr;
         // the workspace is the caller's, and the sync the block used to do is now the caller's too
-    void* ple_ws = nullptr;
-    ck(cudaMalloc(&ple_ws, k::ple_block_scratch_bytes()), "ple_block scratch");
     if (t == 0) {
         const size_t bytes = (size_t) k::ple_block_scratch_bytes();
         ck(cudaMemset(ple_ws, 0xa5, bytes), "PLE prelaunch guard sentinel");
@@ -992,7 +984,6 @@ int main(int argc, char** argv) {
                 hist_state[r + (size_t) k::NG_HIST * c] = hist_state[(r + 1) + (size_t) k::NG_HIST * c];
         for (size_t c = 0; c < hcd; ++c)
             hist_state[((size_t) k::NG_HIST - 1) + (size_t) k::NG_HIST * c] = dev_norm[c];
-        cudaFree(ple_ws);
     }
 
     // ---- the trap that matters most: gated vs normalized as the conv input --------------------------
@@ -1002,8 +993,8 @@ int main(int argc, char** argv) {
     {
         const double rel_norm_gated = rel_l1(cap.gated.data(), cap.normalized.data(), hcd);
         std::printf("  %-52s %s (%.2f%% apart)\n", "normalized vs gated as the conv input is observable",
-                    rel_norm_gated > 0.05 ? "yes" : "*** NO ***", rel_norm_gated * 100);
-        if (!(rel_norm_gated > 0.05)) ++bad;
+                    gt(rel_norm_gated, 0.05) ? "yes" : "*** NO ***", rel_norm_gated * 100);
+        if (!gt(rel_norm_gated, 0.05)) ++bad;
     }
 
     // ---- the conv TAP ORDER: tap 0 reads the furthest back, not the current row ---------------------
@@ -1061,7 +1052,7 @@ int main(int argc, char** argv) {
         const size_t H = hcd, N = nd;
         std::vector<float> k_ref(H), q_ref(H), v_ref(N), gt_ref(k::NG_HC), gd_ref(H), nm_ref(H), cv_ref(H),
             rs_ref(H);
-        auto gnorm = [&](const float* x, const float* w, float* y, int n) {
+        auto gnorm = [&](const float* x, const float* w, float* y) {
             for (int c = 0; c < k::NG_HC; ++c) {
                 double sum = 0.0;
                 for (int d = 0; d < k::NG_N_EMBD; ++d) {
@@ -1073,7 +1064,6 @@ int main(int argc, char** argv) {
                 for (int d = 0; d < k::NG_N_EMBD; ++d)
                     y[c * k::NG_N_EMBD + d] = x[c * k::NG_N_EMBD + d] * scale * w[c * k::NG_N_EMBD + d];
             }
-            (void) n;
         };
         // The SAME history advance as the GPU loop, so the two are compared on identical inputs.
         std::vector<float> hist_ref = cap.hist;
@@ -1086,8 +1076,8 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < N; ++i) a += (double) cap.w_key[o * N + i] * (double) emb[i];
                 k_ref[o] = (float) a;
             }
-            gnorm(k_ref.data(), cap.w_nk.data(), k_ref.data(), k::NG_N_EMBD);
-            gnorm(hid, cap.w_nq.data(), q_ref.data(), k::NG_N_EMBD);
+            gnorm(k_ref.data(), cap.w_nk.data(), k_ref.data());
+            gnorm(hid, cap.w_nq.data(), q_ref.data());
             for (size_t o = 0; o < N; ++o) {
                 double a = 0;
                 for (size_t i = 0; i < N; ++i) a += (double) cap.w_value[o * N + i] * (double) emb[i];
@@ -1104,7 +1094,7 @@ int main(int argc, char** argv) {
             }
             for (size_t i = 0; i < H; ++i)
                 gd_ref[i] = v_ref[i % N] * gt_ref[i / N];
-            gnorm(gd_ref.data(), cap.w_nc.data(), nm_ref.data(), k::NG_N_EMBD);
+            gnorm(gd_ref.data(), cap.w_nc.data(), nm_ref.data());
             for (size_t c = 0; c < H; ++c) {
                 float acc = 0;
                 for (int kk = 0; kk < k::PLE_CONV_KERNEL; ++kk) {
@@ -1178,9 +1168,10 @@ int main(int argc, char** argv) {
             res += std::fabs((double) oc[c]);
             num += std::fabs((double) oc[c] - (double) dev_conv[c]);
         }
+        const double denom = terms > 1e-30 ? terms : 1e-30;
         std::printf("\n  conv_out (token %d) against the TERM magnitude, not the result: rel %.3e"
                     "   (|result|/|terms| = %.4f)\n",
-                    cap.nt - 1, num / terms, res / terms);
+                    cap.nt - 1, num / denom, res / denom);
     }
 
     std::printf("\nple_parity: %d failures (worst stage rel %.3e)\n", bad, worst_all);

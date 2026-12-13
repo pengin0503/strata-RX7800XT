@@ -1,4 +1,5 @@
-// src/ling32/ling32_spec.hpp - speculative decoding of Ling-3.2-Air (CUDA): the parameters and statistics of a speculative run, the device-resident record of the cycle (result record, sampling
+// src/ling32/ling32_spec.hpp - speculative decoding of Ling-3.2-Air (RX 7800 XT gfx1101 / ROCm 10.2 HIP):
+// the parameters and statistics of a speculative run, the device-resident record of the cycle (result record, sampling
 // config, the draft distributions q) and the device-side steps shared by every drafter: the on-GPU accept / rejection-sampling kernel, the KDA rollback after a rejected tail, the position advance
 // and the MTP drafting helpers.  The drafter is the upstream MTP layer of the sidecar (Ling-3.2-Air-MTP.strata); the engine runs it (ling32_engine.cu: update pass over the verify rows, K chained steps).
 #pragma once
@@ -42,13 +43,13 @@ struct SpecStats {
     long a0_n = 0, a0_hit = 0;     // cycles that drafted, and those whose first draft was accepted (alpha_0)
     long k_used[17] = {};          // verify lengths (drafts verified) per cycle
     double draft_ms = 0, verify_ms = 0;
-    double alpha0() const { return a0_n ? static_cast<double>(a0_hit) / a0_n : 0.0; }
-    double acceptance() const { return drafted ? static_cast<double>(accepted) / drafted : 0.0; }
-    double tokens_per_verify() const { return cycles ? static_cast<double>(committed) / cycles : 0.0; }
+    double alpha0() const noexcept { return a0_n ? static_cast<double>(a0_hit) / a0_n : 0.0; }
+    double acceptance() const noexcept { return drafted ? static_cast<double>(accepted) / drafted : 0.0; }
+    double tokens_per_verify() const noexcept { return cycles ? static_cast<double>(committed) / cycles : 0.0; }
 };
 
-// Device-resident scalars of the speculative cycle (one allocation, 64 B result record first so it can be copied to the host in one go)
-struct SpecDevState {
+// Device-resident scalars of the speculative cycle (one allocation, 64 B cache-line aligned result record first for single-transaction D2H DMA on RX 7800 XT)
+struct alignas(64) SpecDevState {
     int out[16];            // [0] accepted drafts a, [1..a+1] committed tokens (a drafts then the bonus), [10] drafts of the next block, [11] first-token flag, [12] n verified rows, [13..15] spare
     int nacc;               // rows of the last verify batch that are kept (a + 1)
     int hrow, grow;         // row of the final-normed hidden / of the conditioning rows that is the anchor position
@@ -57,7 +58,7 @@ struct SpecDevState {
     unsigned long long ctr; // Philox counter (one per cycle)
 };
 
-struct SpecCfgDev {
+struct alignas(32) SpecCfgDev {
     float temp, top_p;
     int top_k, block;
     unsigned long long seed;
@@ -84,13 +85,13 @@ public:
     void set_sampling(float temp, float top_p, int top_k, uint64_t seed);   // per request: the sampling of the draft and of the accept kernel (temp <= 0: greedy); restarts the Philox stream
     void set_nacc(int nacc, int hrow, int grow);      // enqueue: the kept rows and the anchor rows
 
-    SpecDevState* state() const { return d_st_; }
-    const SpecCfgDev* cfg_dev() const { return d_cfg_; }
+    SpecDevState* state() const noexcept { return d_st_; }
+    const SpecCfgDev* cfg_dev() const noexcept { return d_cfg_; }
     // the draft distributions q of the last block, device: q_tok [B][64], q_p [B][64], q_n [B]
-    const int* q_tok() const { return q_tok_; }
-    const float* q_p() const { return q_p_; }
-    const int* q_n() const { return q_n_; }
-    int block() const { return B_; }
+    const int* q_tok() const noexcept { return q_tok_; }
+    const float* q_p() const noexcept { return q_p_; }
+    const int* q_n() const noexcept { return q_n_; }
+    int block() const noexcept { return B_; }
     SpecParams params;
 
 private:

@@ -12,10 +12,7 @@ pub const ENV_STRATA_HIP_GRAPH: &str = "STRATA_HIP_GRAPH";
 pub const ENV_STRATA_HIP_VMM: &str = "STRATA_HIP_VMM";
 pub const ENV_STRATA_VERIFY_ASYNC_LAUNCH: &str = "STRATA_VERIFY_ASYNC_LAUNCH";
 pub const ENV_PAL_DISABLE_SDMA: &str = "PAL_DISABLE_SDMA";
-pub const ENV_STRATA_RDNA23_NO_PLE_MMAP: &str = "STRATA_RDNA23_NO_PLE_MMAP";
-pub const ENV_STRATA_RDNA23_SPEC: &str = "STRATA_RDNA23_SPEC";
 pub const ENV_STRATA_DRIVE_TEMP: &str = "STRATA_DRIVE_TEMP";
-pub const ENV_STRATA_NO_QWEN4_MEMORY_GUARD: &str = "STRATA_NO_QWEN4_MEMORY_GUARD";
 
 // PR #8737 blocked MTP flags on Win11 gfx1101 HIP
 pub const ENV_STRATA_MTP_COND_GRAPH: &str = "STRATA_MTP_COND_GRAPH";
@@ -29,6 +26,8 @@ pub const ENV_STRATA_SPEC_PROB: &str = "STRATA_SPEC_PROB";
 pub const ENV_STRATA_SPEC_PROB_GATE: &str = "STRATA_SPEC_PROB_GATE";
 pub const ENV_STRATA_MTP_2TIER_VOCAB: &str = "STRATA_MTP_2TIER_VOCAB";
 pub const ENV_STRATA_MTP_Q8_SM60: &str = "STRATA_MTP_Q8_SM60";
+pub const ENV_ROCM_PATH: &str = "ROCM_PATH";
+pub const ENV_LD_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 
 pub const BLOCKED_MTP_FLAGS: [(&str, &str); 3] = [
     (
@@ -148,22 +147,6 @@ where
             lookup(ENV_PAL_DISABLE_SDMA),
             "CP-DMA 16 GB/s 経路維持 (#12571) のため PAL_DISABLE_SDMA=1 を設定してください。",
         ),
-        check_exact_value(
-            ENV_STRATA_NO_QWEN4_MEMORY_GUARD,
-            "1",
-            lookup(ENV_STRATA_NO_QWEN4_MEMORY_GUARD),
-            "誤検知ガード回避 (#8676/#8413) のため STRATA_NO_QWEN4_MEMORY_GUARD=1 を設定してください。",
-        ),
-        check_unset_with_reason(
-            ENV_STRATA_RDNA23_NO_PLE_MMAP,
-            lookup(ENV_STRATA_RDNA23_NO_PLE_MMAP),
-            "0-SSD 維持（SSD フォールバック防止）のため未設定にしてください。",
-        ),
-        check_unset_with_reason(
-            ENV_STRATA_RDNA23_SPEC,
-            lookup(ENV_STRATA_RDNA23_SPEC),
-            "--spec-min-p が 0.20 へ暗黙クランプされるのを防ぐため未設定にしてください。",
-        ),
         check_unset_with_reason(
             ENV_STRATA_DRIVE_TEMP,
             lookup(ENV_STRATA_DRIVE_TEMP),
@@ -171,6 +154,96 @@ where
         ),
     ];
 
+    append_mtp_checks(&mut items, &lookup);
+
+    let ok = items.iter().all(|item| item.severity == CheckSeverity::Pass);
+    BootCheckReport { ok, items }
+}
+
+/// Ubuntu 24.04.5 LTS / ROCm 10.2 / RX 7800 XT (gfx1101) boot invariant verification.
+/// Checks shared gfx1101 invariants and ROCm `LD_LIBRARY_PATH` without requiring Windows WDDM-only flags.
+pub fn verify_current_linux_rocm102_env() -> BootCheckReport {
+    verify_linux_rocm102_env_with(|key| env::var(key).ok())
+}
+
+pub fn verify_linux_rocm102_env_with<F>(lookup: F) -> BootCheckReport
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut items = vec![
+        check_hw_queues(lookup(ENV_GPU_MAX_HW_QUEUES)),
+        check_unset_with_reason(
+            ENV_HSA_OVERRIDE_GFX_VERSION,
+            lookup(ENV_HSA_OVERRIDE_GFX_VERSION),
+            "ROCm 10.2 gfx1101 ネイティブ実行のため未設定にしてください。",
+        ),
+        check_exact_value(
+            ENV_STRATA_HC_Q8,
+            "0",
+            lookup(ENV_STRATA_HC_Q8),
+            "gfx1101 (#8345) では STRATA_HC_Q8=0 を明示設定してください。",
+        ),
+        check_exact_value(
+            ENV_STRATA_VERIFY_ASYNC_LAUNCH,
+            "0",
+            lookup(ENV_STRATA_VERIFY_ASYNC_LAUNCH),
+            "ROCm 10.2 (rocm-systems#17667) では STRATA_VERIFY_ASYNC_LAUNCH=0 を設定してください。",
+        ),
+        check_unset_with_reason(
+            ENV_STRATA_DRIVE_TEMP,
+            lookup(ENV_STRATA_DRIVE_TEMP),
+            "0-SSD 維持のため未設定にしてください。",
+        ),
+        check_rocm_ld_library_path(lookup(ENV_ROCM_PATH), lookup(ENV_LD_LIBRARY_PATH)),
+    ];
+
+    append_mtp_checks(&mut items, &lookup);
+
+    let ok = items.iter().all(|item| item.severity == CheckSeverity::Pass);
+    BootCheckReport { ok, items }
+}
+
+fn check_rocm_ld_library_path(rocm_path: Option<String>, ld_library_path: Option<String>) -> BootCheckItem {
+    let raw_root = rocm_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/opt/rocm")
+        .trim_end_matches('/');
+    let root = if raw_root.is_empty() { "/opt/rocm" } else { raw_root };
+    let want_lib = format!("{root}/lib");
+    let want_lib64 = format!("{root}/lib64");
+    let has_rocm_lib = ld_library_path
+        .as_deref()
+        .map(|ld| {
+            ld.split(':')
+                .map(|e| e.trim().trim_end_matches('/'))
+                .any(|e| e == want_lib || e == want_lib64)
+        })
+        .unwrap_or(false);
+    if has_rocm_lib {
+        BootCheckItem {
+            key: ENV_LD_LIBRARY_PATH,
+            severity: CheckSeverity::Pass,
+            actual: ld_library_path,
+            expected: "$ROCM_PATH/lib or $ROCM_PATH/lib64",
+            message_ja: format!("LD_LIBRARY_PATH に ROCm 10.2 ライブラリ経路 ({want_lib} / {want_lib64}) を確認しました（正常）。"),
+        }
+    } else {
+        BootCheckItem {
+            key: ENV_LD_LIBRARY_PATH,
+            severity: CheckSeverity::Error,
+            actual: ld_library_path,
+            expected: "$ROCM_PATH/lib or $ROCM_PATH/lib64",
+            message_ja: format!("LD_LIBRARY_PATH に {want_lib} または {want_lib64} を含めてください（ROCm 10.2 共有ライブラリ解決）。"),
+        }
+    }
+}
+
+fn append_mtp_checks<F>(items: &mut Vec<BootCheckItem>, lookup: &F)
+where
+    F: Fn(&str) -> Option<String>,
+{
     for &(mtp_key, mtp_reason) in &BLOCKED_MTP_FLAGS {
         items.push(check_unset_or_off(mtp_key, lookup(mtp_key), mtp_reason));
     }
@@ -241,9 +314,6 @@ where
             message_ja: "STRATA_MTP_2TIER_VOCAB=1 は STRATA_MTP_Q8_SM60=1 と併用できません（PR #8737 mtp.cpp:1168）。".to_string(),
         });
     }
-
-    let ok = items.iter().all(|item| item.severity == CheckSeverity::Pass);
-    BootCheckReport { ok, items }
 }
 
 fn check_hw_queues(actual: Option<String>) -> BootCheckItem {
@@ -368,7 +438,6 @@ mod tests {
         env.insert(ENV_STRATA_HIP_VMM, "0");
         env.insert(ENV_STRATA_VERIFY_ASYNC_LAUNCH, "0");
         env.insert(ENV_PAL_DISABLE_SDMA, "1");
-        env.insert(ENV_STRATA_NO_QWEN4_MEMORY_GUARD, "1");
         env
     }
 
@@ -381,8 +450,8 @@ mod tests {
         let ok_env = nominal_v0229_env();
         let rep = run_map(&ok_env);
         assert!(rep.ok, "expected pass, got errors: {:?}", rep.errors());
-        assert_eq!(rep.items.len(), 14);
-        assert!(rep.summary_ja().contains("全14項目正常"));
+        assert_eq!(rep.items.len(), 11);
+        assert!(rep.summary_ja().contains("全11項目正常"));
         assert!(verify_env_with(|k| ok_env.get(k).map(|v| (*v).to_string())).ok);
         assert!(verify_p0_extended_env_with(|k| ok_env.get(k).map(|v| (*v).to_string())).ok);
     }
@@ -395,7 +464,6 @@ mod tests {
             ENV_STRATA_HIP_VMM,
             ENV_STRATA_VERIFY_ASYNC_LAUNCH,
             ENV_PAL_DISABLE_SDMA,
-            ENV_STRATA_NO_QWEN4_MEMORY_GUARD,
         ] {
             let mut env = nominal_v0229_env();
             env.remove(required_key);
@@ -411,8 +479,6 @@ mod tests {
             (ENV_GPU_MAX_HW_QUEUES, "1"),
             (ENV_GPU_MAX_HW_QUEUES, "6"),
             (ENV_HSA_OVERRIDE_GFX_VERSION, "11.0.1"),
-            (ENV_STRATA_RDNA23_NO_PLE_MMAP, "1"),
-            (ENV_STRATA_RDNA23_SPEC, "1"),
             (ENV_STRATA_DRIVE_TEMP, "1"),
         ] {
             let mut env = nominal_v0229_env();
@@ -486,7 +552,22 @@ mod tests {
         let mut env = nominal_v0229_env();
         env.insert(ENV_GPU_MAX_HW_QUEUES, "   ");
         env.insert(ENV_STRATA_DRIVE_TEMP, "\t");
-        env.insert(ENV_STRATA_RDNA23_SPEC, "");
         assert!(run_map(&env).ok);
+    }
+
+    #[test]
+    fn verifies_linux_rocm102_invariants_and_ld_library_path() {
+        let mut env = BTreeMap::new();
+        env.insert(ENV_STRATA_HC_Q8, "0");
+        env.insert(ENV_STRATA_VERIFY_ASYNC_LAUNCH, "0");
+        env.insert(ENV_ROCM_PATH, "/opt/rocm-10.2");
+        env.insert(ENV_LD_LIBRARY_PATH, "/opt/rocm-10.2/lib:/usr/local/lib");
+        let rep = verify_linux_rocm102_env_with(|k| env.get(k).map(|v| (*v).to_string()));
+        assert!(rep.ok, "expected pass, got errors: {:?}", rep.errors());
+
+        env.remove(ENV_LD_LIBRARY_PATH);
+        let rep_missing_ld = verify_linux_rocm102_env_with(|k| env.get(k).map(|v| (*v).to_string()));
+        assert!(!rep_missing_ld.ok);
+        assert_eq!(rep_missing_ld.errors()[0].key, ENV_LD_LIBRARY_PATH);
     }
 }

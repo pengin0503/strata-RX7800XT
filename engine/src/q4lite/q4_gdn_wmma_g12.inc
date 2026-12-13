@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
     if (threadIdx.x < S) sgam[threadIdx.x] = gamma[threadIdx.x];
     const float out_scale = rsqrtf((float) S);
     GwChunk cur;
-    if (H16) gw12_load16(cur, hh, gate, beta, tp, 0, T, vh, qh); else gw_load(cur, hf, gate, beta, tp, 0, T, vh, qh);
+    if (H16) gw12_load16(cur, hh, gate, beta, tp, 0, T, vh, qh); else gw_load(cur, hf, nullptr, gate, beta, tp, 0, T, vh, qh);
     unsigned touched = 0;
     gw_f4 z0 = {}, z1 = {};
     auto store_rows = [&](int64_t c0) {
@@ -257,7 +257,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
         }
         if (t0 + GW_CK < T) {
             if (H16) gw12_load16(cur, hh, gate, beta, tp, t0 + GW_CK, T, vh, qh);
-            else gw_load(cur, hf, gate, beta, tp, t0 + GW_CK, T, vh, qh);
+            else gw_load(cur, hf, nullptr, gate, beta, tp, t0 + GW_CK, T, vh, qh);
         }
         const unsigned touch_now = H16 ? gw12_touch16(hh, z, t0 + GW_AHEAD * GW_CK, T, vh, qh)
                                        : gw_touch(hf, z, t0 + GW_AHEAD * GW_CK, T, vh, qh);

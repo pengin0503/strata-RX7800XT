@@ -1,7 +1,13 @@
 #![cfg(feature = "rx7800xt-custom")]
 
 //! System tray health indicator, Japanese tooltip formatter, and unified 6-field
-//! telemetry snapshot for RX 7800 XT (ADLX+DXGI -> HWiNFO64 -> unavailable).
+//! telemetry snapshot for RX 7800 XT (ADLX+DXGI / Linux sysfs -> HWiNFO64 -> unavailable).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const AMD_VENDOR_ID_HEX: &str = "0x1002";
+pub const RX7800XT_DEVICE_ID_HEX: &str = "0x747e";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HealthLevel {
@@ -13,27 +19,28 @@ pub enum HealthLevel {
 
 impl HealthLevel {
     pub fn from_snapshot(s: &HealthSnapshot) -> Self {
+        let t_mem = s.t_mem_c.filter(|v| v.is_finite());
         if s.reboot_required || !s.zero_ssd_ok || s.vram_used_mib > 14_500 {
             return Self::Red;
         }
-        if let Some(t_mem) = s.t_mem_c {
-            if t_mem >= 94.0 {
+        if let Some(temp) = t_mem {
+            if temp >= 94.0 {
                 return Self::Red;
             }
         }
         if s.vram_used_mib >= 13_824 {
             return Self::Orange;
         }
-        if let Some(t_mem) = s.t_mem_c {
-            if t_mem >= 90.0 {
+        if let Some(temp) = t_mem {
+            if temp >= 90.0 {
                 return Self::Orange;
             }
         }
         if s.vram_used_mib >= 13_000 || s.sdma_inflight > 0 {
             return Self::Yellow;
         }
-        if let Some(t_mem) = s.t_mem_c {
-            if t_mem >= 86.0 {
+        if let Some(temp) = t_mem {
+            if temp >= 86.0 {
                 return Self::Yellow;
             }
         }
@@ -124,6 +131,7 @@ pub fn format_tray_tooltip(snapshot: &HealthSnapshot) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetrySource {
     AdlxDxgi,
+    LinuxSysfs,
     Hwinfo64,
     Unavailable,
 }
@@ -132,6 +140,7 @@ impl TelemetrySource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AdlxDxgi => "adlx+dxgi",
+            Self::LinuxSysfs => "linux-sysfs",
             Self::Hwinfo64 => "hwinfo64",
             Self::Unavailable => "unavailable",
         }
@@ -251,6 +260,117 @@ pub fn format_tray_tooltip_telemetry(t: &TelemetrySnapshot) -> String {
     extra.join(" | ")
 }
 
+/// Locate the discrete RX 7800 XT (`0x1002:0x747e`) DRM card under `<sys_root>/class/drm/card*`,
+/// strictly ignoring integrated GPUs such as the Ryzen 7 9700X iGPU.
+pub fn find_rx7800xt_drm_card(sys_root: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(sys_root.join("class/drm")).ok()?;
+    let mut cards: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("card") else { continue };
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(idx) = rest.parse::<u32>() else { continue };
+        cards.push((idx, entry.path()));
+    }
+    cards.sort_by_key(|(idx, _)| *idx);
+    for (_, card_path) in cards {
+        let dev = card_path.join("device");
+        let vendor = fs::read_to_string(dev.join("vendor")).ok();
+        let device = fs::read_to_string(dev.join("device")).ok();
+        let is_amd = vendor
+            .as_deref()
+            .map(|v| v.trim().eq_ignore_ascii_case(AMD_VENDOR_ID_HEX))
+            .unwrap_or(false);
+        let is_7800xt = device
+            .as_deref()
+            .map(|d| d.trim().eq_ignore_ascii_case(RX7800XT_DEVICE_ID_HEX))
+            .unwrap_or(false);
+        if is_amd && is_7800xt {
+            return Some(card_path);
+        }
+    }
+    None
+}
+
+fn read_hwmon_power_and_mem_temp(dev_dir: &Path) -> (Option<f32>, Option<f32>) {
+    let Ok(hwmons) = fs::read_dir(dev_dir.join("hwmon")) else {
+        return (None, None);
+    };
+    let mut tbp_watts: Option<f32> = None;
+    let mut t_mem_c: Option<f32> = None;
+    for entry in hwmons.flatten() {
+        let hwmon = entry.path();
+        if tbp_watts.is_none() {
+            for power_file in ["power1_average", "power1_input"] {
+                if let Ok(raw) = fs::read_to_string(hwmon.join(power_file)) {
+                    if let Ok(uw) = raw.trim().parse::<u64>() {
+                        let w = (uw as f64 / 1_000_000.0) as f32;
+                        if w.is_finite() && w >= 0.0 {
+                            tbp_watts = Some(w);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if t_mem_c.is_none() {
+            for idx in 1..=8 {
+                let label_path = hwmon.join(format!("temp{idx}_label"));
+                let Ok(label) = fs::read_to_string(&label_path) else { continue };
+                if label.trim().eq_ignore_ascii_case("mem") {
+                    if let Ok(raw) = fs::read_to_string(hwmon.join(format!("temp{idx}_input"))) {
+                        if let Ok(mc) = raw.trim().parse::<i64>() {
+                            let c = (mc as f64 / 1_000.0) as f32;
+                            if c.is_finite() && c > 0.0 && c <= 150.0 {
+                                t_mem_c = Some(c);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (tbp_watts, t_mem_c)
+}
+
+/// Non-blocking Linux sysfs telemetry poll targeting exclusively the discrete RX 7800 XT (`0x747e`).
+pub fn read_linux_sysfs_telemetry(sys_root: &Path) -> Option<TelemetrySnapshot> {
+    let card = find_rx7800xt_drm_card(sys_root)?;
+    let dev = card.join("device");
+    let used_mib = fs::read_to_string(dev.join("mem_info_vram_used"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|b| u32::try_from(b / (1024 * 1024)).unwrap_or(u32::MAX))
+        .unwrap_or(0);
+    let total_mib = fs::read_to_string(dev.join("mem_info_vram_total"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|b| u32::try_from(b / (1024 * 1024)).unwrap_or(u32::MAX))
+        .unwrap_or(16_384);
+    let (tbp_watts, t_mem_c) = read_hwmon_power_and_mem_temp(&dev);
+    let health = HealthSnapshot {
+        vram_used_mib: used_mib,
+        vram_budget_mib: total_mib,
+        zero_ssd_ok: true,
+        sdma_inflight: 0,
+        t_mem_c,
+        jpy_per_1m_out: None,
+        reboot_required: false,
+    };
+    Some(TelemetrySnapshot {
+        source: TelemetrySource::LinuxSysfs,
+        tbp_watts,
+        t_mem_c,
+        vram_global_used_mib: used_mib,
+        dxgi_budget_mib: total_mib,
+        ladder_state: HealthLevel::from_snapshot(&health),
+        session_jpy: 0.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +482,42 @@ mod tests {
         assert!(js.contains("\"tbp_watts\":null"));
         assert!(js.contains("\"t_mem_c\":null"));
         assert!(js.contains("\"session_jpy\":0.0000"));
+    }
+
+    #[test]
+    fn non_finite_t_mem_does_not_falsely_escalate_health_level() {
+        let mut snap = HealthSnapshot::healthy_default();
+        snap.t_mem_c = Some(f32::INFINITY);
+        assert_eq!(HealthLevel::from_snapshot(&snap), HealthLevel::Green);
+    }
+
+    #[test]
+    fn linux_sysfs_telemetry_picks_rx7800xt_and_ignores_igpu() {
+        let root = std::env::temp_dir().join(format!("strata-ht-sysfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let igpu = root.join("class/drm/card0/device");
+        fs::create_dir_all(&igpu).unwrap();
+        fs::write(igpu.join("vendor"), "0x1002\n").unwrap();
+        fs::write(igpu.join("device"), "0x164e\n").unwrap();
+
+        let dgpu = root.join("class/drm/card1/device");
+        let hwmon = dgpu.join("hwmon/hwmon3");
+        fs::create_dir_all(&hwmon).unwrap();
+        fs::write(dgpu.join("vendor"), "0x1002\n").unwrap();
+        fs::write(dgpu.join("device"), "0x747e\n").unwrap();
+        fs::write(dgpu.join("mem_info_vram_used"), (12_288u64 * 1024 * 1024).to_string()).unwrap();
+        fs::write(dgpu.join("mem_info_vram_total"), (16_384u64 * 1024 * 1024).to_string()).unwrap();
+        fs::write(hwmon.join("power1_average"), "195000000\n").unwrap();
+        fs::write(hwmon.join("temp3_label"), "mem\n").unwrap();
+        fs::write(hwmon.join("temp3_input"), "80000\n").unwrap();
+
+        let snap = read_linux_sysfs_telemetry(&root).expect("rx7800xt sysfs snapshot");
+        assert_eq!(snap.source, TelemetrySource::LinuxSysfs);
+        assert_eq!(snap.vram_global_used_mib, 12_288);
+        assert_eq!(snap.dxgi_budget_mib, 16_384);
+        assert_eq!(snap.tbp_watts, Some(195.0));
+        assert_eq!(snap.t_mem_c, Some(80.0));
+        assert_eq!(snap.ladder_state, HealthLevel::Green);
+        let _ = fs::remove_dir_all(&root);
     }
 }

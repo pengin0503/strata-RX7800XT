@@ -99,11 +99,8 @@ private:
 // Wave AA (AA-9, upstream PR #8285): opt-in elastic MTP initial-KV sizing helper (STRATA_Q4_ELASTIC_MTP=1, default OFF, ΔKLD = 0.0).
 // Sizes upfront MTP drafter KV cells to min(max_ctx, max(256, kv_init_cells)) so 16 GB GPUs save ~240 MiB (128K) to ~496 MiB (256K) upfront VRAM.
 inline bool q4_elastic_mtp_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_Q4_ELASTIC_MTP");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
-    }();
-    return on;
+    const char* e = std::getenv("STRATA_Q4_ELASTIC_MTP");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
 inline int64_t q4_elastic_mtp_init_cells(int64_t max_ctx, int64_t kv_init_cells) {

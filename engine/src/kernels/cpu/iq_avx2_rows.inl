@@ -51,6 +51,10 @@ inline float row_dot_ggml_one(const uint8_t* row, int nblocks, const block_q8_K*
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk, pf);
+        if (i + 2 < nblocks) {
+            _mm_prefetch((const char*) (y[i + 2].qs), _MM_HINT_T0);
+            _mm_prefetch((const char*) (y[i + 2].qs + 128), _MM_HINT_T0);
+        }
         __m256i sums[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
         for (int j = 0; j < 4; ++j)
             for (int half = 0; half < 2; ++half) {
@@ -71,9 +75,14 @@ inline float row_dot_ggml_one(const uint8_t* row, int nblocks, const block_q8_K*
 template <int TY> STRATA_ROWS_FN
 void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const block_q8_K* y, float* ff,
                  int r0, int r1) {
+    const int nb = n / QK_K;
     for (int r = r0; r < r1; ++r) {
-        const float g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, n / QK_K, y);
-        const float u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, n / QK_K, y);
+        if (r + 1 < r1) {
+            _mm_prefetch((const char*) (blob + (size_t) (r + 1) * gu_row), _MM_HINT_T1);
+            _mm_prefetch((const char*) (blob + up_off + (size_t) (r + 1) * gu_row), _MM_HINT_T1);
+        }
+        const float g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, nb, y);
+        const float u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, nb, y);
         ff[r] = (g / (1.f + std::exp(-g))) * u;
     }
 }
@@ -81,15 +90,18 @@ void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
 template <int TY, int NT, bool EX = false> STRATA_ROWS_FN
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const int pf = prefetch_distance();
-    __m256 accf[NT];
+    alignas(64) __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk, pf);
+        if (i + 1 < nblocks) {
+            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+        }
         // EX: independent integer accumulators a token (A of them) cut the dependent madd+add chain from eight steps to 8/A -
         // few tokens have too little else in flight to hide it (integer sums, the same bits)
         constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : 1;
-        __m256i acci[NT][A];
+        alignas(64) __m256i acci[NT][A];
         for (int t = 0; t < NT; ++t)
             for (int a = 0; a < A; ++a) acci[t][a] = _mm256_setzero_si256();
         for (int j = 0; j < 4; ++j) {
@@ -124,21 +136,21 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
 // a maddubs, a madd and an add per half, into alternating accumulators.
 template <int NT, bool GGML> STRATA_ROWS_FN
 inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
-    static const uint8_t bit_sel[32] = {
+    alignas(64) static constexpr uint8_t bit_sel[32] = {
         1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80, 1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80,
         1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80, 1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80 };
-    static const char shuf_even[32] = {   // sign bits of u16 0,1,2,3 (even bytes of the sign register)
+    alignas(64) static constexpr char shuf_even[32] = {   // sign bits of u16 0,1,2,3 (even bytes of the sign register)
         0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2,
         4, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6 };
-    static const char shuf_odd[32] = {    // sign bits of u16 4,5,6,7
+    alignas(64) static constexpr char shuf_odd[32] = {    // sign bits of u16 4,5,6,7
         8, 8, 8, 8, 8, 8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10,
         12, 12, 12, 12, 12, 12, 12, 12, 14, 14, 14, 14, 14, 14, 14, 14 };
-    static const uint8_t bit_help[32] = {  // 0x80 when the 4-bit index has odd popcount (parity bit 7)
+    alignas(64) static constexpr uint8_t bit_help[32] = {  // 0x80 when the 4-bit index has odd popcount (parity bit 7)
         0x00, (uint8_t) 0x80, (uint8_t) 0x80, 0x00, (uint8_t) 0x80, 0x00, 0x00, (uint8_t) 0x80,
         (uint8_t) 0x80, 0x00, 0x00, (uint8_t) 0x80, 0x00, (uint8_t) 0x80, (uint8_t) 0x80, 0x00,
         0x00, (uint8_t) 0x80, (uint8_t) 0x80, 0x00, (uint8_t) 0x80, 0x00, 0x00, (uint8_t) 0x80,
         (uint8_t) 0x80, 0x00, 0x00, (uint8_t) 0x80, 0x00, (uint8_t) 0x80, (uint8_t) 0x80, 0x00 };
-    static const uint8_t k_sc_shuffle[128] = {  // half h -> scale bytes 2h (lanes 0-7), 2h+1 (lanes 8-15)
+    alignas(64) static constexpr uint8_t k_sc_shuffle[128] = {  // half h -> scale bytes 2h (lanes 0-7), 2h+1 (lanes 8-15)
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
         4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
@@ -147,26 +159,29 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
         10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11,
         12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13,
         14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15 };
-    const __m256i bsel = _mm256_loadu_si256((const __m256i*) bit_sel);
-    const __m256i shev = _mm256_loadu_si256((const __m256i*) shuf_even);
-    const __m256i shod = _mm256_loadu_si256((const __m256i*) shuf_odd);
-    const __m256i bhelp = _mm256_loadu_si256((const __m256i*) bit_help);
+    const __m256i bsel = _mm256_load_si256((const __m256i*) bit_sel);
+    const __m256i shev = _mm256_load_si256((const __m256i*) shuf_even);
+    const __m256i shod = _mm256_load_si256((const __m256i*) shuf_odd);
+    const __m256i bhelp = _mm256_load_si256((const __m256i*) bit_help);
     const __m256i m511 = _mm256_set1_epi16(511);
     const __m128i m4 = _mm_set1_epi8(0xf), m1 = _mm_set1_epi8(1);
     const __m256i one8 = _mm256_set1_epi8(1);
     const int pf = prefetch_distance();
 
-    __m256 accf[NT];
+    alignas(64) __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * 74;
         rows_ahead(blk, pf);
+        if (i + 1 < nblocks) {
+            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+        }
         // the 8 scale bytes -> 16 half-scales of 2*s+1, interleaved [a0, b0, a1, b1, ...] (ggml's unpack)
         __m128i st = _mm_set1_epi64x((long long) u64(blk + 66));
         st = _mm_unpacklo_epi8(_mm_and_si128(st, m4), _mm_and_si128(_mm_srli_epi16(st, 4), m4));
         const __m128i scales = _mm_add_epi8(_mm_slli_epi16(st, 1), m1);
         constexpr int CH = GGML ? 4 : 2;   // (EX: four independent integer chains a token)
-        __m256i acc[NT][CH];
+        alignas(64) __m256i acc[NT][CH];
         for (int t = 0; t < NT; ++t)
             for (int c = 0; c < CH; ++c) acc[t][c] = _mm256_setzero_si256();
         for (int jj = 0; jj < 2; ++jj) {   // 128 values (16 u16) per step
@@ -177,7 +192,7 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                 _mm256_shuffle_epi8(bhelp, _mm256_xor_si256(p7, p3)));  // + the parity sign bit 7
             const __m256i s01 = _mm256_broadcastsi128_si256(_mm256_castsi256_si128(fsb)); // u16 0-7
             const __m256i s23 = _mm256_broadcastsi128_si256(_mm256_extracti128_si256(fsb, 1)); // u16 8-15
-            alignas(32) uint16_t gi[16];
+            alignas(64) uint16_t gi[16];
             _mm256_store_si256((__m256i*) gi, _mm256_and_si256(q2, m511));
             for (int h = 0; h < 4; ++h) {   // the four 32-value halves of this group
                 const int H = 4 * jj + h;   // global half index -> scales byte pair
@@ -189,7 +204,7 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                 const __m256i sgn = _mm256_or_si256(
                     _mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);
                 const __m256i sc = _mm256_cvtepi8_epi16(
-                    _mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + H)));
+                    _mm_shuffle_epi8(scales, _mm_load_si128((const __m128i*) k_sc_shuffle + H)));
                 const int off = 128 * jj + 32 * h;
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
@@ -198,8 +213,9 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                 }
             }
         }
+        const float d_blk = h2f(u16(blk));
         for (int t = 0; t < NT; ++t) {
-            const float d = h2f(u16(blk)) * (GGML ? y[t][i].d : 0.125f);
+            const float d = d_blk * (GGML ? y[t][i].d : 0.125f);
             const float scale = GGML ? d : d * y[t][i].d;
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(scale),
                 _mm256_cvtepi32_ps(CH == 4 ? _mm256_add_epi32(_mm256_add_epi32(acc[t][0], acc[t][1]), _mm256_add_epi32(acc[t][2], acc[t][3]))
@@ -222,10 +238,17 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
 // the pair sums maddubs(1, q8) of every 32-value chunk of an activation: 16 int16 a chunk, 8 chunks a block
 STRATA_ROWS_FN inline void iq1m_pre_build(const block_q8_K* y, int nblocks, int16_t* p) {
     const __m256i one8 = _mm256_set1_epi8(1);
-    for (int i = 0; i < nblocks; ++i)
-        for (int c = 0; c < 8; ++c)
-            _mm256_storeu_si256((__m256i*) (p + ((size_t) i * 8 + c) * 16),
-                                _mm256_maddubs_epi16(one8, _mm256_loadu_si256((const __m256i*) (y[i].qs + 32 * c))));
+    for (int i = 0; i < nblocks; ++i) {
+        if (i + 2 < nblocks) _mm_prefetch((const char*) y[i + 2].qs, _MM_HINT_T0);
+        int16_t* dst = p + (size_t) i * 128;
+        const int8_t* src = y[i].qs;
+        for (int c = 0; c < 8; c += 2) {
+            _mm256_storeu_si256((__m256i*) (dst + c * 16),
+                                _mm256_maddubs_epi16(one8, _mm256_loadu_si256((const __m256i*) (src + 32 * c))));
+            _mm256_storeu_si256((__m256i*) (dst + (c + 1) * 16),
+                                _mm256_maddubs_epi16(one8, _mm256_loadu_si256((const __m256i*) (src + 32 * c + 32))));
+        }
+    }
 }
 
 template <int NT> STRATA_ROWS_FN
@@ -237,7 +260,7 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
     const __m256i nib_shift = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
     const __m256i m7 = _mm256_set1_epi32(7), m8 = _mm256_set1_epi32(8);
     const int pf = prefetch_distance();
-    __m256 acc1[NT], acc2[NT];
+    alignas(64) __m256 acc1[NT], acc2[NT];
     for (int t = 0; t < NT; ++t) acc1[t] = acc2[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * 56;
@@ -254,7 +277,7 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
         __m256i sidx2 = _mm256_add_epi8(sidx1, _mm256_set1_epi8(8));
         // the block's four 64-value steps decoded once into a small stack frame, then each token runs over them with two
         // accumulators in registers (NT tokens' worth of accumulators and decode together do not fit 16 registers)
-        struct Dec { __m256i a1, g1, a2, g2, sa, sb, ssa, ssb; };
+        struct alignas(32) Dec { __m256i a1, g1, a2, g2, sa, sb, ssa, ssb; };
         Dec dec[4];
         for (int it = 0; it < 4; ++it) {
             const __m256i v8 = _mm256_srlv_epi32(_mm256_set1_epi32((int) u32(qh + 4 * it)), nib_shift);   // group k's qh nibble
@@ -278,21 +301,23 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
         }
         const float dx = h2f(d16);
         for (int t = 0; t < NT; ++t) {
-            __m256i s1 = _mm256_setzero_si256(), s2 = _mm256_setzero_si256();
+            __m256i s1a = _mm256_setzero_si256(), s1b = _mm256_setzero_si256();
+            __m256i s2a = _mm256_setzero_si256(), s2b = _mm256_setzero_si256();
             for (int it = 0; it < 4; ++it) {
                 const Dec& dc = dec[it];
                 const __m256i q8a = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * it));
                 const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * it + 32));
                 const __m256i dot1 = _mm256_maddubs_epi16(dc.a1, _mm256_sign_epi8(q8a, dc.g1));
                 const __m256i dot2 = _mm256_maddubs_epi16(dc.a2, _mm256_sign_epi8(q8b, dc.g2));
-                s1 = _mm256_add_epi32(s1, _mm256_add_epi32(_mm256_madd_epi16(dot1, dc.sa), _mm256_madd_epi16(dot2, dc.sb)));
+                s1a = madd_add(s1a, dot1, dc.sa);
+                s1b = madd_add(s1b, dot2, dc.sb);
                 const int16_t* pp = P[t] + ((size_t) i * 8 + 2 * it) * 16;
-                s2 = _mm256_add_epi32(s2, _mm256_add_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) pp), dc.ssa),
-                                                           _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) (pp + 16)), dc.ssb)));
+                s2a = madd_add(s2a, _mm256_loadu_si256((const __m256i*) pp), dc.ssa);
+                s2b = madd_add(s2b, _mm256_loadu_si256((const __m256i*) (pp + 16)), dc.ssb);
             }
             const __m256 d = _mm256_set1_ps(y[t][i].d * dx);
-            acc1[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s1), acc1[t]);
-            acc2[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s2), acc2[t]);
+            acc1[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(_mm256_add_epi32(s1a, s1b)), acc1[t]);
+            acc2[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(_mm256_add_epi32(s2a, s2b)), acc2[t]);
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = ggml_hsum8(acc1[t]) + 0.125f * ggml_hsum8(acc2[t]);
@@ -313,16 +338,20 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     const int16_t* aux[NT] = {};
-    if constexpr (TY == 29) {   // (IQ1_M's activation pair sums, once for the rows of this call)
-        static thread_local std::vector<int16_t> pre;
-        pre.resize((size_t) NT * nb * 128);
+    if constexpr (TY == 29) {   // (IQ1_M's activation pair sums, once for the rows of this call; 64B-aligned zero-alloc scratch)
+        static thread_local AlignedScratch<int16_t> pre;
+        int16_t* pdata = pre.ensure((size_t) NT * nb * 128);
         for (int t = 0; t < NT; ++t) {
-            iq1m_pre_build(y[t], nb, pre.data() + (size_t) t * nb * 128);
-            aux[t] = pre.data() + (size_t) t * nb * 128;
+            iq1m_pre_build(y[t], nb, pdata + (size_t) t * nb * 128);
+            aux[t] = pdata + (size_t) t * nb * 128;
         }
     }
-    float g[NT], u[NT];
+    alignas(64) float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
+        if (r + 1 < r1) {
+            _mm_prefetch((const char*) (blob + (size_t) (r + 1) * gu_row), _MM_HINT_T1);
+            _mm_prefetch((const char*) (blob + up_off + (size_t) (r + 1) * gu_row), _MM_HINT_T1);
+        }
         row_dot_any<TY, NT, EX>(blob + (size_t) r * gu_row, nb, y, g, aux);
         row_dot_any<TY, NT, EX>(blob + up_off + (size_t) r * gu_row, nb, y, u, aux);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
@@ -335,16 +364,17 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     const int16_t* aux[NT] = {};
-    if constexpr (TY == 29) {   // (IQ1_M's activation pair sums, once for the rows of this call)
-        static thread_local std::vector<int16_t> pre;
-        pre.resize((size_t) NT * nb * 128);
+    if constexpr (TY == 29) {   // (IQ1_M's activation pair sums, once for the rows of this call; 64B-aligned zero-alloc scratch)
+        static thread_local AlignedScratch<int16_t> pre;
+        int16_t* pdata = pre.ensure((size_t) NT * nb * 128);
         for (int t = 0; t < NT; ++t) {
-            iq1m_pre_build(y[t], nb, pre.data() + (size_t) t * nb * 128);
-            aux[t] = pre.data() + (size_t) t * nb * 128;
+            iq1m_pre_build(y[t], nb, pdata + (size_t) t * nb * 128);
+            aux[t] = pdata + (size_t) t * nb * 128;
         }
     }
-    float res[NT];
+    alignas(64) float res[NT];
     for (int r = r0; r < r1; ++r) {
+        if (r + 1 < r1) _mm_prefetch((const char*) (w + (size_t) (r + 1) * row_bytes), _MM_HINT_T1);
         row_dot_any<TY, NT, EX>(w + (size_t) r * row_bytes, nb, y, res, aux);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
@@ -360,14 +390,22 @@ constexpr int kWideTokens = 64;
 
 STRATA_ROWS_FN inline void wide_prep(const block_q8_K* y, int nb, uint8_t* u) {
     const __m256i flip = _mm256_set1_epi8((char) 0x80);
-    for (int i = 0; i < nb; ++i)
-        for (int c = 0; c < 8; ++c)
-            _mm256_storeu_si256((__m256i*) (u + (size_t) i * 256 + 32 * c),
-                                _mm256_xor_si256(_mm256_loadu_si256((const __m256i*) (y[i].qs + 32 * c)), flip));
+    for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) _mm_prefetch((const char*) y[i + 2].qs, _MM_HINT_T0);
+        uint8_t* dst = u + (size_t) i * 256;
+        const int8_t* src = y[i].qs;
+        for (int c = 0; c < 8; c += 2) {
+            _mm256_store_si256((__m256i*) (dst + 32 * c),
+                               _mm256_xor_si256(_mm256_loadu_si256((const __m256i*) (src + 32 * c)), flip));
+            _mm256_store_si256((__m256i*) (dst + 32 * c + 32),
+                               _mm256_xor_si256(_mm256_loadu_si256((const __m256i*) (src + 32 * c + 32)), flip));
+        }
+    }
 }
 
 template <int TY> STRATA_ROWS_FN
 void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
+    if (T <= 0 || r0 >= r1 || n < 0) return;
     // tokens in tiles of kTile and rows in groups of kRows: a tile's activation slice of one block (kTile * 256 B) and the group's
     // accumulators (kRows * kTile * 32 B) stay in L1 while the group's rows go past, the tile's whole activation in L2
 #ifndef STRATA_WIDE_TILE
@@ -378,10 +416,11 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
 #endif
     constexpr int kTile = STRATA_WIDE_TILE, kRows = STRATA_WIDE_ROWS;
     const int nb = n / QK_K;
-    static thread_local std::vector<uint8_t> ubuf;
-    static thread_local std::vector<float> accb;
-    ubuf.resize((size_t) (T < kTile ? T : kTile) * n);
-    accb.resize((size_t) kRows * kTile * 8);
+    const size_t u_stride = (size_t) nb * 256u;
+    static thread_local AlignedScratch<uint8_t> ubuf;
+    static thread_local AlignedScratch<float> accb;
+    uint8_t* uptr = u_stride > 0 ? ubuf.ensure((size_t) (T < kTile ? T : kTile) * u_stride) : nullptr;
+    float* aptr = accb.ensure((size_t) kRows * kTile * 8);
     const __m256i one8 = _mm256_set1_epi8(1);
     const int pf = prefetch_distance();
     for (int t0 = 0; t0 < T; t0 += kTile) {
@@ -389,11 +428,11 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
         const block_q8_K* y[kTile];
         for (int t = 0; t < tt; ++t) {
             y[t] = (const block_q8_K*) act[t0 + t];
-            wide_prep(y[t], nb, ubuf.data() + (size_t) t * n);
+            if (u_stride > 0) wide_prep(y[t], nb, uptr + (size_t) t * u_stride);
         }
         for (int rg = r0; rg < r1; rg += kRows) {
             const int rr = r1 - rg < kRows ? r1 - rg : kRows;
-            for (int k = 0; k < rr * tt; ++k) _mm256_storeu_ps(&accb[(size_t) k * 8], _mm256_setzero_ps());
+            for (int k = 0; k < rr * tt; ++k) _mm256_store_ps(aptr + (size_t) k * 8, _mm256_setzero_ps());
             for (int i = 0; i < nb; ++i) {
                 for (int q = 0; q < rr; ++q) {
                     const uint8_t* blk = w + (size_t) (rg + q) * row_bytes + (size_t) i * Fmt32<TY>::bytes;
@@ -411,23 +450,24 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                         }
                     const __m256i corr128 = _mm256_slli_epi32(corr, 7);
                     const float dx = h2f(u16(blk));
-                    float* accq = &accb[(size_t) q * tt * 8];
+                    float* accq = aptr + (size_t) q * tt * 8;
                     for (int t = 0; t < tt; ++t) {
-                        const uint8_t* u = ubuf.data() + (size_t) t * n + (size_t) i * 256;
+                        const uint8_t* u = uptr + (size_t) t * u_stride + (size_t) i * 256;
+                        if (t + 1 < tt) _mm_prefetch((const char*) (u + u_stride), _MM_HINT_T0);
                         __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
                         for (int k = 0; k < 8; k += 2) {
-                            a0 = madd_add(a0, _mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*) (u + 32 * k)), w8[k]), sc[k]);
-                            a1 = madd_add(a1, _mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*) (u + 32 * k + 32)), w8[k + 1]), sc[k + 1]);
+                            a0 = madd_add(a0, _mm256_maddubs_epi16(_mm256_load_si256((const __m256i*) (u + 32 * k)), w8[k]), sc[k]);
+                            a1 = madd_add(a1, _mm256_maddubs_epi16(_mm256_load_si256((const __m256i*) (u + 32 * k + 32)), w8[k + 1]), sc[k + 1]);
                         }
                         const __m256i s = _mm256_sub_epi32(_mm256_add_epi32(a0, a1), corr128);
                         float* ap = accq + (size_t) t * 8;
-                        _mm256_storeu_ps(ap, _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(s), _mm256_loadu_ps(ap)));
+                        _mm256_store_ps(ap, _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(s), _mm256_load_ps(ap)));
                     }
                 }
             }
             for (int q = 0; q < rr; ++q)
                 for (int t = 0; t < tt; ++t)
-                    out[t0 + t][rg + q] = Fmt32<TY>::K * ggml_hsum8(_mm256_loadu_ps(&accb[((size_t) q * tt + t) * 8]));
+                    out[t0 + t][rg + q] = Fmt32<TY>::K * ggml_hsum8(_mm256_load_ps(aptr + ((size_t) q * tt + t) * 8));
         }
     }
 }
@@ -436,14 +476,17 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
 // (maddubs(1, q8), made once per tile).  Two float accumulators a (row, token), ggml's sum d*sumi1 and sum d*sumi2.
 STRATA_ROWS_FN
 void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
+    if (T <= 0 || r0 >= r1 || n < 0) return;
     constexpr int kTile = STRATA_WIDE_TILE, kRows = STRATA_WIDE_ROWS;
     const int nb = n / QK_K;
-    static thread_local std::vector<uint8_t> ubuf;
-    static thread_local std::vector<int16_t> pbuf;
-    static thread_local std::vector<float> accb;
-    ubuf.resize((size_t) (T < kTile ? T : kTile) * n);
-    pbuf.resize((size_t) (T < kTile ? T : kTile) * n);
-    accb.resize((size_t) kRows * kTile * 16);
+    const size_t u_stride = (size_t) nb * 256u;
+    const size_t p_stride = (size_t) nb * 128u;
+    static thread_local AlignedScratch<uint8_t> ubuf;
+    static thread_local AlignedScratch<int16_t> pbuf;
+    static thread_local AlignedScratch<float> accb;
+    uint8_t* uptr = u_stride > 0 ? ubuf.ensure((size_t) (T < kTile ? T : kTile) * u_stride) : nullptr;
+    int16_t* pptr = p_stride > 0 ? pbuf.ensure((size_t) (T < kTile ? T : kTile) * p_stride) : nullptr;
+    float* aptr = accb.ensure((size_t) kRows * kTile * 16);
     const __m256i one8 = _mm256_set1_epi8(1);
     const __m256i mask = _mm256_set1_epi16(0x7);
     const __m256i mone = _mm256_set1_epi16(1);
@@ -457,12 +500,14 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
         const block_q8_K* y[kTile];
         for (int t = 0; t < tt; ++t) {
             y[t] = (const block_q8_K*) act[t0 + t];
-            wide_prep(y[t], nb, ubuf.data() + (size_t) t * n);
-            iq1m_pre_build(y[t], nb, pbuf.data() + (size_t) t * n);
+            if (u_stride > 0) {
+                wide_prep(y[t], nb, uptr + (size_t) t * u_stride);
+                iq1m_pre_build(y[t], nb, pptr + (size_t) t * p_stride);
+            }
         }
         for (int rg = r0; rg < r1; rg += kRows) {
             const int rr = r1 - rg < kRows ? r1 - rg : kRows;
-            for (int k = 0; k < rr * tt * 2; ++k) _mm256_storeu_ps(&accb[(size_t) k * 8], _mm256_setzero_ps());
+            for (int k = 0; k < rr * tt * 2; ++k) _mm256_store_ps(aptr + (size_t) k * 8, _mm256_setzero_ps());
             for (int i = 0; i < nb; ++i) {
                 for (int q = 0; q < rr; ++q) {
                     const uint8_t* blk = w + (size_t) (rg + q) * row_bytes + (size_t) i * 56;
@@ -502,31 +547,35 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
                     }
                     const __m256i corr128 = _mm256_slli_epi32(corr, 7);
                     const float dx = h2f(d16);
-                    float* accq = &accb[(size_t) q * tt * 16];
+                    float* accq = aptr + (size_t) q * tt * 16;
                     for (int t = 0; t < tt; ++t) {
-                        const uint8_t* u = ubuf.data() + (size_t) t * n + (size_t) i * 256;
-                        const int16_t* pp = pbuf.data() + (size_t) t * n + (size_t) i * 128;
+                        const uint8_t* u = uptr + (size_t) t * u_stride + (size_t) i * 256;
+                        const int16_t* pp = pptr + (size_t) t * p_stride + (size_t) i * 128;
+                        if (t + 1 < tt) {
+                            _mm_prefetch((const char*) (u + u_stride), _MM_HINT_T0);
+                            _mm_prefetch((const char*) (pp + p_stride), _MM_HINT_T0);
+                        }
                         __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
                         __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
                         for (int it = 0; it < 4; ++it) {
-                            a0 = madd_add(a0, _mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*) (u + 64 * it)), g1[it]), sa[it]);
-                            a1 = madd_add(a1, _mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*) (u + 64 * it + 32)), g2[it]), sb[it]);
-                            b0 = madd_add(b0, _mm256_loadu_si256((const __m256i*) (pp + 32 * it)), ssa[it]);
-                            b1 = madd_add(b1, _mm256_loadu_si256((const __m256i*) (pp + 32 * it + 16)), ssb[it]);
+                            a0 = madd_add(a0, _mm256_maddubs_epi16(_mm256_load_si256((const __m256i*) (u + 64 * it)), g1[it]), sa[it]);
+                            a1 = madd_add(a1, _mm256_maddubs_epi16(_mm256_load_si256((const __m256i*) (u + 64 * it + 32)), g2[it]), sb[it]);
+                            b0 = madd_add(b0, _mm256_load_si256((const __m256i*) (pp + 32 * it)), ssa[it]);
+                            b1 = madd_add(b1, _mm256_load_si256((const __m256i*) (pp + 32 * it + 16)), ssb[it]);
                         }
                         const __m256i s1 = _mm256_sub_epi32(_mm256_add_epi32(a0, a1), corr128);
                         const __m256i s2 = _mm256_add_epi32(b0, b1);
                         const __m256 d = _mm256_set1_ps(y[t][i].d * dx);
                         float* ap = accq + (size_t) t * 16;
-                        _mm256_storeu_ps(ap, _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s1), _mm256_loadu_ps(ap)));
-                        _mm256_storeu_ps(ap + 8, _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s2), _mm256_loadu_ps(ap + 8)));
+                        _mm256_store_ps(ap, _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s1), _mm256_load_ps(ap)));
+                        _mm256_store_ps(ap + 8, _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s2), _mm256_load_ps(ap + 8)));
                     }
                 }
             }
             for (int q = 0; q < rr; ++q)
                 for (int t = 0; t < tt; ++t) {
-                    const float* ap = &accb[((size_t) q * tt + t) * 16];
-                    out[t0 + t][rg + q] = ggml_hsum8(_mm256_loadu_ps(ap)) + 0.125f * ggml_hsum8(_mm256_loadu_ps(ap + 8));
+                    const float* ap = aptr + ((size_t) q * tt + t) * 16;
+                    out[t0 + t][rg + q] = ggml_hsum8(_mm256_load_ps(ap)) + 0.125f * ggml_hsum8(_mm256_load_ps(ap + 8));
                 }
         }
     }
@@ -535,6 +584,7 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
 template <int TY, bool EX> STRATA_ROWS_FN
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     switch (nt) {
         case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -543,13 +593,18 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
         case 5: gu_rows<TY, 5, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 6: gu_rows<TY, 6, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 7: gu_rows<TY, 7, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 8: gu_rows<TY, 8, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            gu_rows_nt<TY, EX>(k, blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
+        } break;
     }
 }
 
 template <int TY, bool EX> STRATA_ROWS_FN
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     if constexpr (EX) {
         if (nt >= 7) {   // (a prompt chunk's tokens: one decode of a block for all of them)
             if constexpr (TY == 29) dot_rows_wide_iq1m(w, row_bytes, n, act, nt, out, r0, r1);
@@ -618,11 +673,15 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
     const int pf = prefetch_distance();
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
-        __m256 accf[NT];
+        if (r + 1 < r1) _mm_prefetch((const char*) (w + (size_t) (r + 1) * row_bytes), _MM_HINT_T1);
+        alignas(64) __m256 accf[NT];
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int ib = 0; ib < nb; ++ib) {
             const uint8_t* blk = row + (size_t) ib * sizeof(block_iq4_nl);
             rows_ahead(blk, pf);
+            if (ib + 4 < nb) {
+                for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) &y[t][ib + 4], _MM_HINT_T0);
+            }
             const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 2));
             const __m128i lo = _mm_and_si128(bits, m4b);                      // values 0..15
             const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);    // values 16..31
@@ -643,6 +702,7 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
 
 STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, int nt,
                              float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     switch (nt) {
         case 1: iq4nl_rows<1>(w, row_bytes, n, y, out, r0, r1); break;
         case 2: iq4nl_rows<2>(w, row_bytes, n, y, out, r0, r1); break;

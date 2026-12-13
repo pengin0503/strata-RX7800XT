@@ -183,22 +183,37 @@ def normalize_records(
 def load_input_file(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         raise InputFormatError(f"Input file not found: {path}")
-    raw_text = path.read_text(encoding="utf-8")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputFormatError(f"{path}: failed to read UTF-8 input: {exc}") from exc
     suffix = path.suffix.lower()
     if suffix == ".jsonl":
-        records = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+        records: list[dict[str, Any]] = []
+        for lineno, line in enumerate(raw_text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise InputFormatError(f"{path}:{lineno}: invalid JSON: {exc}") from exc
         if not records:
             raise InputFormatError(f"{path}: JSONL contains no records.")
         return records
     if suffix == ".json":
-        parsed = json.loads(raw_text)
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise InputFormatError(f"{path}: invalid JSON: {exc}") from exc
         if isinstance(parsed, list):
             return parsed
         if isinstance(parsed, dict):
             if isinstance(parsed.get("records"), list):
                 parent_tag = _extract_raw_tag(parsed)
                 out = []
-                for item in parsed["records"]:
+                for idx, item in enumerate(parsed["records"], start=1):
+                    if not isinstance(item, Mapping):
+                        raise InputFormatError(f"{path}: records[{idx}] must be a JSON object.")
                     merged = dict(item)
                     if _extract_raw_tag(merged) is None and parent_tag is not None:
                         merged["os_tag"] = parent_tag
@@ -210,6 +225,8 @@ def load_input_file(path: Path) -> list[dict[str, Any]]:
 
 
 def compute_delta_and_speedup(win11_value: float, linux_value: float, *, higher_is_better: bool) -> tuple[float, float]:
+    if not (math.isfinite(win11_value) and math.isfinite(linux_value)) or win11_value <= 0.0 or linux_value <= 0.0:
+        raise ValueError("win11_value and linux_value must be finite and > 0.")
     if higher_is_better:
         return ((linux_value - win11_value) / win11_value) * 100.0, linux_value / win11_value
     return ((win11_value - linux_value) / win11_value) * 100.0, win11_value / linux_value
@@ -274,7 +291,8 @@ def render_markdown(rows: Sequence[ComparisonRow], summary: Mapping[str, Any], *
     for r in rows:
         dec = 3 if r.unit == "ms/round" else 2
         lin = f"{r.linux_value:.{dec}f} `{r.linux_os_tag}`" if r.linux_value is not None else "—"
-        notes = "; ".join(p for p in (f"Win11: {r.win11_note}" if r.win11_note else "", f"Linux: {r.linux_note}" if r.linux_note else "") if p) or "—"
+        raw_notes = "; ".join(p for p in (f"Win11: {r.win11_note}" if r.win11_note else "", f"Linux: {r.linux_note}" if r.linux_note else "") if p) or "—"
+        notes = raw_notes.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
         lines.append(f"| `{r.metric}` | {r.unit} | {r.win11_value:.{dec}f} | {lin} | {format_delta(r.delta_pct)} | {format_speedup(r.speedup)} | {notes} |")
     return "\n".join(lines) + "\n"
 

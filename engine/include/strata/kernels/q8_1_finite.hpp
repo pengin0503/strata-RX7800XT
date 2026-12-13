@@ -38,8 +38,9 @@ __device__ __forceinline__ float q81_div(const float a, const float b) {
 
 /// The block's quantized value of `xi` for the (finite) scale `d`; `amax` = 0 is an all-zero block.
 __device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, const float amax) {
-    if (amax == 0.0f) return 0;
+    if (amax == 0.0f || !(d > 0.0f) || !isfinite(d)) return 0;
     const float q = roundf(q81_div(xi, d));
+    if (!isfinite(q)) return 0;
     return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 

@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import math
 import re
 import time
 import uuid
@@ -38,6 +39,14 @@ HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 CLIENT_TOOL_SEARCH = "tool_search"                # the template name of a client-side tool_search (it has none)
 CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
+
+
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _json_loads(raw: str):
+    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 class ResponsesError(ValueError):
@@ -101,7 +110,10 @@ def _reasoning_text(item, param) -> str:
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
-            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            obj = _json_loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
+            if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
+                raise ValueError("invalid encrypted reasoning payload")
+            return obj["text"]
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
@@ -120,7 +132,7 @@ def _arguments(raw, param, declared=None) -> dict:
     if not isinstance(raw, str):
         raise ResponsesError("function_call arguments must be a JSON string", param)
     try:
-        value = json.loads(raw)
+        value = _json_loads(raw)
     except ValueError:
         if declared is None or "arguments" not in declared:
             cut = cut_arguments(raw)
@@ -150,7 +162,8 @@ def _agent_payload(enc) -> str:
         return _UNREADABLE_PAYLOAD
     if enc.startswith(ENCRYPTED_PREFIX):
         try:
-            text = json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            obj = _json_loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
+            text = obj["text"] if isinstance(obj, dict) else None
         except (ValueError, KeyError, TypeError, UnicodeError):
             return _UNREADABLE_PAYLOAD
         return text if isinstance(text, str) else _UNREADABLE_PAYLOAD
@@ -388,10 +401,11 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
         if kind in ("function", "custom"):
             _declare(tool, param, tools, names)
         elif kind == "namespace":
+            ns_name = tool.get("name")
             ns_description = tool.get("description") or ""
             if ns_descriptions is not None:
-                if ns_description:
-                    ns_descriptions.setdefault(tool.get("name"), ns_description)
+                if ns_description and isinstance(ns_name, str) and ns_name:
+                    ns_descriptions.setdefault(ns_name, ns_description)
                 ns_description = ""
             for j, member in enumerate(tool.get("tools") or []):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
@@ -450,7 +464,7 @@ def _found_declarations(item, param, searched: set) -> str:
     if new:
         notes = []
         for ns, text in ns_descriptions.items():
-            if ("namespace", ns) not in searched and any(t["name"].startswith(ns + ".") for t in new):
+            if isinstance(ns, str) and ns and ("namespace", ns) not in searched and any(t["name"].startswith(ns + ".") for t in new):
                 notes.append(f"{ns}: {text}")
                 searched.add(("namespace", ns))
         lines = "\n".join(json.dumps(t, ensure_ascii=False) for t in new)
@@ -482,7 +496,7 @@ def _turn_body(req: dict):
     meta = req.get("client_metadata")
     raw = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
     try:
-        turn = json.loads(raw) if isinstance(raw, str) else None
+        turn = _json_loads(raw) if isinstance(raw, str) else None
     except ValueError:
         return None
     return turn if isinstance(turn, dict) else None
@@ -563,7 +577,7 @@ def _codex_turn(req: dict):
     meta = req.get("client_metadata")
     raw = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
     try:
-        turn = json.loads(raw) if isinstance(raw, str) else None
+        turn = _json_loads(raw) if isinstance(raw, str) else None
     except ValueError:
         turn = None
     if not isinstance(turn, dict):
@@ -579,7 +593,7 @@ def prompt_tools(req: dict, tools):
     owner, kept = _kept_prompt_tools
     if kind != "compaction" or conversation is None or owner != conversation or kept is None or req.get("tools"):
         return tools
-    return json.loads(kept)                          # a fresh copy: the kept one is nobody's to change
+    return _json_loads(kept)                         # a fresh copy: the kept one is nobody's to change
 
 
 def prompt_made(req: dict, tools):
@@ -591,7 +605,11 @@ def prompt_made(req: dict, tools):
         return
     kind, conversation = _codex_turn(req)
     if conversation is not None and kind != "compaction":
-        _kept_prompt_tools = (conversation, json.dumps(tools) if tools else None)
+        try:
+            dumped = json.dumps(tools, allow_nan=False) if tools else None
+        except (TypeError, ValueError):
+            dumped = None
+        _kept_prompt_tools = (conversation, dumped)
 
 
 def text_format(req: dict):
@@ -635,17 +653,23 @@ def check_request(req: dict) -> None:
     n = req.get("max_output_tokens")
     # -1 and 0 mean no cap, as max_tokens does on the chat path (docs/DETAILS.md); anything lower is a mistake
     # (a whole number sent as a float, 4096.0, is one: some clients write their JSON numbers that way, #4037)
-    if n is not None and (isinstance(n, bool) or not isinstance(n, (int, float)) or n < -1 or
-                          (isinstance(n, float) and not n.is_integer())):
+    if n is not None and (isinstance(n, bool) or not isinstance(n, (int, float)) or
+                          (isinstance(n, float) and (not math.isfinite(n) or not n.is_integer())) or n < -1):
         raise ResponsesError("max_output_tokens must be a whole number, 1 or more, or -1 or 0 for no cap",
                              "max_output_tokens")
+    for fp_name in ("temperature", "top_p"):
+        fp_val = req.get(fp_name)
+        if fp_val is not None and (isinstance(fp_val, bool) or not isinstance(fp_val, (int, float)) or
+                                   (isinstance(fp_val, float) and not math.isfinite(fp_val))):
+            raise ResponsesError(f"{fp_name} must be a finite number", fp_name)
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")
 
 
 def template_kwargs(req: dict, shared: dict) -> dict:
-    effort = (req.get("reasoning") or {}).get("effort")
+    reasoning = req.get("reasoning")
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
     if effort is None:
         effort = shared.get("reasoning_effort")      # the Chat settings shared with apps, as on the chat path
     try:
@@ -720,13 +744,16 @@ class Assembler:
         at, out = self.response["output"].index(item), []
         item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
         if item["type"] == "message":
-            part = item["content"][0]
-            out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
-                               text=part["text"], logprobs=[]),
-                    self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
-                               part=copy.deepcopy(part))]
+            content = item.get("content") or []
+            if content:
+                part = content[0]
+                out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
+                                   text=part["text"], logprobs=[]),
+                        self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
+                                   part=copy.deepcopy(part))]
         elif item["type"] == "reasoning":
-            text = item["content"][0]["text"]
+            content = item.get("content") or []
+            text = content[0]["text"] if content else ""
             out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
                                   content_index=0, text=text))
             if self.encrypted:
@@ -774,13 +801,16 @@ class Assembler:
             out += self._open(self._call_item(ev))
         elif kind == "tool_args":
             item = self.item
-            if item is None or item.get("call_id") != ev.call.id:
+            if item is None or ev.call is None or item.get("call_id") != ev.call.id:
                 return out
+            delta = ev.text or ""
             if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
-                item["arguments"] += ev.text
+                item["arguments"] += delta
                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
-                                      output_index=self.index, delta=ev.text))
+                                      output_index=self.index, delta=delta))
         elif kind == "tool_call":
+            if ev.call is None:
+                return out
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:     # a call that was not announced while written
                 out += self.close()
@@ -853,12 +883,18 @@ class Assembler:
             elif length:
                 out += self._release(text, "incomplete")   # cut short: the check takes only finish stop, so ended as plain text is
             else:
-                out += self._release(validate(text, done.get("finish")))
-        n = done.get("completion_tokens", 0)
-        prompt = done.get("prompt_tokens", self.prompt_tokens)
+                out += self._release(validate(text, done.get("finish")) if validate is not None else text)
+        raw_n = done.get("completion_tokens")
+        n = int(raw_n) if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) else 0
+        raw_prompt = done.get("prompt_tokens")
+        prompt = int(raw_prompt) if isinstance(raw_prompt, (int, float)) and not isinstance(raw_prompt, bool) else int(self.prompt_tokens or 0)
+        raw_reused = done.get("reused")
+        reused = int(raw_reused) if isinstance(raw_reused, (int, float)) and not isinstance(raw_reused, bool) else 0
+        raw_reasoning = done.get("reasoning_tokens")
+        reasoning_n = int(raw_reasoning) if isinstance(raw_reasoning, (int, float)) and not isinstance(raw_reasoning, bool) else 0
         self.response["usage"] = {
-            "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
-            "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
+            "input_tokens": prompt, "input_tokens_details": {"cached_tokens": max(0, min(reused, prompt))},
+            "output_tokens": n, "output_tokens_details": {"reasoning_tokens": max(0, reasoning_n)},
             "total_tokens": prompt + n}
         # #3796 / (a): the markers /v1/chat/completions carries, at the top level of the response object
         if done.get("rejected_tool_calls"):
@@ -896,6 +932,9 @@ def collect(events) -> dict:
     for e in events:
         if e is not None:
             last = e
+    if last is None:
+        return {}
+    resp = last.get("response") or {}
     if last.get("timings"):                          # as on a whole /v1/chat/completions reply (#107)
-        return {**last["response"], "timings": last["timings"]}
-    return last["response"]
+        return {**resp, "timings": last["timings"]}
+    return resp

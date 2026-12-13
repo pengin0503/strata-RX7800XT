@@ -16,6 +16,8 @@ JOBS="$(nproc 2>/dev/null || echo 8)"
 DRY_RUN=1
 CLEAN=0
 USE_CCACHE=1
+USE_ZNVER5=0
+ENABLE_NEW_DTAGS=0
 ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
 
 unset HSA_OVERRIDE_GFX_VERSION
@@ -29,24 +31,35 @@ Configures and builds Strata for AMD Radeon RX 7800 XT (gfx1101) on Ubuntu
 24.04.5 LTS using apt ROCm 10.2 packages (amdrocm10.2-gfx1101).
 
 Options:
-  --build-dir <path>   Build directory (default: <repo>/build-rocm102-gfx1101)
-  --jobs <int>         Parallel build jobs (default: nproc)
-  --clean              Remove build directory before configuring
-  --no-ccache          Disable ccache launcher
-  --dry-run            Print planned cmake/build commands (default)
-  --execute            Execute CMake configure + build
-  --help, -h           Show help
+  --build-dir <path>    Build directory (default: <repo>/build-rocm102-gfx1101)
+  --jobs <int>          Parallel build jobs (default: nproc)
+  --clean               Remove build directory before configuring
+  --no-ccache           Disable ccache launcher
+  --znver5              Opt-in Ryzen 7 9700X AVX-512 host tuning (-march=znver5)
+  --enable-new-dtags    Opt-in DT_RUNPATH (-Wl,--enable-new-dtags) for per-process ROCm overlay A/B
+  --dry-run             Print planned cmake/build commands (default)
+  --execute             Execute CMake configure + build
+  --help, -h            Show help
 EOF
+}
+
+require_arg() {
+  if [[ $# -lt 2 || -z "$2" ]]; then
+    printf '[ERROR] Option %s requires a value\n' "$1" >&2
+    exit 2
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --build-dir) BUILD_DIR="$2"; shift 2 ;;
+    --build-dir) require_arg "$1" "${2:-}"; BUILD_DIR="$2"; shift 2 ;;
     --build-dir=*) BUILD_DIR="${1#*=}"; shift ;;
-    --jobs) JOBS="$2"; shift 2 ;;
+    --jobs) require_arg "$1" "${2:-}"; JOBS="$2"; shift 2 ;;
     --jobs=*) JOBS="${1#*=}"; shift ;;
     --clean) CLEAN=1; shift ;;
     --no-ccache) USE_CCACHE=0; shift ;;
+    --znver5) USE_ZNVER5=1; shift ;;
+    --enable-new-dtags) ENABLE_NEW_DTAGS=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --execute) DRY_RUN=0; shift ;;
     --help|-h) usage; exit 0 ;;
@@ -59,21 +72,34 @@ CMAKE_ARGS=(
   -B "${BUILD_DIR}"
   -G Ninja
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
-  -DGGML_HIP=ON
+  -DSTRATA_ENABLE_HIP=ON
+  -DSTRATA_ENABLE_CUDA=OFF
+  -DCMAKE_HIP_ARCHITECTURES=gfx1101
   -DAMDGPU_TARGETS=gfx1101
   -DGPU_TARGETS=gfx1101
-  -DGGML_CUDA=OFF
-  -DGGML_SYCL=OFF
-  -DGGML_METAL=OFF
   -DCMAKE_PREFIX_PATH="${ROCM_PATH}"
 )
 
-if [[ "${USE_CCACHE}" -eq 1 ]]; then
+if [[ "${USE_CCACHE}" -eq 1 ]] && command -v ccache >/dev/null 2>&1; then
   CMAKE_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 fi
 
-printf '[INFO] Strata Linux ROCm 10.2 Build | Arch=gfx1101 | BuildDir=%s | Jobs=%s | Mode=%s\n' \
-  "${BUILD_DIR}" "${JOBS}" "$([[ "${DRY_RUN}" -eq 1 ]] && echo DRY-RUN || echo EXECUTE)"
+if [[ "${USE_ZNVER5}" -eq 1 ]]; then
+  CMAKE_ARGS+=(
+    "-DCMAKE_C_FLAGS=-march=znver5"
+    "-DCMAKE_CXX_FLAGS=-march=znver5"
+  )
+fi
+
+if [[ "${ENABLE_NEW_DTAGS}" -eq 1 ]]; then
+  CMAKE_ARGS+=(
+    "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--enable-new-dtags"
+    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--enable-new-dtags"
+  )
+fi
+
+printf '[INFO] Strata Linux ROCm 10.2 Build | Arch=gfx1101 | BuildDir=%s | Jobs=%s | Znver5=%s | NewDtags=%s | Mode=%s\n' \
+  "${BUILD_DIR}" "${JOBS}" "${USE_ZNVER5}" "${ENABLE_NEW_DTAGS}" "$([[ "${DRY_RUN}" -eq 1 ]] && echo DRY-RUN || echo EXECUTE)"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   [[ "${CLEAN}" -eq 1 ]] && printf '[DRY-RUN] rm -rf "%s"\n' "${BUILD_DIR}"

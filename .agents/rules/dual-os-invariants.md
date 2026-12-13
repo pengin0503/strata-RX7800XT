@@ -1,9 +1,9 @@
 ---
 trigger: always_on
-description: Strictly separated Dual-OS (Ubuntu 24.04.5 LTS vs Windows 11) ROCm 10.2 policies, VRAM caps, and shared hard invariants for RX 7800 XT (gfx1101) optimization in pengin0503/Strata.
+description: Strictly separated Dual-OS (Ubuntu 24.04.5 LTS vs Windows 11) ROCm 10.2 policies, VRAM caps, and shared hard invariants for RX 7800 XT (gfx1101) optimization in pengin0503/strata-RX7800XT.
 ---
 
-# Dual-OS & Shared Hard Invariants (`pengin0503/Strata`)
+# Dual-OS & Shared Hard Invariants (`pengin0503/strata-RX7800XT`)
 
 ## 1. Strict OS Separation Rule
 
@@ -44,17 +44,17 @@ description: Strictly separated Dual-OS (Ubuntu 24.04.5 LTS vs Windows 11) ROCm 
 
 ## 5. Shared Hard Invariants (All OSes)
 
-- **Zero SSD Spill**: Strict `0 B` SSD spill at all times. Keep `STRATA_DRIVE_TEMP` **UNSET**.
-- **Precision & Compression Locks**: `STRATA_HC_Q8=0` and `STRATA_KV_FP8=0`.
-- **Default-OFF & KLD Quality Gate**:
-  - All new optimizations MUST default **OFF** until proven faster on real `gfx1101` hardware on the target OS.
+- **Zero unintended SSD spill**: Strict `0 B` unintended spill and OS swap. Explicit measured PLE SSD placement is permitted. Keep `STRATA_DRIVE_TEMP` **UNSET**.
+- **Precision & Compression reference settings (experiments may vary)**: `STRATA_HC_Q8=0` and `STRATA_KV_FP8=0`.
+- **Adoption & KLD Quality Gate**:
+  - Experimental branches may enable or replace implementations directly. Adoption requires reproducible improvement on real `gfx1101` hardware, Needle 3/3, stability and zero unintended spill.
   - Every optimization MUST pass the fixed-baseline KLD gate:
     - Exact match: `ΔKLD = 0`
     - Non-exact Gold: `ΔKLD <= 0.001`
     - Non-exact Silver: `ΔKLD <= 0.005`
     - Hard cap (reject above): `0.006`
 - **Repository & Scope Guards**:
-  - Primary branch: `rx7800xt-opt`; active stacked PR: `#24` (`docs/reorganize-rx7800xt-blueprint`).
+  - Primary branch: `rx7800xt-opt`; use the current task branch for experiments.
   - No GitHub Releases or git tags. Do not build CUDA, SYCL, or Metal backends.
-  - **Untouched code**: Never modify `engine/src/split/` or `engine/src/inkling2/`.
+  - **Engine scope**: No protected source paths. Inkling is frozen and low priority, not prohibited. Linux-only redesign is permitted; Windows is a historical/fallback reference, not a compatibility gate. Ubuntu VRAM caps are reference settings and may be safely retuned using measured headroom.
   - **Protected history & evidence**: Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.

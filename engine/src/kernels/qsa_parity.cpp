@@ -81,22 +81,24 @@ void check(cudaError_t e, const char* what) {
 template <typename T>
 struct Dev {
     T* p = nullptr;
+    size_t cap = 0;
     Dev() = default;
     explicit Dev(size_t n) { alloc(n); }
-    ~Dev() { if (p) cudaFree(p); }
+    ~Dev() { if (p) (void) cudaFree(p); }
     Dev(const Dev&) = delete;
     Dev& operator=(const Dev&) = delete;
     void alloc(size_t n) {
-        if (p) { cudaFree(p); p = nullptr; }
-        if (n) check(cudaMalloc(&p, n * sizeof(T)), "cudaMalloc");
+        if (p) { (void) cudaFree(p); p = nullptr; cap = 0; }
+        if (n) { check(cudaMalloc(&p, n * sizeof(T)), "cudaMalloc"); cap = n; }
     }
     void put(const std::vector<T>& v) {
-        if (!p) alloc(v.size());
+        if (v.empty()) return;
+        if (!p || v.size() > cap) alloc(v.size());
         check(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice), "H2D");
     }
     std::vector<T> get(size_t n) const {
         std::vector<T> v(n);
-        check(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "D2H");
+        if (n) check(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "D2H");
         return v;
     }
 };
@@ -110,12 +112,14 @@ std::vector<float> as_f(const std::vector<double>& v) {
 
 /// Relative error against the magnitude of the TERMS.  See the header comment.
 double rel_terms(double want, double got, double terms) {
+    if (!std::isfinite(want) || !std::isfinite(got)) return std::numeric_limits<double>::quiet_NaN();
     return std::fabs(want - got) / (terms > 1e-30 ? terms : 1e-30);
 }
 
 double rel_l1(const std::vector<double>& a, const std::vector<double>& b) {
     double d = 0, m = 0;
     for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<double>::quiet_NaN();
         d += std::fabs(a[i] - b[i]);
         m += std::fabs(a[i]);
     }
@@ -635,7 +639,8 @@ int main(int argc, char** argv) {
                     num += std::fabs(alt[(size_t) b * IDXD + d] - want[(size_t) b * IDXD + d]);
                     den += std::fabs(want[(size_t) b * IDXD + d]);
                 }
-            verdict(name, num / den > 0.05, pct(num / den));
+            const double ratio = den > 1e-30 ? num / den : 0.0;
+            verdict(name, ratio > 0.05, pct(ratio));
         };
         Alt a1; a1.rotate_at_block_start = false;
         sep("rotating at the block's LAST cell is observable", a1);
@@ -745,7 +750,8 @@ int main(int argc, char** argv) {
                 num += std::fabs(alt[(size_t) j] - want[(size_t) j]);
                 den += std::fabs(want[(size_t) j]);
             }
-            verdict(name, num / den > 0.05, pct(num / den));
+            const double ratio = den > 1e-30 ? num / den : 0.0;
+            verdict(name, ratio > 0.05, pct(ratio));
         };
         Alt a5; a5.relu_per_head = false;
         sep_scores("relu PER HEAD vs relu(sum of heads) is observable", a5);
@@ -948,7 +954,8 @@ int main(int argc, char** argv) {
                 num += std::fabs(alt[i] - out_all[i]);
                 den += std::fabs(alt[i]);
             }
-            verdict(name, num / den > 0.05, pct(num / den));
+            const double ratio = den > 1e-30 ? num / den : 0.0;
+            verdict(name, ratio > 0.05, pct(ratio));
         };
         Alt a8; a8.kv_divide = false;
         sep_attend("q % 2 vs q / 12 for the kv head is observable", a8);
@@ -966,15 +973,15 @@ int main(int argc, char** argv) {
                 num += std::fabs(with_loud[i] - without[i]);
                 den += std::fabs(with_loud[i]);
             }
-            verdict("attending to the unselected cell is observable", num / den > 0.05, pct(num / den));
+            const double ratio = den > 1e-30 ? num / den : 0.0;
+            verdict("attending to the unselected cell is observable", ratio > 0.05, pct(ratio));
         }
     }
 
     // ================= 6. the whole layer at n_kv = 2100, so the selection is genuinely sparse =============
-    int64_t width = 0;
     {
         const int64_t T = 2100;                      // > 2051, so `width` really truncates
-        width = strata::kernels::qsa_selection_width(T, S);
+        const int64_t width = strata::kernels::qsa_selection_width(T, S);
         std::vector<float> pk((size_t) T * NKV * HD), pv((size_t) T * NKV * HD), praw((size_t) T * IDXD);
         std::vector<std::vector<double>> k16((size_t) T), v16((size_t) T);
         RefCache pc;
@@ -1249,20 +1256,20 @@ int main(int argc, char** argv) {
         dq.put(qv);
 
         auto timeit = [&](const std::string& name, int reps, const std::function<void()>& fn) {
-            cudaEvent_t a, b;
-            cudaEventCreate(&a);
-            cudaEventCreate(&b);
+            cudaEvent_t a = nullptr, b = nullptr;
+            check(cudaEventCreate(&a), "cudaEventCreate(a)");
+            check(cudaEventCreate(&b), "cudaEventCreate(b)");
             fn();
-            cudaDeviceSynchronize();
-            cudaEventRecord(a);
+            check(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+            check(cudaEventRecord(a), "cudaEventRecord(a)");
             for (int i = 0; i < reps; ++i) fn();
-            cudaEventRecord(b);
-            cudaEventSynchronize(b);
+            check(cudaEventRecord(b), "cudaEventRecord(b)");
+            check(cudaEventSynchronize(b), "cudaEventSynchronize(b)");
             float ms = 0;
-            cudaEventElapsedTime(&ms, a, b);
+            check(cudaEventElapsedTime(&ms, a, b), "cudaEventElapsedTime");
             std::printf("  %-48s %8.1f us\n", name.c_str(), ms * 1000.0f / (float) reps);
-            cudaEventDestroy(a);
-            cudaEventDestroy(b);
+            check(cudaEventDestroy(a), "cudaEventDestroy(a)");
+            check(cudaEventDestroy(b), "cudaEventDestroy(b)");
         };
         const int reps = 20;
         timeit("qsa_index  (8193 pooled rows x 4 heads)", reps,
@@ -1586,7 +1593,7 @@ int main(int argc, char** argv) {
             dead = dd.get((size_t) IDXD);
             pooled0 = pooled.get((size_t) IDXD);
         };
-        std::vector<float> t_none, t_none_p, n_none, n_none_p;
+        std::vector<float> t_none, n_none;
         for (const Variant& var : variants) {
             strata::kernels::RopeScaling sc;
             sc.type = var.type;
@@ -1597,7 +1604,7 @@ int main(int argc, char** argv) {
             std::vector<float> td, tp, nd, np;
             spare(false, sc, td, tp);
             spare(true, sc, nd, np);
-            if (var.type == RST::None) { t_none = td; t_none_p = tp; n_none = nd; n_none_p = np; }
+            if (var.type == RST::None) { t_none = td; n_none = nd; }
             long long tbad = 0, pbad = 0, sin_bad = 0;
             double nworst = 0;
             for (int64_t i = 0; i < HALF; ++i) sin_bad += row0s[(size_t) i] != 0.0f;
@@ -1608,7 +1615,9 @@ int main(int argc, char** argv) {
                 pbad += std::memcmp(&tp[(size_t) d], &td[(size_t) d], 4) != 0;
                 const double nwant = (double) n_none[(size_t) d] * (double) c0;
                 const double den = std::max(std::fabs(nwant), 1e-6);
-                nworst = std::max(nworst, std::fabs((double) nd[(size_t) d] - nwant) / den);
+                const double err = std::fabs((double) nd[(size_t) d] - nwant) / den;
+                if (!std::isfinite(err)) nworst = std::numeric_limits<double>::quiet_NaN();
+                else if (std::isfinite(nworst)) nworst = std::max(nworst, err);
             }
             require(std::string("  ") + var.name + ": row 0 of the table is (c, 0)", sin_bad == 0,
                     std::to_string(sin_bad) + " nonzero sines");

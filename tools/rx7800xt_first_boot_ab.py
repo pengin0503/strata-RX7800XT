@@ -13,7 +13,10 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
+import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -582,10 +585,22 @@ def compute_economics(
     electricity_rate_jpy_per_kwh: float = ELECTRICITY_RATE_JPY_PER_KWH,
 ) -> EconomicsReport:
     """Compute effective_answer_tok_s delta, tok/s/W, and JPY/20-turn task."""
-    if baseline.effective_answer_tok_s <= 0 or candidate.effective_answer_tok_s <= 0:
-        raise ValueError("effective_answer_tok_s must be > 0 for baseline and candidate.")
-    if baseline.avg_power_w <= 0 or candidate.avg_power_w <= 0:
-        raise ValueError("avg_power_w must be > 0 for baseline and candidate.")
+    if (
+        not math.isfinite(baseline.effective_answer_tok_s)
+        or not math.isfinite(candidate.effective_answer_tok_s)
+        or baseline.effective_answer_tok_s <= 0
+        or candidate.effective_answer_tok_s <= 0
+    ):
+        raise ValueError("effective_answer_tok_s must be finite and > 0 for baseline and candidate.")
+    if (
+        not math.isfinite(baseline.avg_power_w)
+        or not math.isfinite(candidate.avg_power_w)
+        or baseline.avg_power_w <= 0
+        or candidate.avg_power_w <= 0
+    ):
+        raise ValueError("avg_power_w must be finite and > 0 for baseline and candidate.")
+    if not math.isfinite(electricity_rate_jpy_per_kwh) or electricity_rate_jpy_per_kwh < 0:
+        raise ValueError("electricity_rate_jpy_per_kwh must be finite and >= 0.")
 
     tok_delta = candidate.effective_answer_tok_s - baseline.effective_answer_tok_s
     tok_delta_pct = (tok_delta / baseline.effective_answer_tok_s) * 100.0
@@ -674,6 +689,44 @@ def build_powershell_commands(
     }
 
 
+def build_linux_rocm_commands(
+    flag_id: str,
+    *,
+    repo_root: str = "~/Strata",
+    bench_exe: str = "./build/bin/strata-bench",
+    model_path: str = "~/Strata/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf",
+    baseline_tag: str = "Base_W9",
+    hip_device: str = "0",
+) -> Dict[str, str]:
+    """Emit bash command lines for Ubuntu 24.04.5 LTS + ROCm 10.2 RX 7800 XT (gfx1101) A/B runs."""
+    step = STEP_BY_FLAG.get(flag_id)
+    env_var = step.env_var if step is not None else flag_id
+    cleanup_prefix = (
+        f"cd {repo_root} && "
+        "unset STRATA_DRIVE_TEMP GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION && "
+        f"export HIP_VISIBLE_DEVICES={hip_device} STRATA_HIP_GRAPH=0 STRATA_KV_FP8=0 STRATA_HC_Q8=0"
+    )
+    reset_all_flags = " ".join(f"{s.env_var}=0" for s in PHASE2_LADDER)
+    baseline_cmd = (
+        f"{cleanup_prefix} && env {reset_all_flags} "
+        f"{bench_exe} --model {model_path} --kv k8v4 --ctx 262144 "
+        f"--baseline {baseline_tag} --json-out artifacts/ab_{baseline_tag}.json"
+    )
+    candidate_cmd = (
+        f"{cleanup_prefix} && env {reset_all_flags} {env_var}=1 "
+        f"{bench_exe} --model {model_path} --kv k8v4 --ctx 262144 "
+        f"--baseline {baseline_tag} --candidate-flag {env_var} "
+        f"--json-out artifacts/ab_{flag_id}.json"
+    )
+    evaluate_cmd = (
+        f"cd {repo_root} && python3 tools/rx7800xt_first_boot_ab.py "
+        f"--baseline-json artifacts/ab_{baseline_tag}.json "
+        f"--candidate-json artifacts/ab_{flag_id}.json "
+        f"--step {flag_id} --json"
+    )
+    return {"baseline": baseline_cmd, "candidate": candidate_cmd, "evaluate": evaluate_cmd}
+
+
 def evaluate_ab_run(
     flag_id: str,
     baseline: RunMetrics,
@@ -689,8 +742,30 @@ def evaluate_ab_run(
     hard_violations: List[GateViolation] = []
     soft_violations: List[GateViolation] = []
 
+    # 0. Non-finite metric safety gate (NaN/Inf must never silently pass thresholds)
+    for metric_name, metric_val in (
+        ("kld", candidate.kld),
+        ("kld_p99_9", candidate.kld_p99_9),
+        ("top1", candidate.top1),
+        ("vram_mib", candidate.vram_mib),
+        ("ram_gib", candidate.ram_gib),
+        ("pagefile_mib", candidate.pagefile_mib),
+        ("io_read_mib", candidate.io_read_mib),
+        ("t_mem_c", candidate.t_mem_c),
+    ):
+        if not math.isfinite(metric_val):
+            hard_violations.append(
+                GateViolation(
+                    code="NON_FINITE_METRIC",
+                    severity="HARD",
+                    message=f"Metric {metric_name} is non-finite ({metric_val!r}).",
+                    observed=metric_val,
+                    limit="finite",
+                )
+            )
+
     # 1. Base_W9 Gold KLD gates
-    if candidate.kld > GOLD_KLD_MAX:
+    if math.isfinite(candidate.kld) and candidate.kld > GOLD_KLD_MAX:
         hard_violations.append(
             GateViolation(
                 code="KLD_GOLD_EXCEEDED",
@@ -1020,8 +1095,23 @@ def build_hardware_free_simulation(
     }
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _load_metrics_json(path: Path) -> RunMetrics:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     return RunMetrics.from_dict(data)
 
 
@@ -1070,6 +1160,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to candidate run telemetry JSON file.",
     )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Atomically write structured JSON output (UTF-8) to this file path.",
+    )
     return parser
 
 
@@ -1094,6 +1190,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
         return 0
 
+    if (args.baseline_json is None) != (args.candidate_json is None):
+        parser.error("Both --baseline-json and --candidate-json must be provided together.")
+
     if args.baseline_json is not None and args.candidate_json is not None:
         baseline = _load_metrics_json(args.baseline_json)
         candidate = _load_metrics_json(args.candidate_json)
@@ -1106,6 +1205,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "status": "PASS" if report.verdict == VERDICT_PROMOTE else report.verdict,
             "result": report.to_dict(),
         }
+        if args.json_out is not None:
+            _atomic_write_text(args.json_out, json.dumps(payload, indent=2) + "\n")
         if args.emit_json:
             print(json.dumps(payload, indent=2))
         else:
@@ -1122,6 +1223,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     result = build_hardware_free_simulation(target_step=args.step)
     result["mode"] = mode_name
 
+    if args.json_out is not None:
+        _atomic_write_text(args.json_out, json.dumps(result, indent=2) + "\n")
     if args.emit_json:
         print(json.dumps(result, indent=2))
     else:

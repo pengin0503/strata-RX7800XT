@@ -44,32 +44,54 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     const [archiving, setArchiving] = useState(false);
     const [archiveProblem, setArchiveProblem] = useState('');
     const agentsRef = useRef<HTMLButtonElement>(null), menuRef = useRef<HTMLButtonElement>(null);
+    const mounted = useRef(true);
+    const archiveSeq = useRef(0);
+    useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+    }, []);
     const sessionId = session && !session.showcase ? session.id : undefined;
     const activeFolder = useChatFolder(sessionId);
     const records = useHelperRecords(sessionId);
-    const rows = session?.agents ?? [];
+    const rows = Array.isArray(session?.agents) ? session.agents : [];
+    const safeItems = Array.isArray(items) ? items : [];
+    const safeExtraTabs = Array.isArray(extraTabs) ? extraTabs : [];
     const busy = (a: SessionAgent) => a.status === 'working' || a.status === 'queued';
     const archived = rows.filter(a => !busy(a) && recordOf(records, a.id)?.archived);
     const visible = rows.filter(a => busy(a) || !recordOf(records, a.id)?.archived);
     const finished = visible.filter(a => !busy(a));
     const { working: count, notWorking, workingList } = agentCounts(visible);
     const openHelper = openHelperId ? rows.find(a => a.id === openHelperId) ?? null : null;
+    const hasOpenHelper = !!openHelper;
     const [now, setNow] = useState(Date.now);
-    useEffect(() => { if ((!agents && !openHelper) || !count)
-        return; setNow(Date.now()); const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, [agents, openHelper, count, session?.id]);
     useEffect(() => {
+        if ((!agents && !hasOpenHelper) || !count)
+            return;
+        setNow(Date.now());
+        const timer = setInterval(() => {
+            if (typeof document === 'undefined' || !document.hidden)
+                setNow(Date.now());
+        }, 1000);
+        return () => clearInterval(timer);
+    }, [agents, hasOpenHelper, count, session?.id]);
+    useEffect(() => {
+        archiveSeq.current++;
         setAgents(false);
+        setMenu(false);
         setOpenHelperId(null);
         setShowArchived(false);
+        setArchiving(false);
         setArchiveProblem('');
     }, [session?.id]);
+    const pickFolder = () => void chooseChatFolder(sessionId ?? (() => newSession().id)).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message));
     async function archiveFinished() {
         if (!sessionId || !finished.length || archiving) return;
+        const seq = ++archiveSeq.current;
         setArchiving(true);
         setArchiveProblem('');
         try { await updateHelperRecords(sessionId, 'archive', finished.map(a => a.id)); }
-        catch (error) { setArchiveProblem(plainFailureText(error instanceof Error ? error.message : String(error)).message); }
-        finally { setArchiving(false); }
+        catch (error) { if (mounted.current && seq === archiveSeq.current) setArchiveProblem(plainFailureText(error instanceof Error ? error.message : String(error)).message); }
+        finally { if (mounted.current && seq === archiveSeq.current) setArchiving(false); }
     }
     const renderHelper = (a: SessionAgent) => <SubagentRow key={a.id} agent={a} now={now} sessionId={sessionId} record={recordOf(records, a.id)}
       onOpenWork={() => setOpenHelperId(a.id)}
@@ -80,18 +102,20 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     const sessionKey = session?.id ?? '__new__';
     if (seenRef.current.sessionKey !== sessionKey) {
         const initial = new Set<string>();
-        for (const msg of session?.messages ?? []) {
-            for (const a of msg.artifacts ?? []) initial.add(`${a.id}:${previewVersion(a)}`);
+        const messages = Array.isArray(session?.messages) ? session.messages : [];
+        for (const msg of messages) {
+            const msgArtifacts = Array.isArray(msg.artifacts) ? msg.artifacts : [];
+            for (const a of msgArtifacts) initial.add(`${a.id}:${previewVersion(a)}`);
             if (msg.role === 'assistant' && !msg.streaming && msg.content) {
                 for (const a of allCodePreviews(msg.id, msg.content)) initial.add(`${a.id}:${previewVersion(a)}`);
             }
         }
-        for (const t of extraTabs) initial.add(`${t.id}:extra`);
+        for (const t of safeExtraTabs) initial.add(`${t.id}:extra`);
         seenRef.current = { sessionKey, seen: initial };
     }
     const tabSigs = [
-        ...items.map(a => ({ id: a.id, sig: `${a.id}:${previewVersion(a)}` })),
-        ...extraTabs.map(t => ({ id: t.id, sig: `${t.id}:extra` })),
+        ...safeItems.map(a => ({ id: a.id, sig: `${a.id}:${previewVersion(a)}` })),
+        ...safeExtraTabs.map(t => ({ id: t.id, sig: `${t.id}:extra` })),
     ];
     if (selected) {
         for (const t of tabSigs) {
@@ -107,11 +131,12 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
       : visible.length
         ? `0 working / ${notWorking} not working · View overview`
         : 'View subagent overview';
-    return <header className="chat-toolbar" style={previews && !expanded && previewWidth ? { gridTemplateColumns: `minmax(0,1fr) ${previewWidth}px` } : undefined} data-timeskip={selected?.startsWith('time-skip:') || undefined} data-preview={previews || undefined} data-expanded={expanded && previews || undefined}>
-    <div className="chat-toolbar__conversation"><h1 title={title}>{title}</h1><ChatModelPicker />{tr(chatMode !== 'chat' && !session?.showcase && activeFolder ? <button type="button" className="chat-folder-pill" disabled={streaming} title={tr("Project folder: {0}. Change it.", [activeFolder.path])} aria-label={tr("Project folder: {0}. Change it.", [activeFolder.name])} onClick={() => void chooseChatFolder(sessionId ?? (() => newSession().id)).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message))}><Icon name="folder" size={13}/><span>{activeFolder.name}</span></button> : null)}{rows.length > 0 ? <span className="chat-agents-wrap"><button ref={agentsRef} className="chat-agents" title={tr(agentsTitle)} aria-label={tr(count ? `${count} working, ${notWorking} not working — show overview` : visible.length ? `0 working, ${notWorking} not working — show overview` : 'Subagents — show overview')} aria-haspopup="dialog" aria-expanded={agents} data-working={count > 0 || undefined} onClick={() => setAgents(v => !v)}><Icon name="experts" size={17}/>{tr(count > 0 ? <span className="agent-live-dot"/> : null)}<span className="chat-agents__label">{tr("Subagents")}</span>{visible.length > 0 && <span className="chat-agents__count" aria-label={tr('{0} working, {1} not working', [count, notWorking])}>{count}/{notWorking}</span>}<Icon name="chevron" className={agents ? 'is-open' : ''} size={13}/></button>{count > 0 && !agents && <div className="chat-agents__hover" role="tooltip"><strong>{tr('{0} working / {1} not working', [count, notWorking])}</strong><ul>{workingList.slice(0, 5).map(a => <li key={a.id}><span>{a.name}</span><small>{tr(a.description)}</small></li>)}</ul></div>}</span> : null}<span className="spacer"/>
+    const validPreviewWidth = typeof previewWidth === 'number' && Number.isFinite(previewWidth) && previewWidth > 0 ? previewWidth : null;
+    return <header className="chat-toolbar" style={previews && !expanded && validPreviewWidth ? { gridTemplateColumns: `minmax(0,1fr) ${validPreviewWidth}px` } : undefined} data-timeskip={selected?.startsWith('time-skip:') || undefined} data-preview={previews || undefined} data-expanded={expanded && previews || undefined}>
+    <div className="chat-toolbar__conversation"><h1 title={title}>{title}</h1><ChatModelPicker />{tr(chatMode !== 'chat' && !session?.showcase && activeFolder ? <button type="button" className="chat-folder-pill" disabled={streaming} title={tr("Project folder: {0}. Change it.", [activeFolder.path])} aria-label={tr("Project folder: {0}. Change it.", [activeFolder.name])} onClick={pickFolder}><Icon name="folder" size={13}/><span>{activeFolder.name}</span></button> : null)}{rows.length > 0 ? <span className="chat-agents-wrap"><button ref={agentsRef} className="chat-agents" title={tr(agentsTitle)} aria-label={tr(count ? `${count} working, ${notWorking} not working — show overview` : visible.length ? `0 working, ${notWorking} not working — show overview` : 'Subagents — show overview')} aria-haspopup="dialog" aria-expanded={agents} data-working={count > 0 || undefined} onClick={() => setAgents(v => !v)}><Icon name="experts" size={17}/>{tr(count > 0 ? <span className="agent-live-dot"/> : null)}<span className="chat-agents__label">{tr("Subagents")}</span>{visible.length > 0 && <span className="chat-agents__count" aria-label={tr('{0} working, {1} not working', [count, notWorking])}>{count}/{notWorking}</span>}<Icon name="chevron" className={agents ? 'is-open' : ''} size={13}/></button>{count > 0 && !agents && <div className="chat-agents__hover" role="tooltip"><strong>{tr('{0} working / {1} not working', [count, notWorking])}</strong><ul>{workingList.slice(0, 5).map(a => <li key={a.id}><span>{a.name}</span><small>{tr(a.description)}</small></li>)}</ul></div>}</span> : null}<span className="spacer"/>
       <HeaderContextMeter session={session}/>
-      <button ref={menuRef} className="st-btn st-btn--icon" title={tr("Chat options")} aria-label={tr("Chat options")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis"/></button>{tr(!selected && (items.length || extraTabs.length) ? <button type="button" className="st-btn st-btn--icon chat-preview-toggle" data-unseen={unseenPreview || undefined} title={tr("Open previews")} aria-label={tr("Open previews")} onClick={() => { for (const t of tabSigs) seenRef.current.seen.add(t.sig); setSeenRev(v => v + 1); onSelect(unseenTab?.id ?? extraTabs.at(-1)?.id ?? items.at(-1)?.id ?? items[0].id); }}><Icon name="panel" size={18}/>{unseenPreview ? <i className="chat-preview-toggle__dot" aria-hidden="true"/> : null}</button> : null)}</div>
-    {tr(previews ? <div className="chat-toolbar__previews"><ArtifactTabs extraTabs={extraTabs} onCloseTab={onCloseTab} items={items} selected={selected} onSelect={onSelect}/><div className="preview-window-actions"><IconBtn name={expanded ? 'contract' : 'expand'} title={tr(expanded ? 'Exit full screen preview' : 'Full screen preview')} onClick={onExpand}/><IconBtn name="panel" title={tr("Collapse preview sidebar")} onClick={onClose}/></div></div> : null)}
+      <button ref={menuRef} className="st-btn st-btn--icon" title={tr("Chat options")} aria-label={tr("Chat options")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis"/></button>{tr(!selected && (safeItems.length || safeExtraTabs.length) ? <button type="button" className="st-btn st-btn--icon chat-preview-toggle" data-unseen={unseenPreview || undefined} title={tr("Open previews")} aria-label={tr("Open previews")} onClick={() => { for (const t of tabSigs) seenRef.current.seen.add(t.sig); setSeenRev(v => v + 1); const targetId = unseenTab?.id ?? safeExtraTabs.at(-1)?.id ?? safeItems.at(-1)?.id ?? safeItems[0]?.id; if (targetId) onSelect(targetId); }}><Icon name="panel" size={18}/>{unseenPreview ? <i className="chat-preview-toggle__dot" aria-hidden="true"/> : null}</button> : null)}</div>
+    {tr(previews ? <div className="chat-toolbar__previews"><ArtifactTabs extraTabs={safeExtraTabs} onCloseTab={onCloseTab} items={safeItems} selected={selected} onSelect={onSelect}/><div className="preview-window-actions"><IconBtn name={expanded ? 'contract' : 'expand'} title={tr(expanded ? 'Exit full screen preview' : 'Full screen preview')} onClick={onExpand}/><IconBtn name="panel" title={tr("Collapse preview sidebar")} onClick={onClose}/></div></div> : null)}
     {agents && <Popover anchor={agentsRef.current} title={visible.length || archived.length ? "Subagents" : "No subagents recorded"}
       detail={visible.length ? <>{count}{tr(" working · ")}{notWorking}{tr(" not working · ")}{visible.length}{tr(" total")}</> : undefined}
       width={460} onClose={() => { setAgents(false); setShowArchived(false); }}>
@@ -133,10 +158,9 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     </Dialog>}
     {tr(menu ? <FloatingMenu anchor={menuRef.current} title={tr("Chat options")} width={272} onClose={() => setMenu(false)}>
       <button role="menuitem" className="menu__item" disabled={!!remote} title={tr(remote ? "API models use their provider’s response settings." : undefined)} onClick={() => { setMenu(false); setSettings(true); }}><Icon name="sliders"/>{tr("Response settings")}</button>
-      {tr(chatMode !== 'chat' && !session?.showcase ? <button role="menuitem" className="menu__item" disabled={streaming} title={activeFolder ? activeFolder.path : tr("Choose the folder this chat works in")} onClick={() => { setMenu(false); void chooseChatFolder(sessionId ?? (() => newSession().id)).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="folder"/><span>{activeFolder ? tr("Project folder: {0}. Change it.", [activeFolder.name]) : tr("Select a folder")}</span></button> : null)}
+      {tr(chatMode !== 'chat' && !session?.showcase ? <button role="menuitem" className="menu__item" disabled={streaming} title={activeFolder ? activeFolder.path : tr("Choose the folder this chat works in")} onClick={() => { setMenu(false); pickFolder(); }}><Icon name="folder"/><span>{activeFolder ? tr("Project folder: {0}. Change it.", [activeFolder.name]) : tr("Select a folder")}</span></button> : null)}
       {tr(chatMode !== 'chat' && sessionId && activeFolder ? <button role="menuitem" className="menu__item" disabled={streaming} onClick={() => { setMenu(false); void setChatFolder(sessionId, null).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="x"/><span>{tr("Use the default folder")}</span></button> : null)}
-      <button role="menuitem" className="menu__item" disabled={!session} onClick={() => { if (session)
-        downloadSessionLog(session); setMenu(false); }}><Icon name="download"/>{tr("Download session log")}</button>
+      <button role="menuitem" className="menu__item" disabled={!session} onClick={() => { if (session) { try { downloadSessionLog(session); } catch (e) { pushToast('error', tr("The log was not downloaded"), plainFailureText(e instanceof Error ? e.message : String(e)).message); } } setMenu(false); }}><Icon name="download"/>{tr("Download session log")}</button>
     </FloatingMenu> : null)}
     <SamplingDrawer open={settings} onClose={() => setSettings(false)}/>
   </header>;

@@ -43,9 +43,9 @@ export function createImeGuard(windowMs = IME_COMMIT_WINDOW_MS): ImeGuard {
         keyDown(event, now) {
             const armed = armedAt;
             armedAt = null;                     // the next key of any kind uses the flag up
-            if (event.isComposing || event.keyCode === 229)
+            if (event.isComposing || event.keyCode === 229 || event.key === 'Process')
                 return true;
-            return armed !== null && event.key === 'Enter' && now - armed >= 0 && now - armed <= windowMs;
+            return armed !== null && Number.isFinite(now) && Number.isFinite(armed) && event.key === 'Enter' && now - armed >= 0 && now - armed <= windowMs;
         },
         reset() {
             armedAt = null;

@@ -48,6 +48,21 @@ def fail(msg: str) -> None:
     raise SystemExit("build_cuda_windows.py: " + msg)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def cuda_arch_list(archs) -> str:
     """Every arch as machine code and PTX for the newest one: '75-real;86-real;89-real;120-real;120-virtual'."""
     return ";".join(["%d-real" % a for a in archs] + ["%d-virtual" % archs[-1]])
@@ -59,8 +74,8 @@ def parse_archs(text: str) -> tuple[int, ...]:
         archs = tuple(int(x) for x in re.split(r"[;,\s]+", text.strip()) if x)
     except ValueError:
         archs = ()
-    if not archs:
-        fail("ARCHS=%r is not a list of numbers like 75;86;89;120" % text)
+    if not archs or any(a <= 0 for a in archs):
+        fail("ARCHS=%r is not a list of positive numbers like 75;86;89;120" % text)
     return archs
 
 
@@ -85,8 +100,11 @@ def keep_symbols() -> bool:
 def engine_targets(cmake: str, build: Path, env=None) -> list[str]:
     """['strata', 'strata_kq'] when the build tree has the strata_kq target (a build with llama.cpp's MMQ), ['strata'] when ninja names it
     unknown (STRATA_MMQ=OFF, the default). The tree is asked with a dry run, as packaging/engine_targets.sh does; any other failure stops the build."""
-    r = subprocess.run([cmake, "--build", str(build), "--target", "strata_kq", "--", "-n"], capture_output=True, text=True, env=env,
-                       errors="replace")
+    try:
+        r = subprocess.run([cmake, "--build", str(build), "--target", "strata_kq", "--", "-n"], capture_output=True, text=True, env=env,
+                           encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        fail("cannot probe strata_kq target in %s: %s" % (build, exc))
     if r.returncode == 0:
         return ["strata", "strata_kq"]
     text = (r.stdout or "") + (r.stderr or "")
@@ -102,7 +120,11 @@ def find_cuda(variant: str) -> Path:
     for var in ("CUDA_PATH_V" + cu.replace(".", "_"), "CUDA_PATH"):
         root = os.environ.get(var)
         if root and (Path(root) / "bin" / "nvcc.exe").is_file():
-            out = subprocess.run([str(Path(root) / "bin" / "nvcc.exe"), "--version"], capture_output=True, text=True).stdout
+            try:
+                out = subprocess.run([str(Path(root) / "bin" / "nvcc.exe"), "--version"], capture_output=True,
+                                     text=True, encoding="utf-8", errors="replace", timeout=30).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
             m = re.search(r"release (\d+\.\d+)", out)
             if m and m.group(1) == cu:
                 return Path(root)
@@ -118,7 +140,11 @@ def msvc_env() -> dict:
     for vs in VCVARS:
         bat = vs / r"VC\Auxiliary\Build\vcvars64.bat"
         if bat.is_file():
-            r = subprocess.run('cmd /d /s /c ""%s" >nul && set"' % bat, capture_output=True, text=True, errors="replace")
+            try:
+                r = subprocess.run('cmd /d /s /c ""%s" >nul && set"' % bat, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                continue
             for line in r.stdout.splitlines():
                 k, sep, v = line.partition("=")
                 if sep and k:
@@ -139,16 +165,29 @@ def project_version(src: Path) -> str:
 def source_commit(src: Path) -> str:
     commit = os.environ.get("COMMIT", "")
     if not commit:
-        r = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True)
-        commit = r.stdout.strip() if r.returncode == 0 else ""
+        try:
+            r = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=20)
+            commit = r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            commit = ""
     if not re.fullmatch(r"[0-9a-f]{12,40}", commit):
         fail("set COMMIT=<hex> (no git commit found here)")
     return commit
 
 
-def run(cmd: list[str], env: dict) -> None:
+def run(cmd: list[str], env: dict, timeout: int | None = None) -> None:
+    if timeout is None:
+        raw_to = os.environ.get("BUILD_STEP_TIMEOUT_S", "3600").strip()
+        timeout = int(raw_to) if raw_to.isdigit() and int(raw_to) > 0 else 3600
     print("+ " + subprocess.list2cmdline(cmd), flush=True)
-    if subprocess.run(cmd, env=env).returncode != 0:
+    try:
+        rc = subprocess.run(cmd, env=env, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        fail(f"timed out after {timeout}s: " + cmd[0] + " " + " ".join(cmd[1:3]))
+    except OSError as exc:
+        fail(f"cannot execute {cmd[0]}: {exc}")
+    if rc != 0:
         fail("failed: " + cmd[0] + " " + " ".join(cmd[1:3]))
 
 
@@ -166,7 +205,9 @@ def main(argv: list[str]) -> int:
     build = Path(os.environ.get("BUILD") or src / ("build-win-" + variant))
     vision_dir = Path(os.environ.get("BUILD_VISION_DIR") or src / ("build-vision-%s-win" % variant))
     out = Path(os.environ.get("OUT") or src / ("out-engine-win-" + variant))
-    jobs = os.environ.get("BUILD_JOBS") or "6"
+    jobs = (os.environ.get("BUILD_JOBS") or "6").strip()
+    if not jobs.isdigit() or int(jobs) <= 0:
+        fail(f"BUILD_JOBS={jobs!r} must be a positive integer")
     extra = (os.environ.get("STRATA_CMAKE_EXTRA") or "").split()
     version, commit = project_version(ENGINE_SRC), source_commit(src)
     cuda = find_cuda(variant)
@@ -192,9 +233,9 @@ def main(argv: list[str]) -> int:
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
                 fail("the build made no %s" % name)
-        (stage / "BUILD.json").write_text(json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
-                                                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
-                                                      "portable": True}, indent=1), encoding="utf-8")
+        _atomic_write_text(stage / "BUILD.json", json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
+                                                             "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
+                                                             "portable": True}, indent=1) + "\n")
         venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
         if keep_symbols():
             venv["STRATA_SYM_CMAKE"] = "-DSTRATA_KEEP_SYMBOLS=ON"

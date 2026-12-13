@@ -13,6 +13,7 @@
  * folders are removed from the path lists.
  */
 const RECORD = 'STRATA_ORIGINAL_ENV';
+const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** Variables the AppImage tooling sets only for itself; never meant for another program. */
 const APPIMAGE_ONLY = [
@@ -23,18 +24,22 @@ const APPIMAGE_ONLY = [
   'WEBKIT_EXEC_PATH', 'WEBKIT_INJECTED_BUNDLE_PATH', 'STRATA_ORIGINAL_ENV', 'STRATA_APPDIR',
 ];
 /** Lists of folders: the AppImage prepends its own; only its entries are removed. */
-const PATH_LISTS = ['PATH', 'XDG_DATA_DIRS', 'XDG_CONFIG_DIRS', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME', 'PERLLIB', 'PERL5LIB', 'QT_PLUGIN_PATH', 'QML2_IMPORT_PATH', 'GST_PLUGIN_PATH', 'GTK_PATH', 'GIO_MODULE_DIR'];
+const PATH_LISTS = ['PATH', 'XDG_DATA_DIRS', 'XDG_CONFIG_DIRS', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME', 'PERLLIB', 'PERL5LIB', 'QT_PLUGIN_PATH', 'QML2_IMPORT_PATH', 'GST_PLUGIN_PATH'];
 
 /** The environment the program was started from, decoded from the launcher's record, or null when there is none. */
 export function recordedOriginal(env = process.env) {
-  const raw = env[RECORD];
-  if (!raw) return null;
+  const raw = env?.[RECORD];
+  if (typeof raw !== 'string' || !raw) return null;
   try {
     const text = Buffer.from(raw, 'base64').toString('utf8');
     const out = {};
     for (const entry of text.split('\0')) {
       const at = entry.indexOf('=');
-      if (at > 0) out[entry.slice(0, at)] = entry.slice(at + 1);
+      if (at > 0) {
+        const key = entry.slice(0, at);
+        if (FORBIDDEN_ENV_KEYS.has(key)) continue;
+        out[key] = entry.slice(at + 1);
+      }
     }
     return Object.keys(out).length ? out : null;
   } catch { return null; }
@@ -42,8 +47,9 @@ export function recordedOriginal(env = process.env) {
 
 /** `env` with everything that belongs to a running AppImage removed (no record needed). */
 export function withoutAppImage(env = process.env) {
-  const dir = env.APPDIR || '';
-  const out = { ...env };
+  const src = env && typeof env === 'object' ? env : {};
+  const dir = typeof src.APPDIR === 'string' ? src.APPDIR.replace(/\/+$/, '') : '';
+  const out = { ...src };
   const inside = value => !!dir && (value === dir || value.startsWith(`${dir}/`) || value.startsWith(`${dir}//`));
   for (const name of APPIMAGE_ONLY) delete out[name];
   if (dir) {
@@ -58,14 +64,16 @@ export function withoutAppImage(env = process.env) {
 }
 
 /** True when this process was started from an AppImage. */
-export const insideAppImage = (env = process.env) => !!(env.APPIMAGE || env.APPDIR);
+export const insideAppImage = (env = process.env) => !!(env?.APPIMAGE || env?.APPDIR);
 
 /**
  * The environment for an external program (see the top of this file). Outside an AppImage it is `env` unchanged.
  * `extra` is added last (a variable the caller really means to pass).
  */
 export function externalEnvironment(env = process.env, extra = {}) {
-  if (!insideAppImage(env) && !env[RECORD]) return { ...env, ...extra };
-  const original = recordedOriginal(env);
-  return { ...(original ?? withoutAppImage(env)), ...extra };
+  const src = env && typeof env === 'object' ? env : {};
+  const add = extra && typeof extra === 'object' ? extra : {};
+  if (!insideAppImage(src) && !src[RECORD]) return { ...src, ...add };
+  const original = recordedOriginal(src);
+  return { ...(original ?? withoutAppImage(src)), ...add };
 }

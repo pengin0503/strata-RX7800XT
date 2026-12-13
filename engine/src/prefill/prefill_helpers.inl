@@ -1,0 +1,547 @@
+// engine/src/prefill/prefill_helpers.inl - Projection helpers, ColdTrace, PrefillEventTimer, PLE/GDN/QSA helpers, and KvaTap.
+namespace {
+
+const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err) {
+    const core::WeightRef* r = v.get(suffix);
+    if (!r) err = v.name(suffix) + " is missing";
+    return r;
+}
+// STRATA_COLD_TRACE=1 (diagnostic): the wall time of the first 80 dense projections of the process, each synchronized, to show
+// which first calls pay a one-time cost (library / code object loads).
+struct ColdTrace {
+    int n = 0; std::chrono::steady_clock::time_point t0;
+    bool begin() {
+        if (n >= 80) return false;
+        const char* e = std::getenv("STRATA_COLD_TRACE");
+        if (e == nullptr || e[0] != '1') return false;
+        cudaDeviceSynchronize();
+        t0 = std::chrono::steady_clock::now();
+        return true;
+    }
+    void end(const char* what, const std::string& name, int64_t T, int64_t N, int64_t K) {
+        cudaDeviceSynchronize();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++n;
+        std::fprintf(stderr, "strata cold-trace: #%d %s %s T=%lld N=%lld K=%lld %.2f ms\n", n, what, name.c_str(), (long long) T,
+                     (long long) N, (long long) K, ms);
+    }
+};
+ColdTrace g_cold;
+bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    const bool ct = g_cold.begin();
+    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+    if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
+    return true;
+}
+bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+               std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
+               void* stream = nullptr, bool x_f16 = false) {
+    if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
+    const uint16_t* wb = (const uint16_t*) w->data;
+    if (w->q8_scale != nullptr) {
+        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
+        if (w->elements <= 0) { err = "prefill: empty STRATA_HC_REQ8 tensor"; return false; }
+        static uint16_t* scratch = nullptr;
+        static int64_t cap = 0;
+        if (w->elements > cap) {
+            if (scratch) {
+                if (stream) cudaStreamSynchronize((cudaStream_t) stream);
+                else cudaDeviceSynchronize();
+                cudaFree(scratch);
+                scratch = nullptr;
+                cap = 0;
+            }
+            if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
+                scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
+            }
+            cap = w->elements;
+        }
+        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
+        wb = scratch;
+    }
+    const bool ct = g_cold.begin();
+    gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
+    if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
+    if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
+    return true;
+}
+
+}  // namespace
+
+namespace {
+// STRATA_PREFILL_TIMING=1: the prompt path's GPU time by phase.  Events are recorded on the compute stream in order;
+// the time between two consecutive marks is charged to the phase of the first, so a gap where the GPU waits (for the
+// host's expert grouping, or for an expert's copy) lands on the phase that was waiting.  Events are reused: the marks
+// are folded at every MoE layer's host sync, after which all of them have completed.
+enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
+               kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut, kPfHcWrite,
+               kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep,
+               kPfCount };
+const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
+                                        "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
+                                        "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
+                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep"};
+// multi-GPU: the peer's own timeline (STRATA_PREFILL_TIMING): marks on the peer stream, folded with the primary's
+enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeCount };
+const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"};
+
+template <int kCount, bool kDedupeRepeats = false, bool kPeerDevice = false>
+class PrefillEventTimer {
+public:
+    bool on = env_cfg::prefill_timing();
+    int dev = -1;
+    std::vector<cudaEvent_t> ev;
+    std::vector<int> ph;
+    size_t used = 0;
+    double ms[kCount] = {};
+
+    void mark(int phase, cudaStream_t s) {
+        if (!on) return;
+        // a mark in the phase already running adds nothing to the totals (the gaps are charged to the earlier mark's
+        // phase either way), but every event record is a submission of its own under WDDM (~80 us on a 6900 XT,
+        // Windows 11): compute() marks "dequant" once per expert, which put ~16 records per MMQ group on the stream
+        // and charged the launch gaps they made to "dequant".  The same totals, a fraction of the records.
+        if constexpr (kDedupeRepeats) {
+            if (strata::prefill::timer_mark_repeats(ph.data(), used, phase)) return;
+        }
+        if (used == ev.size()) {
+            cudaEvent_t e = nullptr;
+            if (cudaEventCreate(&e) != cudaSuccess) return;
+            ev.push_back(e);
+            ph.push_back(0);
+        }
+        ph[used] = phase;
+        cudaEventRecord(ev[used], s);
+        ++used;
+    }
+
+    // every recorded mark has completed (the stream was synchronized): charge the gaps, keep the last mark
+    void fold() {
+        if (!on || used < 2) return;
+        for (size_t i = 0; i + 1 < used; ++i) {
+            float t = 0.0f;
+            if (cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess) ms[ph[i]] += t;
+        }
+        std::swap(ev[0], ev[used - 1]);
+        std::swap(ph[0], ph[used - 1]);
+        used = 1;
+    }
+
+    std::string format_phases(const char* const* names, double& total_out) const {
+        double total = 0.0;
+        for (double x : ms) total += x;
+        total_out = total;
+        std::string line;
+        char b[96];
+        for (int i = 0; i < kCount; ++i) {
+            if (ms[i] <= 0.0) continue;
+            std::snprintf(b, sizeof b, " %s %.0f (%.1f%%)", names[i], ms[i], total > 0 ? 100.0 * ms[i] / total : 0.0);
+            line += b;
+        }
+        return line;
+    }
+
+    ~PrefillEventTimer() {
+        if (ev.empty()) return;
+        if constexpr (kPeerDevice) {
+            if (dev < 0) return;
+            int prev = 0;
+            const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+            if (cudaSetDevice(dev) == cudaSuccess) {
+                for (cudaEvent_t e : ev) if (e) cudaEventDestroy(e);
+                if (have_prev) cudaSetDevice(prev);
+            }
+        } else {
+            for (cudaEvent_t e : ev) if (e) cudaEventDestroy(e);
+        }
+    }
+};
+
+using PfTimer = PrefillEventTimer<kPfCount, true, false>;
+using PeTimer = PrefillEventTimer<kPeCount, false, true>;
+
+// ---- Shared run_impl / lm_run helpers (debug dump, embeddings, PLE, HC, GDN, QSA) -------------------------
+
+inline void dump_final_residuals_64(const float* R_dev, int64_t T, int64_t p0, int64_t c0, cudaStream_t cs) {
+    if (T <= 0 || p0 < 0) return;
+    if (const char* const dump = env_cfg::prefill_dump_r_path(); dump != nullptr) {   // debug: the final residuals, every 64th position
+        if (cudaStreamSynchronize(cs) != cudaSuccess) return;
+        if (std::FILE* f = std::fopen(dump, c0 == 0 ? "wb" : "ab")) {
+            std::vector<float> row((size_t) D);
+            for (int64_t t = (64 - p0 % 64) % 64; t < T; t += 64) {
+                if (cudaMemcpy(row.data(), R_dev + t * D, (size_t) D * 4, cudaMemcpyDeviceToHost) != cudaSuccess) break;
+                const int64_t pos = p0 + t;
+                std::fwrite(&pos, sizeof pos, 1, f);
+                std::fwrite(row.data(), 4, row.size(), f);
+            }
+            std::fclose(f);
+        }
+    }
+}
+
+template <typename ImplT>
+bool try_batched_embed_gather(ImplT& m, const core::ModelGeometry& g, const int64_t* tokens, int64_t c0, int64_t T,
+                              int64_t p0, const float* const* embd_rows, bool allow_batched, cudaStream_t cs,
+                              bool& batched_out, std::string& err) {
+    bool batched = allow_batched && m.tok_dev != nullptr;
+    const core::NativeEmbed* nemb = core::native_embed();
+    const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
+    if (batched && nemb == nullptr &&
+        (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
+         (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
+        batched = false;
+    for (int64_t t = 0; batched && t < T; ++t) {
+        const int64_t tok = tokens[c0 + t];
+        if ((embd_rows && embd_rows[p0 + t]) || tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
+        else m.tok_host[(size_t) t] = (int32_t) tok;
+    }
+    if (batched) {
+        if (!m.tok_up.upload(m.tok_dev, m.tok_host.data(), (size_t) T, cs)) {
+            err = "prefill: the token id upload failed";
+            return false;
+        }
+        if (nemb) {
+            nemb->gather_dev(m.tok_dev, T, m.emb, cs);
+        } else {
+            const auto* codes = (const uint8_t*) wemb->data;
+            const auto* scales = (const float*) (codes + wemb->codes_bytes);
+            const auto* offsets = wemb->has_offset ? (const float*) (codes + wemb->codes_bytes + wemb->scales_bytes)
+                                                   : nullptr;
+            strata::kernels::embedding_gather_dev(codes, scales, offsets, m.tok_dev, (int) T, wemb->ne0,
+                                                  wemb->code_bits, wemb->code_bias, wemb->group_elems,
+                                                  (uint64_t) (wemb->ne0 / (8 / wemb->code_bits)),
+                                                  (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb, cs);
+        }
+    }
+    batched_out = batched;
+    return true;
+}
+
+template <typename ImplT>
+bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights& pw, void* ple_scratch, int64_t T,
+                   bool ple_batch, cudaStream_t cs, PfTimer& pt, double& ms_ple, std::string& err) {
+    pt.mark(kPfPle, cs);
+    const auto tp = Clock::now();
+    if (ple_batch) {
+        constexpr int64_t HD = strata::kernels::NG_HC_DIM;
+        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
+        const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+        if (T > 0 && SB <= 0) {
+            err = "prefill PLE: scratch region too small for batched PLE";
+            return false;
+        }
+        for (int64_t s0 = 0; s0 < T; s0 += SB) {
+            const int64_t nb = std::min(SB, T - s0);
+            uint8_t* q = m.region;
+            auto carve_f = [&](size_t nn) { float* p = (float*) q; q += (nn * 4 + 255) & ~(size_t) 255; return p; };
+            float* key = carve_f((size_t) nb * HD);
+            float* qn = carve_f((size_t) nb * HD);
+            float* gated = carve_f((size_t) nb * HD);
+            float* val = carve_f((size_t) nb * N);
+            float* gate = carve_f((size_t) nb * 4);
+            uint16_t* e16 = (uint16_t*) carve_f(((size_t) nb * N + 1) / 2);
+            uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f(((size_t) nb * N + 1) / 2) : nullptr;
+            const float* emb = m.ple_emb + s0 * N;
+            if (pw.key_bf16 != nullptr) {
+                to_bf16(emb, e16, nb * N, cs, e16_lo);
+                m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
+                if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
+            } else {
+                to_f16(emb, e16, nb * N, cs);
+                m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
+                to_bf16(emb, e16, nb * N, cs, e16_lo);
+            }
+            m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+            if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+            try {
+                strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ple_hist, pw, qn, gated,
+                                                          gate, (int) nb, cs);
+            } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+        }
+    } else {
+        for (int64_t t = 0; t < T; ++t) {
+            strata::kernels::PleOut po;
+            po.normalized = m.ple_norm;
+            po.result = m.R + t * D;
+            try {
+                strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ple_hist, pw, po, ple_scratch, cs);
+            } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+            strata::kernels::ple_history_advance(ple_hist, m.ple_norm, cs);
+        }
+    }
+    ms_ple += ms_since(tp);
+    return true;
+}
+
+inline bool hc_acquire_q8_views(const core::WeightRef*& wd, const core::WeightRef*& wu,
+                                core::WeightRef& wd_q8, core::WeightRef& wu_q8,
+                                cudaStream_t cs, std::string& err) {
+    if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+        wd_q8 = *wd;
+        wu_q8 = *wu;
+        wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
+        wu_q8.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
+        if (!wd_q8.data || !wu_q8.data) {
+            err = "prefill: the Q8_0 hyper-connection projections could not be dequantized";
+            return false;
+        }
+        wd = &wd_q8;
+        wu = &wu_q8;
+    }
+    return true;
+}
+
+template <typename ImplT>
+bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView& v, float* gdn_state_base,
+                   int64_t gdn_ord0, int64_t gdn_index, uint64_t gdn_floats, int64_t T, int64_t ld_y,
+                   bool kva_state_only, bool kva_gdn_norm, cudaStream_t cs, PfTimer& pt, std::string& err) {
+    const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
+                          *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
+                          *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
+                          *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
+                          *wsa = need(v, "ssm_a", err);
+    if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+    pt.mark(kPfGdn, cs);
+    float* state = gdn_state_base + (size_t) (gdn_index - gdn_ord0) * gdn_floats;
+    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+    if ((!kva_state_only || kva_gdn_norm) &&
+        !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+    pt.mark(kPfGdnConv, cs);
+    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
+    bool fused_gdn = false;
+#if defined(STRATA_USE_HIP)
+    if (!kva_state_only)
+        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y);
+#endif
+    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+    pt.mark(kPfGdnRec, cs);
+    if (!fused_gdn) {
+        if (kva_state_only && !kva_gdn_norm) {
+            gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, cs);
+        } else {
+            gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs, ld_y);
+        }
+    }
+    pt.mark(kPfGdnOut, cs);
+    if (!kva_state_only)
+        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+    return true;
+}
+
+template <typename ImplT>
+void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s, int64_t T, int64_t p0,
+                       bool staged, cudaStream_t cs) {
+    const bool kv_host_dma = env_cfg::kv_host_dma();
+    const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+    const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+    if (st.kv_hybrid) {
+        if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, cs);
+        strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
+        const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
+                                           hv = strata::kernels::kv_hybrid_v_half(st.host),
+                                           sk = strata::kernels::kv_hybrid_k_half(m.stage),
+                                           sv = strata::kernels::kv_hybrid_v_half(m.stage);
+        const bool mirror = !host_by_dma && st.host.present();
+        kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
+                  st.k_q, st.k_q, st.k_scale, st.k_scale, cs, mirror ? &hk : nullptr,
+                  staged ? &sk : nullptr);
+        strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, cs,
+                                      mirror ? &hv : nullptr, staged ? &sv : nullptr);
+    } else {
+        if (st.kv_rot) {
+            strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, cs);
+            strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
+        }
+        if (st.kv_q4)
+            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, cs,
+                                          host_w, staged ? &m.stage : nullptr);
+        else
+            kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs,
+                      host_w, staged ? &m.stage : nullptr);
+    }
+    if (host_by_dma)
+        strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                                            core::qsa_kv_format(st), p0 / s.page_size,
+                                            (p0 + T + s.page_size - 1) / s.page_size, s, cs);
+}
+
+template <typename ImplT>
+bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
+                                const core::WeightRef* wqn, const core::WeightRef* wiqn, const core::WeightRef* wikn,
+                                int64_t T, int64_t p0, cudaStream_t cs, PfTimer& pt, std::string& err) {
+    if (qsa_fuse_nr()) {
+        rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0,
+                      strata::kernels::rope_scaling(), cs);
+    } else {
+        split_q(m.Qf, m.q, T, cs);
+        rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
+        rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
+    }
+    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
+    if (qsa_fuse_nr()) {
+        rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0,
+                      strata::kernels::rope_scaling(), cs);
+    } else {
+        rms_rows(m.q_idx, (const float*) wiqn->data, T * kIdxQHeads, kIdxK, kIdxK, EPS, cs);
+        rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, strata::kernels::rope_scaling(), cs);
+    }
+    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    pt.mark(kPfQsaIdx, cs);
+    try {
+        const bool per_token = env_cfg::indexer_per_token();
+        if (!per_token) {
+            strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
+                                                             EPS, ib, s, st.max_cells,
+                                                             strata::kernels::rope_scaling(), cs);
+        }
+        for (int64_t t = 0; per_token && t < T; ++t) {
+            const int32_t* step_t = m.steps_dev + t * strata::kernels::kStepCount;
+            strata::kernels::native_qsa_indexer_append(m.idx_raw + t * kIdxK, step_t + strata::kernels::kStepPos, 0,
+                                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                       strata::kernels::rope_scaling(), cs);
+        }
+    } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+    return true;
+}
+
+// ---- KVA (STRATA_KVA, research): the capture and oracle taps of the late layers' block inputs ---------------
+//
+// A capture run writes, for every layer at or after the split and every chunk, the chunk's multi-stream residual
+// R [T, hc*n_embd] as it ENTERS the layer - exactly the vector a projector would have to produce.  One file per
+// layer (`L<layer>.bin`), rows in position order, bf16 (fp32 with STRATA_KVA_CAPTURE_FP32, for parity runs): a
+// reader seeks straight to a position.  The oracle mode replays such a file in place of a projector, which is how
+// the state-only path is checked against the full one before any weights are fitted.
+struct KvaTap {
+    std::string dir;
+    bool fp32 = false;
+    std::vector<std::FILE*> f;      // one per layer, opened on first use
+    std::vector<int64_t> next_pos;  // where the next record must start (0: nothing written yet)
+    std::vector<float> host;        // one chunk's rows, fp32
+    std::vector<uint16_t> bf;       // their bf16 image
+    std::string err;
+
+    KvaTap() = default;
+    KvaTap(const KvaTap&) = delete;
+    KvaTap& operator=(const KvaTap&) = delete;
+
+    bool open(const std::string& d, bool is_fp32) {
+        close();
+        dir = d;
+        fp32 = is_fp32;
+        f.assign(128, nullptr);
+        next_pos.assign(128, 0);
+        return true;
+    }
+    ~KvaTap() { close(); }
+    void close() {
+        for (std::FILE*& p : f) { if (p != nullptr) std::fclose(p); p = nullptr; }
+    }
+    /// A new cold read starts: a capture file holds one prompt's rows, so every layer starts over.
+    void begin_prompt() {
+        close();
+        if (next_pos.empty()) next_pos.assign(f.size(), 0);
+        for (int64_t& p : next_pos) p = 0;
+    }
+    std::string path(int64_t layer) const { return dir + "/L" + std::to_string((long long) layer) + ".bin"; }
+
+    /// The chunk's rows of `layer` from the device residual `R` - a capture.
+    bool write(int64_t layer, const float* R, int64_t T, int64_t p0, int64_t D, cudaStream_t cs) {
+        if (T < 0 || D <= 0 || p0 < 0) { err = "kva capture: invalid dimensions"; return false; }
+        if (layer < 0 || layer >= (int64_t) f.size()) { err = "kva capture: layer out of range"; return false; }
+        if (next_pos[(size_t) layer] != p0) {
+            err = "kva capture: layer " + std::to_string((long long) layer) + " expects position " +
+                  std::to_string((long long) next_pos[(size_t) layer]) + ", got " + std::to_string((long long) p0) +
+                  " (a capture needs one cold, in-order read)";
+            return false;
+        }
+        host.resize((size_t) T * D);
+        if (cudaMemcpyAsync(host.data(), R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = "kva capture: the residual copy failed";
+            return false;
+        }
+        std::FILE*& p = f[(size_t) layer];
+        if (p == nullptr) {
+            p = std::fopen(path(layer).c_str(), "wb");
+            if (p == nullptr) { err = "kva capture: cannot write " + path(layer); return false; }
+        }
+        if (fp32) {
+            if (std::fwrite(host.data(), 4, (size_t) T * D, p) != (size_t) T * D) {
+                err = "kva capture: short write to " + path(layer);
+                return false;
+            }
+        } else {
+            bf.resize((size_t) T * D);
+            for (size_t i = 0; i < bf.size(); ++i) {   // round to nearest even, NaN-safe, as STRATA_PREFILL_DUMP_R_ALL does
+                uint32_t u;
+                std::memcpy(&u, &host[i], 4);
+                if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0) u |= 0x00400000u;
+                else u += 0x7fffu + ((u >> 16) & 1u);
+                bf[i] = (uint16_t) (u >> 16);
+            }
+            if (std::fwrite(bf.data(), 2, bf.size(), p) != bf.size()) {
+                err = "kva capture: short write to " + path(layer);
+                return false;
+            }
+        }
+        std::fflush(p);
+        next_pos[(size_t) layer] = p0 + T;
+        return true;
+    }
+
+    /// The chunk's rows of `layer` into the device residual `R` - an oracle replay.
+    bool read(int64_t layer, float* R, int64_t T, int64_t p0, int64_t D, cudaStream_t cs) {
+        if (T < 0 || D <= 0 || p0 < 0) { err = "kva oracle: invalid dimensions"; return false; }
+        if (layer < 0 || layer >= (int64_t) f.size()) { err = "kva oracle: layer out of range"; return false; }
+        std::FILE*& p = f[(size_t) layer];
+        if (p == nullptr) {
+            p = std::fopen(path(layer).c_str(), "rb");
+            if (p == nullptr) { err = "kva oracle: cannot read " + path(layer); return false; }
+        }
+        const int64_t n = T * D;
+        const int64_t esz = fp32 ? 4 : 2;
+        const long long off = (long long) ((int64_t) p0 * D * esz);
+#if defined(_WIN32)
+        const bool seek_ok = _fseeki64(p, off, SEEK_SET) == 0;
+#else
+        const bool seek_ok = fseeko(p, (off_t) off, SEEK_SET) == 0;
+#endif
+        if (!seek_ok) { err = "kva oracle: cannot seek " + path(layer); return false; }
+        host.resize((size_t) n);
+        if (fp32) {
+            const size_t got = std::fread(host.data(), 4, (size_t) n, p);
+            if (got != (size_t) n) {
+                err = "kva oracle: short read of " + path(layer) + " at position " + std::to_string((long long) p0) +
+                      ": wanted " + std::to_string((long long) n) + " values, got " + std::to_string((long long) got);
+                return false;
+            }
+        } else {
+            bf.resize((size_t) n);
+            const size_t got = std::fread(bf.data(), 2, (size_t) n, p);
+            if (got != (size_t) n) {
+                err = "kva oracle: short read of " + path(layer) + " at position " + std::to_string((long long) p0) +
+                      ": wanted " + std::to_string((long long) n) + " values, got " + std::to_string((long long) got);
+                return false;
+            }
+            for (size_t i = 0; i < bf.size(); ++i) {   // bf16 -> fp32: the top half, exactly
+                const uint32_t u = (uint32_t) bf[i] << 16;
+                std::memcpy(&host[i], &u, 4);
+            }
+        }
+        if (cudaMemcpyAsync(R, host.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = "kva oracle: the upload failed";
+            return false;
+        }
+        return true;
+    }
+};
+}  // namespace
+

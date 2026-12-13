@@ -11,7 +11,7 @@
  */
 import { constants as fsConstants, createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -26,15 +26,15 @@ export function compareVersions(a, b) {
 
 async function readManifest(folder) {
   try {
-    const data = JSON.parse((await readFile(join(folder, MANIFEST), 'utf8')).replace(/^﻿/, ''));
-    if (!data || data.id !== 'strata-engine' || typeof data.version !== 'string' || typeof data.platform !== 'string' || typeof data.backend !== 'string') return null;
+    const data = JSON.parse((await readFile(join(folder, MANIFEST), 'utf8')).replace(/^\uFEFF/, ''));
+    if (!data || typeof data !== 'object' || Array.isArray(data) || data.id !== 'strata-engine' || typeof data.version !== 'string' || typeof data.platform !== 'string' || typeof data.backend !== 'string') return null;
     if (!Array.isArray(data.files) || !data.files.length || typeof data.entrypoint !== 'string') return null;
     return data;
   } catch { return null; }
 }
 
 function plainRelative(path) {
-  if (typeof path !== 'string' || !path || path.startsWith('/') || path.startsWith('\\') || /^[a-z]:/i.test(path)) return null;
+  if (typeof path !== 'string' || !path || path.includes('\0') || path.startsWith('/') || path.startsWith('\\') || /^[a-z]:/i.test(path)) return null;
   const parts = path.split(/[\\/]/);
   return parts.some(p => !p || p === '..' || p === '.') ? null : parts.join('/');
 }
@@ -42,7 +42,10 @@ function plainRelative(path) {
 function sha256(path) {
   return new Promise((resolveHash, reject) => {
     const hash = createHash('sha256');
-    createReadStream(path).on('data', d => hash.update(d)).on('error', reject).on('end', () => resolveHash(hash.digest('hex')));
+    const stream = createReadStream(path);
+    stream.on('data', d => hash.update(d));
+    stream.on('error', err => { stream.destroy(); reject(err); });
+    stream.on('end', () => resolveHash(hash.digest('hex')));
   });
 }
 
@@ -104,25 +107,36 @@ const BACKEND_OF_VENDOR = [['10de', 'cuda'], ['1002', 'hip'], ['8086', 'sycl']];
  * Every engine family this PC's graphics cards can run, in the order NVIDIA, AMD, Intel; STRATA_ENGINE_BACKEND wins. A PC with two
  * makes lists both, so a build for either make is accepted (recommend, never force).
  */
-export function gpuBackendsHere(env = process.env, { vendors = windowsDisplayVendors() } = {}) {
-  const forced = String(env.STRATA_ENGINE_BACKEND ?? '').trim().toLowerCase();
-  if (forced) return ['cuda', 'hip', 'sycl'].includes(forced) ? [forced] : [];
-  if (vendors.size) {
+export function gpuBackendsHere(env = process.env, options = {}) {
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const { drmDir = '/sys/class/drm', nvidiaDriver = nvidiaDriverVersion } = safeOpts;
+  const forced = String(env?.STRATA_ENGINE_BACKEND ?? '').trim().toLowerCase();
+  if (forced) {
+    const tokens = forced.split(',').map(s => {
+      const t = s.trim();
+      return t === 'rocm' ? 'hip' : t;
+    }).filter(Boolean);
+    const valid = [...new Set(tokens.filter(t => ['cuda', 'hip', 'sycl'].includes(t)))];
+    return tokens.every(t => ['cuda', 'hip', 'sycl'].includes(t)) ? valid : [];
+  }
+  const vendors = safeOpts.vendors ?? windowsDisplayVendors();
+  if (vendors?.size) {
     const list = BACKEND_OF_VENDOR.filter(([vendor]) => vendors.has(vendor)).map(([, backend]) => backend);
     if (list.length) return list;
   }
-  if (nvidiaDriverVersion()) return ['cuda'];
+  const found = new Set();
+  if (nvidiaDriver()) found.add('cuda');
   try {
-    const base = '/sys/class/drm';
     const seen = new Set();
-    for (const card of readdirSync(base)) {
+    for (const card of readdirSync(drmDir)) {
       if (!/^card\d+$/.test(card)) continue;
-      try { seen.add(readFileSync(`${base}/${card}/device/vendor`, 'utf8').trim().toLowerCase()); } catch { /* no vendor file */ }
+      try { seen.add(readFileSync(`${drmDir}/${card}/device/vendor`, 'utf8').trim().toLowerCase()); } catch { /* no vendor file */ }
     }
-    const list = [['0x10de', 'cuda'], ['0x1002', 'hip'], ['0x8086', 'sycl']].filter(([vendor]) => seen.has(vendor)).map(([, backend]) => backend);
-    if (list.length) return list;
+    for (const [vendor, backend] of [['0x10de', 'cuda'], ['0x1002', 'hip'], ['0x8086', 'sycl']]) {
+      if (seen.has(vendor)) found.add(backend);
+    }
   } catch { /* not Linux */ }
-  return [];
+  return ['cuda', 'hip', 'sycl'].filter(backend => found.has(backend));
 }
 
 /**
@@ -138,8 +152,8 @@ const MAKE_NAME = { cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel' };
 
 /** The plain sentence for a build made for another make of graphics card than this PC has. */
 export function wrongMakeNotice(manifest, here) {
-  const built = manifest.backend;
-  const families = [...new Set((manifest.archs ?? []).map(a => HIP_FAMILIES.find(([, list]) => list.includes(a))?.[0]).filter(Boolean))];
+  const built = manifest?.backend ?? 'unknown';
+  const families = [...new Set((Array.isArray(manifest?.archs) ? manifest.archs : []).map(a => HIP_FAMILIES.find(([, list]) => list.includes(a))?.[0]).filter(Boolean))];
   const builtFor = built === 'hip' && families.length ? `AMD ${families.join(' and ')}` : MAKE_NAME[built] ?? built;
   return `This Strata is for ${builtFor} cards. Your PC has an ${MAKE_NAME[here] ?? here} card: download the ${MAKE_NAME[here] ?? here} version from ${RELEASES_URL}`;
 }
@@ -167,7 +181,7 @@ export async function packageIsWhole(folder, manifest, { deep = false } = {}) {
     if (!rel || !/^[0-9a-f]{64}$/i.test(String(item.sha256 ?? '')) || !Number.isInteger(item.bytes)) return false;
     const path = join(folder, ...rel.split('/'));
     let info;
-    try { info = await stat(path); } catch { return false; }
+    try { info = await lstat(path); } catch { return false; }
     if (!info.isFile() || info.size !== item.bytes) return false;
     if (deep && (await sha256(path)).toLowerCase() !== String(item.sha256).toLowerCase()) return false;
   }
@@ -255,7 +269,9 @@ export async function installBundledEngine({ bundleDir, components, platform = n
       try {
         await mkdir(temp, { recursive: true });
         for (const item of [...manifest.files.map(f => f.path), MANIFEST]) {
-          const rel = plainRelative(item).split('/');
+          const relStr = plainRelative(item);
+          if (!relStr) throw new Error('a path in the manifest is not plain');
+          const rel = relStr.split('/');
           const target = join(temp, ...rel);
           if (!resolve(target).startsWith(resolve(temp) + sep)) throw new Error('a path leaves the package');
           await mkdir(dirname(target), { recursive: true });

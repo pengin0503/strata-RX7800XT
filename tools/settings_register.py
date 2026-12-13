@@ -92,9 +92,10 @@ _TOKEN = re.compile(r"!|&&|\|\||\(|\)|defined\s*\(\s*(\w+)\s*\)|defined\s+(\w+)|
 
 def _eval(expr: str, cfg: str):
     """Three-valued evaluation of a preprocessor condition for one build flavour; None is unknown (treated as possibly true)."""
-    toks = []
-    for m in _TOKEN.finditer(expr):
-        toks.append(m)
+    # comparisons (">=", "<") make the whole condition unknown; the tokenizer skips them, so give up on such a line
+    if re.search(r"[<>=]=?|[+\-*/]", re.sub(r"&&|\|\||!defined|!\s*\(|!\s*\w", "", expr)):
+        return None
+    toks = list(_TOKEN.finditer(expr))
     pos = 0
 
     def val(sym: str):
@@ -147,9 +148,6 @@ def _eval(expr: str, cfg: str):
             v = True if (v is True or w is True) else (None if (v is None or w is None) else False)
         return v
 
-    # comparisons (">=", "<") make the whole condition unknown; the tokenizer skips them, so give up on such a line
-    if re.search(r"[<>=]=?|[+\-*/]", re.sub(r"&&|\|\||!defined|!\s*\(|!\s*\w", "", expr)):
-        return None
     return orx()
 
 
@@ -374,7 +372,7 @@ def scan_launch(names):
             if "STRATA_" not in l:
                 continue
             stripped = l.strip()
-            is_comment = stripped.startswith(("#", "//", "*", "/*")) or was_doc or (in_doc and not was_doc and '"""' in l and False)
+            is_comment = stripped.startswith(("#", "//", "*", "/*")) or was_doc
             for nm in set(re.findall(r"STRATA_[A-Z0-9_]+(?![A-Z0-9_])", l)):
                 if nm not in names:
                     continue
@@ -458,7 +456,7 @@ def scan_docs(names):
 # ---------------------------------------------------------------- git history
 
 def _git(*args):
-    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
 
 
 def _tag_of_commits():
@@ -643,9 +641,19 @@ def build(with_git=True):
     return {"version": 1, "scanned": list(ENGINE_DIRS), "launch": list(LAUNCH_PATHS), "statuses": list(STATUSES), "settings": entries}
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write(doc):
-    REGISTER.parent.mkdir(parents=True, exist_ok=True)
-    REGISTER.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    _atomic_write_text(REGISTER, json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
 
 
 def main(argv=None):
@@ -671,7 +679,7 @@ def main(argv=None):
         return 1 if (missing or extra) else 0
     if a.docs:
         entries = json.loads(REGISTER.read_text(encoding="utf-8"))["settings"]
-        (ROOT / SETTINGS_PAGE).write_text(render_page(entries), encoding="utf-8", newline="\n")
+        _atomic_write_text(ROOT / SETTINGS_PAGE, render_page(entries))
         print(f"wrote {ROOT / SETTINGS_PAGE}")
         return 0
     doc = build(with_git=not a.no_git)

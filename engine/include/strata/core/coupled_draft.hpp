@@ -39,6 +39,7 @@
 #include "strata/kernels/sampler.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -54,32 +55,39 @@ namespace strata::core {
 /// The longest penalty window the coupled drafter mirrors (serve's kPenaltyWindowCap).
 inline constexpr int kCoupledHistCap = 4096;
 
-inline bool& coupled_draft_state() {
-    static bool on = [] {
-        const char* e = std::getenv("STRATA_SPEC_COUPLED");
-        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
-    }();
-    return on;
+namespace detail {
+inline std::atomic<int>& coupled_draft_override() noexcept {
+    static std::atomic<int> state{-1};  // -1 = unset (read env dynamically), 0 = off, 1 = on
+    return state;
+}
+}  // namespace detail
+
+inline bool coupled_draft_env_raw() noexcept {
+    const char* e = std::getenv("STRATA_SPEC_COUPLED");
+    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
 }
 
 /// STRATA_SPEC_PROB=1: probabilistic draft acceptance (core/spec_prob.hpp).  It runs on the coupled drafter's
 /// machinery (the chain's sampling over the draft head, the penalty ring), so it switches that setup on too.
-inline bool spec_prob_env() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_SPEC_PROB");
-        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
-    }();
-    return on;
+inline bool spec_prob_env() noexcept {
+    const char* e = std::getenv("STRATA_SPEC_PROB");
+    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
 }
 
 /// Whether coupled draft sampling is enabled (via STRATA_SPEC_COUPLED=1 or --coupled-draft CLI flag), or the
-/// probabilistic mode that needs the same buffers and graphs.
-inline bool coupled_draft_env() {
-    return coupled_draft_state() || spec_prob_env();
+/// probabilistic mode that needs the same buffers and graphs (read dynamically).
+inline bool coupled_draft_env() noexcept {
+    const int ov = detail::coupled_draft_override().load(std::memory_order_relaxed);
+    const bool coupled = (ov >= 0) ? (ov != 0) : coupled_draft_env_raw();
+    return coupled || spec_prob_env();
 }
 
-inline void set_coupled_draft(bool on) {
-    coupled_draft_state() = on;
+inline void set_coupled_draft(bool on) noexcept {
+    detail::coupled_draft_override().store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+inline void reset_coupled_draft_override() noexcept {
+    detail::coupled_draft_override().store(-1, std::memory_order_relaxed);
 }
 
 /// The MTP cell of chain step j after a window at `p` with `a` drafts accepted (draft() runs step j there).

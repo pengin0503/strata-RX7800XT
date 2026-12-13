@@ -69,7 +69,10 @@ export class LoopScheduler {
   private end(sessionId: string, why: NonNullable<LoopRecord['endedWhy']>): boolean {
     const loop = this.loops.get(sessionId);
     if (!loop) return false;
-    if (loop.timer) this.host.clearTimer(loop.timer);
+    if (loop.timer !== null && loop.timer !== undefined) {
+      this.host.clearTimer(loop.timer);
+      loop.timer = null;
+    }
     this.loops.delete(sessionId);
     this.record(sessionId, loop, why);
     return true;
@@ -97,13 +100,15 @@ export class LoopScheduler {
       const result = await this.host.send(sessionId, { text: withStopRule(loop.prompt, loop.stopWhen), shown: loop.prompt });
       // The person may have typed /loop stop while the answer was coming: nothing more happens then.
       if (this.loops.get(sessionId) !== loop) return;
-      if (result.answered) {
+      if (!this.host.exists(sessionId)) { this.end(sessionId, 'stopped'); return; }
+      if (result?.answered) {
         loop.lastText = String(result.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
         if (result.failed) loop.failures += 1; else { loop.failures = 0; loop.answers += 1; }
         why = judgeAnswer(loop, loop, result, this.host.now());
       }
     } catch {
       if (this.loops.get(sessionId) !== loop) return;
+      if (!this.host.exists(sessionId)) { this.end(sessionId, 'stopped'); return; }
       loop.failures += 1;
       if (loop.failures >= LOOP_MAX_FAILURES) why = 'failures';
     } finally {
@@ -114,16 +119,20 @@ export class LoopScheduler {
   }
 
   private finish(sessionId: string, loop: LoopState, why: LoopStop) {
-    this.end(sessionId, why);
-    this.host.note(sessionId, loopEndNote(why, loop.answers));
+    if (this.end(sessionId, why)) this.host.note(sessionId, loopEndNote(why, loop.answers));
   }
 
   private schedule(sessionId: string, ms: number) {
     const loop = this.loops.get(sessionId);
     if (!loop) return;
-    loop.nextAt = this.host.now() + ms;
+    if (loop.timer !== null && loop.timer !== undefined) {
+      this.host.clearTimer(loop.timer);
+      loop.timer = null;
+    }
+    const delay = Number.isFinite(ms) && ms > 0 ? ms : this.busyRetryMs;
+    loop.nextAt = this.host.now() + delay;
     this.record(sessionId, loop);
-    loop.timer = this.host.setTimer(() => void this.tick(sessionId), ms);
+    loop.timer = this.host.setTimer(() => void this.tick(sessionId), delay);
   }
 
   private async tick(sessionId: string): Promise<void> {

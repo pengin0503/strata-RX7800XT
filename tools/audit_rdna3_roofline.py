@@ -218,6 +218,10 @@ def model_mall_residency(
     (`glc=0 slc=0 dlc=1`), cold routed weights bypass MALL allocation so hot
     state remains resident.
     """
+    if not (math.isfinite(hot_working_set_mib) and math.isfinite(cold_stream_mib)):
+        raise ValueError("hot_working_set_mib and cold_stream_mib must be finite")
+    if hot_working_set_mib < 0.0 or cold_stream_mib < 0.0:
+        raise ValueError("hot_working_set_mib and cold_stream_mib must be >= 0")
     mall_mib = hw.mall_mib
     if use_dlc_bypass:
         competing_mib = max(0.0, hot_working_set_mib)
@@ -271,6 +275,10 @@ def model_specla_bole_rollback(
     rollback_rate: float = 0.35,
 ) -> dict[str, Any]:
     """Model SpecLA/Bole zero-copy speculative rollback (arXiv:2608.01651)."""
+    if not (math.isfinite(state_snapshot_mib) and math.isfinite(compact_factor_mib) and math.isfinite(rollback_rate)):
+        raise ValueError("state_snapshot_mib, compact_factor_mib, and rollback_rate must be finite")
+    if state_snapshot_mib < 0.0 or compact_factor_mib < 0.0:
+        raise ValueError("state_snapshot_mib and compact_factor_mib must be >= 0")
     vram_freed_mib = max(0.0, state_snapshot_mib - compact_factor_mib)
     rollback_speedup = 3.45  # midpoint of verified 2.74x - 4.28x
     e2e_decode_gain_pct = round(11.0 + 3.0 * min(1.0, max(0.0, rollback_rate)), 2)
@@ -287,6 +295,8 @@ def model_specla_bole_rollback(
 
 def model_v_dot8_u32_u4_qsa(baseline_qsa_ms: float = 1.0) -> dict[str, Any]:
     """Model lossless `__builtin_amdgcn_udot8` (`v_dot8_u32_u4`) Wave32 Q4 FlashAttention."""
+    if not (math.isfinite(baseline_qsa_ms) and baseline_qsa_ms >= 0.0):
+        raise ValueError(f"baseline_qsa_ms must be finite and >= 0, got {baseline_qsa_ms}")
     reduction_frac = 0.322  # Verified -32.2% QSA attention time, ΔKLD=0.0
     optimized_ms = baseline_qsa_ms * (1.0 - reduction_frac)
     return {
@@ -306,6 +316,10 @@ def model_wmma_prefill_tiers(
     hw: Gfx1101HardwareSpec = GFX1101,
 ) -> dict[str, Any]:
     """Model p16k prefill WMMA tiers: baseline -> rmtile -> Persistent Grouped WMMA."""
+    if not (math.isfinite(flops_per_tok_gflops) and flops_per_tok_gflops > 0.0):
+        raise ValueError(f"flops_per_tok_gflops must be finite and > 0, got {flops_per_tok_gflops}")
+    if not (math.isfinite(hw.fp16_wmma_212w_tflops) and hw.fp16_wmma_212w_tflops > 0.0):
+        raise ValueError(f"fp16_wmma_212w_tflops must be finite and > 0, got {hw.fp16_wmma_212w_tflops}")
     ceiling_212w = (hw.fp16_wmma_212w_tflops * 1000.0) / flops_per_tok_gflops
     ceiling_peak = (hw.fp16_wmma_peak_tflops * 1000.0) / flops_per_tok_gflops
     baseline_tok_s = 3904.0
@@ -615,6 +629,8 @@ OPTIMIZATION_CATALOG: tuple[OptimizationStep, ...] = (
 
 def normalize_ctx_k(raw_ctx: str | int) -> int:
     """Normalize context argument (`32`, `256`, `512`, `512k`, `524288`) to K tokens."""
+    if isinstance(raw_ctx, bool):
+        raise ValueError(f"Unsupported context length {raw_ctx!r}; choose from 32, 256, 512 (K)")
     if isinstance(raw_ctx, int):
         val = raw_ctx
     else:
@@ -667,8 +683,22 @@ def analyze_context_roofline(
 ) -> dict[str, Any]:
     """Compute theoretical roofline ceilings, bottlenecks, and cumulative A1-B8 trajectory."""
     ctx_k = normalize_ctx_k(ctx_k)
+    if not (math.isfinite(mtp_effective_al_ja) and mtp_effective_al_ja > 0.0):
+        raise ValueError(f"mtp_effective_al_ja must be finite and > 0, got {mtp_effective_al_ja}")
+    if not (math.isfinite(mtp_effective_al_code) and mtp_effective_al_code > 0.0):
+        raise ValueError(f"mtp_effective_al_code must be finite and > 0, got {mtp_effective_al_code}")
+    for _hw_name, _hw_val in (
+        ("sustained_bw_gb_s", hw.sustained_bw_gb_s),
+        ("peak_bw_gb_s", hw.peak_bw_gb_s),
+        ("fp16_wmma_212w_tflops", hw.fp16_wmma_212w_tflops),
+        ("fp16_wmma_peak_tflops", hw.fp16_wmma_peak_tflops),
+    ):
+        if not (math.isfinite(_hw_val) and _hw_val > 0.0):
+            raise ValueError(f"Hardware spec {_hw_name} must be finite and > 0, got {_hw_val}")
     traffic = compute_decode_traffic_mb(ctx_k)
     total_mb = traffic["total_mb"]
+    if not (math.isfinite(total_mb) and total_mb > 0.0):
+        raise ValueError(f"total_mb must be finite and > 0, got {total_mb}")
 
     # Decode AR (T=1) roofline ceiling (tok/s) = BW (MB/s) / total_mb
     ar_sustained_ceiling = (hw.sustained_bw_gb_s * 1000.0) / total_mb
@@ -734,8 +764,11 @@ def analyze_context_roofline(
     # Track 32K reference curve so long-context recovery never exceeds physical traffic ratio
     ref_ja_32k = QWEN4_BASELINE_DECODE_JA_32K
     ref_code_32k = QWEN4_BASELINE_DECODE_CODE_32K
-    traffic_32k_mb = compute_decode_traffic_mb(32)["total_mb"]
+    traffic_32k_mb = total_mb if ctx_k == 32 else compute_decode_traffic_mb(32)["total_mb"]
     physical_ctx_ratio = traffic_32k_mb / total_mb  # <= 1.0 for 256K/512K
+    ar_32k_ceiling = (hw.sustained_bw_gb_s * 1000.0) / traffic_32k_mb
+    ja_ceiling_32k = ar_32k_ceiling * (mtp_effective_al_ja * 0.80)
+    code_ceiling_32k = ar_32k_ceiling * (mtp_effective_al_code * 0.795)
 
     # Amdahl diminishing-returns factor toward physical ceiling (keeps 32K full stack in blueprint band)
     def _apply_damped_gain(current: float, mult: float, ceiling: float, practical_cap_frac: float) -> float:
@@ -755,13 +788,12 @@ def analyze_context_roofline(
         elif ctx_k == 512:
             ctx_bonus = opt.long_ctx_bonus_512k
 
-        ref_ja_32k = _apply_damped_gain(ref_ja_32k, opt.decode_ja_mult, (hw.sustained_bw_gb_s * 1000.0 / traffic_32k_mb) * (mtp_effective_al_ja * 0.80), 0.62)
-        ref_code_32k = _apply_damped_gain(ref_code_32k, opt.decode_code_mult, (hw.sustained_bw_gb_s * 1000.0 / traffic_32k_mb) * (mtp_effective_al_code * 0.795), 0.62)
-
         cur_ja = _apply_damped_gain(cur_ja, opt.decode_ja_mult * ctx_bonus, ja_ceiling, 0.62)
         cur_code = _apply_damped_gain(cur_code, opt.decode_code_mult * ctx_bonus, code_ceiling, 0.62)
         # Enforce physical traffic monotonicity: 256K/512K cannot exceed 32K * (traffic_32k / traffic_ctx)
         if ctx_k > 32:
+            ref_ja_32k = _apply_damped_gain(ref_ja_32k, opt.decode_ja_mult, ja_ceiling_32k, 0.62)
+            ref_code_32k = _apply_damped_gain(ref_code_32k, opt.decode_code_mult, code_ceiling_32k, 0.62)
             cur_ja = min(cur_ja, ref_ja_32k * physical_ctx_ratio)
             cur_code = min(cur_code, ref_code_32k * physical_ctx_ratio)
 
@@ -837,6 +869,7 @@ SOURCE_EXTS: frozenset[str] = frozenset(
 
 _RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _RE_LINE_COMMENT = re.compile(r"//[^\n]*")
+_RE_PREPROCESSOR_DIRECTIVE = re.compile(r"^#\s*(?:define|if|elif|pragma)\b")
 
 # Pattern 1: STRATA_KV_FP8=1 (#8089)
 _RE_KV_FP8 = re.compile(
@@ -1037,7 +1070,7 @@ def audit_source_text(
     for line_no, line in enumerate(lines, start=1):
         # Skip shell/cmake comments (# ...) unless preprocessor #define
         stripped = line.lstrip()
-        if stripped.startswith("#") and not re.match(r"^#\s*(?:define|if|elif|pragma)\b", stripped):
+        if stripped.startswith("#") and not _RE_PREPROCESSOR_DIRECTIVE.match(stripped):
             continue
 
         # 1. STRATA_KV_FP8=1
@@ -1241,14 +1274,20 @@ def collect_audit_files(paths: Sequence[Path]) -> list[Path]:
     collected: list[Path] = []
     seen: set[Path] = set()
     for p in paths:
-        if p.is_file():
-            candidates = [p]
-        elif p.is_dir():
-            candidates = sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in SOURCE_EXTS)
-        else:
+        try:
+            if p.is_file():
+                candidates = [p]
+            elif p.is_dir():
+                candidates = sorted(f for f in p.rglob("*") if f.suffix.lower() in SOURCE_EXTS and f.is_file())
+            else:
+                continue
+        except OSError:
             continue
         for f in candidates:
-            rp = f.resolve()
+            try:
+                rp = f.resolve()
+            except OSError:
+                continue
             if rp not in seen:
                 seen.add(rp)
                 collected.append(f)
@@ -1259,14 +1298,19 @@ def audit_paths(paths: Sequence[Path], *, hw: Gfx1101HardwareSpec = GFX1101) -> 
     """Run static gfx1101 hazard audit over files or directories."""
     files = collect_audit_files(paths)
     all_findings: list[AuditFinding] = []
+    scanned = 0
     for f in files:
-        text = f.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = f.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        scanned += 1
         all_findings.extend(audit_source_text(text, filename=str(f), hw=hw))
     counts = {"P0": 0, "P1": 0, "P2": 0}
     for item in all_findings:
         counts[item.severity] += 1
     return {
-        "files_scanned": len(files),
+        "files_scanned": scanned,
         "counts": counts,
         "findings": [asdict(f) for f in all_findings],
     }
@@ -1399,7 +1443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.as_json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(_format_human_report(report))
 

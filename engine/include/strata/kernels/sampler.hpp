@@ -109,16 +109,50 @@ inline size_t penalty_window_from(size_t consumed_at_decode_start, bool counts_p
 // drafts: row t is exactly the history plain decode counts when it picks the token after `window[t]`, so drafting
 // cannot change which tokens are penalised.  Row 0 alone is the single row the engine staged before 0.1.19.
 inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* window, int T, int h, int32_t* out) {
+    if (h <= 0) return;
+    // Sources and staging are disjoint. In each row the current window
+    // supplies a contiguous suffix; only the remaining slots need the tail.
     for (int t = 0; t < T; ++t) {
         int32_t* row = out + (size_t) t * (size_t) h;
-        const int64_t avail = n_tail + t + 1;                      // tail + window[0..t]
-        const int take = (int) std::min<int64_t>(h, avail);
-        std::fill(row, row + (h - take), -1);
-        for (int j = 0; j < take; ++j) {
-            const int64_t i = avail - take + j;                     // index into (tail, window)
-            row[h - take + j] = i < n_tail ? tail[i] : window[i - n_tail];
-        }
+        const int recent = std::min(h, t + 1);
+        const int past = (int) std::min<int64_t>(h - recent, n_tail);
+        const int pad = h - recent - past;
+        std::fill_n(row, pad, -1);
+        if (past > 0) std::copy_n(tail + (n_tail - past), past, row + pad);
+        std::copy_n(window + (t + 1 - recent), recent, row + (h - recent));
     }
+}
+
+/// Plan S adjacent variable-length history rows. offsets has S+1 entries;
+/// repeated offsets mean no penalty for that row. Return the widest row.
+inline int slot_penalty_offsets(const int* rows, int S, const SamplerParams* params, size_t* offsets) {
+    constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
+    offsets[0] = 0;
+    int widest = 0;
+    for (int t = 0; t < S; ++t) {
+        const auto& sp = params[rows[t]];
+        const bool pen = sp.penalty_last_n > 0 &&
+                         (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        const int hlen = pen ? std::min(sp.penalty_last_n, kSlotHistMax) : 0;
+        widest = std::max(widest, hlen);
+        offsets[t + 1] = offsets[t] + (size_t) hlen;
+    }
+    return widest;
+}
+
+/// One batch row. Walk only this slot's earlier tokens, newest first, then
+/// copy the needed suffix of its reply tail. Null tails contribute no tokens.
+inline void slot_penalty_row(const int* rows, const int32_t* tokens, int t, const int32_t* tail,
+                             int64_t n_tail, int h, int32_t* out) {
+    int left = h;
+    for (int u = t; u >= 0 && left > 0; --u)
+        if (rows[u] == rows[t]) out[--left] = tokens[u];
+    if (tail && n_tail > 0 && left > 0) {
+        const int take = (int) std::min<int64_t>(left, n_tail);
+        left -= take;
+        std::copy_n(tail + (n_tail - take), take, out + left);
+    }
+    std::fill_n(out, left, -1);
 }
 
 /// The penalty-history rows of a BATCH window, on the host.  Row t of the window feeds `tokens[t]` into slot `rows[t]`; its row of `out` (h slots, most
@@ -127,22 +161,8 @@ inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* win
 /// up to and including row t (a slot may hold several rows: MTP drafts).  Exactly what `penalty_rows` gives a solo window, per slot.
 inline void slot_penalty_rows(const int* rows, const int32_t* tokens, int S, const int32_t* const* tails, const int64_t* n_tails, int h, int32_t* out) {
     for (int t = 0; t < S; ++t) {
-        int32_t* row = out + (size_t) t * (size_t) h;
         const int slot = rows[t];
-        const int32_t* tail = tails[slot];
-        const int64_t n_tail = tail != nullptr ? n_tails[slot] : 0;
-        int64_t in_window = 0;                                     // this window's rows of the slot up to t
-        for (int u = 0; u <= t; ++u) in_window += rows[u] == slot;
-        const int64_t avail = n_tail + in_window;
-        const int take = (int) std::min<int64_t>(h, avail);
-        std::fill(row, row + (h - take), -1);
-        for (int j = 0; j < take; ++j) {
-            const int64_t i = avail - take + j;                     // index into (tail, the slot's window tokens)
-            if (i < n_tail) { row[h - take + j] = tail[i]; continue; }
-            int64_t k = i - n_tail, seen = 0;
-            for (int u = 0; u <= t; ++u)
-                if (rows[u] == slot) { if (seen == k) { row[h - take + j] = tokens[u]; break; } ++seen; }
-        }
+        slot_penalty_row(rows, tokens, t, tails[slot], tails[slot] ? n_tails[slot] : 0, h, out + (size_t) t * h);
     }
 }
 

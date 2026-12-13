@@ -96,8 +96,12 @@ def preview(ref: str) -> dict:
     """Inspect a proposed decode sweep without starting the engine or writing files."""
     path, profile, revision, cfg = _target(ref)
     components = inspect_components(path, profile_id=profile["id"] if profile else None)
-    source_bytes = path.read_bytes()
-    if json.loads(source_bytes.decode("utf-8-sig")) != cfg:
+    try:
+        source_bytes = path.read_bytes()
+        parsed = json.loads(source_bytes.decode("utf-8-sig"))
+    except (OSError, UnicodeError, ValueError):
+        raise ProfileError("run config changed during calibration preview; retry", 6) from None
+    if parsed != cfg:
         raise ProfileError("run config changed during calibration preview; retry", 6)
     return {"profile": profile["id"] if profile else None, "profile_revision": revision,
             "source_config": str(path), "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
@@ -145,7 +149,10 @@ def _hardware_key(cfg: dict) -> str:
 
 def _identity(path: Path, cfg: dict, profile: dict | None, revision: str | None) -> dict:
     cal = _full_folder("tools.calibrate")
-    engine = _resolved(cfg["exe"], cfg, path)
+    exe = cfg.get("exe")
+    if not isinstance(exe, str) or not exe.strip():
+        raise ProfileError("run config is missing an engine executable path", 5)
+    engine = _resolved(exe, cfg, path)
     components = inspect_components(path, profile_id=profile["id"] if profile else None)
     if not components["ok"]:
         raise ProfileError("required engine/model components are missing; run strata doctor --profile first", 5)
@@ -177,7 +184,7 @@ def _validate_settings(settings: object) -> dict[str, str]:
             number = float(raw)
         except ValueError:
             raise ProfileError(f"calibration setting {flag} must be numeric", 5) from None
-        if not number == number or number in (float("inf"), float("-inf")):
+        if not math.isfinite(number):
             raise ProfileError(f"calibration setting {flag} must be finite", 5)
         if flag in ("--pcie-frac", "--spec-min-p", "--adapt-decay"):
             if not 0 <= number <= 1:
@@ -193,7 +200,8 @@ def _port_active(cfg: dict) -> bool:
     port = cfg.get("port", 8095)
     if type(port) is not int or not 1 <= port <= 65535:
         return False
-    host = cfg.get("host") or "127.0.0.1"
+    raw_host = cfg.get("host")
+    host = raw_host if isinstance(raw_host, str) and raw_host.strip() else "127.0.0.1"
     address = "127.0.0.1" if host in ("0.0.0.0", "::", "localhost") else host
     try:
         with socket.create_connection((address, port), timeout=0.2):
@@ -226,7 +234,10 @@ def _managed_exclusive():
                                ", ".join(item["profile"] for item in active), 6)
         yield
     finally:
-        os.close(lease)
+        try:
+            os.close(lease)
+        except OSError:
+            pass
 
 
 def _write_new(path: Path, payload: bytes) -> None:
@@ -234,7 +245,12 @@ def _write_new(path: Path, payload: bytes) -> None:
         raise ProfileError("report output directory does not exist", 5)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        try:
+            stream = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
@@ -392,12 +408,20 @@ def _smoke(cfg: dict, source_path: Path) -> int:
     from serve import inkling_kind
     cal = _full_folder("tools.calibrate")
     tokdir = _resolved(cfg["tokenizer"], cfg, source_path)
-    vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
+    try:
+        vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
+        token_types = json.loads((tokdir / "token_type.json").read_text(encoding="utf-8"))
+        merges_text = (tokdir / "merges.txt").read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ProfileError(f"cannot read tokenizer files ({type(exc).__name__})", 5) from None
+    if not isinstance(vocab, dict) or not isinstance(token_types, list):
+        raise ProfileError("tokenizer metadata files have an unsupported shape", 5)
     tokens = [None] * len(vocab)
     for token, index in vocab.items():
+        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(tokens):
+            raise ProfileError("tokenizer vocab indices are out of range", 5)
         tokens[index] = token
-    tok = st.Tokenizer(tokens, (tokdir / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((tokdir / "token_type.json").read_text(encoding="utf-8")))
+    tok = st.Tokenizer(tokens, merges_text.split("\n"), token_types)
     engine = StrataEngine(str(_resolved(cfg["exe"], cfg, source_path)), engine_args(cfg),
                           cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg),
                           inkling=inkling_kind.is_inkling(cfg))
@@ -414,14 +438,22 @@ def _smoke(cfg: dict, source_path: Path) -> int:
 def _replace_bytes(path: Path, payload: bytes) -> None:
     descriptor, temp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        try:
+            stream = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         _atomic_mod.replace(temp, path)
     finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+        try:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        except OSError:
+            pass
 
 
 def _settings_candidate(hardware_key: str, result: dict) -> tuple[Path, bytes | None, bytes]:
@@ -530,9 +562,12 @@ def apply_result(ref: str, report_path: Path, *, exclusive_ack: bool = False, sm
     """Apply a reviewed result after a candidate smoke test; retain prior config."""
     if not exclusive_ack:
         raise ProfileError("calibration apply requires an exclusive-access acknowledgement")
-    path, profile, revision, cfg = _target(ref)
+    path, _, _, _ = _target(ref)
     with profiles._lock(_lock_name(path)), _managed_exclusive():
-        return _apply_locked(ref, path, profile, revision, cfg, report_path, smoke=smoke,
+        locked_path, profile, revision, cfg = _target(ref)
+        if locked_path != path:
+            raise ProfileError("target run config changed before calibration apply", 6)
+        return _apply_locked(ref, locked_path, profile, revision, cfg, report_path, smoke=smoke,
                              expected_report_sha256=expected_report_sha256)
 
 
@@ -557,7 +592,10 @@ def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | No
     from strata_control import arg_layers
     arg_layers.record_calibration(candidate, cfg, report["settings"])     # the origin is kept: a launch puts these over Auto again (#5132)
     smoke_candidate = _runtime_cfg(candidate, profile)
-    candidate_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        candidate_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError):
+        raise ProfileError("candidate run config contains non-finite or invalid values; config unchanged", 5) from None
     if len(source) > MAX_REPORT_BYTES or len(candidate_bytes) > MAX_REPORT_BYTES:
         raise ProfileError("run config exceeds the calibration rollback size limit; config unchanged", 5)
     try:
@@ -690,8 +728,11 @@ def rollback_result(ref: str, report_path: Path, *, exclusive_ack: bool = False,
     """Smoke-test and restore the prior config/settings only if the applied state is still exact."""
     if not exclusive_ack:
         raise ProfileError("calibration rollback requires an exclusive-access acknowledgement")
-    path, profile, revision, cfg = _target(ref)
+    path, _, _, _ = _target(ref)
     with profiles._lock(_lock_name(path)), _managed_exclusive():
+        locked_path, profile, revision, cfg = _target(ref)
+        if locked_path != path:
+            raise ProfileError("target run config changed before calibration rollback", 6)
         _exclusive_preflight(cfg, profile)
         if expected_report_sha256 is not None and \
                 load_report(report_path)["body_sha256"] != expected_report_sha256:

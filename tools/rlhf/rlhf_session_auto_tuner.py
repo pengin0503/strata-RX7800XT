@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import statistics
@@ -68,6 +69,10 @@ class PreferencePair:
             object.__setattr__(self, "vote", normalized.upper())
         else:
             raise ValueError(f"Invalid vote {self.vote!r}; expected 'A', 'B', or 'tie'.")
+        for field_name in ("rlvr_score_a", "rlvr_score_b", "ja_score_a", "ja_score_b"):
+            val = getattr(self, field_name)
+            if val is not None and not math.isfinite(val):
+                raise ValueError(f"{field_name} must be finite, got {val!r}.")
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> PreferencePair:
@@ -208,7 +213,31 @@ class SessionDiagnostics:
     promotion_guard: PromotionGuardSummary | None = None
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def analyze_verbosity_bias(pairs: Sequence[PreferencePair], threshold: float = LENGTH_BIAS_RATIO_THRESHOLD) -> VerbosityReport:
+    if not math.isfinite(threshold) or threshold <= 0.0:
+        raise ValueError(f"threshold must be finite and > 0, got {threshold!r}.")
     chosen_lens: list[int] = []
     rejected_lens: list[int] = []
     per_pair_ratios: list[float] = []
@@ -265,6 +294,8 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 
 def tune_hybrid_alpha(pairs: Sequence[PreferencePair], base_alpha: float = ALPHA_DEFAULT) -> AlphaTuningResult:
+    if not math.isfinite(base_alpha):
+        raise ValueError(f"base_alpha must be finite, got {base_alpha!r}.")
     total = len(pairs)
     if total == 0:
         clamped = round(_clamp(base_alpha, ALPHA_MIN, ALPHA_MAX), 4)
@@ -324,18 +355,21 @@ def tune_hybrid_alpha(pairs: Sequence[PreferencePair], base_alpha: float = ALPHA
 def compute_kl_divergence(baseline_probs: Sequence[float], candidate_probs: Sequence[float], eps: float = 1e-12) -> float:
     if len(baseline_probs) != len(candidate_probs) or len(baseline_probs) == 0:
         raise ValueError("baseline_probs and candidate_probs must be non-empty and same length.")
-    p_sum, q_sum = sum(baseline_probs), sum(candidate_probs)
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps!r}.")
+    for p_raw, q_raw in zip(baseline_probs, candidate_probs):
+        if not math.isfinite(p_raw) or not math.isfinite(q_raw) or p_raw < 0.0 or q_raw < 0.0:
+            raise ValueError("Probability values must be finite and non-negative.")
+    p_sum, q_sum = math.fsum(baseline_probs), math.fsum(candidate_probs)
     if p_sum <= 0.0 or q_sum <= 0.0:
         raise ValueError("Probability vectors must have positive sums.")
-    kl = 0.0
+    kl_terms: list[float] = []
     for p_raw, q_raw in zip(baseline_probs, candidate_probs):
-        if p_raw < 0.0 or q_raw < 0.0:
-            raise ValueError("Probability values must be non-negative.")
         p = p_raw / p_sum
         q = max(q_raw / q_sum, eps)
         if p > 0.0:
-            kl += p * math.log(p / q)
-    return max(0.0, kl)
+            kl_terms.append(p * math.log(p / q))
+    return max(0.0, math.fsum(kl_terms))
 
 
 def classify_kld_tier(kld_value: float) -> tuple[str, bool]:
@@ -779,13 +813,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     diag = analyze_session(pairs, session_id=session_id, tracker=tracker)
 
     if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(render_session_json(diag, compact=False) + "\n", encoding="utf-8")
+        _atomic_write_text(args.out_json, render_session_json(diag, compact=False) + "\n")
 
     md = render_session_report_md(diag)
     if args.out_md is not None:
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md, encoding="utf-8")
+        _atomic_write_text(args.out_md, md)
 
     if args.json_only:
         print(render_session_json(diag, compact=True))

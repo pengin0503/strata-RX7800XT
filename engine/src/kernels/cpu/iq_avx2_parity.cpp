@@ -35,7 +35,9 @@
 #include <windows.h>
 #include <intrin.h>
 #else
+#if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#endif
 #include <sched.h>
 #endif
 
@@ -47,6 +49,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -170,7 +173,11 @@ struct Acts {
 
 double rel(const float* a, const float* b, size_t n) {
     double num = 0, den = 0;
-    for (size_t i = 0; i < n; ++i) { num += std::fabs((double) a[i] - b[i]); den += std::fabs((double) b[i]); }
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<double>::infinity();
+        num += std::fabs((double) a[i] - (double) b[i]);
+        den += std::fabs((double) b[i]);
+    }
     return num / (den + 1e-30);
 }
 
@@ -182,13 +189,13 @@ size_t rows_differ(const float* a, const float* b, size_t n) {
 
 unsigned core_type() {   // CPUID 1Ah of the calling thread: 40h performance core, 20h E-core, 0 not reported
     unsigned r[4] = {0, 0, 0, 0};
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     int x[4];
     __cpuid(x, 0);
     if ((unsigned) x[0] < 0x1A) return 0;
     __cpuidex(x, 0x1A, 0);
     r[0] = (unsigned) x[0];
-#else
+#elif defined(__x86_64__) || defined(__i386__)
     unsigned a = 0, b = 0, c = 0, d = 0;
     __cpuid(0, a, b, c, d);
     if (a < 0x1A) return 0;
@@ -202,6 +209,7 @@ bool pin_to(int cpu_index) {
     if (cpu_index < 0 || cpu_index >= 64) return false;
     return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu_index) != 0;
 #else
+    if (cpu_index < 0 || cpu_index >= CPU_SETSIZE) return false;
     cpu_set_t s;
     CPU_ZERO(&s);
     CPU_SET(cpu_index, &s);
@@ -209,7 +217,10 @@ bool pin_to(int cpu_index) {
 #endif
 }
 
-const char* type_name(int type) { return ggml_type_name((ggml_type) type); }
+const char* type_name(int type) {
+    const char* n = ggml_type_name((ggml_type) type);
+    return n != nullptr ? n : "?";
+}
 
 int type_of(const std::string& name) {
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
@@ -231,11 +242,16 @@ int check_gate_up(int type) {
     uint64_t seed = 0x5eed0000ull + (uint64_t) type;
     fill_blob(blob.data(), f, seed);
     const Acts a(f, 77u + (unsigned) type);
+    const auto* tc = traits_cpu(type);
+    if (tc == nullptr || tc->vec_dot == nullptr) {
+        std::printf("  %-8s missing ggml-cpu vec_dot trait\n", type_name(type));
+        return 1;
+    }
     const size_t R = (size_t) kFF;
     std::vector<float> ref(kMaxT * R);
     for (int t = 0; t < kMaxT; ++t)
         for (size_t r = 0; r < R; ++r)
-            traits_cpu(type)->vec_dot((int) kH, &ref[t * R + r], 0, blob.data() + r * f.gu_row, 0, a.gup[t], 0, 1);
+            tc->vec_dot((int) kH, &ref[t * R + r], 0, blob.data() + r * f.gu_row, 0, a.gup[t], 0, 1);
     // the first variant (scalar), each token alone: the rows every variant must give that token at every width
     std::vector<float> one_g(kMaxT * R), one_ff(kMaxT * R);
     for (int t = 0; t < kMaxT; ++t) {
@@ -308,16 +324,23 @@ int check_down(int d_type) {
     const size_t R = (size_t) kH;
     std::vector<float> ref(kMaxT * R);
     if (d_type == 20) {
+        const auto* tc20 = traits_cpu(20);
+        if (tc20 == nullptr || tc20->vec_dot == nullptr) {
+            std::printf("  %-8s missing ggml-cpu vec_dot trait\n", type_name(d_type));
+            return 1;
+        }
         for (int t = 0; t < kMaxT; ++t)
             for (size_t r = 0; r < R; ++r)
-                traits_cpu(20)->vec_dot((int) kFF, &ref[t * R + r], 0, w + r * f.d_row, 0, a.dnp[t], 0, 1);
+                tc20->vec_dot((int) kFF, &ref[t * R + r], 0, w + r * f.d_row, 0, a.dnp[t], 0, 1);
     } else {   // Q2_0 in the GGUF layout against the kernels' own activations: w = d * (code - 1), in double
         for (int t = 0; t < kMaxT; ++t)
             for (size_t r = 0; r < R; ++r) {
                 const uint8_t* row = w + r * f.d_row;
                 double s = 0;
                 for (int b = 0; b < (int) (kFF / 64); ++b) {
-                    const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t*) (row + 18 * b));
+                    ggml_fp16_t dh = 0;
+                    std::memcpy(&dh, row + 18 * b, sizeof(dh));
+                    const float d = ggml_fp16_to_fp32(dh);
                     for (int i = 0; i < 64; ++i) {
                         const int code = (row[18 * b + 2 + i / 4] >> (2 * (i % 4))) & 3;
                         const int k = 64 * b + i;
@@ -421,12 +444,12 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
         const int dt = slash == std::string::npos ? -1 : type_of(pair.substr(slash + 1));
         cpu::NativeFmt f;
         std::string err;
-        if (gt < 0 || dt < 0 || !cpu::native_fmt(gt, dt, kH, kFF, f, err) || !cpu::iq256_supported(gt) ||
+        if (gt < 0 || dt < 0 || !cpu::native_fmt(gt, dt, kH, kFF, f, err) || f.bytes == 0 || !cpu::iq256_supported(gt) ||
             (dt != 20 && dt != 42)) {
             std::printf("%s: not a gate/up i-quant with an IQ4_NL or Q2_0 down %s\n", pair.c_str(), err.c_str());
             return 2;
         }
-        const size_t E = std::max<size_t>(16, ((size_t) mb << 20) / f.bytes);
+        const size_t E = std::max<size_t>(16, ((size_t) std::max(1, mb) << 20) / f.bytes);
         std::unique_ptr<uint8_t[]> mem(new uint8_t[E * f.bytes + 64]);
         uint8_t* blobs = (uint8_t*) (((uintptr_t) mem.get() + 63) & ~(uintptr_t) 63);
         uint64_t seed = 0xbe9c0000ull + (uint64_t) gt * 64 + (uint64_t) dt;
@@ -436,7 +459,13 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
         float* ff[kMaxT];
         float* out[kMaxT];
         for (int t = 0; t < kMaxT; ++t) { ff[t] = &ffb[(size_t) t * kFF]; out[t] = &outb[(size_t) t * kH]; }
-        const ggml_vec_dot_t gdot = traits_cpu(gt)->vec_dot, ddot = traits_cpu(dt)->vec_dot;
+        const auto* tcg = traits_cpu(gt);
+        const auto* tcd = traits_cpu(dt);
+        if (tcg == nullptr || tcg->vec_dot == nullptr || tcd == nullptr || tcd->vec_dot == nullptr) {
+            std::printf("%s: missing ggml-cpu vec_dot trait\n", pair.c_str());
+            return 2;
+        }
+        const ggml_vec_dot_t gdot = tcg->vec_dot, ddot = tcd->vec_dot;
 
         std::vector<Method> ms;
         auto down_v = [&, dt](int v) {
@@ -513,8 +542,8 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
             std::printf("  %d token%s ms per expert, median of %d (min): gate/up, down, total\n", nt, nt == 1 ? "" : "s",
                         reps);
             for (size_t m = 0; m < ms.size(); ++m) {
-                auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
-                auto mn = [](const std::vector<double>& v) { return *std::min_element(v.begin(), v.end()); };
+                auto med = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+                auto mn = [](const std::vector<double>& v) { return v.empty() ? 0.0 : *std::min_element(v.begin(), v.end()); };
                 std::vector<double> tot(tg[m].size());
                 for (size_t i = 0; i < tot.size(); ++i) tot[i] = tg[m][i] + td[m][i];
                 std::printf("    %-12s %7.3f (%.3f)  %7.3f (%.3f)  %7.3f (%.3f)\n", ms[m].name.c_str(), med(tg[m]),
@@ -539,7 +568,7 @@ int main(int argc, char** argv) {
         if (a == "--bench") do_bench = true;
         else if (a == "--dispatch") dispatch_only = true;
         else if (a == "--cpu" && more) pin = std::atoi(argv[++i]);
-        else if (a == "--mb" && more) mb = std::atoi(argv[++i]);
+        else if (a == "--mb" && more) mb = std::max(1, std::atoi(argv[++i]));
         else if (a == "--reps" && more) reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--nt" && more) nts = ints(argv[++i]);
         else if (a == "--pairs" && more) {
@@ -547,7 +576,8 @@ int main(int argc, char** argv) {
             const std::string s = argv[++i];
             for (size_t from = 0;;) {
                 const size_t comma = s.find(',', from);
-                pairs.push_back(s.substr(from, comma == std::string::npos ? std::string::npos : comma - from));
+                const std::string tok = s.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+                if (!tok.empty()) pairs.push_back(tok);
                 if (comma == std::string::npos) break;
                 from = comma + 1;
             }

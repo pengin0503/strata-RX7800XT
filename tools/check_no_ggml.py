@@ -87,7 +87,7 @@ def byte_tokens(data):
 
 def tool_lines(cmd, timeout=900):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, "timed out after %g s" % timeout
     except OSError as e:
@@ -151,12 +151,12 @@ def tracked(root):
             for dp, dn, fn in os.walk(os.path.join(root, top)):
                 dn[:] = [d for d in dn if d not in (".git", "node_modules")]
                 out += [os.path.relpath(os.path.join(dp, f), root).replace("\\", "/") for f in fn]
-    return sorted(p for p in out if os.path.splitext(p)[1].lower() in CODE_EXT and not p.startswith(SKIP) and not any(s in p for s in ("/node_modules/",)))
+    return sorted(p for p in out if os.path.splitext(p)[1].lower() in CODE_EXT and not p.startswith(SKIP) and "/node_modules/" not in p)
 
 
-def marked_files(root):
+def marked_files(root, files=None):
     found = []
-    for p in tracked(root):
+    for p in (tracked(root) if files is None else files):
         full = os.path.join(root, p)
         try:
             with open(full, "rb") as fh:
@@ -184,16 +184,25 @@ def read_allowlist(path):
 
 
 def write_allowlist(path, marked, derived):
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("# tools/no_ggml_allowlist.txt - the files that may carry ggml / llama.cpp provenance wording, or are known to hold ggml-derived code without it.\n"
-                "# checked by tools/check_no_ggml.py --sources.  A new file with such wording must be added here (with the owner's word), a rewritten file is\n"
-                "# deleted from here in the commit that rewrites it.  Written by `check_no_ggml.py --write-allowlist`; `derived:` lines are kept by hand.\n\n"
-                "# files whose own text says where the code came from (adapted / transcribed / ported ... from llama.cpp or ggml, the ggml authors' licence)\n")
-        for p in sorted(marked):
-            f.write(p + "\n")
-        f.write("\n# derived code with no wording of its own (found by tools/ggml_similarity.py; phaseA-tests/clean/CLEAN-INVENTORY.md)\n")
-        for p in sorted(derived):
-            f.write("derived: " + p + "\n")
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("# tools/no_ggml_allowlist.txt - the files that may carry ggml / llama.cpp provenance wording, or are known to hold ggml-derived code without it.\n"
+                    "# checked by tools/check_no_ggml.py --sources.  A new file with such wording must be added here (with the owner's word), a rewritten file is\n"
+                    "# deleted from here in the commit that rewrites it.  Written by `check_no_ggml.py --write-allowlist`; `derived:` lines are kept by hand.\n\n"
+                    "# files whose own text says where the code came from (adapted / transcribed / ported ... from llama.cpp or ggml, the ggml authors' licence)\n")
+            for p in sorted(marked):
+                f.write(p + "\n")
+            f.write("\n# derived code with no wording of its own (found by tools/ggml_similarity.py; phaseA-tests/clean/CLEAN-INVENTORY.md)\n")
+            for p in sorted(derived):
+                f.write("derived: " + p + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def check_sources(root, allowlist, similar_ref, max_derived, strict_stale):
@@ -202,7 +211,8 @@ def check_sources(root, allowlist, similar_ref, max_derived, strict_stale):
         if os.path.exists(os.path.join(root, t)):
             problems.append("%s: a llama.cpp tree inside the repository (it is not shipped, linked or vendored any more)" % t)
     allowed_marked, allowed_derived = read_allowlist(allowlist)
-    marked = set(marked_files(root))
+    tracked_files = tracked(root)
+    marked = set(marked_files(root, files=tracked_files))
     for p in sorted(marked - allowed_marked - allowed_derived):
         problems.append("%s: carries ggml / llama.cpp provenance wording and is not in %s" % (p, os.path.basename(allowlist)))
     stale = sorted(p for p in allowed_marked if p not in marked)
@@ -210,9 +220,10 @@ def check_sources(root, allowlist, similar_ref, max_derived, strict_stale):
     for p in stale:
         (problems if strict_stale else notes).append("%s: listed but gone, or no longer carries the wording (delete the entry)" % p)
     if similar_ref:
-        sys.path.insert(0, HERE)
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
         import ggml_similarity as S
-        files = [os.path.join(root, p) for p in tracked(root) if p not in marked and p not in allowed_derived and p not in allowed_marked
+        files = [os.path.join(root, p) for p in tracked_files if p not in marked and p not in allowed_derived and p not in allowed_marked
                  and os.path.splitext(p)[1].lower() in S.CODE_EXT]
         res = S.scan(similar_ref, files)
         for p, r in sorted(res.items()):

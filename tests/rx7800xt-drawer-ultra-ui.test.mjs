@@ -134,8 +134,11 @@ describe('R32-T3: Rx7800XtDrawer Ultra 5-KPI & Multitask Governor UI', () => {
       );
     }
 
-    // Every ja.<key> reference in Rx7800XtDrawer.tsx must exist in both JA and EN locales
-    const referencedKeys = [...drawer.matchAll(/\bja\.(?!json\b)([a-zA-Z0-9_]+)/g)].map((m) => m[1]);
+    // Every locale key reference (t('key') / rxText(..., 'key') / ja.<key>) in Rx7800XtDrawer.tsx must exist in both JA and EN locales
+    const referencedKeys = [
+      ...[...drawer.matchAll(/\bja\.(?!json\b)([a-zA-Z0-9_]+)/g)].map((m) => m[1]),
+      ...[...drawer.matchAll(/\b(?:rxText\(\s*language\s*,|t\()\s*'([a-zA-Z0-9_]+)'/g)].map((m) => m[1]),
+    ];
     assert.ok(referencedKeys.length > 0);
     for (const key of referencedKeys) {
       assert.ok(Object.hasOwn(ja, key), `Missing ja.${key} referenced in Rx7800XtDrawer.tsx`);

@@ -27,7 +27,7 @@ export const REGION_CURRENCY: Readonly<Record<string, string>> = Object.freeze(O
 /** The region of each app language that has one region of its own; English and Spanish-speaking countries are many, so only the first is a guess. */
 export const LANGUAGE_REGION: Readonly<Record<string, string>> = Object.freeze({ zh: 'CN', ja: 'JP', de: 'DE', es: 'ES', ru: 'RU', pt: 'BR', ko: 'KR' });
 
-export const currencyForRegion = (region: string | null | undefined): string | null => (region ? REGION_CURRENCY[region.toUpperCase()] ?? null : null);
+export const currencyForRegion = (region: string | null | undefined): string | null => (typeof region === 'string' && region ? REGION_CURRENCY[region.toUpperCase()] ?? null : null);
 
 /** The region in a language tag ("en-US", "de_DE.UTF-8", "zh-Hans-CN"), or null when the tag names none. */
 export function regionOfLocale(tag: string | null | undefined): string | null {
@@ -52,16 +52,18 @@ export interface ResolvedCurrency { currency: string | null; locale: string; sou
  * `override` is the currency the person chose in Settings (empty: automatic).
  */
 export function resolveCurrency({ system, browserLanguages = [], language, override = '' }: { system?: SystemLocale | null; browserLanguages?: readonly string[]; language: string; override?: string }): ResolvedCurrency {
-    const appTag = language === 'zh' ? 'zh-CN' : language;
-    const locale = system?.locale ?? browserLanguages.find(tag => regionOfLocale(tag)) ?? browserLanguages[0] ?? appTag;
-    if (/^[A-Za-z]{3}$/.test(override)) return { currency: override.toUpperCase(), locale, source: 'system' };
-    const fromSystem = system?.currency ?? currencyForRegion(system?.region);
+    const lang = typeof language === 'string' && language ? language : 'en';
+    const langs = Array.isArray(browserLanguages) ? browserLanguages.filter((t): t is string => typeof t === 'string' && t.length > 0) : [];
+    const appTag = lang === 'zh' ? 'zh-CN' : lang;
+    const locale = (system?.locale || null) ?? langs.find(tag => regionOfLocale(tag)) ?? langs[0] ?? appTag;
+    if (typeof override === 'string' && /^[A-Za-z]{3}$/.test(override)) return { currency: override.toUpperCase(), locale, source: 'system' };
+    const fromSystem = (system?.currency || null) ?? currencyForRegion(system?.region);
     if (fromSystem) return { currency: fromSystem, locale, source: 'system' };
-    for (const tag of browserLanguages) {
+    for (const tag of langs) {
         const found = currencyForRegion(regionOfLocale(tag));
         if (found) return { currency: found, locale, source: 'browser' };
     }
-    const fromLanguage = currencyForRegion(LANGUAGE_REGION[language]);
+    const fromLanguage = currencyForRegion(LANGUAGE_REGION[lang]);
     if (fromLanguage) return { currency: fromLanguage, locale, source: 'language' };
     return { currency: null, locale, source: 'none' };
 }
@@ -69,7 +71,10 @@ export function resolveCurrency({ system, browserLanguages = [], language, overr
 /** How many decimals this currency normally has (2 for dollars and euros, 0 for yen); 2 when there is no currency. */
 export function minorDigits(currency: string | null, locale: string): number {
     if (!currency) return 2;
-    try { return new Intl.NumberFormat(locale, { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 2; } catch { return 2; }
+    try {
+        const d = new Intl.NumberFormat(locale, { style: 'currency', currency }).resolvedOptions().maximumFractionDigits;
+        return typeof d === 'number' && Number.isFinite(d) && d >= 0 && d <= 20 ? d : 2;
+    } catch { return 2; }
 }
 
 /**
@@ -79,16 +84,17 @@ export function minorDigits(currency: string | null, locale: string): number {
  * and never in a currency that was only guessed.
  */
 export function formatMoney(amount: number, { currency, locale, lessThan = shown => `less than ${shown}` }: { currency: string | null; locale: string; lessThan?: (shown: string) => string }): string {
-    if (!Number.isFinite(amount) || amount < 0) return '—';
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) return '—';
     const digits = minorDigits(currency, locale), unit = 10 ** -digits;
     const write = (value: number): string => {
+        const safe = value === 0 ? 0 : value;
         try {
-            if (currency) return new Intl.NumberFormat(locale, { style: 'currency', currency }).format(value);
+            if (currency) return new Intl.NumberFormat(locale, { style: 'currency', currency }).format(safe);
         } catch { /* an unknown currency code or locale: the number alone */ }
         try {
-            return new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
+            return new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(safe);
         } catch {
-            return value.toFixed(digits);
+            return safe.toFixed(digits);
         }
     };
     return amount > 0 && amount < unit ? lessThan(write(unit)) : write(amount);
@@ -96,6 +102,7 @@ export function formatMoney(amount: number, { currency, locale, lessThan = shown
 
 /** "USD ($)": the code and its symbol in the person's locale, for the Settings line. */
 export function currencyLabel(currency: string, locale: string): string {
+    if (!currency) return '';
     try {
         const symbol = new Intl.NumberFormat(locale, { style: 'currency', currency, currencyDisplay: 'narrowSymbol' }).formatToParts(0).find(part => part.type === 'currency')?.value;
         return symbol && symbol !== currency ? `${currency} (${symbol})` : currency;
@@ -110,5 +117,9 @@ export function currencyChoices(locale: string): { value: string; label: string 
     try { codes = (Intl as unknown as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf?.('currency') ?? []; } catch { /* an older web view */ }
     let names: Intl.DisplayNames | null = null;
     try { names = new Intl.DisplayNames([locale], { type: 'currency' }); } catch { /* no names */ }
-    return codes.map(code => ({ value: code, label: `${code} – ${names?.of(code) ?? code}` }));
+    const nameOf = (code: string) => {
+        if (!names) return code;
+        try { return names.of(code) ?? code; } catch { return code; }
+    };
+    return codes.map(code => ({ value: code, label: `${code} – ${nameOf(code)}` }));
 }

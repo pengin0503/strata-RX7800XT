@@ -16,12 +16,16 @@ import hashlib
 import heapq
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import random
+import re
+import shutil
 import socket
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -139,6 +143,71 @@ TUNER_PORT_HIGH: int = 29999
 STOP_SETTLE_S: float = 12.0
 
 
+def _default_state_dir() -> Path:
+    env_dir = os.environ.get("STRATA_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if sys.platform == "win32":
+        return Path("K:/Strata/state")
+    return Path.home() / ".local" / "state" / "strata"
+
+
+def detect_gpu_topology(*, timeout_s: float = 5.0) -> dict[str, Any]:
+    """Detect RX 7800 XT (gfx1101, ROCm 10.2) + RTX 3060 (sm_86, CUDA) coexistence safely."""
+    rocm_archs: list[str] = []
+    cuda_gpus: list[dict[str, str]] = []
+    if shutil.which("rocminfo"):
+        try:
+            out = subprocess.run(["rocminfo"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=timeout_s).stdout
+            rocm_archs = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,5}\b", out.lower())))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not rocm_archs and sys.platform.startswith("linux"):
+        kfd_root = Path("/sys/class/kfd/kfd/topology/nodes")
+        if kfd_root.is_dir():
+            for prop in kfd_root.glob("*/properties"):
+                try:
+                    txt = prop.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                m = re.search(r"^gfx_target_version\s+(\d+)", txt, re.MULTILINE)
+                if m:
+                    ver = int(m.group(1))
+                    if ver > 0:
+                        major, minor, step = ver // 10000, (ver // 100) % 100, ver % 100
+                        rocm_archs.append(f"gfx{major}{minor}{step:x}")
+            rocm_archs = sorted(set(rocm_archs))
+    if shutil.which("nvidia-smi"):
+        try:
+            nv_res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s,
+            )
+            out = nv_res.stdout if nv_res.returncode == 0 else ""
+            for line in out.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2 and parts[0]:
+                    cap = parts[1].replace(".", "")
+                    cuda_gpus.append({
+                        "name": parts[0],
+                        "arch": f"sm_{cap}" if cap.isdigit() else parts[1],
+                        "memory": parts[2] if len(parts) >= 3 else "",
+                    })
+        except (OSError, subprocess.SubprocessError):
+            pass
+    has_gfx1101 = TARGET_GFX in rocm_archs
+    has_sm86 = any(g.get("arch") == "sm_86" for g in cuda_gpus)
+    return {
+        "platform": sys.platform,
+        "rocm_archs": rocm_archs,
+        "cuda_gpus": cuda_gpus,
+        "has_rocm_gfx1101": has_gfx1101,
+        "has_cuda_sm86": has_sm86,
+        "coexistence_mode": bool(rocm_archs and cuda_gpus),
+    }
+
+
 def _is_truthy(val: Any) -> bool:
     if val is None:
         return False
@@ -231,8 +300,8 @@ def compute_energy_efficiency(
     jpy_per_kwh: float = DEFAULT_JPY_PER_KWH,
 ) -> dict[str, float]:
     """Compute wall power, tok/kWh, and JPY/1M tok at 31 JPY/kWh."""
-    if tok_s <= 0:
-        raise ValueError("tok_s must be > 0")
+    if not math.isfinite(tok_s) or tok_s <= 0:
+        raise ValueError("tok_s must be finite and > 0")
     if power_preset is not None:
         key = power_preset.strip().lower()
         if key not in POWER_PRESETS:
@@ -245,6 +314,8 @@ def compute_energy_efficiency(
         eff_cpu = float(cpu_w)
     else:
         raise ValueError("Either power_preset or gpu_w must be provided")
+    if not (math.isfinite(eff_gpu) and math.isfinite(eff_cpu) and math.isfinite(jpy_per_kwh)) or eff_gpu < 0 or eff_cpu < 0 or jpy_per_kwh < 0:
+        raise ValueError("power and tariff inputs must be finite and >= 0")
     p_wall = (eff_gpu + eff_cpu + SYSTEM_OVERHEAD_W) / PSU_EFFICIENCY
     tok_per_kwh = (tok_s * 3_600_000.0) / p_wall
     factor = JPY_1M_OUT_FACTOR_AT_31 * (jpy_per_kwh / DEFAULT_JPY_PER_KWH)
@@ -258,48 +329,61 @@ def compute_energy_efficiency(
 
 
 def validate_rx7800xt_invariants(metrics: Mapping[str, Any]) -> list[str]:
-    """Validate RX 7800 XT gfx1101 WDDM 0-SSD (14.50 GiB / 25.50 GiB) & Base_W9 KLD invariants."""
+    """Validate RX 7800 XT gfx1101 WDDM/ROCm 0-SSD (14.50 GiB / 25.50 GiB) & Base_W9 KLD invariants."""
     violations: list[str] = []
     if "gfx" in metrics and str(metrics["gfx"]).strip().lower() != TARGET_GFX:
         violations.append(f"gfx={metrics['gfx']!r} != {TARGET_GFX!r}")
 
-    shared_vram = float(metrics.get("shared_vram_mib", 0.0))
+    def _chk_float(key: str, default: float) -> float:
+        val = float(metrics.get(key, default))
+        if not math.isfinite(val):
+            violations.append(f"{key}={val!r} is non-finite")
+            return default
+        return val
+
+    shared_vram = _chk_float("shared_vram_mib", 0.0)
     if shared_vram > 0.0:
         violations.append(f"shared_vram_mib={shared_vram:.2f} > 0 (WDDM shared VRAM spill)")
 
     if "vram_mib" in metrics:
-        vram_mib = float(metrics["vram_mib"])
+        vram_mib = _chk_float("vram_mib", 0.0)
     elif "dedicated_vram_mib" in metrics:
-        vram_mib = float(metrics["dedicated_vram_mib"]) + shared_vram
+        vram_mib = _chk_float("dedicated_vram_mib", 0.0) + shared_vram
     else:
         vram_mib = 0.0
     if vram_mib > VRAM_CAP_MIB:
         violations.append(f"vram_mib={vram_mib:.2f} > {VRAM_CAP_MIB:.1f} ({VRAM_CAP_GIB:.2f} GiB)")
 
-    ram_mib = float(metrics.get("ram_mib", 0.0))
+    ram_mib = _chk_float("ram_mib", 0.0)
     if ram_mib > RAM_CAP_MIB:
         violations.append(f"ram_mib={ram_mib:.2f} > {RAM_CAP_MIB:.1f} ({RAM_CAP_GIB:.2f} GiB)")
 
-    if int(metrics.get("pagefile_bytes", 0)) > 0 or float(metrics.get("pagefile_mib", 0.0)) > 0.0:
+    if int(metrics.get("pagefile_bytes", 0)) > 0 or _chk_float("pagefile_mib", 0.0) > 0.0:
         violations.append("0-SSD breach: pagefile > 0")
-    if int(metrics.get("io_read_bytes", 0)) > 0 or float(metrics.get("io_read_mbps", 0.0)) > 0.0:
+    if int(metrics.get("io_read_bytes", 0)) > 0 or _chk_float("io_read_mbps", 0.0) > 0.0:
         violations.append("0-SSD breach: io_read > 0")
 
     if "kld_baseline" in metrics:
         kb = str(metrics["kld_baseline"]).strip().lower()
         if kb not in KLD_ALLOWED_BASELINES:
             violations.append(f"kld_baseline={metrics['kld_baseline']!r} not in {KLD_ALLOWED_BASELINES}")
-    if float(metrics.get("kld_mean", 0.0)) > KLD_GOLD_MAX:
-        violations.append(f"kld_mean={float(metrics['kld_mean']):.6f} > {KLD_GOLD_MAX}")
-    if float(metrics.get("kld_p999", 0.0)) > KLD_P999_MAX:
-        violations.append(f"kld_p999={float(metrics['kld_p999']):.6f} > {KLD_P999_MAX}")
-    if float(metrics.get("kld_top1_match", 1.0)) < KLD_TOP1_MATCH_MIN:
-        violations.append(f"kld_top1_match={float(metrics['kld_top1_match']):.4f} < {KLD_TOP1_MATCH_MIN}")
+    kld_mean = _chk_float("kld_mean", 0.0)
+    if kld_mean > KLD_GOLD_MAX:
+        violations.append(f"kld_mean={kld_mean:.6f} > {KLD_GOLD_MAX}")
+    kld_p999 = _chk_float("kld_p999", 0.0)
+    if kld_p999 > KLD_P999_MAX:
+        violations.append(f"kld_p999={kld_p999:.6f} > {KLD_P999_MAX}")
+    kld_top1 = _chk_float("kld_top1_match", 1.0)
+    if kld_top1 < KLD_TOP1_MATCH_MIN:
+        violations.append(f"kld_top1_match={kld_top1:.4f} < {KLD_TOP1_MATCH_MIN}")
 
-    if float(metrics.get("sdma_mbs", 8000.0)) < SDMA_MIN_MBS:
-        violations.append(f"sdma_mbs={float(metrics['sdma_mbs']):.1f} < {SDMA_MIN_MBS}")
-    if "t_mem_c" in metrics and float(metrics["t_mem_c"]) >= TMEM_ABORT_C:
-        violations.append(f"t_mem_c={float(metrics['t_mem_c']):.1f} >= {TMEM_ABORT_C}")
+    sdma_mbs = _chk_float("sdma_mbs", 8000.0)
+    if sdma_mbs < SDMA_MIN_MBS:
+        violations.append(f"sdma_mbs={sdma_mbs:.1f} < {SDMA_MIN_MBS}")
+    if "t_mem_c" in metrics:
+        t_mem_c = _chk_float("t_mem_c", 0.0)
+        if t_mem_c >= TMEM_ABORT_C:
+            violations.append(f"t_mem_c={t_mem_c:.1f} >= {TMEM_ABORT_C}")
 
     if "mtp_sidecar" in metrics or "mtp_sidecar_sha256" in metrics:
         violations.extend(
@@ -530,7 +614,7 @@ def _atomic_write(target: Path, data: bytes) -> None:
 
 
 def compute_s_40_40_20(ja: float, code: float, p16k: float) -> float:
-    if ja <= 0 or code <= 0 or p16k <= 0:
+    if not (math.isfinite(ja) and math.isfinite(code) and math.isfinite(p16k)) or ja <= 0 or code <= 0 or p16k <= 0:
         return 0.0
     return ((ja / BASELINE_JA_TOKS) ** 0.40) * ((code / BASELINE_CODE_TOKS) ** 0.40) * ((p16k / BASELINE_P16K_TOKS) ** 0.20)
 
@@ -545,9 +629,13 @@ def write_warm_state(path: Path, meta: dict[str, Any]) -> None:
 def read_warm_state(path: Path) -> dict[str, Any]:
     raw = path.read_bytes()
     hdr_sz = struct.calcsize(WARM_STATE_HEADER_FMT)
+    if len(raw) < hdr_sz:
+        raise ValueError("warm_state.bin truncated header")
     magic, ver, _, crc, length = struct.unpack(WARM_STATE_HEADER_FMT, raw[:hdr_sz])
     if magic != WARM_STATE_MAGIC or ver != 1:
         raise ValueError("Invalid warm_state.bin header")
+    if len(raw) < hdr_sz + length:
+        raise ValueError("warm_state.bin truncated payload")
     payload = raw[hdr_sz : hdr_sz + length]
     if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
         raise ValueError("warm_state.bin CRC mismatch")
@@ -712,7 +800,7 @@ def solve_moe_pin_ranked(
         1.35 if i <= 2 else (0.90 if i % 4 == 3 else 1.00) for i in range(L)
     ]
     indexed_layers = [
-        sorted(((eid, float(v)) for eid, v in enumerate(row)), key=lambda t: (-t[1], t[0]))
+        sorted(((eid, float(v) if math.isfinite(float(v)) else 0.0) for eid, v in enumerate(row)), key=lambda t: (-t[1], t[0]))
         for row in expert_scores
     ]
     cap_per = [min(len(r), max_per_layer if max_per_layer is not None else len(r)) for r in indexed_layers]
@@ -902,7 +990,7 @@ def promote_lever(
 
 
 def evaluate_bisect_health(*, sdma_mbs: float, t_mem_c: float, whea_errors: int, display_4101_errors: int, regression_detected: bool) -> int:
-    if sdma_mbs < SDMA_MIN_MBS or t_mem_c >= TMEM_ABORT_C or whea_errors > 0 or display_4101_errors > 0:
+    if not (math.isfinite(sdma_mbs) and math.isfinite(t_mem_c)) or sdma_mbs < SDMA_MIN_MBS or t_mem_c >= TMEM_ABORT_C or whea_errors > 0 or display_4101_errors > 0:
         return BISECT_SKIP
     return BISECT_BAD if regression_detected else BISECT_GOOD
 
@@ -953,7 +1041,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_run = sub.add_parser("run")
     p_run.add_argument("--minutes", type=float, default=15.0)
-    p_run.add_argument("--state-dir", type=Path, default=Path("K:/Strata/state"))
+    p_run.add_argument("--state-dir", type=Path, default=_default_state_dir())
     p_run.add_argument("--ledger", type=Path, default=Path("docs/RX7800XT_MEASURED_LEDGER.md"))
     p_run.add_argument("--profile", type=Path, default=None)
     p_run.add_argument("--state-db", type=Path, default=None)
@@ -964,7 +1052,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_pro = sub.add_parser("promote")
     p_pro.add_argument("--lever", choices=VALID_LEVERS, required=True)
-    p_pro.add_argument("--state-dir", type=Path, default=Path("K:/Strata/state"))
+    p_pro.add_argument("--state-dir", type=Path, default=_default_state_dir())
     p_pro.add_argument("--ledger", type=Path, default=Path("docs/RX7800XT_MEASURED_LEDGER.md"))
     p_pro.add_argument("--payload-json", required=True)
 

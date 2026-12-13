@@ -74,6 +74,10 @@ int main(int argc, char** argv) {
         }
     }
     if (path.empty()) { std::fprintf(stderr, "--file is required\n"); return 2; }
+    if (experts <= 0 || cpu_threads <= 0 || gpu_roles <= 0) {
+        std::fprintf(stderr, "--experts, --cpu-threads, and --gpu-roles must be positive\n");
+        return 2;
+    }
 
     const long long n_in = 2560, n_out = 640;
     const uint64_t role_codes = (uint64_t) n_out * n_in / 4;
@@ -85,7 +89,7 @@ int main(int argc, char** argv) {
         std::ifstream f(path, std::ios::binary);
         if (!f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 1; }
         for (int i = 0; i < experts; ++i) {
-            f.seekg((std::streamoff) i * 1382400);
+            f.seekg((std::streamoff) i * 1382400LL);
             f.read((char*) arena.data() + (uint64_t) i * role_codes, (std::streamsize) role_codes);
             if ((uint64_t) f.gcount() != role_codes) { std::fprintf(stderr, "short read\n"); return 1; }
         }
@@ -94,7 +98,7 @@ int main(int argc, char** argv) {
                 (double) arena.capacity / (1024.0 * 1024 * 1024), cpu_threads, gpu_roles);
 
     uint8_t* d_codes = nullptr;
-    check(cudaMalloc(&d_codes, role_codes), "cudaMalloc codes");
+    check(cudaMalloc(&d_codes, role_codes * 2u), "cudaMalloc codes");
     uint16_t* d_x = nullptr;
     float *d_scales = nullptr, *d_y = nullptr;
     check(cudaMalloc(&d_x, n_in * sizeof(uint16_t)), "cudaMalloc x");
@@ -113,10 +117,16 @@ int main(int argc, char** argv) {
     auto cpu_work = [&](std::atomic<bool>& stop, std::atomic<uint64_t>& bytes) {
         uint64_t acc = 0, n = 0;
         const uint8_t* p = arena.data();
+        const uint64_t total_bytes = plane_bytes * (uint64_t) experts;
         while (!stop.load(std::memory_order_relaxed)) {
-            // touch one byte per 64 - a stride that defeats prefetch into a pure streaming read
-            for (uint64_t i = 0; i < plane_bytes * (uint64_t) experts; i += 64) acc += p[i];
-            n += plane_bytes * (uint64_t) experts;
+            // check stop per expert plane so short GPU windows do not get inflated by post-stop tail passes
+            for (uint64_t base = 0; base < total_bytes; base += plane_bytes) {
+                if (stop.load(std::memory_order_relaxed)) break;
+                // touch one byte per 64 - a stride that defeats prefetch into a pure streaming read
+                const uint8_t* pp = p + base;
+                for (uint64_t i = 0; i < plane_bytes; i += 64) acc += pp[i];
+                n += plane_bytes;
+            }
         }
         bytes.fetch_add(n);
         g_sink.fetch_add(acc);
@@ -124,26 +134,34 @@ int main(int argc, char** argv) {
 
     // The GPU loop: stream each role plane on the copy stream while computing on the compute stream.
     auto gpu_work = [&](int roles) {
-        cudaEvent_t ev[2];
-        for (int b = 0; b < 2; ++b) check(cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming), "event");
-        uint8_t* buf[2] = {d_codes, d_codes};      // one buffer is enough: the timing is what is measured
+        cudaEvent_t ev_copy[2], ev_comp[2];
+        for (int b = 0; b < 2; ++b) {
+            check(cudaEventCreateWithFlags(&ev_copy[b], cudaEventDisableTiming), "copy event");
+            check(cudaEventCreateWithFlags(&ev_comp[b], cudaEventDisableTiming), "comp event");
+        }
+        uint8_t* buf[2] = {d_codes, d_codes + role_codes};
         check(cudaMemcpyAsync(buf[0], arena.data(), role_codes, cudaMemcpyHostToDevice, s_copy), "prologue");
-        check(cudaEventRecord(ev[0], s_copy), "prologue event");
+        check(cudaEventRecord(ev_copy[0], s_copy), "prologue event");
         for (int i = 0; i < roles; ++i) {
             const int cur = i & 1, nxt = (i + 1) & 1;
             if (i + 1 < roles) {
+                if (i >= 1) check(cudaStreamWaitEvent(s_copy, ev_comp[nxt], 0), "wait comp");
                 check(cudaMemcpyAsync(buf[nxt], arena.data() + (uint64_t) ((i + 1) % experts) * role_codes,
                                       role_codes, cudaMemcpyHostToDevice, s_copy),
                       "copy");
-                check(cudaEventRecord(ev[nxt], s_copy), "event");
+                check(cudaEventRecord(ev_copy[nxt], s_copy), "copy event");
             }
-            check(cudaStreamWaitEvent(s_comp, ev[cur], 0), "wait");
+            check(cudaStreamWaitEvent(s_comp, ev_copy[cur], 0), "wait copy");
             strata::kernels::s_gemv_split_async(d_x, buf[cur], d_scales, nullptr, d_y, n_in, n_out, form, 32,
                                                 (void*) s_comp);
+            check(cudaEventRecord(ev_comp[cur], s_comp), "comp event");
         }
         check(cudaStreamSynchronize(s_comp), "sync comp");
         check(cudaStreamSynchronize(s_copy), "sync copy");
-        for (int b = 0; b < 2; ++b) cudaEventDestroy(ev[b]);
+        for (int b = 0; b < 2; ++b) {
+            cudaEventDestroy(ev_copy[b]);
+            cudaEventDestroy(ev_comp[b]);
+        }
     };
 
     auto run = [&](bool do_cpu, bool do_gpu, const char* name) {
@@ -165,8 +183,8 @@ int main(int argc, char** argv) {
         for (auto& t : cpu) t.join();
         Run r;
         r.seconds = std::chrono::duration<double>(t1 - t0).count();
-        r.cpu_gb = (double) bytes.load() / 1e9 / r.seconds;
-        r.gpu_experts = do_gpu ? (double) gpu_roles / r.seconds : 0.0;
+        r.cpu_gb = r.seconds > 0.0 ? (double) bytes.load() / 1e9 / r.seconds : 0.0;
+        r.gpu_experts = (do_gpu && r.seconds > 0.0) ? (double) gpu_roles / r.seconds : 0.0;
         std::printf("  %-18s %7.3f s   CPU read %6.2f GB/s   GPU %7.1f roles/s\n", name, r.seconds, r.cpu_gb,
                     r.gpu_experts);
         return r;

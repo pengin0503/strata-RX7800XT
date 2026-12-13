@@ -26,22 +26,21 @@ const ExpertLayout& expert_layout() { return g_layout; }
 int cpu_isa_cap() {
     // STRATA_FORCE_ISA (tests, the experimental older-CPU builds): the engine's own dispatch acts as if this CPU
     // stopped at that level.  ggml-cpu is not affected: it runs what the build compiled it for.
-    static const int cap = [] {
-        const char* f = std::getenv("STRATA_FORCE_ISA");
-        if (f == nullptr || f[0] == '\0') return 3;
-        const std::string v(f);
-        if (v == "avx2") return 2;
-        if (v == "avx") return 1;
-        if (v == "sse" || v == "sse4.2" || v == "none") return 0;
+    const char* f = std::getenv("STRATA_FORCE_ISA");
+    if (f == nullptr || f[0] == '\0') return 3;
+    if (std::strcmp(f, "avx2") == 0) return 2;
+    if (std::strcmp(f, "avx") == 0) return 1;
+    if (std::strcmp(f, "sse") == 0 || std::strcmp(f, "sse4.2") == 0 || std::strcmp(f, "none") == 0) return 0;
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "strata: STRATA_FORCE_ISA=%s is not avx2, avx or sse; ignored\n", f);
-        return 3;
-    }();
-    return cap;
+    }
+    return 3;
 }
 
 #if !defined(__x86_64__) && !defined(__i386__) && !defined(_M_X64) && !defined(_M_IX86)
 bool cpu_avx512_ok() { return false; }
-bool cpu_avx512bw_ok() { return false; }
+bool cpu_vbmi_ok() { return false; }
 bool cpu_avx2_ok() { return false; }
 bool cpu_avx1_ok() { return false; }
 bool cpu_sse42_ok() { return false; }
@@ -72,210 +71,117 @@ std::string cpu_name() {
 #endif  // __APPLE__
 }
 #else
+namespace {
+void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
+#if defined(_MSC_VER)
+    int x[4];
+    __cpuidex(x, (int) leaf, (int) sub);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+}
+
+unsigned long long xgetbv0() {
+#if defined(_MSC_VER)
+    return _xgetbv(0);
+#else
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((unsigned long long) hi << 32) | lo;
+#endif
+}
+}  // namespace
+
 bool cpu_isa_free() {                                    // STRATA_FORCE_AVX2 and the ISA cap, shared by the probes
     if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
     return cpu_isa_cap() >= 3;
 }
 
-bool cpu_avx512_ok() {
-    static const bool ok = [] {
-        if (!cpu_isa_free()) return false;
-        unsigned r[4] = {0, 0, 0, 0};
-        auto cpuid = [&](unsigned leaf, unsigned sub) {
-#if defined(_MSC_VER)
-            int x[4];
-            __cpuidex(x, (int) leaf, (int) sub);
-            for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-        };
-        cpuid(0, 0);
-        if (r[0] < 7) return false;
-        cpuid(1, 0);
-        if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-#if !defined(__aarch64__)   // arm64 (the Metal build): no XCR0; cpuid reads zero there, so this is never reached
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-#endif
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
-        cpuid(7, 0);
-        const unsigned ebx = r[1], ecx = r[2];
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u);
-    }();
-    return ok;
-}
-
-bool cpu_avx512bw_ok() {
-    static const bool ok = [] {
-        if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
-        unsigned r[4] = {0, 0, 0, 0};
-        auto cpuid = [&](unsigned leaf, unsigned sub) {
-#if defined(_MSC_VER)
-            int x[4];
-            __cpuidex(x, (int) leaf, (int) sub);
-            for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-        };
-        cpuid(0, 0);
-        if (r[0] < 7) return false;
-        cpuid(1, 0);
-        if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-#if !defined(__aarch64__)   // arm64 (the Metal build): no XCR0; cpuid reads zero there, so this is never reached
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-#endif
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
-        cpuid(7, 0);
-        const unsigned ebx = r[1];
-        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u);
-    }();
-    return ok;
-}
-
 static void isa_probe(unsigned& ebx, unsigned& ecx) {
     unsigned r[4] = {0, 0, 0, 0};
-    auto cpuid = [&](unsigned leaf, unsigned sub) {
-#if defined(_MSC_VER)
-        int x[4];
-        __cpuidex(x, (int) leaf, (int) sub);
-        for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-        __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-    };
-    cpuid(0, 0);
+    cpuid_regs(0, 0, r);
     if (r[0] < 7) return;
-    cpuid(1, 0);
+    cpuid_regs(1, 0, r);
     if (!((r[2] >> 27) & 1u)) return;                     // OSXSAVE
-#if defined(_MSC_VER)
-    const unsigned long long xcr0 = _xgetbv(0);
-#else
-    unsigned lo = 0, hi = 0;
-    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-    if ((xcr0 & 0xE6) != 0xE6) return;                    // the OS saves the AVX-512 state
-    cpuid(7, 0);
-    ebx = (unsigned) r[1];
-    ecx = (unsigned) r[2];
+    if ((xgetbv0() & 0xE6) != 0xE6) return;               // the OS saves the AVX-512 state
+    cpuid_regs(7, 0, r);
+    ebx = r[1];
+    ecx = r[2];
+}
+
+bool cpu_avx512_ok() {
+    static const bool hw_ok = [] {
+        unsigned ebx = 0, ecx = 0;
+        isa_probe(ebx, ecx);
+        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u);
+    }();
+    return hw_ok && cpu_isa_free();
 }
 
 bool cpu_vbmi_ok() {                                     // the byte-permute shuffles (VPERMB, VPMULTISHIFTQB)
     // STRATA_NO_VBMI=1 answers no (a test knob: it runs the substitute q2 unpack on a CPU that has VBMI)
-    static const bool ok = cpu_isa_free() && std::getenv("STRATA_NO_VBMI") == nullptr && [] {
+    static const bool hw_ok = [] {
         unsigned ebx = 0, ecx = 0;
         isa_probe(ebx, ecx);
         // AVX-512F + VL + VBMI (ECX bit 1).  Cascade Lake has F/BW/VL/VNNI but NOT VBMI: that is the
         // whole reason for the substitute unpack in expert.cpp, so this bit must not be confused with F.
         return bool(((ebx >> 16) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 1) & 1u));
     }();
-    return ok;
+    if (!hw_ok || !cpu_isa_free()) return false;
+    const char* v = std::getenv("STRATA_NO_VBMI");
+    return v == nullptr || v[0] == '\0' || v[0] == '0';
 }
 
 bool cpu_vnni_ok() {                                     // VNNI's dpbusd at all, the integer dot at half the lanes
-    static const bool ok = cpu_isa_free() && [] {
+    static const bool hw_vnni = [] {
         unsigned ebx = 0, ecx = 0;
         isa_probe(ebx, ecx);
         // AVX-512F + DQ + BW + VL + VNNI (ECX bit 11), VBMI not required: the Cascade Lake Xeon tier (DQ is there on every VNNI CPU; asked for
         // because iq_avx512.cpp is compiled with it).
-        const bool vnni = bool(((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u));
-        if (!vnni) return false;
-        // The tier below VBMI is OPT-IN (STRATA_VNNI_TIER=1): on such a CPU the 512-bit i-quant and Q2_0 rows round differently from the
-        // AVX-2 rows it runs today (measured under SDE Cascade Lake: every multi-token gate/up line and the Q2_0 rows differ), so turning it on
-        // changes that CPU's output.  Every CPU that has VBMI as well answers as before.
-        if (cpu_avx512_ok()) return true;
-        const char* e = std::getenv("STRATA_VNNI_TIER");
-        return e != nullptr && e[0] == '1';
+        return bool(((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u));
     }();
-    return ok;
+    if (!hw_vnni || !cpu_isa_free()) return false;
+    // The tier below VBMI is OPT-IN (STRATA_VNNI_TIER=1): on such a CPU the 512-bit i-quant and Q2_0 rows round differently from the
+    // AVX-2 rows it runs today (measured under SDE Cascade Lake: every multi-token gate/up line and the Q2_0 rows differ), so turning it on
+    // changes that CPU's output.  Every CPU that has VBMI as well answers as before.
+    if (cpu_avx512_ok()) return true;
+    const char* e = std::getenv("STRATA_VNNI_TIER");
+    return e != nullptr && e[0] == '1';
 }
 
 bool cpu_avx2_ok() {
-    static const bool ok = [] {
-        if (cpu_isa_cap() < 2) return false;
+    static const bool hw_ok = [] {
         unsigned r[4] = {0, 0, 0, 0};
-        auto cpuid = [&](unsigned leaf, unsigned sub) {
-#if defined(_MSC_VER)
-            int x[4];
-            __cpuidex(x, (int) leaf, (int) sub);
-            for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-        };
-        cpuid(0, 0);
+        cpuid_regs(0, 0, r);
         if (r[0] < 7) return false;
-        cpuid(1, 0);
+        cpuid_regs(1, 0, r);
         const unsigned ecx1 = r[2];
         // FMA (12), OSXSAVE (27), AVX (28), F16C (29)
         if (!((ecx1 >> 12) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 29) & 1u)) return false;
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-#if !defined(__aarch64__)   // arm64 (the Metal build): no XCR0; cpuid reads zero there, so this is never reached
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-#endif
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        if ((xcr0 & 0x6) != 0x6) return false;            // the OS saves the SSE and AVX state
-        cpuid(7, 0);
-        return ((r[1] >> 5) & 1u) != 0;                    // AVX2
+        if ((xgetbv0() & 0x6) != 0x6) return false;       // the OS saves the SSE and AVX state
+        cpuid_regs(7, 0, r);
+        return ((r[1] >> 5) & 1u) != 0;                   // AVX2
     }();
-    return ok;
+    return hw_ok && cpu_isa_cap() >= 2;
 }
 
 bool cpu_avx1_ok() {
     // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
     // From the Strata_Dirigo fork (rwkeyes).
-    static const bool ok = [] {
-        if (cpu_isa_cap() < 1) return false;
+    static const bool hw_ok = [] {
         unsigned r[4] = {0, 0, 0, 0};
-#if defined(_MSC_VER)
-        int x[4];
-        __cpuidex(x, 1, 0);
-        for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-        __cpuid_count(1, 0, r[0], r[1], r[2], r[3]);
-#endif
+        cpuid_regs(1, 0, r);
         if (!((r[2] >> 27) & 1u) || !((r[2] >> 28) & 1u)) return false;   // OSXSAVE, AVX
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-#if !defined(__aarch64__)   // arm64 (the Metal build): no XCR0; cpuid reads zero there, so this is never reached
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-#endif
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        return (xcr0 & 0x6) == 0x6;
+        return (xgetbv0() & 0x6) == 0x6;
     }();
-    return ok;
+    return hw_ok && cpu_isa_cap() >= 1;
 }
 
 bool cpu_sse42_ok() {
     static const bool ok = [] {
         unsigned r[4] = {0, 0, 0, 0};
-#if defined(_MSC_VER)
-        int x[4];
-        __cpuidex(x, 1, 0);
-        for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-        __cpuid_count(1, 0, r[0], r[1], r[2], r[3]);
-#endif
+        cpuid_regs(1, 0, r);
         return ((r[2] >> 20) & 1u) && ((r[2] >> 23) & 1u);   // SSE4.2, POPCNT
     }();
     return ok;
@@ -293,33 +199,15 @@ const char* isa_floor_build() {
 #endif
 }
 
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-namespace {
-void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
-#if defined(_MSC_VER)
-    int x[4];
-    __cpuidex(x, (int) leaf, (int) sub);
-    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-}
-}  // namespace
-#endif  // x86 cpuid helper
-
 int iq256_gather_setting() {
-    static const int s = [] {
-        const char* v = std::getenv("STRATA_IQ256_GATHER");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return std::atoi(v) != 0 ? 1 : 0;
-    }();
-    return s;
+    const char* v = std::getenv("STRATA_IQ256_GATHER");
+    if (v == nullptr || v[0] == '\0') return -1;
+    return std::atoi(v) != 0 ? 1 : 0;
 }
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 bool cpu_gather_fast() {
-    static const bool ok = [] {
-        if (cpu_isa_cap() < 3) return false;   // STRATA_FORCE_ISA: as on a CPU that stops at AVX2
+    static const bool hw_ok = [] {
         unsigned r[4];
         cpuid_regs(0, 0, r);
         const unsigned max_leaf = r[0];
@@ -336,7 +224,7 @@ bool cpu_gather_fast() {
         if (family == 6 && (model == 0xBE || model == 0xB6 || model == 0xAF || model == 0xDD)) return false;
         return true;
     }();
-    return ok;
+    return hw_ok && cpu_isa_cap() >= 3;        // STRATA_FORCE_ISA: as on a CPU that stops at AVX2
 }
 
 bool cpu_gather_fast_here() {
@@ -359,9 +247,7 @@ bool cpu_gather_fast_here() {
 }
 
 bool cpu_avxvnni_ok() {
-    static const bool ok = [] {
-        if (const char* v = std::getenv("STRATA_NO_AVXVNNI"); v != nullptr && std::atoi(v) != 0) return false;
-        if (isa_floor_build()[0] != '\0' || cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;
+    static const bool hw_ok = [] {
         unsigned r[4];
         cpuid_regs(0, 0, r);
         if (r[0] < 7) return false;
@@ -370,7 +256,9 @@ bool cpu_avxvnni_ok() {
         cpuid_regs(7, 1, r);
         return ((r[0] >> 4) & 1u) != 0;        // AVX-VNNI; VEX-encoded, so the OS state is AVX's (cpu_avx2_ok)
     }();
-    return ok;
+    if (!hw_ok) return false;
+    if (const char* v = std::getenv("STRATA_NO_AVXVNNI"); v != nullptr && std::atoi(v) != 0) return false;
+    return isa_floor_build()[0] == '\0' && cpu_isa_cap() >= 3 && cpu_avx2_ok();
 }
 
 std::string cpu_name() {
@@ -414,7 +302,7 @@ const char* CpuFeatures::reason() const {
     if (usable()) return "ok";
     // Named individually: "AVX-512 not supported" sends a user looking for a new CPU when the machine may have
     // AVX-512F and be missing only VNNI, which is a much narrower and more explicable gap.
-    static char buf[160];
+    thread_local char buf[160];
     std::snprintf(buf, sizeof buf, "missing %s%s%s%s%s", avx512f ? "" : "AVX512F ",
                   avx512bw ? "" : "AVX512BW ", avx512vl ? "" : "AVX512VL ",
                   avx512_vnni ? "" : "AVX512-VNNI ", avx512_vbmi ? "" : "AVX512-VBMI");
@@ -426,19 +314,8 @@ CpuFeatures cpu_features() {
 #if !defined(__x86_64__) && !defined(__i386__) && !defined(_M_X64) && !defined(_M_IX86)
     return f;   // the AVX-512 kernels are x86-only: no AVX-512 on this architecture
 #else
-    int reg[4] = {0, 0, 0, 0};
-#if defined(_MSC_VER)
-    __cpuid(reg, 0);
-    if (reg[0] < 7) return f;
-    __cpuidex(reg, 7, 0);
-#else
-    unsigned r[4] = {0, 0, 0, 0};
-    __cpuid_count(0, 0, r[0], r[1], r[2], r[3]);
-    if (r[0] < 7) return f;
-    __cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
-    for (int i = 0; i < 4; ++i) reg[i] = (int) r[i];
-#endif
-    const unsigned ebx = (unsigned) reg[1], ecx = (unsigned) reg[2];
+    unsigned ebx = 0, ecx = 0;
+    isa_probe(ebx, ecx);
     f.avx512f = (ebx >> 16) & 1u;
     f.avx512bw = (ebx >> 30) & 1u;
     f.avx512vl = (ebx >> 31) & 1u;
@@ -464,6 +341,14 @@ void cpu_require_expert_support() {
 
 void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
                  int r0, int r1) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (w != nullptr && r0 < r1) {
+        const uint8_t* p0 = w + (size_t) r0 * row_bytes;
+        __builtin_prefetch(p0, 0, 3);
+        if (row_bytes >= 64) __builtin_prefetch(p0 + 64, 0, 3);
+        if (r0 + 1 < r1) __builtin_prefetch(p0 + row_bytes, 0, 2);
+    }
+#endif
     // VNNI-512 without VBMI: expert.cpp's zmm row dot has a substitute for the VBMI-only 2-bit unpack there
     // (q2_rows_512_ok also leaves the STRATA_CPU_YMM=1 choice to the AVX-2 kernel, on this CPU on the rung below).
     if (q2_rows_512_ok()) q2_0_gguf_rows_multi(w, row_bytes, nblocks, a, nt, out, r0, r1);
@@ -471,14 +356,13 @@ void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* co
     else q2_0_gguf_rows_multi_avx1(w, row_bytes, nblocks, a, nt, out, r0, r1);   // issue #1699: the third rung
 }
 
-void q2_rows_any_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
-                        int r0, int r1) {
-    if (cpu_avx512_ok()) q2_0_gguf_rows_multi(w, row_bytes, nblocks, a, nt, out, r0, r1);
-    else if (cpu_avx2_ok()) q2_0_gguf_rows_multi_avx2_legacy(w, row_bytes, nblocks, a, nt, out, r0, r1);
-    else q2_0_gguf_rows_multi_avx1_legacy(w, row_bytes, nblocks, a, nt, out, r0, r1);
-}
-
 void act_quant_any(const float* x, int n, ActQ& a) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (x != nullptr && n > 0) {
+        __builtin_prefetch(x, 0, 3);
+        if (n >= 16) __builtin_prefetch(x + 16, 0, 3);
+    }
+#endif
     // the q8 quantizer is VBMI-free: a VNNI-but-no-VBMI CPU (Cascade Lake Xeon) keeps its 512-bit form
     if (cpu_vnni_ok()) act_quant_q8_1(x, n, a);
     else if (cpu_avx2_ok()) act_quant_q8_1_avx2(x, n, a);
@@ -499,6 +383,11 @@ void native_down_rows_invariant(const NativeFmt&, const uint8_t*, const void* co
 #endif
 
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
+    if (n_layers <= 0 || n_expert <= 0) {
+        err = "expert_layout_load: invalid model geometry (n_layers=" + std::to_string(n_layers) +
+              ", n_expert=" + std::to_string(n_expert) + ")";
+        return false;
+    }
     ExpertLayout L;
     L.n_layers = n_layers;
     L.n_expert = n_expert;
@@ -527,7 +416,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 static const char tag[] = "# strata native experts v";
                 if (line.compare(0, sizeof tag - 1, tag) == 0) {
                     L.version = std::atoi(line.c_str() + sizeof tag - 1);
-                    if (L.version > kExpertLayoutVersion) {
+                    if (L.version < 1 || L.version > kExpertLayoutVersion) {
                         err = "native_experts.txt is v" + std::to_string(L.version) + "; this engine reads up to v" +
                               std::to_string(kExpertLayoutVersion) + " (the pack was written by a newer tools/"
                               "iq_pack.py: update the engine, or repack with this one)";
@@ -538,7 +427,14 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 // fewer experts than the canonical geometry the caller passes, which is a compile-time
                 // default, so the header wins.
                 const size_t at = line.find("(n_expert ");
-                if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
+                if (at != std::string::npos) {
+                    const int64_t parsed = std::atoll(line.c_str() + at + 10);
+                    if (parsed <= 0) {
+                        err = "native_experts.txt: invalid n_expert in header";
+                        return false;
+                    }
+                    L.n_expert = parsed;
+                }
             }
             continue;
         }
@@ -568,24 +464,28 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 // "gate,up,down" instead (v4), an empty field meaning the --native shard.  A GGUF file name has no
                 // comma, so the split is unambiguous; an engine older than v4 fails to open such a "file" loudly.
                 // The comma form is from #255 (gopinath87607).
-                std::vector<std::string> parts;
+                std::string parts[3];
+                size_t n_parts = 0;
+                bool too_many = false;
                 for (size_t from = 0;;) {
                     const size_t comma = file.find(',', from);
-                    parts.push_back(file.substr(from, comma == std::string::npos ? comma : comma - from));
+                    if (n_parts >= 3) { too_many = true; break; }
+                    parts[n_parts++] = file.substr(from, comma == std::string::npos ? comma : comma - from);
                     if (comma == std::string::npos) break;
                     from = comma + 1;
                 }
-                if (parts.size() == 1) {
-                    const std::string one = parts[0];   // not parts.assign(3, parts[0]): that aliases the element
-                    parts.assign(3, one);                //   the assignment is about to overwrite
+                if (n_parts == 1) {
+                    parts[1] = parts[0];
+                    parts[2] = parts[0];
+                    n_parts = 3;
                 }
                 std::string extra;
-                if (parts.size() != 3 || (ss >> extra)) {
+                if (too_many || n_parts != 3 || (ss >> extra)) {
                     err = "native_experts.txt: layer " + std::to_string(l) + ": the shard column is one name or "
                           "gate,up,down, not: " + line;
                     return false;
                 }
-                for (size_t r = 0; r < 3; ++r) L.gguf_file[(size_t) (3 * l) + r] = parts[r];
+                for (size_t r = 0; r < 3; ++r) L.gguf_file[(size_t) (3 * l) + r] = std::move(parts[r]);
             }
         }
         L.fmt[(size_t) l] = f;
@@ -627,12 +527,14 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             f.had_gu = hs.gu(l);
             f.had_d = hs.down(l);
             if ((f.had_gu && f.n_embd % hs.block) || (f.had_d && f.n_ff % hs.block)) {
+                hadamard_set({});
                 err = "hadamard.txt: block " + std::to_string(hs.block) + " does not divide layer " +
                       std::to_string(l) + "'s expert widths";
                 return false;
             }
             // the Q2_0 rows quantize their activations with Strata's own act_quant_any, which does not rotate
             if ((f.had_gu && f.gu_type == 42) || (f.had_d && f.d_type == 42)) {
+                hadamard_set({});
                 err = "hadamard.txt: layer " + std::to_string(l) + " folds a Q2_0 expert, which this engine cannot rotate";
                 return false;
             }
@@ -640,6 +542,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             f.d_signs = f.had_d ? hadamard_signs((int) f.n_ff) : nullptr;
             // explicit signs are per width: a width without a vector would silently mean identity signs
             if (!hs.signs.empty() && ((f.had_gu && !f.gu_signs) || (f.had_d && !f.d_signs))) {
+                hadamard_set({});
                 err = "hadamard.txt: no sign vector for layer " + std::to_string(l) + "'s expert width";
                 return false;
             }

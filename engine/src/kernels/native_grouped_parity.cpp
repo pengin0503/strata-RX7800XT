@@ -132,6 +132,7 @@ struct Setup {
         ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
         xq = dalloc<uint8_t>((size_t) T * (H / 32) * 36);
         k::quantize_q8_1_rows(dx, T, H, xq, s);
+        ck(cudaGetLastError(), "quantize_q8_1_rows");
         ck(cudaStreamSynchronize(s), "quantize");
         cudaFree(dx);
         scr_bytes = k::native_expert_scratch_bytes(cap, FF);
@@ -144,6 +145,8 @@ struct Setup {
         dst = dalloc<int32_t>(cap);
         tok = dalloc<int32_t>(cap);
     }
+    Setup(const Setup&) = delete;
+    Setup& operator=(const Setup&) = delete;
     ~Setup() {
         cudaFree(blobs); cudaFree(xq); cudaFree(scr); cudaFree(out);
         cudaFree(ptr); cudaFree(start); cudaFree(n); cudaFree(dst); cudaFree(tok);
@@ -193,10 +196,11 @@ struct Setup {
     }
     // `out` after one call from the NaN pattern, the scratch holding `junk` (what earlier calls left there)
     std::vector<uint32_t> result(bool v1, int64_t grid_groups, int junk, cudaStream_t s) {
-        ck(cudaMemset(out, 0xFF, out_floats * 4), "memset");
-        ck(cudaMemset(scr, junk, scr_bytes), "memset");
+        ck(cudaMemsetAsync(out, 0xFF, out_floats * 4, s), "memset");
+        ck(cudaMemsetAsync(scr, junk, scr_bytes, s), "memset");
         k::native_grouped_set_v1(v1);
         call(grid_groups, s);
+        ck(cudaGetLastError(), "native_expert_grouped");
         k::native_grouped_set_v1(false);
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<uint32_t> o(out_floats);
@@ -266,9 +270,9 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
             }
         }
     }
+    if (written == 0) { std::printf("  nothing was written: the check checked nothing  FAIL\n"); ++bad; }
     std::printf("%-8s/%-7s %5lld x %4lld  %d calls: %s (%zu output floats written in all)\n", name_of(gu), name_of(dt),
                 (long long) H, (long long) FF, calls, bad ? "FAIL" : "bitwise equal to v1", written);
-    if (written == 0) { std::printf("  nothing was written: the check checked nothing  FAIL\n"); ++bad; }
     g_fail += bad;
 }
 
@@ -306,8 +310,8 @@ struct Layers {
 // the 48 calls of one variant captured in one graph
 cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, int64_t gy) {
     k::native_grouped_set_v1(v1);
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ge = nullptr;
     ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
     for (int l = 0; l < 48; ++l)
         k::native_expert_grouped(S.L, Ls.ptr[l], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, gy);
@@ -330,6 +334,7 @@ float launch_us(cudaStream_t s, cudaGraphExec_t ge, cudaEvent_t e0, cudaEvent_t 
 }
 
 float median(std::vector<float> v) {
+    if (v.empty()) return 0.0f;
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
 }
@@ -352,7 +357,7 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         {"1 group of 2 entries (a PCIe call)", {2}, 4},
         {"28 groups, 40 entries (a VRAM call)", vram, 0},
     };
-    cudaEvent_t e0, e1;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
     ck(cudaEventCreate(&e0), "event");
     ck(cudaEventCreate(&e1), "event");
     for (const auto& r : rows) {
@@ -371,20 +376,27 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         ck(cudaGraphExecDestroy(gb), "graph");
         std::printf("  %-42s %8.2f / %8.2f us (grid_groups %lld)\n", r.what, median(ta), median(tb), (long long) r.gy);
     }
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
+    ck(cudaEventDestroy(e0), "event destroy");
+    ck(cudaEventDestroy(e1), "event destroy");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // keep the trail on a crash
+    int dev_n = 0;
+    if (cudaGetDeviceCount(&dev_n) != cudaSuccess || dev_n == 0) {
+        std::printf("no GPU device: skipped\n");
+        return 77;
+    }
 #if defined(__HIP_PLATFORM_AMD__)
     {   // gfx1151 defaults to expert mode 8 (the fused gate/up + SwiGLU + q8_1 LDS kernel) for an unstrided call and to the CUDA layout
         // for a strided one; the two sum in a different order, so "bitwise equal to v1" does not hold between them there (summation
         // order only: round 0214 diagnosis, RESULTS-ENGAMD.md).  Pin the CUDA layout for both runs unless the caller chose a mode.
-        cudaDeviceProp prop;
-        if (std::getenv("STRATA_EXP_MODE") == nullptr && cudaGetDeviceProperties(&prop, 0) == cudaSuccess &&
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+        cudaDeviceProp prop{};
+        if (std::getenv("STRATA_EXP_MODE") == nullptr && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
             std::strstr(prop.gcnArchName, "gfx1151") != nullptr) {
 #ifdef _WIN32
             _putenv_s("STRATA_EXP_MODE", "0");
@@ -396,7 +408,7 @@ int main(int argc, char** argv) {
     }
 #endif
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
-    cudaStream_t s;
+    cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 12, 13,
@@ -414,6 +426,6 @@ int main(int argc, char** argv) {
     check(21, 23, 2560, 768, s, rng);
     if (do_bench) bench(s, rng);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
-    cudaStreamDestroy(s);
+    ck(cudaStreamDestroy(s), "stream destroy");
     return g_fail ? 1 : 0;
 }

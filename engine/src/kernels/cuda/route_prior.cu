@@ -34,26 +34,55 @@ constexpr std::size_t kRoutePriorLdsBytes = 0u;
 static_assert(kRoutePriorLdsBytes <= kGfx1101MaxLdsBytes,
               "route_prior_k LDS exceeds gfx1101 65536 B/CU budget");
 
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, m, 32));
+template <int O>
+__device__ __forceinline__ int rp_shfl_xor_i32(int v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (O == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
     }
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O, 32);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ float rp_shfl_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    return __int_as_float(rp_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O, 32);
+#endif
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    v = fmaxf(v, rp_shfl_xor_f32<16>(v));
+    v = fmaxf(v, rp_shfl_xor_f32<8>(v));
+    v = fmaxf(v, rp_shfl_xor_f32<4>(v));
+    v = fmaxf(v, rp_shfl_xor_f32<2>(v));
+    v = fmaxf(v, rp_shfl_xor_f32<1>(v));
     return v;
 }
 
-__device__ __forceinline__ void warp_argmax_with_prob(float& best, int& be, float& bp) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        const float ob = __shfl_xor_sync(kWarpFullMask, best, m, 32);
-        const int oe = __shfl_xor_sync(kWarpFullMask, be, m, 32);
-        const float op = __shfl_xor_sync(kWarpFullMask, bp, m, 32);
-        if (ob > best || (ob == best && oe < be)) {
-            best = ob;
-            be = oe;
-            bp = op;
-        }
+template <int O>
+__device__ __forceinline__ void warp_argmax_step(float& best, int& be, float& bp) {
+    const float ob = rp_shfl_xor_f32<O>(best);
+    const int oe = rp_shfl_xor_i32<O>(be);
+    const float op = rp_shfl_xor_f32<O>(bp);
+    if (ob > best || (ob == best && oe < be)) {
+        best = ob;
+        be = oe;
+        bp = op;
     }
+}
+
+__device__ __forceinline__ void warp_argmax_with_prob(float& best, int& be, float& bp) {
+    warp_argmax_step<16>(best, be, bp);
+    warp_argmax_step<8>(best, be, bp);
+    warp_argmax_step<4>(best, be, bp);
+    warp_argmax_step<2>(best, be, bp);
+    warp_argmax_step<1>(best, be, bp);
 }
 
 // One Wave32 per token; 512 experts = 16 values per lane (as the native router).

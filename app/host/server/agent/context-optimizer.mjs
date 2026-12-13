@@ -12,6 +12,20 @@ const INSTRUCTION = 'Select the numbered excerpts most useful for resuming the t
 
 export const optimizerDefaults = Object.freeze({ enabled: false, baseUrl: '', model: '', timeoutMs: DEFAULT_TIMEOUT_MS });
 
+const throwIfAborted = signal => {
+  if (!signal?.aborted) return;
+  signal.throwIfAborted?.();
+  throw (signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+};
+
+function createTimeoutController(ms) {
+  const timeoutMs = Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : DEFAULT_TIMEOUT_MS;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(Object.assign(new Error('Context Optimizer timed out'), { name: 'TimeoutError' })), timeoutMs);
+  timer.unref?.();
+  return { signal: ctrl.signal, cleanup: () => clearTimeout(timer) };
+}
+
 export function contextOptimizerSettings(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
       || Object.keys(value).some(key => !Object.hasOwn(optimizerDefaults, key))) throw new Error('Invalid Context Optimizer settings.');
@@ -46,10 +60,28 @@ export function savedContextOptimizer(value) {
 function readCompletion(config, messages, signal) {
   const payload = JSON.stringify({ model: config.model, messages, temperature: 0, max_tokens: 128, stream: false });
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      return;
+    }
+    let settled = false;
+    let activeRes = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    const onAbort = () => {
+      try { activeRes?.destroy(); } catch { /* ignore */ }
+      try { req.destroy(); } catch { /* ignore */ }
+      finish(reject, signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    };
     const req = request(new URL(config.baseUrl + '/chat/completions'), {
       method: 'POST', agent: false, signal,
       headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
     }, async res => {
+      activeRes = res;
       try {
         if (res.statusCode !== 200) throw new Error('http');
         const parts = [];
@@ -59,19 +91,26 @@ function readCompletion(config, messages, signal) {
           if (length > MAX_RESPONSE_BYTES) throw new Error('response-size');
           parts.push(part);
         }
-        const choice = JSON.parse(Buffer.concat(parts).toString('utf8'))?.choices?.[0];
+        const parsed = JSON.parse(Buffer.concat(parts).toString('utf8'));
+        const choice = parsed && typeof parsed === 'object' ? parsed.choices?.[0] : null;
         if (choice?.finish_reason !== 'stop' || choice.message?.tool_calls?.length || typeof choice.message?.content !== 'string') {
           throw new Error('output');
         }
-        resolve(JSON.parse(choice.message.content));
-      } catch (error) { res.destroy(); reject(error); }
+        finish(resolve, JSON.parse(choice.message.content));
+      } catch (error) {
+        try { res.destroy(); } catch { /* ignore */ }
+        try { req.destroy(); } catch { /* ignore */ }
+        finish(reject, error);
+      }
     });
-    req.on('error', reject);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('error', error => finish(reject, error));
     req.end(payload);
   });
 }
 
 function builtinSelect(items, focus) {
+  if (!Array.isArray(items) || !items.length) return [];
   const focusScores = exactMatches(items, focus);
   const signalWords = /(?:error|fail|pass|fixed|created|updated|exception|trace|line\s+\d+|\.[a-z0-9]{1,5}:\d+)/i;
   const ranked = items
@@ -90,7 +129,7 @@ function builtinSelect(items, focus) {
 
 async function select(config, items, focus, signal) {
   if (config.model === 'builtin') {
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     return builtinSelect(items, focus);
   }
   const ids = await readCompletion(config, [
@@ -103,22 +142,40 @@ async function select(config, items, focus, signal) {
   return ids;
 }
 
+function combineSignals(signal, deadline) {
+  if (!signal) return { signal: deadline, cleanup: () => {} };
+  if (typeof AbortSignal.any === 'function') return { signal: AbortSignal.any([signal, deadline]), cleanup: () => {} };
+  const ctrl = new AbortController();
+  const onAbort = src => () => { if (!ctrl.signal.aborted) ctrl.abort(src.reason); };
+  if (signal.aborted) { ctrl.abort(signal.reason); return { signal: ctrl.signal, cleanup: () => {} }; }
+  if (deadline.aborted) { ctrl.abort(deadline.reason); return { signal: ctrl.signal, cleanup: () => {} }; }
+  const a = onAbort(signal), b = onAbort(deadline);
+  signal.addEventListener('abort', a, { once: true });
+  deadline.addEventListener('abort', b, { once: true });
+  return { signal: ctrl.signal, cleanup: () => { signal.removeEventListener('abort', a); deadline.removeEventListener('abort', b); } };
+}
+
 /** The settings check exercises the same request and response contract with synthetic text. */
 export async function probeContextOptimizer(config, signal) {
-  if (!config.baseUrl || !config.model) return false;
+  if (!config || typeof config !== 'object' || !config.baseUrl || !config.model) return false;
   if (config.model === 'builtin') return true;
-  const deadline = AbortSignal.timeout(config.timeoutMs);
+  const deadline = createTimeoutController(config.timeoutMs);
+  const combined = combineSignals(signal, deadline.signal);
   try {
-    await select(config, [{ id: 1, role: 'tool result', text: 'Test result: 3 passed.' }], 'Which tests passed?',
-      signal ? AbortSignal.any([signal, deadline]) : deadline);
+    await select(config, [{ id: 1, role: 'tool result', text: 'Test result: 3 passed.' }], 'Which tests passed?', combined.signal);
     return true;
   } catch { return false; }
+  finally {
+    combined.cleanup();
+    deadline.cleanup();
+  }
 }
 
 function callTargetHint(argumentsJson) {
   try {
     const parsed = JSON.parse(argumentsJson);
-    const target = parsed?.file_path ?? parsed?.path ?? parsed?.query ?? parsed?.pattern ?? '';
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+    const target = parsed.file_path ?? parsed.path ?? parsed.query ?? parsed.pattern ?? '';
     return typeof target === 'string' && target.trim() ? target.trim().slice(0, 80) : '';
   } catch {
     return '';
@@ -131,9 +188,10 @@ function excerpts(body) {
   const calls = new Map();
   let size = 0;
   for (const message of body) {
-    if (!['user', 'developer', 'assistant', 'tool'].includes(message.role) || !Array.isArray(message.content)) return null;
+    if (!message || !['user', 'developer', 'assistant', 'tool'].includes(message.role) || !Array.isArray(message.content)) return null;
     const pinned = message.role === 'user' || message.role === 'developer';
     for (const block of message.content) {
+      if (!block || typeof block !== 'object') return null;
       if (block.type === 'reasoning' && message.role === 'assistant') continue;
       if (message.role === 'developer' && ['tool-addition', 'tool-removal'].includes(block.type)) continue;
       let role = message.role;
@@ -160,7 +218,7 @@ function excerpts(body) {
           if (to < value.length) {
             const newline = value.lastIndexOf('\n', to - 1);
             if (newline >= from + CHUNK_CHARS / 2) to = newline + 1;
-            else if (/[\uD800-\uDBFF]/.test(value[to - 1])) to--;
+            else if (to > from + 1 && /[\uD800-\uDBFF]/.test(value[to - 1])) to--;
           }
           records.push({ id: records.length + 1, role, text: value.slice(from, to), pinned });
           from = to;
@@ -172,7 +230,7 @@ function excerpts(body) {
 }
 
 function exactMatches(items, focus) {
-  const words = text => new Set(text.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu) ?? []);
+  const words = text => new Set(String(text ?? '').toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu) ?? []);
   const terms = words(focus);
   const frequency = new Map();
   const matches = items.map(item => {
@@ -184,10 +242,12 @@ function exactMatches(items, focus) {
 }
 
 /** Return a strictly smaller, extractive checkpoint or a reason to use the normal summarizer. */
-export async function optimizeContext(config, options) {
-  const { messages, maxTokens = 4096, signal } = options;
-  signal?.throwIfAborted();
+export async function optimizeContext(config, options = {}) {
+  const { messages, maxTokens = 4096, signal } = options ?? {};
+  throwIfAborted(signal);
+  if (!config || typeof config !== 'object') return { reason: 'model-or-selection-failed' };
   if (!Array.isArray(messages) || messages.length < 3) return { reason: 'insufficient-history' };
+  const budgetTokens = Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 4096;
   const body = messages.slice(messages[0]?.role === 'system' ? 1 : 0, -1);
   const records = excerpts(body);
   if (!records) return { reason: 'unsupported-or-large-history' };
@@ -198,12 +258,15 @@ export async function optimizeContext(config, options) {
   const pinned = records.filter(item => item.pinned);
   const sourceBytes = Buffer.byteLength(render(records));
   // Leave room for the Harness's own checkpoint wrapper, which also counts against the savings.
-  const sourceEstimate = body.reduce((tokens, message) => tokens + estimateMessage(message), 0) * CHARS_PER_TOKEN;
-  const limit = Math.min(maxTokens * 2, Math.floor(sourceBytes * 0.75), Math.floor(sourceEstimate * 0.75) - 512);
+  const sourceEstimate = body.reduce((tokens, message) => {
+    const est = estimateMessage(message);
+    return tokens + (Number.isFinite(est) && est > 0 ? est : 0);
+  }, 0) * CHARS_PER_TOKEN;
+  const limit = Math.min(budgetTokens * 2, Math.floor(sourceBytes * 0.75), Math.floor(sourceEstimate * 0.75) - 512);
   let remaining = limit - Buffer.byteLength(render(pinned));
-  if (remaining < 256) return { reason: 'protected-history-budget' };
+  if (!Number.isFinite(remaining) || remaining < 256) return { reason: 'protected-history-budget' };
   const previousUser = body.findLast(message => message.role === 'user' && (message.source?.kind ?? 'user') === 'user');
-  const focus = previousUser?.content.map(block => block.text).join('\n').slice(-CHUNK_CHARS) ?? '';
+  const focus = previousUser?.content.map(block => block?.text ?? '').join('\n').slice(-CHUNK_CHARS) ?? '';
   const candidates = records.filter(item => !item.pinned);
   const scores = exactMatches(candidates, focus);
   const priority = (a, b) => scores.get(b.id) - scores.get(a.id) || b.id - a.id;
@@ -218,19 +281,23 @@ export async function optimizeContext(config, options) {
   }
   if (batches[0].length === 0 || batches.length > MAX_BATCHES) return { reason: 'excerpt-budget' };
 
-  const deadline = AbortSignal.timeout(config.timeoutMs);
-  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const deadline = createTimeoutController(config.timeoutMs);
+  const combined = combineSignals(signal, deadline.signal);
   const picks = [];
   try {
-    for (const batch of batches) picks.push(await select(config, batch.sort(priority), focus, bounded));
+    for (const batch of batches) picks.push(await select(config, batch.sort(priority), focus, combined.signal));
   } catch {
-    signal?.throwIfAborted();
-    return { reason: deadline.aborted ? 'timeout' : 'model-or-selection-failed' };
+    throwIfAborted(signal);
+    return { reason: deadline.signal.aborted ? 'timeout' : 'model-or-selection-failed' };
+  } finally {
+    combined.cleanup();
+    deadline.cleanup();
   }
   const kept = new Map();
   const keep = id => {
     if (id === undefined || kept.has(id)) return;
     const item = records[id - 1];
+    if (!item) return;
     const cost = Buffer.byteLength(entry(item)) + 2;
     if (cost > remaining) return;
     kept.set(id, item);
@@ -238,8 +305,8 @@ export async function optimizeContext(config, options) {
   };
   // Preserve the strongest direct link to the user's last request alongside the model's semantic picks.
   const anchor = candidates.reduce((best, item) => !best || priority(item, best) < 0 ? item : best, null);
-  if (scores.get(anchor?.id) > 0) keep(anchor.id);
-  const newestFirst = picks.toReversed();
+  if ((scores.get(anchor?.id) ?? 0) > 0) keep(anchor.id);
+  const newestFirst = [...picks].reverse();
   // Consider the top-ranked excerpt of each batch first. Favor newer batches at equal rank.
   for (let rank = 0; rank < MAX_SELECTION; rank++) {
     for (const ids of newestFirst) keep(ids[rank]);

@@ -1,0 +1,224 @@
+{
+  "schema_version": "1.0.0",
+  "arch": "gfx1101",
+  "cu_count": 60,
+  "wgp_count": 30,
+  "wave_size": 32,
+  "rocm_version": "10.2",
+  "model_signature": "qwen4-35b-a3b-mix-s",
+  "env_var": "STRATA_GFX1101_SHAPE_LUT",
+  "blueprint_ref": "docs/agy/KERNEL_ANVIL_MIX1_AUTOTUNE_BLUEPRINT.md",
+  "hardware_profile": {
+    "gpu_name": "AMD Radeon RX 7800 XT",
+    "vram_total_mib": 16384,
+    "l2_cache_mib": 4,
+    "mall_cache_mib": 64,
+    "lds_per_wgp_kib": 128,
+    "vgpr_per_wgp_kib": 384
+  },
+  "search_space": {
+    "nwarps": [2, 4, 8],
+    "rows_per_block": [1, 2, 4, 8],
+    "split_k": [1, 2, 4]
+  },
+  "defaults": {
+    "nwarps": 4,
+    "rows_per_block": 4,
+    "split_k": 1,
+    "waves_per_eu": 0
+  },
+  "shapes": [
+    {
+      "shape_id": "gqa_k_proj_n1024",
+      "op_name": "gqa.k_proj",
+      "category": "gqa",
+      "kernel_family": "MIX1",
+      "n": 1024,
+      "k": 2048,
+      "m_range": [1, 5],
+      "launch": {
+        "nwarps": 4,
+        "rows_per_block": 4,
+        "split_k": 1,
+        "waves_per_eu": 0
+      },
+      "cu_metrics": {
+        "grid_x": 256,
+        "total_workgroups": 256,
+        "wg_per_cu": 4.27,
+        "wave_efficiency": 0.8533,
+        "tail_effect": false
+      },
+      "notes": "GQA N=1024 projection; avoids 64-WG (rows_per_block=16) 60-CU tail trap by using rows_per_block=4 (256 WG) or rows_per_block=8 with split_k=2 (256 WG).",
+      "status": "template"
+    },
+    {
+      "shape_id": "gqa_v_proj_n1024",
+      "op_name": "gqa.v_proj",
+      "category": "gqa",
+      "kernel_family": "MIX1",
+      "n": 1024,
+      "k": 2048,
+      "m_range": [1, 5],
+      "launch": {
+        "nwarps": 4,
+        "rows_per_block": 4,
+        "split_k": 1,
+        "waves_per_eu": 0
+      },
+      "cu_metrics": {
+        "grid_x": 256,
+        "total_workgroups": 256,
+        "wg_per_cu": 4.27,
+        "wave_efficiency": 0.8533,
+        "tail_effect": false
+      },
+      "notes": "GQA V projection (N=1024); tuned to keep 60-CU occupancy high for decode/MTP M<=5.",
+      "status": "template"
+    },
+    {
+      "shape_id": "experts_gate_up_n1024",
+      "op_name": "experts.gate_up",
+      "category": "moe_expert",
+      "kernel_family": "MIX1",
+      "n": 1024,
+      "k": 2048,
+      "m_range": [1, 5],
+      "launch": {
+        "nwarps": 4,
+        "rows_per_block": 8,
+        "split_k": 2,
+        "waves_per_eu": 0
+      },
+      "cu_metrics": {
+        "grid_x": 128,
+        "total_workgroups": 256,
+        "wg_per_cu": 4.27,
+        "wave_efficiency": 0.8533,
+        "tail_effect": false
+      },
+      "notes": "Routed MoE experts.gate_up fused projection; split_k=2 lifts 128 WG (128%60=8 tail) out of the <180 WG tail zone to 256 WG.",
+      "status": "template"
+    },
+    {
+      "shape_id": "experts_down_proj_n2048",
+      "op_name": "experts.down_proj",
+      "category": "moe_expert",
+      "kernel_family": "MIX1",
+      "n": 2048,
+      "k": 512,
+      "m_range": [1, 5],
+      "launch": {
+        "nwarps": 4,
+        "rows_per_block": 8,
+        "split_k": 1,
+        "waves_per_eu": 0
+      },
+      "cu_metrics": {
+        "grid_x": 256,
+        "total_workgroups": 256,
+        "wg_per_cu": 4.27,
+        "wave_efficiency": 0.8533,
+        "tail_effect": false
+      },
+      "notes": "Routed MoE down_proj (N=2048, K=512); K=512 favors split_k=1 with rows_per_block=8 (256 WG).",
+      "status": "template"
+    },
+    {
+      "shape_id": "dense_q_proj_n4096",
+      "op_name": "dense.q_proj",
+      "category": "dense_projection",
+      "kernel_family": "MIX1",
+      "n": 4096,
+      "k": 2048,
+      "m_range": [1, 5],
+      "launch": {
+        "nwarps": 4,
+        "rows_per_block": 8,
+        "split_k": 1,
+        "waves_per_eu": 0
+      },
+      "cu_metrics": {
+        "grid_x": 512,
+        "total_workgroups": 512,
+        "wg_per_cu": 8.53,
+        "wave_efficiency": 0.9481,
+        "tail_effect": false
+      },
+      "notes": "Dense Q projection (N=4096, K=2048); high workgroup count naturally amortizes 60-CU remainder.",
+      "status": "template"
+    },
+    {
+      "shape_id": "dense_o_proj_n2048",
+      "op_name": "dense.o_proj",
+      "category": "dense_projection",
+      "kernel_family": "MIX1",
+      "n": 2048,
+      "k": 4096,
+      "m_range": [1, 5],
+      "launch": {
+        "nwarps": 4,
+        "rows_per_block": 8,
+        "split_k": 1,
+        "waves_per_eu": 0
+      },
+      "cu_metrics": {
+        "grid_x": 256,
+        "total_workgroups": 256,
+        "wg_per_cu": 4.27,
+        "wave_efficiency": 0.8533,
+        "tail_effect": false
+      },
+      "notes": "Dense attention output projection (N=2048, K=4096).",
+      "status": "template"
+    },
+    {
+      "shape_id": "dense_shared_expert_gate_up",
+      "op_name": "dense.shared_expert_gate_up",
+      "category": "dense_projection",
+      "kernel_family": "MIX1",
+      "n": 2048,
+      "k": 2048,
+      "m_range": [1, 5],
+      "launch": {
+        "nwarps": 4,
+        "rows_per_block": 8,
+        "split_k": 1,
+        "waves_per_eu": 0
+      },
+      "cu_metrics": {
+        "grid_x": 256,
+        "total_workgroups": 256,
+        "wg_per_cu": 4.27,
+        "wave_efficiency": 0.8533,
+        "tail_effect": false
+      },
+      "notes": "Shared dense FFN gate+up projection.",
+      "status": "template"
+    },
+    {
+      "shape_id": "dense_shared_expert_down",
+      "op_name": "dense.shared_expert_down",
+      "category": "dense_projection",
+      "kernel_family": "MIX1",
+      "n": 2048,
+      "k": 1024,
+      "m_range": [1, 5],
+      "launch": {
+        "nwarps": 4,
+        "rows_per_block": 8,
+        "split_k": 1,
+        "waves_per_eu": 0
+      },
+      "cu_metrics": {
+        "grid_x": 256,
+        "total_workgroups": 256,
+        "wg_per_cu": 4.27,
+        "wave_efficiency": 0.8533,
+        "tail_effect": false
+      },
+      "notes": "Shared dense FFN down_proj.",
+      "status": "template"
+    }
+  ]
+}

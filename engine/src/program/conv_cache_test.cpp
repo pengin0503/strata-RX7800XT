@@ -56,6 +56,16 @@ int64_t reuse_after_edit(bool spread, int64_t root, int64_t turn, int turns, int
 
 int main() {
     std::printf("conv_cache_test\n");
+    {
+        using strata::program::conv_cache::spill_forbidden;
+        check(!spill_forbidden(nullptr, nullptr), "without policy the existing automatic tier is eligible");
+        check(!spill_forbidden("0", "1"), "explicitly allowed, policy off");
+        check(spill_forbidden("1", nullptr), "zero-SSD forbids the automatic cache tier");
+        check(spill_forbidden(nullptr, "0"), "explicit no-spill works on its own");
+        check(spill_forbidden("1", "1"), "zero-SSD takes priority over an allow request");
+        check(spill_forbidden("off", "OFF"), "an explicit off cannot enable the SSD tier");
+        check(spill_forbidden("true", "yes"), "truthy zero-SSD wins");
+    }
     {   // --prompt-cache-spread: 200 turns of 1,000 tokens after a 9,525-token system prompt, 6 checkpoints
         const int64_t end = 9525 + 200 * 1000;
         const int64_t lru6 = reuse_after_edit(false, 9525, 1000, 200, 6, 6000);

@@ -11,7 +11,9 @@ a value that cannot be run at all (a port that is not a number, an unknown acces
 from __future__ import annotations
 
 import difflib
+import math
 import re
+import socket
 from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
@@ -81,7 +83,9 @@ PARALLEL_BY_VRAM = ((32.0, 4), (24.0, 3), (20.0, 2), (0.0, 1))
 
 def fit_parallel(vram_gb: float | None) -> int:
     """12 GB -> 1, 20 -> 2, 24 -> 3, 32 and more -> 4 (each step starts at the listed size)."""
-    gb = float(vram_gb or 0.0)
+    if vram_gb is None or isinstance(vram_gb, bool) or not isinstance(vram_gb, (int, float)) or not math.isfinite(vram_gb):
+        return 1
+    gb = float(vram_gb)
     for floor, n in PARALLEL_BY_VRAM:
         if gb >= floor - 0.5:
             return n
@@ -95,6 +99,8 @@ def parse_context(text: Any) -> int:
     if not m:
         raise ValueError(f"'{text}' is not a context size. Use a number of tokens or a size such as 32k, 64k, 128k, 256k.")
     value = float(m.group(1)) * {"k": 1024, "m": 1024 * 1024, None: 1}[m.group(2)]
+    if not math.isfinite(value):
+        raise ValueError(f"'{text}' is not a context size. Use a number of tokens or a size such as 32k, 64k, 128k, 256k.")
     n = int(round(value))
     if n < 1024:
         raise ValueError(f"A context of {n} tokens is too small to be useful; the smallest size offered is 8k.")
@@ -115,7 +121,9 @@ def context_label(tokens: int | None) -> str:
 
 def words_for(tokens: int) -> str:
     """About how many English words fit (0.75 words per token, rounded to two figures)."""
-    words = tokens * 0.75
+    words = max(0.0, float(tokens or 0) * 0.75)
+    if not math.isfinite(words):
+        return "about 0 words"
     mag = 10 ** max(0, len(str(int(words))) - 2)
     return f"about {int(round(words / mag) * mag):,} words"
 
@@ -136,10 +144,13 @@ def is_hy4_gguf(s) -> bool:
         return False
     if s.model_path:
         path = Path(s.model_path).expanduser()
-        if path.is_dir():
-            if s.model and s.model != "Q4_K_M":
-                return False
-            return any(f for f in path.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
+        try:
+            if path.is_dir():
+                if s.model and s.model != "Q4_K_M":
+                    return False
+                return any(f for f in path.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
+        except OSError:
+            pass
         return path.suffix.lower() == ".gguf"
     return s.model == "Q4_K_M"
 
@@ -247,7 +258,6 @@ def closest(word: str, options: list[str]) -> str | None:
 
 def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
     """Whether something answers on host:port (the check the launch makes before it starts: Runner.check_port_free)."""
-    import socket
     try:
         with socket.create_connection((host, int(port)), timeout=0.5):
             return True
@@ -257,13 +267,14 @@ def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
 
 def next_free_port(port: int, host: str = "127.0.0.1", tries: int = 50) -> int | None:
     """The first port after `port` that nothing answers on (and that a server could take), or None within `tries` ports (T11)."""
-    import socket
+    bind_host = host if host not in ("", "0.0.0.0") else "127.0.0.1"
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
     for p in range(int(port) + 1, min(65535, int(port) + tries) + 1):
         if port_in_use(p, host):
             continue
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.bind((host if host not in ("", "0.0.0.0") else "127.0.0.1", p))
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.bind((bind_host, p))
         except OSError:
             continue
         return p
@@ -271,6 +282,8 @@ def next_free_port(port: int, host: str = "127.0.0.1", tries: int = 50) -> int |
 
 
 def check_port(port: Any) -> Notice | None:
+    if isinstance(port, bool):
+        return Notice("error", f"'{port}' is not a port number.", "Use a number from 1 to 65535, for example 8080.")
     try:
         p = int(port)
     except (TypeError, ValueError):
@@ -366,7 +379,17 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
     if s.parallel is None:
         return out
     max_p = 64                                                # what any engine takes at all; the family's own limit is below
-    if not 1 <= int(s.parallel) <= max_p:
+    if isinstance(s.parallel, bool):
+        out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to {max_p}).",
+                          f"Pick a number from 1 to {max_p}."))
+        return out
+    try:
+        par = int(s.parallel)
+    except (TypeError, ValueError):
+        out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to {max_p}).",
+                          f"Pick a number from 1 to {max_p}."))
+        return out
+    if not 1 <= par <= max_p:
         out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to {max_p}).",
                           f"Pick a number from 1 to {max_p}."))
         return out
@@ -383,7 +406,9 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
                           "The others wait their turn. Inkling-2-Mini runs up to 64 at once; two or more cards in a layer split can run more."))
         return out
     fitted = fit_parallel(vram_gb) if fitted is None else fitted
-    if vram_gb and s.parallel > fitted:
+    if (vram_gb is not None and not isinstance(vram_gb, bool)
+            and isinstance(vram_gb, (int, float)) and math.isfinite(vram_gb)
+            and vram_gb > 0 and par > fitted):
         out.append(Notice("warn", f"{s.parallel} requests at once is more than a {vram_gb:.0f} GB card usually holds "
                                   f"(it fits {fitted}).",
                           "It can still start; the engine keeps less of the model in graphics memory, so each answer is slower."))
@@ -448,7 +473,8 @@ def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
     A word-valued option (WORD_VALUE_FLAGS) keeps its word."""
     args: dict[str, Any] = {}
     env: dict[str, str | None] = {}
-    for key, value in extra.items():
+    for key, raw_value in (extra or {}).items():
+        value = "" if raw_value is None else str(raw_value)
         if key.startswith("--"):
             low = value.lower()
             if key in word_flags and key not in bool_flags:
@@ -514,7 +540,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         parts.append(f"--listen {s.listen}" if s.access == "address" and s.listen else f"--access {s.access}")
         parts.append(f"--port {s.port}")
         if s.gpu_roles:
-            parts.append("--gpu-roles " + ",".join(f"{k}={v}" for k, v in sorted(s.gpu_roles.items(), key=lambda kv: int(kv[0]))))
+            parts.append("--gpu-roles " + ",".join(
+                f"{k}={v}" for k, v in sorted(s.gpu_roles.items(), key=lambda kv: (0, int(kv[0])) if str(kv[0]).isdigit() else (1, str(kv[0])))))
         elif s.gpus:
             parts.append("--gpu " + ",".join(str(g) for g in s.gpus))
     for k, v in sorted(s.extra.items()):

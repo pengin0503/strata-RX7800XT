@@ -35,6 +35,7 @@ It is an estimate; the engine still says what is short if it is off.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -97,6 +98,18 @@ STREAM_EXTRA_BYTES = 1400                              # per cell of context a s
 SLOTS_MAX = 8                                    # the engine's batch window (serve/server.py PARALLEL_MAX)
 
 
+_VENDOR_ALIASES = {"rocm": "hip", "amd": "hip", "nvidia": "cuda", "sycl": "intel"}
+
+
+def _norm_vendor(vendor: str | None) -> str:
+    low = str(vendor or "").strip().lower()
+    return _VENDOR_ALIASES.get(low, low)
+
+
+def _is_finite_number(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
 def base_mib(model: str) -> int:
     low = str(model or "").lower().replace("_", "-")
     for key, mib in BASE_MIB.items():
@@ -108,8 +121,9 @@ def base_mib(model: str) -> int:
 def slotted_base_mib(model: str, vendor: str = "intel", drafter: str = "mtp") -> int | None:
     """The measured Flash-Next base for this vendor's cards with this drafter, None where none was measured."""
     low = str(model or "").lower().replace("_", "-")
+    nv = _norm_vendor(vendor)
     for (v, key), mib in BASE_SLOTTED_MIB.items():
-        if v == str(vendor or "").lower() and key in low:
+        if v == nv and key in low:
             return mib + DRAFTER_DELTA_MIB.get(drafter, 0)
     return None
 
@@ -122,11 +136,13 @@ def known_model(model: str) -> bool:
 def session_mib(ctx: int, kv: str = "int8", kv_resident: int = 0) -> float:
     """A session's VRAM.  With KV streaming (kv_resident N, below the context) the KV pool holds max(N, 20480) cells; what scales with the whole
     context beyond that (the rope table, the indexer rows) stays."""
+    ctx = max(0, int(ctx))
+    kv_b = KV_BYTES.get(str(kv or "").lower(), 1056)
     if kv_resident and 0 < kv_resident < ctx:
         cells = max(int(kv_resident), KV_RESIDENT_MIN)
         if cells < ctx:
-            return SESSION_FIXED_MIB + cells * 13 * KV_BYTES.get(kv, 1056) * KV_MEASURED_FACTOR / 2 ** 20 + ctx * STREAM_EXTRA_BYTES / 2 ** 20
-    return SESSION_FIXED_MIB + ctx * 13 * KV_BYTES.get(kv, 1056) * KV_MEASURED_FACTOR / 2 ** 20
+            return SESSION_FIXED_MIB + cells * 13 * kv_b * KV_MEASURED_FACTOR / 1048576 + ctx * STREAM_EXTRA_BYTES / 1048576
+    return SESSION_FIXED_MIB + ctx * 13 * kv_b * KV_MEASURED_FACTOR / 1048576
 
 
 def chunk_of(prefill) -> int:
@@ -142,30 +158,37 @@ def measured(model: str, slots: int, vendor: str, drafter: str = "mtp") -> bool:
     measured too (CUDA: DF2-MEM, the 8 GB mimic).  Elsewhere nothing is claimed and the engine decides."""
     if slotted_base_mib(model, vendor, drafter) is None:
         return False
-    return slots >= 2 or str(vendor or "").lower() in SINGLE_MEASURED_VENDORS
+    return slots >= 2 or _norm_vendor(vendor) in SINGLE_MEASURED_VENDORS
 
 
 def slack_mib(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: int = 300, prefill="auto",
               vendor: str = "intel", slots: int = 0, kv_resident: int = 0, drafter: str = "mtp") -> float:
     """MiB the estimate leaves for the expert cache (negative: the engine would stop with "no VRAM is left for the expert cache").
     `slots` >= 2: a start with that many request slots, each one a session of the main one's size."""
-    gap = GAP_MIB.get(str(vendor or "").lower(), GAP_OTHER_MIB)
+    if not _is_finite_number(vram_gb):
+        return -math.inf
+    nv = _norm_vendor(vendor)
+    gap = GAP_MIB.get(nv, GAP_OTHER_MIB)
     prompt = PROMPT_BASE_MIB + PROMPT_PER_TOKEN_MIB * chunk_of(prefill)
-    base = base_mib(model)
+    slotted = slotted_base_mib(model, nv, drafter)
+    is_measured = slotted is not None and (slots >= 2 or nv in SINGLE_MEASURED_VENDORS)
     extra = 0.0
-    main = session_mib(ctx, kv, 0)
-    if measured(model, slots, vendor, drafter):
-        base = slotted_base_mib(model, vendor, drafter)
+    if is_measured:
+        base = slotted
         main = session_mib(ctx, kv, kv_resident)
         if slots >= 2:
             extra = min(int(slots), SLOTS_MAX) * main
-    return vram_gb * 1024 - gap - base - main - extra - HEAD_MIB - max(int(reserve_mib), 0) - prompt
+    else:
+        base = base_mib(model)
+        main = session_mib(ctx, kv, 0)
+    return float(vram_gb) * 1024 - gap - base - main - extra - HEAD_MIB - max(int(reserve_mib), 0) - prompt
 
 
 def needed_mib(model: str = "", slots: int = 0, vendor: str = "intel", drafter: str = "mtp") -> float:
-    if measured(model, slots, vendor, drafter):
-        if slots >= 2 and str(vendor or "").lower() in WORKING_CACHE_MIB:    # CUDA: a cache the engine calls working, not its one-slot refusal limit
-            return WORKING_CACHE_MIB[str(vendor).lower()] + MARGIN_MIB
+    nv = _norm_vendor(vendor)
+    if measured(model, slots, nv, drafter):
+        if slots >= 2 and nv in WORKING_CACHE_MIB:    # CUDA / HIP: a cache the engine calls working, not its one-slot refusal limit
+            return WORKING_CACHE_MIB[nv] + MARGIN_MIB
         return SLOT_RUN_MIN * SLOT_SLOTTED_MIB + MARGIN_MIB                # the engine's own minimum: the cache keeps at least a slot (plus the estimate's margin)
     return MIN_SLOTS * SLOT_MIB + MARGIN_MIB
 
@@ -202,30 +225,33 @@ def plan(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: in
     to the end of its steps before the next one (a smaller KV window down to the engine's 20480, a smaller prompt chunk, a smaller reserve down to RESERVE_FLOOR_MIB),
     until the estimate fits; a value the person chose (`*_fixed`) is not touched.  When nothing more can be moved the start is returned as far as it went with
     fits=False: the engine still starts as far as it can, and says what is short."""
-    ctx = int(ctx)
+    ctx = max(0, int(ctx))
     reserve_mib = int(reserve_mib)
     slots = int(slots) if slots and int(slots) >= 2 else 0
     keep = Fit(ctx, reserve_mib, None, False, True, 0.0, slots=slots)
-    if not vram_gb or vram_gb < MIN_CARD_GB:
+    if not _is_finite_number(vram_gb) or float(vram_gb) < MIN_CARD_GB:
         return keep
-    if (slots or str(vendor or "").lower() in SINGLE_MEASURED_VENDORS) and not measured(model, slots, vendor, drafter):
+    nv = _norm_vendor(vendor)
+    is_measured = measured(model, slots, nv, drafter)
+    if (slots or nv in SINGLE_MEASURED_VENDORS) and not is_measured:
         return keep                      # nothing measured for this card: unchanged, the engine decides
-    need = needed_mib(model, slots, vendor, drafter)
-    keep.slack_mib = slack_mib(model, vram_gb, ctx, kv, reserve_mib, prefill, vendor, slots, kv_resident, drafter)
+    need = needed_mib(model, slots, nv, drafter)
+    keep.slack_mib = slack_mib(model, vram_gb, ctx, kv, reserve_mib, prefill, nv, slots, kv_resident, drafter)
     if keep.slack_mib >= need:
         return keep
-    knobs = KNOBS.get(str(vendor or "").lower(), KNOBS["other"])
+    knobs = KNOBS.get(nv, KNOBS["other"])
     kvr, chunk, res = int(kv_resident or 0), prefill, reserve_mib
 
     def now():
-        return slack_mib(model, vram_gb, ctx, kv, res, chunk, vendor, slots, kvr, drafter)
+        return slack_mib(model, vram_gb, ctx, kv, res, chunk, nv, slots, kvr, drafter)
 
+    s = keep.slack_mib
     for knob in knobs:
         if knob == "kv_resident":
             # the window is only ever made smaller, down the steps to the engine's minimum; a start with no window and a context beyond it gets one
             cur = kvr if kvr else ctx
             steps = [w for w in KV_RESIDENT_STEPS if w < cur and w < ctx]
-            if kv_fixed or not steps or not measured(model, slots, vendor, drafter):
+            if kv_fixed or not steps or not is_measured:
                 continue                 # (a start priced without a measured base does not count the window, so moving it would only be a claim)
         elif knob == "chunk":
             steps = [] if prefill_fixed else [c for c in CHUNK_STEPS if c < chunk_of(chunk)]
@@ -238,11 +264,11 @@ def plan(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: in
                 chunk = step
             else:
                 res = step
-            if now() >= need:
+            s = now()
+            if s >= need:
                 break
-        if now() >= need:
+        if s >= need:
             break
-    s = now()
     out = _result(title, vram_gb, ctx, reserve_mib, prefill, kv_resident, res, chunk, kvr, s, s >= need)
     out.slots = slots
     return out
@@ -284,13 +310,18 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
     layer split, or for DeepSeek, which size themselves."""
     n = cfg.get("parallel")
     n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 2 else 0
-    if not vram_mib or backend in (None, "", "metal"):
+    backend_norm = str(backend or "").strip().lower()
+    if not _is_finite_number(vram_mib) or float(vram_mib) <= 0 or backend_norm in ("", "metal"):
         return args, None, ""
     if cfg.get("layer_split") or "--layer-split" in args:
         return args, None, ""
 
     def flag(name):
-        return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+        try:
+            idx = args.index(name)
+        except ValueError:
+            return None
+        return args[idx + 1] if idx + 1 < len(args) else None
 
     res_s = flag("--kv-resident")
     kv_resident = int(res_s) if res_s and str(res_s).isdigit() else 0
@@ -300,7 +331,7 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
     reserve = int(reserve_s) if reserve_s and str(reserve_s).isdigit() else 700      # the engine's default reserve
     user = [str(a) for a in (cfg.get("user_args") or [])]
     model = str(cfg.get("model_name") or flag("--native") or "")
-    vendor = {"sycl": "intel", "cuda": "cuda", "hip": "hip"}.get(str(backend), "other")
+    vendor = {"sycl": "intel", "intel": "intel", "cuda": "cuda", "nvidia": "cuda", "hip": "hip", "rocm": "hip", "amd": "hip"}.get(backend_norm, "other")
     if not n and ("--batch" in args or "--slots" in args):
         b = flag("--batch") or flag("--slots") or "0"
         n = int(b) if str(b).isdigit() and int(b) >= 2 else 0
@@ -312,18 +343,23 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
     if not fr.changed:
         return args, None, fr.line
     out = list(args)
+
+    def _set_flag(name: str, value: str, *, add_if_missing: bool = True) -> None:
+        if name in out:
+            idx = out.index(name)
+            if idx + 1 < len(out):
+                out[idx + 1] = value
+            else:
+                out.append(value)
+        elif add_if_missing:
+            out.extend([name, value])
+
     if fr.kv_resident is not None:
-        if "--kv-resident" in out:
-            out[out.index("--kv-resident") + 1] = str(fr.kv_resident)
-        else:
-            out += ["--kv-resident", str(fr.kv_resident)]
-    if fr.prefill is not None and "--prefill" in out:
-        out[out.index("--prefill") + 1] = fr.prefill
+        _set_flag("--kv-resident", str(fr.kv_resident))
+    if fr.prefill is not None:
+        _set_flag("--prefill", fr.prefill, add_if_missing=False)
     if fr.reserve_mib != reserve and vendor not in SINGLE_MEASURED_VENDORS:
-        if "--vram-reserve-mib" in out:
-            out[out.index("--vram-reserve-mib") + 1] = str(fr.reserve_mib)
-        else:
-            out += ["--vram-reserve-mib", str(fr.reserve_mib)]
+        _set_flag("--vram-reserve-mib", str(fr.reserve_mib))
     return out, None, fr.line
 
 
@@ -343,8 +379,8 @@ ENGINE_STOP_PATTERNS = (
     re.compile(r"too little free VRAM", re.I),
     re.compile(r"cannot start the prompt path", re.I),
     re.compile(r"device buffers .* do not fit", re.I),
-    re.compile(r"weight arena (does not fit|failed)|cudaMalloc\(\d+\) for the weight arena failed", re.I),
-    re.compile(r"(session state|head|native dense projections|weights).*(out of memory|does not fit|failed)", re.I),
+    re.compile(r"weight arena (does not fit|failed)|(?:cuda|hip)Malloc\(\d+\) for the weight arena failed", re.I),
+    re.compile(r"\b(session state|head|native dense projections|weights)\b.*(out of memory|does not fit|failed)", re.I),
 )
 ENGINE_LINE = re.compile(r"^(?:\[strata\]\s*)?strata (?:generate|serve|mtp|dflash2|prefill): ", re.I)
 # a line that only reports what the walk did, never why a start stopped

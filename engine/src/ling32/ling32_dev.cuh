@@ -14,6 +14,46 @@ namespace dev {
 
 constexpr float kNorm128 = 0.08838834764831845f;
 
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+template <int MASK>
+__device__ __forceinline__ float wave32_xor_f32(float v) {
+    const int x = __float_as_int(v);
+    if constexpr (MASK == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else if constexpr (MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8)
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | MASK, 0xF, 0xF, false));
+    else
+        return __shfl_xor(v, MASK);
+}
+template <int MASK>
+__device__ __forceinline__ int wave32_xor_i32(int v) {
+    if constexpr (MASK == 16)
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    else if constexpr (MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8)
+        return __builtin_amdgcn_mov_dpp(v, 0x160 | MASK, 0xF, 0xF, false);
+    else
+        return __shfl_xor(v, MASK);
+}
+#elif defined(__HIP_DEVICE_COMPILE__)
+template <int MASK>
+__device__ __forceinline__ float wave32_xor_f32(float v) {
+    return __shfl_xor(v, MASK);
+}
+template <int MASK>
+__device__ __forceinline__ int wave32_xor_i32(int v) {
+    return __shfl_xor(v, MASK);
+}
+#else
+template <int MASK>
+__device__ __forceinline__ float wave32_xor_f32(float v) {
+    return __shfl_xor_sync(0xFFFFFFFFu, v, MASK);
+}
+template <int MASK>
+__device__ __forceinline__ int wave32_xor_i32(int v) {
+    return __shfl_xor_sync(0xFFFFFFFFu, v, MASK);
+}
+#endif
+
 // ------------------------------------------------------------------------------------------------ programmatic dependent launch (no-ops below sm_90 and in plain launches)
 __device__ __forceinline__ void pdl_trigger() {   // the next kernel of the stream may be scheduled as soon as every block of this grid has issued this (or finished)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(STRATA_USE_HIP)
@@ -29,27 +69,36 @@ __device__ __forceinline__ void prefetch_row_l2(const void* p, int bytes, int la
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(STRATA_USE_HIP)
     const char* c = static_cast<const char*>(p);
     for (int o = lane * 128; o < bytes; o += 4096) asm volatile("prefetch.global.L2 [%0];" ::"l"(c + o));
+#else
+    (void) p; (void) bytes; (void) lane;
 #endif
 }
 
 // ------------------------------------------------------------------------------------------------ FWHT-128 + Q8_1
 // One warp = one 128-element block, 4 consecutive elements per lane.  Stages step 1, 2 inside the lane, 4..64 across lanes
 // (xor 1..16); element i of the pair at distance `step` gets (lower + upper) / (lower - upper) exactly as the CPU loop does.
+// On RX 7800 XT (gfx1101, Wave32), xor 1/2/4/8 use single-cycle DPP row_xmask and xor 16 uses permlanex16 (zero LDS ds_bpermute).
+template <int MASK>
+__device__ __forceinline__ void fwht128_stage(float v[4], int lane) {
+    const bool upper = (lane & MASK) != 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float p = wave32_xor_f32<MASK>(v[i]);
+        v[i] = upper ? (p - v[i]) : (v[i] + p);
+    }
+}
+
 __device__ __forceinline__ void fwht128_warp(float v[4], int lane) {
     const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
     v[0] = a0 + a2;
     v[1] = a1 + a3;
     v[2] = a0 - a2;
     v[3] = a1 - a3;
-#pragma unroll
-    for (int mask = 1; mask <= 16; mask <<= 1) {
-        const bool upper = (lane & mask) != 0;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float p = __shfl_xor_sync(0xFFFFFFFFu, v[i], mask);
-            v[i] = upper ? (p - v[i]) : (v[i] + p);
-        }
-    }
+    fwht128_stage<1>(v, lane);
+    fwht128_stage<2>(v, lane);
+    fwht128_stage<4>(v, lane);
+    fwht128_stage<8>(v, lane);
+    fwht128_stage<16>(v, lane);
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] *= kNorm128;
 }
@@ -65,21 +114,36 @@ struct Sk {
 };
 
 // 8 consecutive weights idx0..idx0+7 (idx0 % 8 == 0) of a superblock payload as two words of 4 q bytes (q unsigned for S4/5/6, int8 for S8)
+__device__ __forceinline__ float div255_u8(uint32_t u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
+    const float rcp = 1.0f / 255.0f;
+    const float q = uf * rcp;
+    return fmaf(fmaf(-q, 255.0f, uf), rcp, q);
+#else
+    return static_cast<float>(u) / 255.0f;
+#endif
+}
+
 template <int CODE>
 __device__ __forceinline__ void load_w8(const uint8_t* pl, int idx0, uint32_t w[2]) {
-    if (CODE == 8) {
+    if constexpr (CODE == 8) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_memcpy(&w[0], pl + idx0, sizeof(uint32_t));
+        __builtin_memcpy(&w[1], pl + idx0 + 4, sizeof(uint32_t));
+#else
         uint32_t a = pl[idx0] | (pl[idx0 + 1] << 8) | (pl[idx0 + 2] << 16) | (static_cast<uint32_t>(pl[idx0 + 3]) << 24);
         uint32_t b = pl[idx0 + 4] | (pl[idx0 + 5] << 8) | (pl[idx0 + 6] << 16) | (static_cast<uint32_t>(pl[idx0 + 7]) << 24);
         w[0] = a;
         w[1] = b;
+#endif
         return;
-    }
-    if (CODE == 2 || CODE == 3) {   // 2-bit planes: byte b holds the weights 4b .. 4b + 3 (low bits first); S3_K adds one bit plane at pl[64 + idx0 / 8] (bit k = weight idx0 + k)
+    } else if constexpr (CODE == 2 || CODE == 3) {   // 2-bit planes: byte b holds the weights 4b .. 4b + 3 (low bits first); S3_K adds one bit plane at pl[64 + idx0 / 8] (bit k = weight idx0 + k)
         const int nb2 = idx0 >> 2;
         const uint32_t c0 = pl[nb2], c1 = pl[nb2 + 1];
         uint32_t a = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) | (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24);
         uint32_t b = (c1 & 3u) | (((c1 >> 2) & 3u) << 8) | (((c1 >> 4) & 3u) << 16) | (((c1 >> 6) & 3u) << 24);
-        if (CODE == 3) {
+        if constexpr (CODE == 3) {
             const uint32_t hb = pl[64 + (idx0 >> 3)];
             a |= ((hb & 1u) << 2) | (((hb >> 1) & 1u) << 10) | (((hb >> 2) & 1u) << 18) | (((hb >> 3) & 1u) << 26);
             b |= (((hb >> 4) & 1u) << 2) | (((hb >> 5) & 1u) << 10) | (((hb >> 6) & 1u) << 18) | (((hb >> 7) & 1u) << 26);
@@ -87,22 +151,23 @@ __device__ __forceinline__ void load_w8(const uint8_t* pl, int idx0, uint32_t w[
         w[0] = a;
         w[1] = b;
         return;
+    } else {
+        const int nb = idx0 >> 1;
+        const uint32_t b0 = pl[nb], b1 = pl[nb + 1], b2 = pl[nb + 2], b3 = pl[nb + 3];
+        uint32_t a = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
+        uint32_t b = (b2 & 0xFu) | ((b2 >> 4) << 8) | ((b3 & 0xFu) << 16) | ((b3 >> 4) << 24);
+        if constexpr (CODE == 5) {
+            const uint32_t hb = pl[128 + (idx0 >> 3)];
+            a |= ((hb & 1u) << 4) | (((hb >> 1) & 1u) << 12) | (((hb >> 2) & 1u) << 20) | (((hb >> 3) & 1u) << 28);
+            b |= (((hb >> 4) & 1u) << 4) | (((hb >> 5) & 1u) << 12) | (((hb >> 6) & 1u) << 20) | (((hb >> 7) & 1u) << 28);
+        } else if constexpr (CODE == 6) {
+            const uint32_t h0 = pl[128 + (idx0 >> 2)], h1 = pl[128 + (idx0 >> 2) + 1];
+            a |= ((h0 & 3u) << 4) | (((h0 >> 2) & 3u) << 12) | (((h0 >> 4) & 3u) << 20) | (((h0 >> 6) & 3u) << 28);
+            b |= ((h1 & 3u) << 4) | (((h1 >> 2) & 3u) << 12) | (((h1 >> 4) & 3u) << 20) | (((h1 >> 6) & 3u) << 28);
+        }
+        w[0] = a;
+        w[1] = b;
     }
-    const int nb = idx0 >> 1;
-    const uint32_t b0 = pl[nb], b1 = pl[nb + 1], b2 = pl[nb + 2], b3 = pl[nb + 3];
-    uint32_t a = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
-    uint32_t b = (b2 & 0xFu) | ((b2 >> 4) << 8) | ((b3 & 0xFu) << 16) | ((b3 >> 4) << 24);
-    if (CODE == 5) {
-        const uint32_t hb = pl[128 + (idx0 >> 3)];
-        a |= ((hb & 1u) << 4) | (((hb >> 1) & 1u) << 12) | (((hb >> 2) & 1u) << 20) | (((hb >> 3) & 1u) << 28);
-        b |= (((hb >> 4) & 1u) << 4) | (((hb >> 5) & 1u) << 12) | (((hb >> 6) & 1u) << 20) | (((hb >> 7) & 1u) << 28);
-    } else if (CODE == 6) {
-        const uint32_t h0 = pl[128 + (idx0 >> 2)], h1 = pl[128 + (idx0 >> 2) + 1];
-        a |= ((h0 & 3u) << 4) | (((h0 >> 2) & 3u) << 12) | (((h0 >> 4) & 3u) << 20) | (((h0 >> 6) & 3u) << 28);
-        b |= ((h1 & 3u) << 4) | (((h1 >> 2) & 3u) << 12) | (((h1 >> 4) & 3u) << 20) | (((h1 >> 6) & 3u) << 28);
-    }
-    w[0] = a;
-    w[1] = b;
 }
 
 // A warp computes NT token dot products of one weight row.  Lane = (group g of 64 weights, 8 weights): a superblock per step.
@@ -114,18 +179,18 @@ __device__ __forceinline__ void row_dot(const uint8_t* rowp, int nsb, const void
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* blk = rowp + static_cast<size_t>(sb) * Sk<CODE>::kBytes;
         const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
-        const float eff = D * (static_cast<float>(blk[2 + g]) / 255.0f);
+        const float eff = D * div255_u8(blk[2 + g]);
         uint32_t w[2];
         load_w8<CODE>(blk + 6, idx0, w);
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             if (t0 + t >= N) break;
-            if (Q8) {
+            if constexpr (Q8) {
                 const Q8Blk& xb = aq[static_cast<size_t>(t0 + t) * (K >> 6) + sb * 4 + g];
                 const int x0 = *reinterpret_cast<const int*>(xb.qs + in_g), x1 = *reinterpret_cast<const int*>(xb.qs + in_g + 4);
                 int isum = __dp4a(static_cast<int>(w[0]), x0, 0);
                 isum = __dp4a(static_cast<int>(w[1]), x1, isum);
-                if (CODE == 8) acc[t] += eff * xb.d * static_cast<float>(isum);
+                if constexpr (CODE == 8) acc[t] += eff * xb.d * static_cast<float>(isum);
                 else acc[t] += eff * (xb.d * static_cast<float>(isum) - Sk<CODE>::kHalf * xb.s * 0.125f);
             } else {
                 const float4* xp = reinterpret_cast<const float4*>(af + static_cast<size_t>(t0 + t) * K + sb * 256 + idx0);
@@ -148,10 +213,13 @@ __device__ __forceinline__ void row_dot(const uint8_t* rowp, int nsb, const void
 
 // Q8_1 of one 128-wide block held 4 values per lane (lane l: elements 4l..4l+3): writes the two 64-blocks dst[0], dst[1].
 // d = amax / 127, q = rint(v * (1 / d)): the CPU quantize_q8_1_g64, step for step.
+// On RX 7800 XT (gfx1101, Wave32), the 16-lane reductions use single-cycle DPP row_xmask (8, 4, 2, 1).
 __device__ __forceinline__ void q8_store_warp(const float v[4], int lane, Q8Blk* dst2) {
     float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-#pragma unroll
-    for (int off = 8; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));  // 16 lanes = one 64-block
+    amax = fmaxf(amax, wave32_xor_f32<8>(amax));
+    amax = fmaxf(amax, wave32_xor_f32<4>(amax));
+    amax = fmaxf(amax, wave32_xor_f32<2>(amax));
+    amax = fmaxf(amax, wave32_xor_f32<1>(amax));  // 16 lanes = one 64-block
     const float d = amax / 127.0f;
     const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
     int q[4], qsum = 0;
@@ -160,8 +228,10 @@ __device__ __forceinline__ void q8_store_warp(const float v[4], int lane, Q8Blk*
         q[i] = max(-127, min(127, __float2int_rn(v[i] * inv)));
         qsum += q[i];
     }
-#pragma unroll
-    for (int off = 8; off >= 1; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+    qsum += wave32_xor_i32<8>(qsum);
+    qsum += wave32_xor_i32<4>(qsum);
+    qsum += wave32_xor_i32<2>(qsum);
+    qsum += wave32_xor_i32<1>(qsum);
     Q8Blk& dst = dst2[lane >> 4];
     const uint32_t packed = (static_cast<uint32_t>(q[0]) & 0xFFu) | ((static_cast<uint32_t>(q[1]) & 0xFFu) << 8) |
                             ((static_cast<uint32_t>(q[2]) & 0xFFu) << 16) | ((static_cast<uint32_t>(q[3]) & 0xFFu) << 24);
@@ -203,6 +273,7 @@ struct Stage {
     static constexpr int kBytes = ((64 * kNw * 4) + 127) / 128 * 128;     // one stage (64 rows), padded to 128 B
 #if defined(STRATA_USE_HIP)
     static constexpr int kStages = 1;    // no async copy on AMD: one stage (the LDS is 64 KiB per workgroup)
+    static_assert(kBytes <= 65536, "gfx1101 LDS <= 64 KiB");
 #else
     static constexpr int kStages = 2;
 #endif
@@ -259,7 +330,7 @@ __device__ __forceinline__ const uint8_t* stage_row(const uint8_t* stage, const 
 // The weights go to the tensor cores as small INTEGERS (exact in fp16): S8_K q, S4/5/6_K 2q - 2*half; the group scale (D * u / 255, times 1/2 for the odd-integer codes) is applied
 // to the fp32 group sums.  The float activations are split in two fp16 numbers (hi + lo, 22 bits), so a product costs two MMAs and has fp32-like accuracy.
 #if defined(STRATA_USE_HIP)
-// AMD WMMA (wave32), v_wmma_f32_16x16x16_f16.  gfx11 (RDNA3 / 3.5, gfx1151): A and B fragments are 16 halves per lane, lane l holds row (A) or column (B) l % 16 of the 16 k values (lanes 16..31 repeat lanes 0..15),
+// AMD WMMA (wave32), v_wmma_f32_16x16x16_f16.  gfx11 (RDNA3 / 3.5, gfx1101 / gfx1151): A and B fragments are 16 halves per lane, lane l holds row (A) or column (B) l % 16 of the 16 k values (lanes 16..31 repeat lanes 0..15),
 // accumulator element i of lane l is (row 2 i + l / 16, column l % 16).  gfx12 (RDNA4, gfx1201): fragments are 8 halves, lane l holds row / column l % 16 and k = 8 (l / 16) .. 8 (l / 16) + 7,
 // accumulator element i of lane l is (row 8 (l / 16) + i, column l % 16).  Here A = the decoded weight tile (rows), B = the activation tile (tokens), so rows = M and tokens = N.
 #if defined(__GFX12__)
@@ -278,6 +349,7 @@ __device__ __forceinline__ wfrag_t wmma_load(const __half* row_k0, int lane) {
     const uint4 v = *reinterpret_cast<const uint4*>(row_k0 + (lane >> 4) * 8);
     __builtin_memcpy(&f, &v, 16);
 #else
+    (void) lane;
     const uint4 v0 = *reinterpret_cast<const uint4*>(row_k0), v1 = *reinterpret_cast<const uint4*>(row_k0 + 8);
     __builtin_memcpy(reinterpret_cast<char*>(&f), &v0, 16);
     __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &v1, 16);
@@ -338,15 +410,19 @@ constexpr size_t kVoltaCwBytes = 4 * 16 * kVoltaCwLd * 4;       // four warps
 inline size_t volta_extra_smem() {   // extra shared memory of the tensor-core kernels on the current device (sm_70 only)
     static std::atomic<int> cc[16] = {};
     int dev = 0;
-    cudaGetDevice(&dev);
-    dev &= 15;
-    if (cc[dev].load() == 0) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 0;
+    const int slot = dev & 15;
+    int cached = cc[slot].load(std::memory_order_acquire);
+    if (cached == 0) {
         int maj = 0, mnr = 0;
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
-        cc[dev].store(maj * 10 + mnr + 1);
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            return 0;
+        }
+        cached = maj * 10 + mnr + 1;
+        cc[slot].store(cached, std::memory_order_release);
     }
-    return cc[dev].load() == 71 ? kVoltaCwBytes : 0;
+    return cached == 71 ? kVoltaCwBytes : 0;
 }
 #if defined(L32_VOLTA_PATH)
 // Wrow0: the warp's 16 weight rows of the tile (fp16, row stride ldw, 32-byte aligned); Xh / Xl / Xm: [token][k] activation tiles of the group (stride ldw), NT16 x 16 tokens; Cw: this warp's 16 x kVoltaCwLd floats
@@ -408,7 +484,7 @@ __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
         const uint32_t x = (CODE == 8) ? (w[i] ^ 0x80808080u) : w[i];
         const uint32_t lo = __byte_perm(x, 0x64646464u, 0x5140), hi = __byte_perm(x, 0x64646464u, 0x5342);   // half2 (1024 + b0, 1024 + b1), (1024 + b2, 1024 + b3)
         uint32_t r[2];
-        if (CODE == 8) {
+        if constexpr (CODE == 8) {
             const uint32_t k1152 = 0x64806480u;   // 1152 = 1024 + 128
             const __half2 a0 = __hsub2(*reinterpret_cast<const __half2*>(&lo), *reinterpret_cast<const __half2*>(&k1152));
             const __half2 a1 = __hsub2(*reinterpret_cast<const __half2*>(&hi), *reinterpret_cast<const __half2*>(&k1152));
@@ -427,6 +503,39 @@ __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
     }
     return make_uint4(out[0], out[1], out[2], out[3]);
 }
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__)) && !defined(L32_SLOW_DECODE)
+// RX 7800 XT (gfx1101, RDNA3): native v_perm_b32 + packed half2 v_pk_sub/fma_f16 decode (exact small integers,
+// zero float conversions, replaces the 8-float scalar fallback on HIP).
+template <int CODE>
+__device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
+    constexpr uint32_t kMagic = 0x64646464u;
+    const __half2 k1024 = __builtin_bit_cast(__half2, 0x64006400u);
+    const __half2 k1152 = __builtin_bit_cast(__half2, 0x64806480u);
+    uint32_t out[4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t x = (CODE == 8) ? (w[i] ^ 0x80808080u) : w[i];
+        const uint32_t lo = __builtin_amdgcn_perm(x, kMagic, 0x01050004u);
+        const uint32_t hi = __builtin_amdgcn_perm(x, kMagic, 0x03070206u);
+        if constexpr (CODE == 8) {
+            const __half2 a0 = __hsub2(__builtin_bit_cast(__half2, lo), k1152);
+            const __half2 a1 = __hsub2(__builtin_bit_cast(__half2, hi), k1152);
+            out[2 * i] = __builtin_bit_cast(uint32_t, a0);
+            out[2 * i + 1] = __builtin_bit_cast(uint32_t, a1);
+        } else {
+            constexpr float cval = CODE == 2 ? -3.0f : CODE == 3 ? -7.0f : CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f;
+            const __half2 two = __floats2half2_rn(2.0f, 2.0f);
+            const __half2 negc = __floats2half2_rn(cval, cval);
+            const __half2 u0 = __hsub2(__builtin_bit_cast(__half2, lo), k1024);
+            const __half2 u1 = __hsub2(__builtin_bit_cast(__half2, hi), k1024);
+            const __half2 a0 = __hfma2(u0, two, negc);
+            const __half2 a1 = __hfma2(u1, two, negc);
+            out[2 * i] = __builtin_bit_cast(uint32_t, a0);
+            out[2 * i + 1] = __builtin_bit_cast(uint32_t, a1);
+        }
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+}
 #else
 template <int CODE>
 __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
@@ -442,7 +551,7 @@ __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
 
 template <int CODE>
 __device__ __forceinline__ float group_scale(const uint8_t* blk, float Dh, int g) {
-    return Dh * (static_cast<float>(blk[2 + g]) / 255.0f) * (CODE == 8 ? 1.0f : 0.5f);
+    return Dh * div255_u8(blk[2 + g]) * (CODE == 8 ? 1.0f : 0.5f);
 }
 
 // Scale of an activation group: a power of two that brings the group maximum to [2^10, 2^11), so that the fp16 terms hi / mid / lo (which are normal numbers from 2^-14 up) keep their
@@ -463,7 +572,7 @@ __device__ __forceinline__ void split_x4(const float4& a, uint2& hi, uint2& mid,
     for (int j = 0; j < 4; ++j) {
         h[j] = __float2half_rn(v[j]);
         const float r1 = v[j] - __half2float(h[j]);
-        if (THREE) {
+        if constexpr (THREE) {
             m[j] = __float2half_rn(r1);
             l[j] = __float2half_rn(r1 - __half2float(m[j]));
         } else {

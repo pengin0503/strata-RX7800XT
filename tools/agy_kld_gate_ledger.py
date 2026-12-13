@@ -46,6 +46,7 @@ import contextlib
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -155,11 +156,11 @@ AGY_SUMMARY_REQUIRED_KEYS: Tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 def _is_switch_active(val: Any) -> bool:
-    return str(val).strip() not in ("", "0", "false", "False", "off", "OFF")
+    return str(val).strip().lower() not in ("", "0", "false", "off")
 
 
 def _is_switch_explicitly_off(val: Any) -> bool:
-    return str(val).strip() in ("0", "false", "False", "off", "OFF")
+    return str(val).strip().lower() in ("0", "false", "off")
 
 
 def normalize_pr18_pack(raw_pack: Any) -> str:
@@ -295,19 +296,21 @@ def normalize_ctest_results(
     elif parsed_from_text:
         lanes = dict(parsed_from_text.get("lanes", {}))
 
-    exit_code = int(raw.get("exit_code", 0 if raw.get("ok", True) else 1))
-    total = int(raw.get("total", parsed_from_text.get("total", len(lanes))))
-    passed = int(
-        raw.get(
-            "passed",
-            parsed_from_text.get("passed", sum(1 for v in lanes.values() if v)),
-        )
+    raw_exit = raw.get("exit_code")
+    exit_code = int(raw_exit) if raw_exit is not None else (0 if raw.get("ok", True) else 1)
+    raw_total = raw.get("total")
+    total = int(raw_total) if raw_total is not None else int(parsed_from_text.get("total", len(lanes)))
+    raw_passed = raw.get("passed")
+    passed = (
+        int(raw_passed)
+        if raw_passed is not None
+        else int(parsed_from_text.get("passed", sum(1 for v in lanes.values() if v)))
     )
-    failed = int(
-        raw.get(
-            "failed",
-            parsed_from_text.get("failed", max(0, total - passed)),
-        )
+    raw_failed = raw.get("failed")
+    failed = (
+        int(raw_failed)
+        if raw_failed is not None
+        else int(parsed_from_text.get("failed", max(0, total - passed)))
     )
     failed_tests_raw = raw.get("failed_tests", parsed_from_text.get("failed_tests", []))
     failed_tests = [str(x) for x in failed_tests_raw] if isinstance(failed_tests_raw, list) else []
@@ -432,11 +435,18 @@ class GateEvaluation:
 def compute_fixed_baseline_delta_kld(
     candidate_kld: float, fixed_baseline_kld: float
 ) -> float:
-    return round(float(candidate_kld) - float(fixed_baseline_kld), 9)
+    c = float(candidate_kld)
+    b = float(fixed_baseline_kld)
+    if not (math.isfinite(c) and math.isfinite(b)):
+        raise ValueError(f"Non-finite KLD measurement: candidate={c!r}, baseline={b!r}")
+    return round(c - b, 9)
 
 
 def classify_kld_tier(delta_kld: float) -> str:
-    d = round(float(delta_kld), 9)
+    val = float(delta_kld)
+    if not math.isfinite(val):
+        return TIER_REJECT
+    d = round(val, 9)
     if d <= GOLD_MAX_DELTA_KLD:
         return TIER_GOLD
     if d <= SILVER_MAX_DELTA_KLD:
@@ -455,66 +465,45 @@ def validate_hardware_safety(
 ) -> Tuple[bool, List[str]]:
     violations: List[str] = []
 
+    def _check_env_mapping(mapping: Mapping[str, Any], source_label: str) -> None:
+        for k, v in mapping.items():
+            if v is None:
+                continue
+            ku = k.upper()
+            if ku == FORBIDDEN_ENV_VAR and str(v).strip() != "":
+                violations.append(
+                    f"{FORBIDDEN_ENV_VAR} is set to {str(v)!r} in {source_label} "
+                    f"(MUST be unset)"
+                )
+            elif ku == HIP_GRAPH_ENV_VAR and _is_switch_active(v):
+                violations.append(
+                    f"{HIP_GRAPH_ENV_VAR} is set to {str(v)!r} in {source_label} "
+                    f"(MUST be '0'; HIP Graphs OFF)"
+                )
+            elif ku == HIP_GRAPH_ENABLE_ENV_VAR and _is_switch_active(v):
+                violations.append(
+                    f"{HIP_GRAPH_ENABLE_ENV_VAR} is set to {str(v)!r} in {source_label} "
+                    f"(MUST be unset; HIP Graphs OFF)"
+                )
+
     if env:
-        for k, v in env.items():
-            ku = k.upper()
-            if ku == FORBIDDEN_ENV_VAR and v is not None and str(v).strip() != "":
-                violations.append(
-                    f"{FORBIDDEN_ENV_VAR} is set to {str(v)!r} in run environment "
-                    f"(MUST be unset)"
-                )
-            elif ku == HIP_GRAPH_ENV_VAR and v is not None and _is_switch_active(v):
-                violations.append(
-                    f"{HIP_GRAPH_ENV_VAR} is set to {str(v)!r} in run environment "
-                    f"(MUST be '0'; HIP Graphs OFF)"
-                )
-            elif ku == HIP_GRAPH_ENABLE_ENV_VAR and v is not None and _is_switch_active(v):
-                violations.append(
-                    f"{HIP_GRAPH_ENABLE_ENV_VAR} is set to {str(v)!r} in run environment "
-                    f"(MUST be unset; HIP Graphs OFF)"
-                )
-
+        _check_env_mapping(env, "run environment")
     if switches:
-        for k, v in switches.items():
-            ku = k.upper()
-            if ku == FORBIDDEN_ENV_VAR and v is not None and str(v).strip() != "":
-                violations.append(
-                    f"{FORBIDDEN_ENV_VAR} is set to {str(v)!r} in profile switches "
-                    f"(MUST be unset)"
-                )
-            elif ku == HIP_GRAPH_ENV_VAR and v is not None and _is_switch_active(v):
-                violations.append(
-                    f"{HIP_GRAPH_ENV_VAR} is set to {str(v)!r} in profile switches "
-                    f"(MUST be '0'; HIP Graphs OFF)"
-                )
-            elif ku == HIP_GRAPH_ENABLE_ENV_VAR and v is not None and _is_switch_active(v):
-                violations.append(
-                    f"{HIP_GRAPH_ENABLE_ENV_VAR} is set to {str(v)!r} in profile switches "
-                    f"(MUST be unset; HIP Graphs OFF)"
-                )
-
+        _check_env_mapping(switches, "profile switches")
     if check_process_env:
-        live_val = os.environ.get(FORBIDDEN_ENV_VAR)
-        if live_val is not None and live_val.strip() != "":
-            violations.append(
-                f"{FORBIDDEN_ENV_VAR} is set to {live_val!r} in process environment "
-                f"(MUST be unset)"
-            )
-        live_hip_graph = os.environ.get(HIP_GRAPH_ENV_VAR)
-        if live_hip_graph is not None and _is_switch_active(live_hip_graph):
-            violations.append(
-                f"{HIP_GRAPH_ENV_VAR} is set to {live_hip_graph!r} in process environment "
-                f"(MUST be '0'; HIP Graphs OFF)"
-            )
-        live_hip_enable = os.environ.get(HIP_GRAPH_ENABLE_ENV_VAR)
-        if live_hip_enable is not None and _is_switch_active(live_hip_enable):
-            violations.append(
-                f"{HIP_GRAPH_ENABLE_ENV_VAR} is set to {live_hip_enable!r} in process environment "
-                f"(MUST be unset; HIP Graphs OFF)"
-            )
+        _check_env_mapping(
+            {
+                k: os.environ[k]
+                for k in (FORBIDDEN_ENV_VAR, HIP_GRAPH_ENV_VAR, HIP_GRAPH_ENABLE_ENV_VAR)
+                if k in os.environ
+            },
+            "process environment",
+        )
 
     vram = float(peak_vram_mib)
-    if vram < 0.0:
+    if not math.isfinite(vram):
+        violations.append(f"peak_vram_mib={vram!r} is non-finite (invalid measurement)")
+    elif vram < 0.0:
         violations.append(f"peak_vram_mib={vram:.2f} MiB is negative (invalid measurement)")
     elif vram > VRAM_SAFE_CAP_MIB:
         violations.append(
@@ -548,8 +537,9 @@ def evaluate_against_fixed_baseline(
             quant=rec.quant,
         )
         verdict = kld_tier if safety_ok else VERDICT_REJECT_HW_SAFETY
-        speedup = (rec.tok_per_s / base_tok) if base_tok > 0.0 else 0.0
-        speedup_pct = (speedup - 1.0) * 100.0 if base_tok > 0.0 else 0.0
+        tok_ok = math.isfinite(base_tok) and base_tok > 0.0 and math.isfinite(rec.tok_per_s)
+        speedup = (rec.tok_per_s / base_tok) if tok_ok else 0.0
+        speedup_pct = (speedup - 1.0) * 100.0 if tok_ok else 0.0
         pack = normalize_pr18_pack(
             rec.pr18_pack or rec.switches.get("STRATA_PR18_PACK", "")
         )
@@ -558,19 +548,22 @@ def evaluate_against_fixed_baseline(
             pr18_pack=pack,
             explicit_coverage=rec.wave_o_coverage or None,
         )
+        safe_base_tok = base_tok if math.isfinite(base_tok) else 0.0
+        safe_rec_tok = rec.tok_per_s if math.isfinite(rec.tok_per_s) else 0.0
+        safe_vram = round(rec.peak_vram_mib, 2) if math.isfinite(rec.peak_vram_mib) else -1.0
         return GateEvaluation(
             name=rec.name,
             wave=rec.wave,
             pr_tag=rec.pr_tag,
             fixed_baseline_name=fixed_baseline.name,
             fixed_baseline_kld=base_kld,
-            fixed_baseline_tok_per_s=base_tok,
+            fixed_baseline_tok_per_s=safe_base_tok,
             candidate_kld=rec.kld,
             delta_kld=delta_kld,
-            tok_per_s=rec.tok_per_s,
+            tok_per_s=safe_rec_tok,
             speedup_vs_fixed_baseline=round(speedup, 4),
             speedup_pct_vs_fixed_baseline=round(speedup_pct, 2),
-            peak_vram_mib=round(rec.peak_vram_mib, 2),
+            peak_vram_mib=safe_vram,
             kld_tier=kld_tier,
             safety_ok=safety_ok,
             safety_violations=tuple(violations),
@@ -835,20 +828,18 @@ def build_ledger_payload(
         sw = entry["switch"]
         seen_switches.add(sw)
         enabled_in: List[str] = []
-        for ev in candidate_evals:
-            active_directly = _is_switch_active(ev.switches.get(sw, ""))
-            active_via_pack = False
-            for feat, env_name in WAVE_O_FEATURE_ENV_MAP.items():
-                if sw == env_name and ev.wave_o_coverage.get(feat):
-                    active_via_pack = True
-                    break
-            if active_directly or active_via_pack:
-                enabled_in.append(ev.name)
         best_ev: Optional[GateEvaluation] = None
         for ev in candidate_evals:
-            if ev.name in enabled_in and ev.verdict in (TIER_GOLD, TIER_SILVER):
-                if best_ev is None or ev.tok_per_s > best_ev.tok_per_s:
-                    best_ev = ev
+            active_directly = _is_switch_active(ev.switches.get(sw, ""))
+            active_via_pack = any(
+                sw == env_name and ev.wave_o_coverage.get(feat)
+                for feat, env_name in WAVE_O_FEATURE_ENV_MAP.items()
+            )
+            if active_directly or active_via_pack:
+                enabled_in.append(ev.name)
+                if ev.verdict in (TIER_GOLD, TIER_SILVER):
+                    if best_ev is None or ev.tok_per_s > best_ev.tok_per_s:
+                        best_ev = ev
         switch_summary.append(
             {
                 "pr": entry["pr"],
@@ -867,25 +858,36 @@ def build_ledger_payload(
             }
         )
 
+    extra_switches: Dict[str, List[GateEvaluation]] = {}
     for ev in candidate_evals:
         for sw, val in ev.switches.items():
             if sw not in seen_switches and _is_switch_active(val):
-                seen_switches.add(sw)
-                switch_summary.append(
-                    {
-                        "pr": ev.pr_tag or "Custom",
-                        "switch": sw,
-                        "category": "Additional Switch",
-                        "enabled_in_profiles": [ev.name],
-                        "best_passing_profile": (
-                            ev.name if ev.verdict in (TIER_GOLD, TIER_SILVER) else None
-                        ),
-                        "best_tok_per_s": ev.tok_per_s,
-                        "best_speedup_vs_fixed_baseline": ev.speedup_vs_fixed_baseline,
-                        "best_fixed_baseline_delta_kld": ev.delta_kld,
-                        "best_tier_verdict": ev.verdict,
-                    }
-                )
+                extra_switches.setdefault(sw, []).append(ev)
+
+    for sw, ev_list in extra_switches.items():
+        seen_switches.add(sw)
+        passing = [e for e in ev_list if e.verdict in (TIER_GOLD, TIER_SILVER)]
+        best_ev = max(passing, key=lambda e: e.tok_per_s) if passing else None
+        first_ev = ev_list[0]
+        switch_summary.append(
+            {
+                "pr": (best_ev or first_ev).pr_tag or "Custom",
+                "switch": sw,
+                "category": "Additional Switch",
+                "enabled_in_profiles": [e.name for e in ev_list],
+                "best_passing_profile": best_ev.name if best_ev else None,
+                "best_tok_per_s": best_ev.tok_per_s if best_ev else first_ev.tok_per_s,
+                "best_speedup_vs_fixed_baseline": (
+                    best_ev.speedup_vs_fixed_baseline
+                    if best_ev
+                    else first_ev.speedup_vs_fixed_baseline
+                ),
+                "best_fixed_baseline_delta_kld": (
+                    best_ev.delta_kld if best_ev else first_ev.delta_kld
+                ),
+                "best_tier_verdict": best_ev.verdict if best_ev else first_ev.verdict,
+            }
+        )
 
     counts = {
         TIER_GOLD: sum(1 for e in candidate_evals if e.verdict == TIER_GOLD),
@@ -1051,8 +1053,34 @@ def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
 # I/O Helpers
 # ---------------------------------------------------------------------------
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    fd_owned = True
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def load_run_record(path: Path) -> RunRecord:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if isinstance(data, dict) and "fixed_baseline" in data and isinstance(data["fixed_baseline"], dict):
         data = data["fixed_baseline"]
     if not isinstance(data, dict):
@@ -1063,13 +1091,17 @@ def load_run_record(path: Path) -> RunRecord:
 def load_candidate_records(paths: Iterable[Path]) -> List[RunRecord]:
     records: List[RunRecord] = []
     for p in paths:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
         if isinstance(data, list):
-            for item in data:
+            for idx, item in enumerate(data):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Expected JSON object at {p}[{idx}], got {type(item).__name__}")
                 records.append(RunRecord.from_dict(item))
         elif isinstance(data, dict):
             if "candidates" in data and isinstance(data["candidates"], list):
-                for item in data["candidates"]:
+                for idx, item in enumerate(data["candidates"]):
+                    if not isinstance(item, dict):
+                        raise ValueError(f"Expected JSON object at {p}.candidates[{idx}], got {type(item).__name__}")
                     records.append(RunRecord.from_dict(item))
             else:
                 records.append(RunRecord.from_dict(data))
@@ -1079,7 +1111,7 @@ def load_candidate_records(paths: Iterable[Path]) -> List[RunRecord]:
 
 
 def load_ctest_results(path: Path) -> Dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return data
@@ -1632,20 +1664,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.out_json:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(
+            args.out_json,
+            json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        )
     if args.out_md:
         md = render_markdown_ledger(payload)
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md, encoding="utf-8")
+        _atomic_write_text(args.out_md, md)
     if args.out_agy_summary:
-        args.out_agy_summary.parent.mkdir(parents=True, exist_ok=True)
-        args.out_agy_summary.write_text(
-            json.dumps(agy_summary, indent=2) + "\n", encoding="utf-8"
+        _atomic_write_text(
+            args.out_agy_summary,
+            json.dumps(agy_summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         )
 
     if args.json_only:
-        print(json.dumps(agy_summary, separators=(",", ":"), ensure_ascii=False))
+        print(json.dumps(agy_summary, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
     elif not args.quiet:
         print(render_markdown_ledger(payload))
 

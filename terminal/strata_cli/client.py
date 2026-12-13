@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import socket
 import time
 import urllib.error
 import urllib.parse
@@ -19,6 +18,8 @@ MAX_BODY = 2 * 1024 * 1024
 
 def complete_slots(work: dict) -> list[dict] | None:
     """Return the effective slot set only when its identity and states are sound."""
+    if not isinstance(work, dict):
+        return None
     slots, effective = work.get("slots"), work.get("slots_effective")
     if (not isinstance(slots, list) or not isinstance(effective, int) or
             isinstance(effective, bool) or effective <= 0 or len(slots) != effective):
@@ -104,7 +105,8 @@ class Endpoint:
     def __post_init__(self):
         object.__setattr__(self, "root", server_url(self.root))
         object.__setattr__(self, "prefix", url_prefix(self.prefix))
-        if not 0 < self.timeout <= 30:
+        if (isinstance(self.timeout, bool) or not isinstance(self.timeout, (int, float))
+                or not math.isfinite(self.timeout) or not 0 < self.timeout <= 30):
             raise ValueError("timeout must be between 0 and 30 seconds")
 
     @property
@@ -129,13 +131,19 @@ class Endpoint:
                 if len(body) > MAX_BODY:
                     raise ClientError("telemetry response exceeds the 2 MiB limit")
         except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
-                raise ClientError("telemetry authentication or permission failed", 4, http_status=e.code) from e
-            if e.code in (301, 302, 303, 307, 308):
-                raise ClientError("telemetry endpoint redirected; use the final server root",
-                                  http_status=e.code) from e
-            raise ClientError(f"telemetry request failed: HTTP {e.code}", http_status=e.code) from e
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as e:
+            try:
+                if e.code in (401, 403):
+                    raise ClientError("telemetry authentication or permission failed", 4, http_status=e.code) from e
+                if e.code in (301, 302, 303, 307, 308):
+                    raise ClientError("telemetry endpoint redirected; use the final server root",
+                                      http_status=e.code) from e
+                raise ClientError(f"telemetry request failed: HTTP {e.code}", http_status=e.code) from e
+            finally:
+                try:
+                    e.close()
+                except OSError:
+                    pass
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise ClientError(f"cannot reach Strata server: {type(e).__name__}") from e
         try:
             data = json.loads(body)
@@ -396,6 +404,7 @@ def _replica_stage_samples(value: Any, replica_stages: list[dict]) -> list[dict]
 
 def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
     """Accept only bounded, privacy-safe v1 fields from a potentially remote server."""
+    raw = _object(raw)
     instance, model = _object(raw.get("instance")), _object(raw.get("model"))
     work, rates = _object(raw.get("work")), _object(raw.get("rates"))
     topology, ram = _object(raw.get("topology")), _object(raw.get("ram"))
@@ -487,6 +496,7 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
 
 def normalize_status_only(status: dict[str, Any]) -> dict[str, Any]:
     """A reachable old server can still identify its model without metrics."""
+    status = _object(status)
     concurrency = _object(status.get("concurrency"))
     return {"schema_version": 1, "source": "status-only", "sampled_at": time.time(),
             "instance": {"boot_time": _number(status.get("started")),
@@ -499,6 +509,7 @@ def normalize_status_only(status: dict[str, Any]) -> dict[str, Any]:
 
 def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
     """Keep null distinct from zero; never infer group/stage work from GPU count."""
+    metrics, status = _object(metrics), _object(status)
     live = metrics.get("live") if isinstance(metrics.get("live"), dict) else {}
     engine = metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
     hardware = metrics.get("hardware") if isinstance(metrics.get("hardware"), dict) else {}

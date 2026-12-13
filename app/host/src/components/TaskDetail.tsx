@@ -8,7 +8,7 @@ const FREQUENCY: Record<string, string> = { hourly: 'Every hour', daily: 'Every 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MODE: Record<string, string> = { plan: 'Look only, change nothing', manual: 'Stop and tell me before changing anything', bypass: 'Bypass permissions' };
 
-const when = (iso?: string) => (iso ? new Date(iso).toLocaleString(localeTag(), { dateStyle: 'medium', timeStyle: 'short' }) : '');
+const when = (iso?: string) => { if (!iso) return ''; const d = new Date(iso); return Number.isFinite(d.getTime()) ? d.toLocaleString(localeTag(), { dateStyle: 'medium', timeStyle: 'short' }) : ''; };
 
 /** The schedule in one line: "Weekdays · 08:00", "Every week · Friday · 16:00". */
 export function scheduleText(t: Task): string {

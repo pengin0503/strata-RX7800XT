@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: MIT
+// engine/include/strata/core/hip_graph_bucket_planner.hpp
+//
+// Pack 26 Lane 3 — 100% Model-Agnostic SOTA Import (Wave 8-1):
+// HIP/CUDA Graph Bucket Capture & Replay Planner
+//
+// Header-only C++20 implementation in namespace strata::core.
+//
+// Key Capabilities:
+//   1. 100% Model-Agnostic design: operates on generic workload shapes
+//      (batch_size, kv_seq_len, kernel count, topology signature, op flags)
+//      across Dense, MoE, GQA, MLA, Hybrid (SSM/GDN + Attention), or any
+//      future model architecture.
+//   2. Dynamic runtime env toggle STRATA_HIP_GRAPH_BUCKET via
+//      hip_graph_bucket_enabled() (default OFF; NEVER static-const cached).
+//   3. Batch-size buckets ({1, 2, 4, 8, 16, 32, 64}) x quantized KV-length
+//      buckets with exact padding-waste guard (max_pad_ratio).
+//   4. Bounded LRU captured-graph cache with configurable VRAM metadata budget
+//      to prevent graph bloat on 16 GiB RX 7800 XT (hipGraph / gfx1101) and
+//      12 GiB RTX 3060 (cudaGraph / sm_86).
+//   5. Dynamic eager-launch fallback when capture-unsafe operations are
+//      present (dynamic host sync, host allocation, unsupported op, dynamic
+//      shape readback, external callback) + CPU launch-overhead savings
+//      estimator with break-even replay calculation.
+//   6. Hard Safety & Policy Invariants:
+//        - STRATA_HC_Q8=0 enforcement (env + request guard)
+//        - STRATA_KV_FP8=0 enforcement (env + KV dtype guard)
+//        - 0-SSD PASS enforcement (zero SSD spill bytes)
+//   7. ODR Hygiene:
+//        - All public constants, enums, and structs use unique
+//          kHipGraphBucket* / HipGraphBucket* naming.
+#pragma once
+
+#include "strata/core/sota_common_primitives.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <list>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace strata::core {
+
+// ---------------------------------------------------------------------------
+// Public Constants (ODR-safe kHipGraphBucket* prefix)
+// ---------------------------------------------------------------------------
+
+inline constexpr const char* kHipGraphBucketEnvVar = "STRATA_HIP_GRAPH_BUCKET";
+inline constexpr const char* kHipGraphBucketHcQ8EnvVar = "STRATA_HC_Q8";
+inline constexpr const char* kHipGraphBucketKvFp8EnvVar = "STRATA_KV_FP8";
+inline constexpr const char* kHipGraphBucketZeroSsdPassEnvVar = "STRATA_ZERO_SSD_PASS";
+inline constexpr const char* kHipGraphBucketAllowSsdSpillEnvVar = "STRATA_ALLOW_SSD_KV_SPILL";
+inline constexpr const char* kHipGraphBucketGdnLinearOnlyEnvVar = "STRATA_GDN_LINEAR_ONLY";
+
+inline constexpr std::array<std::uint32_t, 7> kHipGraphBucketBatchSizes = {
+    1u, 2u, 4u, 8u, 16u, 32u, 64u
+};
+
+inline constexpr std::array<std::uint32_t, 12> kHipGraphBucketDefaultKvLengths = {
+    64u, 128u, 256u, 512u, 1024u, 2048u,
+    4096u, 8192u, 16384u, 32768u, 65536u, 131072u
+};
+
+inline constexpr std::uint32_t kHipGraphBucketMinBatch = 1u;
+inline constexpr std::uint32_t kHipGraphBucketMaxBatch = 64u;
+inline constexpr double kHipGraphBucketDefaultMaxPadRatio = 0.50;
+
+// Hardware VRAM & conservative default graph-metadata budgets
+inline constexpr std::uint64_t kHipGraphBucketRx7800XtVramBytes = 16ULL << 30;       // 16 GiB
+inline constexpr std::uint64_t kHipGraphBucketRx7800XtDefaultBudgetBytes = 128ULL << 20; // 128 MiB
+inline constexpr std::uint64_t kHipGraphBucketRtx3060VramBytes = 12ULL << 30;        // 12 GiB
+inline constexpr std::uint64_t kHipGraphBucketRtx3060DefaultBudgetBytes = 96ULL << 20;   // 96 MiB
+inline constexpr std::size_t kHipGraphBucketDefaultMaxCachedGraphs = 32u;
+
+// Default per-graph metadata footprint model (bytes)
+inline constexpr std::uint64_t kHipGraphBucketHipBaseMetaBytes = 256ULL * 1024ULL;   // 256 KiB
+inline constexpr std::uint64_t kHipGraphBucketHipPerNodeMetaBytes = 4ULL * 1024ULL;  // 4 KiB/node
+inline constexpr std::uint64_t kHipGraphBucketCudaBaseMetaBytes = 192ULL * 1024ULL;  // 192 KiB
+inline constexpr std::uint64_t kHipGraphBucketCudaPerNodeMetaBytes = 3ULL * 1024ULL; // 3 KiB/node
+
+// Default CPU launch-overhead calibration (microseconds)
+inline constexpr double kHipGraphBucketHipEagerLaunchUsPerKernel = 6.5;
+inline constexpr double kHipGraphBucketHipGraphReplayBaseUs = 18.0;
+inline constexpr double kHipGraphBucketHipGraphReplayPerNodeUs = 0.18;
+inline constexpr double kHipGraphBucketHipCaptureBaseUs = 650.0;
+inline constexpr double kHipGraphBucketHipCapturePerNodeUs = 12.0;
+
+inline constexpr double kHipGraphBucketCudaEagerLaunchUsPerKernel = 4.5;
+inline constexpr double kHipGraphBucketCudaGraphReplayBaseUs = 12.0;
+inline constexpr double kHipGraphBucketCudaGraphReplayPerNodeUs = 0.12;
+inline constexpr double kHipGraphBucketCudaCaptureBaseUs = 480.0;
+inline constexpr double kHipGraphBucketCudaCapturePerNodeUs = 9.0;
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+namespace hip_graph_bucket_detail {
+
+inline const char* read_env_raw(const char* name) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void)name;
+    return nullptr;
+#else
+    if (name == nullptr || name[0] == '\0') {
+        return nullptr;
+    }
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* raw = std::getenv(name);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    return raw;
+#endif
+}
+
+// Strict opt-in: ONLY exact "1" enables.
+inline bool env_exact_one(const char* name) noexcept {
+    const char* raw = read_env_raw(name);
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+// Strict zero-invariant: unset, empty, "0", "false", "off", or "no" are safe.
+inline bool env_is_zero_or_unset(const char* name) noexcept {
+    const char* raw = read_env_raw(name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return true;
+    }
+    return std::strcmp(raw, "0") == 0 ||
+           sota_common::ascii_iequals(raw, "false") ||
+           sota_common::ascii_iequals(raw, "off") ||
+           sota_common::ascii_iequals(raw, "no");
+}
+
+inline double positive_normal_or(double v, double fallback) noexcept {
+    if (!std::isfinite(v) || v < (std::numeric_limits<double>::min)()) {
+        return fallback;
+    }
+    return v;
+}
+
+inline std::uint64_t hash_combine_u64(std::uint64_t seed, std::uint64_t v) noexcept {
+    seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u);
+    return seed;
+}
+
+} // namespace hip_graph_bucket_detail
+
+// ---------------------------------------------------------------------------
+// Dynamic Runtime Env Toggles & Policy Invariants (NEVER static-const cached)
+// ---------------------------------------------------------------------------
+
+inline bool hip_graph_bucket_enabled() noexcept {
+    return hip_graph_bucket_detail::env_exact_one(kHipGraphBucketEnvVar);
+}
+
+inline bool hip_graph_bucket_hc_q8_invariant_ok() noexcept {
+    return hip_graph_bucket_detail::env_is_zero_or_unset(kHipGraphBucketHcQ8EnvVar);
+}
+
+inline bool hip_graph_bucket_kv_fp8_invariant_ok() noexcept {
+    return hip_graph_bucket_detail::env_is_zero_or_unset(kHipGraphBucketKvFp8EnvVar);
+}
+
+inline bool hip_graph_bucket_zero_ssd_invariant_ok() noexcept {
+    return !sota_common::env_flag_explicitly_disabled(kHipGraphBucketZeroSsdPassEnvVar) &&
+           hip_graph_bucket_detail::env_is_zero_or_unset(kHipGraphBucketAllowSsdSpillEnvVar);
+}
+
+inline bool hip_graph_bucket_gdn_linear_only_invariant_ok() noexcept {
+    return !sota_common::env_flag_explicitly_disabled(kHipGraphBucketGdnLinearOnlyEnvVar);
+}
+
+// ---------------------------------------------------------------------------
+// Public Enums (ODR-safe HipGraphBucket* prefix)
+// ---------------------------------------------------------------------------
+
+enum class HipGraphBucketBackend : std::uint8_t {
+    HipRx7800XtGfx1101 = 0, // AMD RX 7800 XT (16 GiB, ROCm hipGraph)
+    CudaRtx3060Sm86    = 1, // NVIDIA RTX 3060 (12 GiB, CUDA cudaGraph)
+    HipGeneric         = 2, // Generic ROCm/HIP device
+    CudaGeneric        = 3  // Generic NVIDIA CUDA device
+};
+
+// Model-agnostic architecture family tag (purely informational; no branching on model names).
+enum class HipGraphBucketArchFamily : std::uint8_t {
+    GenericUnknown = 0,
+    Dense          = 1,
+    MoE            = 2,
+    GQA            = 3,
+    MLA            = 4,
+    Hybrid         = 5
+};
+
+enum class HipGraphBucketKvDtype : std::uint8_t {
+    Fp16    = 0,
+    Bf16    = 1,
+    Fp32    = 2,
+    Int8Q8  = 3,
+    Int4Q4  = 4,
+    Fp8E4M3 = 5, // Forbidden by STRATA_KV_FP8=0 invariant
+    Fp8E5M2 = 6  // Forbidden by STRATA_KV_FP8=0 invariant
+};
+
+inline constexpr bool hip_graph_bucket_is_valid_non_fp8_kv_dtype(
+    HipGraphBucketKvDtype dtype) noexcept {
+    switch (dtype) {
+        case HipGraphBucketKvDtype::Fp16:
+        case HipGraphBucketKvDtype::Bf16:
+        case HipGraphBucketKvDtype::Fp32:
+        case HipGraphBucketKvDtype::Int8Q8:
+        case HipGraphBucketKvDtype::Int4Q4:
+            return true;
+        case HipGraphBucketKvDtype::Fp8E4M3:
+        case HipGraphBucketKvDtype::Fp8E5M2:
+        default:
+            return false;
+    }
+}
+
+enum class HipGraphBucketUnsafeOpFlags : std::uint32_t {
+    None                 = 0u,
+    DynamicHostSync      = 1u << 0u, // hipStreamSynchronize / cudaStreamSynchronize mid-step
+    HostAllocation       = 1u << 1u, // dynamic host/pinned malloc during step
+    UnsupportedOp        = 1u << 2u, // capture-incompatible kernel or CPU fallback op
+    DynamicShapeDispatch = 1u << 3u, // data-dependent D2H shape readback (e.g. unpadded dynamic routing)
+    ExternalCallback     = 1u << 4u  // host callback or IPC barrier during capture
+};
+
+inline constexpr HipGraphBucketUnsafeOpFlags operator|(
+    HipGraphBucketUnsafeOpFlags a,
+    HipGraphBucketUnsafeOpFlags b) noexcept {
+    return static_cast<HipGraphBucketUnsafeOpFlags>(
+        static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
+}
+
+inline constexpr HipGraphBucketUnsafeOpFlags operator&(
+    HipGraphBucketUnsafeOpFlags a,
+    HipGraphBucketUnsafeOpFlags b) noexcept {
+    return static_cast<HipGraphBucketUnsafeOpFlags>(
+        static_cast<std::uint32_t>(a) & static_cast<std::uint32_t>(b));
+}
+
+inline constexpr bool hip_graph_bucket_has_unsafe_flag(
+    HipGraphBucketUnsafeOpFlags mask,
+    HipGraphBucketUnsafeOpFlags flag) noexcept {
+    return (static_cast<std::uint32_t>(mask) & static_cast<std::uint32_t>(flag)) != 0u;
+}
+
+enum class HipGraphBucketAction : std::uint8_t {
+    BypassEnvDisabled    = 0,
+    ReplayCachedGraph    = 1,
+    CaptureAndCacheGraph = 2,
+    FallbackEager        = 3,
+    RejectedInvariant    = 4
+};
+
+enum class HipGraphBucketFallbackReason : std::uint8_t {
+    None                        = 0,
+    EnvDisabled                 = 1,
+    InvalidRequest              = 2,
+    HcQ8InvariantViolation      = 3,
+    KvFp8InvariantViolation     = 4,
+    SsdSpillInvariantViolation  = 5,
+    UnsafeDynamicHostSync       = 6,
+    UnsafeHostAllocation        = 7,
+    UnsafeUnsupportedOp         = 8,
+    UnsafeDynamicShapeDispatch  = 9,
+    UnsafeExternalCallback      = 10,
+    UnsafeMultipleOps           = 11,
+    BatchExceedsMaxBucket       = 12,
+    KvExceedsMaxBucket          = 13,
+    PaddingWasteExceeded        = 14,
+    GraphExceedsVramBudget      = 15,
+    InsufficientLaunchSavings   = 16,
+    GdnLinearOnlyInvariantViolation = 17
+};
+
+// ---------------------------------------------------------------------------
+// Public Data Structures (ODR-safe HipGraphBucket* prefix)
+// ---------------------------------------------------------------------------
+
+struct HipGraphBucketKey {
+    std::uint32_t batch_bucket = 0u;
+    std::uint32_t kv_bucket = 0u;
+    std::uint64_t topology_signature = 0u; // Model-agnostic graph structure hash
+    std::uint32_t stream_mask = 1u;        // Active stream topology bitmask
+    std::uint16_t kv_dtype_tag = 0u;       // Encoded KV dtype tag
+    std::uint16_t flags_tag = 0u;          // Extra execution mode tag (e.g. decode vs chunked)
+
+    bool operator==(const HipGraphBucketKey& rhs) const noexcept {
+        return batch_bucket == rhs.batch_bucket &&
+               kv_bucket == rhs.kv_bucket &&
+               topology_signature == rhs.topology_signature &&
+               stream_mask == rhs.stream_mask &&
+               kv_dtype_tag == rhs.kv_dtype_tag &&
+               flags_tag == rhs.flags_tag;
+    }
+};
+
+struct HipGraphBucketKeyHash {
+    std::size_t operator()(const HipGraphBucketKey& k) const noexcept {
+        std::uint64_t h = 0x517cc1b727220a95ULL;
+        h = hip_graph_bucket_detail::hash_combine_u64(h, k.batch_bucket);
+        h = hip_graph_bucket_detail::hash_combine_u64(h, k.kv_bucket);
+        h = hip_graph_bucket_detail::hash_combine_u64(h, k.topology_signature);
+        h = hip_graph_bucket_detail::hash_combine_u64(h, k.stream_mask);
+        h = hip_graph_bucket_detail::hash_combine_u64(
+            h, (static_cast<std::uint64_t>(k.kv_dtype_tag) << 16u) | k.flags_tag);
+        return static_cast<std::size_t>(h);
+    }
+};
+
+struct HipGraphBucketConfig {
+    HipGraphBucketBackend backend = HipGraphBucketBackend::HipRx7800XtGfx1101;
+    std::uint64_t vram_metadata_budget_bytes = kHipGraphBucketRx7800XtDefaultBudgetBytes;
+    std::size_t max_cached_graphs = kHipGraphBucketDefaultMaxCachedGraphs;
+
+    // Exact padding-waste guard: combined padded work ratio (B'*K' - B*K) / (B*K)
+    // must be <= max_pad_ratio.
+    double max_pad_ratio = kHipGraphBucketDefaultMaxPadRatio;
+
+    // Optional sorted custom KV-length buckets. If empty, uses kHipGraphBucketDefaultKvLengths.
+    std::vector<std::uint32_t> custom_kv_buckets{};
+
+    // Optional linear KV quantization step (when > 0 and custom_kv_buckets is empty,
+    // quantizes kv_seq_len up to multiples of kv_quantum_step up to max_kv_length).
+    std::uint32_t kv_quantum_step = 0u;
+    std::uint32_t kv_quantum_max = 131072u;
+
+    // Per-graph VRAM metadata estimation parameters (0 = use backend defaults).
+    std::uint64_t base_graph_meta_bytes = 0u;
+    std::uint64_t per_node_meta_bytes = 0u;
+
+    // CPU launch-overhead calibration overrides (<= 0.0 = use backend defaults).
+    double eager_launch_us_per_kernel = 0.0;
+    double graph_replay_base_us = 0.0;
+    double graph_replay_per_node_us = 0.0;
+    double graph_capture_base_us = 0.0;
+    double graph_capture_per_node_us = 0.0;
+
+    // Profitability guard: if > 0.0, requires net_cpu_savings_us >= min_net_savings_us.
+    double min_net_savings_us = 0.0;
+};
+
+struct HipGraphBucketRequest {
+    HipGraphBucketArchFamily arch_family = HipGraphBucketArchFamily::GenericUnknown;
+    std::uint32_t batch_size = 1u;
+    std::uint32_t kv_seq_len = 0u;
+    std::uint32_t num_kernels = 0u;          // Total kernel launches in the captured region
+    std::uint64_t topology_signature = 0u;   // Generic hash of active op/layer topology
+    std::uint32_t stream_mask = 1u;
+    std::uint16_t flags_tag = 0u;
+
+    // Optional explicit metadata size override (0 = estimate from num_kernels + backend).
+    std::uint64_t explicit_graph_meta_bytes = 0u;
+
+    // Capture-safety flags for current step.
+    HipGraphBucketUnsafeOpFlags unsafe_op_flags = HipGraphBucketUnsafeOpFlags::None;
+
+    // Policy & invariant fields.
+    HipGraphBucketKvDtype kv_dtype = HipGraphBucketKvDtype::Fp16;
+    bool hc_q8_requested = false;
+    std::uint64_t ssd_spill_bytes = 0u;
+    bool allow_ssd_spill = false;
+};
+
+struct HipGraphBucketSelection {
+    bool valid = false;
+    std::uint32_t actual_batch = 0u;
+    std::uint32_t bucket_batch = 0u;
+    std::uint32_t actual_kv_len = 0u;
+    std::uint32_t bucket_kv_len = 0u;
+    double batch_pad_ratio = 0.0;
+    double kv_pad_ratio = 0.0;
+    double combined_pad_ratio = 0.0;
+    bool pad_ratio_ok = false;
+    HipGraphBucketFallbackReason reject_reason = HipGraphBucketFallbackReason::None;
+};
+
+struct HipGraphBucketOverheadEstimate {
+    std::uint32_t num_kernels = 0u;
+    double eager_cpu_launch_us = 0.0;
+    double graph_replay_cpu_us = 0.0;
+    double net_cpu_savings_us = 0.0;
+    double reduction_percent = 0.0;
+    double estimated_capture_us = 0.0;
+    std::uint32_t breakeven_replays = 0u;
+    bool profitable = false;
+};
+
+struct HipGraphBucketCacheEntry {
+    HipGraphBucketKey key{};
+    std::uint64_t graph_handle_id = 0u;
+    std::uint64_t vram_metadata_bytes = 0u;
+    std::uint64_t capture_tick = 0u;
+    std::uint64_t last_used_tick = 0u;
+    std::uint64_t replay_count = 0u;
+};
+
+struct HipGraphBucketCacheStats {
+    std::size_t entry_count = 0u;
+    std::size_t max_entries = 0u;
+    std::uint64_t current_vram_bytes = 0u;
+    std::uint64_t peak_vram_bytes = 0u;
+    std::uint64_t vram_budget_bytes = 0u;
+    std::uint64_t hits = 0u;
+    std::uint64_t misses = 0u;
+    std::uint64_t captures = 0u;
+    std::uint64_t evictions = 0u;
+    std::uint64_t eager_fallbacks = 0u;
+    std::uint64_t invariant_rejections = 0u;
+    std::uint64_t ssd_spill_bytes = 0u; // Strictly 0 (0-SSD PASS)
+    double cumulative_cpu_savings_us = 0.0;
+};
+
+struct HipGraphBucketDecision {
+    HipGraphBucketAction action = HipGraphBucketAction::BypassEnvDisabled;
+    HipGraphBucketFallbackReason reason = HipGraphBucketFallbackReason::None;
+    bool env_enabled = false;
+    bool invariants_ok = false;
+    bool cache_hit = false;
+    std::uint64_t graph_handle_id = 0u;
+    std::uint64_t estimated_vram_meta_bytes = 0u;
+    std::uint64_t evicted_count_this_step = 0u;
+    std::uint64_t ssd_spill_bytes = 0u; // Strictly 0 (0-SSD PASS)
+    HipGraphBucketUnsafeOpFlags unsafe_op_flags = HipGraphBucketUnsafeOpFlags::None;
+    HipGraphBucketKey key{};
+    HipGraphBucketSelection bucket{};
+    HipGraphBucketOverheadEstimate overhead{};
+};
+
+// ---------------------------------------------------------------------------
+// Preset Config Builders
+// ---------------------------------------------------------------------------
+
+inline HipGraphBucketConfig hip_graph_bucket_make_preset_config(
+    HipGraphBucketBackend backend) noexcept {
+    HipGraphBucketConfig cfg{};
+    cfg.backend = backend;
+    cfg.max_pad_ratio = kHipGraphBucketDefaultMaxPadRatio;
+    cfg.max_cached_graphs = kHipGraphBucketDefaultMaxCachedGraphs;
+    switch (backend) {
+        case HipGraphBucketBackend::HipRx7800XtGfx1101:
+        case HipGraphBucketBackend::HipGeneric:
+            cfg.vram_metadata_budget_bytes = kHipGraphBucketRx7800XtDefaultBudgetBytes;
+            break;
+        case HipGraphBucketBackend::CudaRtx3060Sm86:
+        case HipGraphBucketBackend::CudaGeneric:
+            cfg.vram_metadata_budget_bytes = kHipGraphBucketRtx3060DefaultBudgetBytes;
+            break;
+        default:
+            cfg.backend = HipGraphBucketBackend::HipRx7800XtGfx1101;
+            cfg.vram_metadata_budget_bytes = kHipGraphBucketRx7800XtDefaultBudgetBytes;
+            break;
+    }
+    return cfg;
+}
+
+// ---------------------------------------------------------------------------
+// Stateless Helpers: Bucket Selection, Metadata Cost, Overhead Estimator
+// ---------------------------------------------------------------------------
+
+inline bool hip_graph_bucket_is_hip_backend(HipGraphBucketBackend backend) noexcept {
+    return backend == HipGraphBucketBackend::HipRx7800XtGfx1101 ||
+           backend == HipGraphBucketBackend::HipGeneric;
+}
+
+inline std::uint64_t hip_graph_bucket_estimate_meta_bytes(
+    const HipGraphBucketConfig& cfg,
+    std::uint32_t num_kernels,
+    std::uint64_t explicit_override_bytes = 0u) noexcept {
+    if (explicit_override_bytes > 0u) {
+        return explicit_override_bytes;
+    }
+    const bool is_hip = hip_graph_bucket_is_hip_backend(cfg.backend);
+    const std::uint64_t base_bytes = (cfg.base_graph_meta_bytes > 0u)
+        ? cfg.base_graph_meta_bytes
+        : (is_hip ? kHipGraphBucketHipBaseMetaBytes : kHipGraphBucketCudaBaseMetaBytes);
+    const std::uint64_t per_node = (cfg.per_node_meta_bytes > 0u)
+        ? cfg.per_node_meta_bytes
+        : (is_hip ? kHipGraphBucketHipPerNodeMetaBytes : kHipGraphBucketCudaPerNodeMetaBytes);
+    return sota_common::saturating_add_u64(
+        base_bytes,
+        sota_common::saturating_mul_u64(static_cast<std::uint64_t>(num_kernels), per_node));
+}
+
+inline HipGraphBucketOverheadEstimate hip_graph_bucket_estimate_cpu_overhead(
+    const HipGraphBucketConfig& cfg,
+    std::uint32_t num_kernels) noexcept {
+    HipGraphBucketOverheadEstimate est{};
+    est.num_kernels = num_kernels;
+    if (num_kernels == 0u) {
+        return est;
+    }
+    const bool is_hip = hip_graph_bucket_is_hip_backend(cfg.backend);
+    const double eager_per_k = hip_graph_bucket_detail::positive_normal_or(
+        cfg.eager_launch_us_per_kernel,
+        is_hip ? kHipGraphBucketHipEagerLaunchUsPerKernel
+               : kHipGraphBucketCudaEagerLaunchUsPerKernel);
+    const double replay_base = hip_graph_bucket_detail::positive_normal_or(
+        cfg.graph_replay_base_us,
+        is_hip ? kHipGraphBucketHipGraphReplayBaseUs
+               : kHipGraphBucketCudaGraphReplayBaseUs);
+    const double replay_per_n = hip_graph_bucket_detail::positive_normal_or(
+        cfg.graph_replay_per_node_us,
+        is_hip ? kHipGraphBucketHipGraphReplayPerNodeUs
+               : kHipGraphBucketCudaGraphReplayPerNodeUs);
+    const double capture_base = hip_graph_bucket_detail::positive_normal_or(
+        cfg.graph_capture_base_us,
+        is_hip ? kHipGraphBucketHipCaptureBaseUs
+               : kHipGraphBucketCudaCaptureBaseUs);
+    const double capture_per_n = hip_graph_bucket_detail::positive_normal_or(
+        cfg.graph_capture_per_node_us,
+        is_hip ? kHipGraphBucketHipCapturePerNodeUs
+               : kHipGraphBucketCudaCapturePerNodeUs);
+
+    const double k_f = static_cast<double>(num_kernels);
+    est.eager_cpu_launch_us = sota_common::sanitize_finite_f64(k_f * eager_per_k, 0.0);
+    est.graph_replay_cpu_us = sota_common::sanitize_finite_f64(replay_base + k_f * replay_per_n, 0.0);
+    est.net_cpu_savings_us = sota_common::sanitize_finite_f64(
+        est.eager_cpu_launch_us - est.graph_replay_cpu_us, 0.0);
+    if (est.eager_cpu_launch_us > 0.0) {
+        est.reduction_percent = sota_common::sanitize_finite_f64(
+            (est.net_cpu_savings_us / est.eager_cpu_launch_us) * 100.0, 0.0);
+    }
+    est.estimated_capture_us = sota_common::sanitize_finite_f64(capture_base + k_f * capture_per_n, 0.0);
+    if (est.net_cpu_savings_us > 0.0) {
+        est.profitable = std::isfinite(cfg.min_net_savings_us) &&
+                         (est.net_cpu_savings_us >= cfg.min_net_savings_us);
+        const double raw_replays = std::ceil(est.estimated_capture_us / est.net_cpu_savings_us);
+        constexpr double kMaxU32 = static_cast<double>((std::numeric_limits<std::uint32_t>::max)());
+        if (!std::isfinite(raw_replays) || raw_replays >= kMaxU32) {
+            est.breakeven_replays = (std::numeric_limits<std::uint32_t>::max)();
+        } else if (raw_replays >= 1.0) {
+            est.breakeven_replays = static_cast<std::uint32_t>(raw_replays);
+        } else {
+            est.breakeven_replays = 1u;
+        }
+    } else {
+        est.profitable = false;
+        est.breakeven_replays = 0u;
+    }
+    return est;
+}
+
+inline HipGraphBucketSelection hip_graph_bucket_select_bucket(
+    const HipGraphBucketConfig& cfg,
+    std::uint32_t batch_size,
+    std::uint32_t kv_seq_len) noexcept {
+    HipGraphBucketSelection sel{};
+    sel.actual_batch = batch_size;
+    sel.actual_kv_len = kv_seq_len;
+
+    if (batch_size == 0u) {
+        sel.reject_reason = HipGraphBucketFallbackReason::InvalidRequest;
+        return sel;
+    }
+
+    // 1. Select batch bucket from {1, 2, 4, 8, 16, 32, 64}.
+    std::uint32_t chosen_batch = 0u;
+    for (std::uint32_t b : kHipGraphBucketBatchSizes) {
+        if (batch_size <= b) {
+            chosen_batch = b;
+            break;
+        }
+    }
+    if (chosen_batch == 0u) {
+        sel.reject_reason = HipGraphBucketFallbackReason::BatchExceedsMaxBucket;
+        return sel;
+    }
+    sel.bucket_batch = chosen_batch;
+
+    // 2. Select quantized KV-length bucket.
+    std::uint32_t chosen_kv = 0u;
+    if (kv_seq_len == 0u) {
+        chosen_kv = 0u;
+    } else if (!cfg.custom_kv_buckets.empty()) {
+        for (std::uint32_t kv_b : cfg.custom_kv_buckets) {
+            if (kv_b >= kv_seq_len && (chosen_kv == 0u || kv_b < chosen_kv)) {
+                chosen_kv = kv_b;
+            }
+        }
+        if (chosen_kv == 0u) {
+            sel.reject_reason = HipGraphBucketFallbackReason::KvExceedsMaxBucket;
+            return sel;
+        }
+    } else if (cfg.kv_quantum_step > 0u) {
+        if (kv_seq_len > cfg.kv_quantum_max) {
+            sel.reject_reason = HipGraphBucketFallbackReason::KvExceedsMaxBucket;
+            return sel;
+        }
+        const std::uint64_t step = cfg.kv_quantum_step;
+        const std::uint64_t q = ((static_cast<std::uint64_t>(kv_seq_len) + step - 1ULL) / step) * step;
+        if (q > cfg.kv_quantum_max) {
+            chosen_kv = cfg.kv_quantum_max;
+        } else {
+            chosen_kv = static_cast<std::uint32_t>(q);
+        }
+    } else {
+        for (std::uint32_t kv_b : kHipGraphBucketDefaultKvLengths) {
+            if (kv_seq_len <= kv_b) {
+                chosen_kv = kv_b;
+                break;
+            }
+        }
+        if (chosen_kv == 0u) {
+            sel.reject_reason = HipGraphBucketFallbackReason::KvExceedsMaxBucket;
+            return sel;
+        }
+    }
+    sel.bucket_kv_len = chosen_kv;
+
+    // 3. Exact padding-waste computation.
+    sel.batch_pad_ratio =
+        static_cast<double>(chosen_batch - batch_size) / static_cast<double>(batch_size);
+    if (kv_seq_len > 0u) {
+        sel.kv_pad_ratio =
+            static_cast<double>(chosen_kv - kv_seq_len) / static_cast<double>(kv_seq_len);
+        const double actual_work =
+            static_cast<double>(batch_size) * static_cast<double>(kv_seq_len);
+        const double bucket_work =
+            static_cast<double>(chosen_batch) * static_cast<double>(chosen_kv);
+        sel.combined_pad_ratio = (bucket_work - actual_work) / actual_work;
+    } else {
+        sel.kv_pad_ratio = 0.0;
+        sel.combined_pad_ratio = sel.batch_pad_ratio;
+    }
+
+    const double limit = (cfg.max_pad_ratio >= 0.0 && std::isfinite(cfg.max_pad_ratio))
+        ? cfg.max_pad_ratio
+        : 0.0;
+    // Allow tiny floating-point rounding tolerance (1e-12) for exact boundary equality.
+    sel.pad_ratio_ok = (sel.combined_pad_ratio <= limit + 1e-12);
+    if (!sel.pad_ratio_ok) {
+        sel.valid = false;
+        sel.reject_reason = HipGraphBucketFallbackReason::PaddingWasteExceeded;
+        return sel;
+    }
+
+    sel.valid = true;
+    sel.reject_reason = HipGraphBucketFallbackReason::None;
+    return sel;
+}
+
+inline HipGraphBucketFallbackReason hip_graph_bucket_classify_unsafe_ops(
+    HipGraphBucketUnsafeOpFlags flags) noexcept {
+    const std::uint32_t bits = static_cast<std::uint32_t>(flags);
+    if (bits == 0u) {
+        return HipGraphBucketFallbackReason::None;
+    }
+    // Check if more than one unsafe bit is set.
+    if ((bits & (bits - 1u)) != 0u) {
+        return HipGraphBucketFallbackReason::UnsafeMultipleOps;
+    }
+    if (hip_graph_bucket_has_unsafe_flag(flags, HipGraphBucketUnsafeOpFlags::DynamicHostSync)) {
+        return HipGraphBucketFallbackReason::UnsafeDynamicHostSync;
+    }
+    if (hip_graph_bucket_has_unsafe_flag(flags, HipGraphBucketUnsafeOpFlags::HostAllocation)) {
+        return HipGraphBucketFallbackReason::UnsafeHostAllocation;
+    }
+    if (hip_graph_bucket_has_unsafe_flag(flags, HipGraphBucketUnsafeOpFlags::UnsupportedOp)) {
+        return HipGraphBucketFallbackReason::UnsafeUnsupportedOp;
+    }
+    if (hip_graph_bucket_has_unsafe_flag(flags, HipGraphBucketUnsafeOpFlags::DynamicShapeDispatch)) {
+        return HipGraphBucketFallbackReason::UnsafeDynamicShapeDispatch;
+    }
+    if (hip_graph_bucket_has_unsafe_flag(flags, HipGraphBucketUnsafeOpFlags::ExternalCallback)) {
+        return HipGraphBucketFallbackReason::UnsafeExternalCallback;
+    }
+    return HipGraphBucketFallbackReason::UnsafeUnsupportedOp;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded LRU Captured-Graph Cache & Bucket Planner
+// ---------------------------------------------------------------------------
+
+class HipGraphBucketPlanner {
+public:
+    explicit HipGraphBucketPlanner(
+        HipGraphBucketConfig config = hip_graph_bucket_make_preset_config(
+            HipGraphBucketBackend::HipRx7800XtGfx1101))
+        : config_(std::move(config)) {}
+
+    const HipGraphBucketConfig& config() const noexcept { return config_; }
+
+    HipGraphBucketCacheStats stats() const noexcept {
+        HipGraphBucketCacheStats s = stats_;
+        s.entry_count = lru_list_.size();
+        s.max_entries = config_.max_cached_graphs;
+        s.current_vram_bytes = current_vram_bytes_;
+        s.peak_vram_bytes = peak_vram_bytes_;
+        s.vram_budget_bytes = config_.vram_metadata_budget_bytes;
+        s.ssd_spill_bytes = 0u;
+        return s;
+    }
+
+    bool contains(const HipGraphBucketKey& key) const noexcept {
+        return index_.find(key) != index_.end();
+    }
+
+    const HipGraphBucketCacheEntry* peek(const HipGraphBucketKey& key) const noexcept {
+        const auto it = index_.find(key);
+        if (it == index_.end()) {
+            return nullptr;
+        }
+        return &(*it->second);
+    }
+
+    void invalidate_all() noexcept {
+        lru_list_.clear();
+        index_.clear();
+        current_vram_bytes_ = 0u;
+    }
+
+    std::size_t invalidate_by_topology(std::uint64_t topology_signature) noexcept {
+        std::size_t removed = 0u;
+        for (auto it = lru_list_.begin(); it != lru_list_.end();) {
+            if (it->key.topology_signature == topology_signature) {
+                current_vram_bytes_ = (current_vram_bytes_ >= it->vram_metadata_bytes)
+                    ? (current_vram_bytes_ - it->vram_metadata_bytes)
+                    : 0u;
+                index_.erase(it->key);
+                it = lru_list_.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
+    // Main planning & cache update entrypoint.
+    HipGraphBucketDecision plan_step(const HipGraphBucketRequest& req) {
+        HipGraphBucketDecision dec{};
+        dec.ssd_spill_bytes = 0u;
+        dec.unsafe_op_flags = req.unsafe_op_flags;
+        dec.overhead = hip_graph_bucket_estimate_cpu_overhead(config_, req.num_kernels);
+
+        // 1. Dynamic runtime env toggle (NEVER static-const cached).
+        dec.env_enabled = hip_graph_bucket_enabled();
+        if (!dec.env_enabled) {
+            dec.action = HipGraphBucketAction::BypassEnvDisabled;
+            dec.reason = HipGraphBucketFallbackReason::EnvDisabled;
+            dec.invariants_ok =
+                hip_graph_bucket_hc_q8_invariant_ok() &&
+                hip_graph_bucket_kv_fp8_invariant_ok() &&
+                hip_graph_bucket_zero_ssd_invariant_ok() &&
+                hip_graph_bucket_gdn_linear_only_invariant_ok() &&
+                !req.hc_q8_requested &&
+                hip_graph_bucket_is_valid_non_fp8_kv_dtype(req.kv_dtype) &&
+                req.ssd_spill_bytes == 0u &&
+                !req.allow_ssd_spill;
+            return dec;
+        }
+
+        // 2. Hard Safety & Policy Invariants:
+        //    STRATA_HC_Q8=0, STRATA_KV_FP8=0, 0-SSD PASS, STRATA_GDN_LINEAR_ONLY!=0.
+        if (!hip_graph_bucket_hc_q8_invariant_ok() || req.hc_q8_requested) {
+            dec.action = HipGraphBucketAction::RejectedInvariant;
+            dec.reason = HipGraphBucketFallbackReason::HcQ8InvariantViolation;
+            dec.invariants_ok = false;
+            ++stats_.invariant_rejections;
+            return dec;
+        }
+        if (!hip_graph_bucket_kv_fp8_invariant_ok() ||
+            req.kv_dtype == HipGraphBucketKvDtype::Fp8E4M3 ||
+            req.kv_dtype == HipGraphBucketKvDtype::Fp8E5M2) {
+            dec.action = HipGraphBucketAction::RejectedInvariant;
+            dec.reason = HipGraphBucketFallbackReason::KvFp8InvariantViolation;
+            dec.invariants_ok = false;
+            ++stats_.invariant_rejections;
+            return dec;
+        }
+        if (!hip_graph_bucket_zero_ssd_invariant_ok() ||
+            req.ssd_spill_bytes > 0u || req.allow_ssd_spill) {
+            dec.action = HipGraphBucketAction::RejectedInvariant;
+            dec.reason = HipGraphBucketFallbackReason::SsdSpillInvariantViolation;
+            dec.invariants_ok = false;
+            ++stats_.invariant_rejections;
+            return dec;
+        }
+        if (!hip_graph_bucket_gdn_linear_only_invariant_ok()) {
+            dec.action = HipGraphBucketAction::RejectedInvariant;
+            dec.reason = HipGraphBucketFallbackReason::GdnLinearOnlyInvariantViolation;
+            dec.invariants_ok = false;
+            ++stats_.invariant_rejections;
+            return dec;
+        }
+        dec.invariants_ok = true;
+
+        // 3. Basic request sanity (including strict KV dtype enum validation).
+        if (req.batch_size == 0u || req.num_kernels == 0u ||
+            !hip_graph_bucket_is_valid_non_fp8_kv_dtype(req.kv_dtype)) {
+            dec.action = HipGraphBucketAction::FallbackEager;
+            dec.reason = HipGraphBucketFallbackReason::InvalidRequest;
+            ++stats_.eager_fallbacks;
+            return dec;
+        }
+
+        // 4. Dynamic eager-launch fallback for capture-unsafe operations.
+        const HipGraphBucketFallbackReason unsafe_reason =
+            hip_graph_bucket_classify_unsafe_ops(req.unsafe_op_flags);
+        if (unsafe_reason != HipGraphBucketFallbackReason::None) {
+            dec.action = HipGraphBucketAction::FallbackEager;
+            dec.reason = unsafe_reason;
+            ++stats_.eager_fallbacks;
+            return dec;
+        }
+
+        // 5. Bucket selection + exact padding-waste guard (max_pad_ratio).
+        dec.bucket = hip_graph_bucket_select_bucket(config_, req.batch_size, req.kv_seq_len);
+        if (!dec.bucket.valid) {
+            dec.action = HipGraphBucketAction::FallbackEager;
+            dec.reason = dec.bucket.reject_reason;
+            ++stats_.eager_fallbacks;
+            return dec;
+        }
+
+        // 6. CPU launch-overhead profitability guard (fail-closed on non-finite threshold).
+        if (!std::isfinite(config_.min_net_savings_us) ||
+            (config_.min_net_savings_us > 0.0 && !dec.overhead.profitable)) {
+            dec.action = HipGraphBucketAction::FallbackEager;
+            dec.reason = HipGraphBucketFallbackReason::InsufficientLaunchSavings;
+            ++stats_.eager_fallbacks;
+            return dec;
+        }
+
+        // 7. Build model-agnostic cache key.
+        HipGraphBucketKey key{};
+        key.batch_bucket = dec.bucket.bucket_batch;
+        key.kv_bucket = dec.bucket.bucket_kv_len;
+        key.topology_signature = req.topology_signature;
+        key.stream_mask = req.stream_mask;
+        key.kv_dtype_tag = static_cast<std::uint16_t>(req.kv_dtype);
+        key.flags_tag = req.flags_tag;
+        dec.key = key;
+
+        ++tick_;
+
+        // 8. Check bounded LRU captured-graph cache.
+        const auto found = index_.find(key);
+        if (found != index_.end()) {
+            // Promote to MRU (front of list).
+            lru_list_.splice(lru_list_.begin(), lru_list_, found->second);
+            HipGraphBucketCacheEntry& entry = *found->second;
+            entry.last_used_tick = tick_;
+            ++entry.replay_count;
+
+            ++stats_.hits;
+            if (std::isfinite(dec.overhead.net_cpu_savings_us) &&
+                dec.overhead.net_cpu_savings_us > 0.0) {
+                stats_.cumulative_cpu_savings_us += dec.overhead.net_cpu_savings_us;
+            }
+
+            dec.action = HipGraphBucketAction::ReplayCachedGraph;
+            dec.reason = HipGraphBucketFallbackReason::None;
+            dec.cache_hit = true;
+            dec.graph_handle_id = entry.graph_handle_id;
+            dec.estimated_vram_meta_bytes = entry.vram_metadata_bytes;
+            return dec;
+        }
+
+        // Cache miss: estimate VRAM metadata footprint.
+        ++stats_.misses;
+        const std::uint64_t meta_bytes = hip_graph_bucket_estimate_meta_bytes(
+            config_, req.num_kernels, req.explicit_graph_meta_bytes);
+        dec.estimated_vram_meta_bytes = meta_bytes;
+
+        if (config_.max_cached_graphs == 0u ||
+            meta_bytes > config_.vram_metadata_budget_bytes) {
+            dec.action = HipGraphBucketAction::FallbackEager;
+            dec.reason = HipGraphBucketFallbackReason::GraphExceedsVramBudget;
+            ++stats_.eager_fallbacks;
+            return dec;
+        }
+
+        // Evict LRU entries until both VRAM metadata budget and max_cached_graphs are satisfied.
+        std::uint64_t evicted_now = 0u;
+        while (!lru_list_.empty() &&
+               (lru_list_.size() >= config_.max_cached_graphs ||
+                current_vram_bytes_ > config_.vram_metadata_budget_bytes - meta_bytes)) {
+            const HipGraphBucketCacheEntry& victim = lru_list_.back();
+            current_vram_bytes_ = (current_vram_bytes_ >= victim.vram_metadata_bytes)
+                ? (current_vram_bytes_ - victim.vram_metadata_bytes)
+                : 0u;
+            index_.erase(victim.key);
+            lru_list_.pop_back();
+            ++evicted_now;
+            ++stats_.evictions;
+        }
+
+        // Insert newly captured graph at MRU front.
+        HipGraphBucketCacheEntry new_entry{};
+        new_entry.key = key;
+        new_entry.graph_handle_id = next_handle_id_++;
+        new_entry.vram_metadata_bytes = meta_bytes;
+        new_entry.capture_tick = tick_;
+        new_entry.last_used_tick = tick_;
+        new_entry.replay_count = 0u;
+
+        lru_list_.push_front(new_entry);
+        index_.emplace(key, lru_list_.begin());
+
+        current_vram_bytes_ += meta_bytes;
+        if (current_vram_bytes_ > peak_vram_bytes_) {
+            peak_vram_bytes_ = current_vram_bytes_;
+        }
+        ++stats_.captures;
+
+        dec.action = HipGraphBucketAction::CaptureAndCacheGraph;
+        dec.reason = HipGraphBucketFallbackReason::None;
+        dec.cache_hit = false;
+        dec.graph_handle_id = new_entry.graph_handle_id;
+        dec.evicted_count_this_step = evicted_now;
+        return dec;
+    }
+
+private:
+    HipGraphBucketConfig config_;
+    std::list<HipGraphBucketCacheEntry> lru_list_{};
+    std::unordered_map<
+        HipGraphBucketKey,
+        std::list<HipGraphBucketCacheEntry>::iterator,
+        HipGraphBucketKeyHash> index_{};
+    std::uint64_t current_vram_bytes_ = 0u;
+    std::uint64_t peak_vram_bytes_ = 0u;
+    std::uint64_t tick_ = 0u;
+    std::uint64_t next_handle_id_ = 1u;
+    HipGraphBucketCacheStats stats_{};
+};
+
+} // namespace strata::core

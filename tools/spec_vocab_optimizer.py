@@ -28,8 +28,10 @@ from dataclasses import dataclass
 from enum import Enum
 import json
 import math
+import os
 from pathlib import Path
 import struct
+import tempfile
 from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 # ---------------------------------------------------------------------------
@@ -192,7 +194,10 @@ def pav_isotonic_nondecreasing(values: Sequence[float]) -> list[float]:
     """Pool Adjacent Violators (PAV) isotonic regression for non-decreasing order."""
     blocks: list[list[float]] = []
     for v in values:
-        blocks.append([float(v), 1.0])
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-finite value in PAV isotonic regression: {v!r}")
+        blocks.append([fv, 1.0])
         while len(blocks) >= 2:
             prev_avg = blocks[-2][0] / blocks[-2][1]
             curr_avg = blocks[-1][0] / blocks[-1][1]
@@ -255,7 +260,12 @@ def enforce_verify_lut_monotonicity(
     for b, row in enumerate(verify_lut_ms):
         if len(row) != CURVEK_LUT_WIDTH:
             raise ValueError(f"Bucket {b}: expected {CURVEK_LUT_WIDTH} entries, got {len(row)}")
-        tail = [max(1e-6, float(x)) for x in row[1:]]
+        tail: list[float] = []
+        for x in row[1:]:
+            fx = float(x)
+            if not math.isfinite(fx):
+                raise ValueError(f"Bucket {b}: non-finite verify latency {x!r}")
+            tail.append(max(1e-6, fx))
         mono_tail = pav_isotonic_nondecreasing(tail)
         cleaned.append([0.0, *mono_tail])
     return cleaned
@@ -375,9 +385,15 @@ def analytic_zipf_coverage(
     # Monotonic concave Zipfian CDF: 1 - ((V + c)^-(s) - (N + c)^-(s)) / ((1 + c)^-(s) - (N + c)^-(s))
     s = alpha - 1.0
     c = 12.0
+    if full_vocab_size <= 1:
+        return 1.0
     num = (float(draft_vocab_size) + c) ** (-s) - (float(full_vocab_size) + c) ** (-s)
     den = (1.0 + c) ** (-s) - (float(full_vocab_size) + c) ** (-s)
+    if not math.isfinite(den) or den == 0.0:
+        return 1.0
     cov = 1.0 - (num / den)
+    if not math.isfinite(cov):
+        return 0.0
     return min(max(cov, 0.0), 1.0)
 
 
@@ -390,11 +406,17 @@ def expected_accepted_length(
     """Compute E[L(k, V)] = 1 + sum_{i=1..k} prod_{j=1..i} (p_j * cov(V))."""
     if k <= 0:
         return 1.0
-    cov = min(max(float(vocab_coverage), 0.0), 1.0)
+    raw_cov = float(vocab_coverage)
+    if not math.isfinite(raw_cov):
+        raise ValueError(f"vocab_coverage must be finite, got {vocab_coverage}")
+    cov = min(max(raw_cov, 0.0), 1.0)
     exp_len = 1.0
     surv = 1.0
     for idx in range(min(int(k), len(base_accept_probs))):
-        p_eff = min(max(float(base_accept_probs[idx]) * cov, 0.0), 1.0)
+        raw_p = float(base_accept_probs[idx])
+        if not math.isfinite(raw_p):
+            raise ValueError(f"base_accept_probs[{idx}] must be finite, got {base_accept_probs[idx]!r}")
+        p_eff = min(max(raw_p * cov, 0.0), 1.0)
         surv *= p_eff
         exp_len += surv
     return exp_len
@@ -413,6 +435,8 @@ class VerificationCostOptimizer:
         bytes_per_row: int = Q4_K_DRAFT_ROW_BYTES,
         max_k: int = CURVEK_MAX_K,
     ) -> None:
+        if bytes_per_row <= 0 or mall_budget_bytes <= 0 or target_budget_bytes <= 0:
+            raise ValueError("bytes_per_row, mall_budget_bytes, and target_budget_bytes must be > 0")
         if target_budget_bytes >= mall_budget_bytes:
             raise ValueError(
                 f"target_budget_bytes ({target_budget_bytes}) must be strictly < mall_budget_bytes ({mall_budget_bytes})"
@@ -452,11 +476,13 @@ class VerificationCostOptimizer:
             else self.phase_accept_priors[phase]
         )
         domain = PHASE_TO_DOMAIN[phase]
-        cov = (
-            analytic_zipf_coverage(draft_vocab_size, domain=domain)
-            if vocab_coverage is None
-            else min(max(float(vocab_coverage), 0.0), 1.0)
-        )
+        if vocab_coverage is None:
+            cov = analytic_zipf_coverage(draft_vocab_size, domain=domain)
+        else:
+            raw_cov = float(vocab_coverage)
+            if not math.isfinite(raw_cov):
+                raise ValueError(f"vocab_coverage must be finite, got {vocab_coverage!r}")
+            cov = min(max(raw_cov, 0.0), 1.0)
         resident = is_mall_resident(
             draft_vocab_size,
             mall_budget_bytes=self.mall_budget_bytes,
@@ -471,6 +497,8 @@ class VerificationCostOptimizer:
             if draft_step_ms_override is None
             else float(draft_step_ms_override)
         )
+        if not math.isfinite(d_ms) or d_ms < 0.0:
+            raise ValueError(f"draft_step_ms must be finite and >= 0, got {d_ms!r}")
         spill_verify_penalty = 0.0 if resident else MALL_SPILL_VERIFY_PENALTY_MS
 
         points: list[KPointMetrics] = []
@@ -553,14 +581,18 @@ class VerificationCostOptimizer:
         """Globally optimize (draft_vocab_size, k) under the strict < 64 MiB MALL constraint."""
         if len(bucket_weights) != CURVEK_CTX_BUCKETS:
             raise ValueError(f"bucket_weights must have length {CURVEK_CTX_BUCKETS}")
+        if any(not math.isfinite(w) or w < 0.0 for w in bucket_weights):
+            raise ValueError("bucket_weights must be finite and >= 0")
         b_sum = sum(bucket_weights)
-        if b_sum <= 0.0:
+        if not math.isfinite(b_sum) or b_sum <= 0.0:
             raise ValueError("bucket_weights must sum to > 0")
         b_norm = [float(w) / b_sum for w in bucket_weights]
 
         p_weights = phase_weights if phase_weights is not None else DEFAULT_PHASE_WEIGHTS
-        p_sum = sum(p_weights.values())
-        if p_sum <= 0.0:
+        if any(not math.isfinite(float(w)) or float(w) < 0.0 for w in p_weights.values()):
+            raise ValueError("phase_weights must be finite and >= 0")
+        p_sum = sum(float(w) for w in p_weights.values())
+        if not math.isfinite(p_sum) or p_sum <= 0.0:
             raise ValueError("phase_weights must sum to > 0")
         p_norm = {phase: float(w) / p_sum for phase, w in p_weights.items()}
 
@@ -790,13 +822,17 @@ class SpecVocabDomainAllocator:
         bytes_per_row: int = Q4_K_DRAFT_ROW_BYTES,
         specvocab_active_k: int = 2_048,
     ) -> None:
+        if bytes_per_row <= 0 or mall_budget_bytes <= 0 or target_budget_bytes <= 0:
+            raise ValueError("bytes_per_row, mall_budget_bytes, and target_budget_bytes must be > 0")
         if target_budget_bytes >= mall_budget_bytes:
             raise ValueError(
                 f"target_budget_bytes ({target_budget_bytes}) must be strictly < mall_budget_bytes ({mall_budget_bytes})"
             )
         weights = dict(DEFAULT_DOMAIN_WEIGHTS if domain_weights is None else domain_weights)
-        w_sum = sum(weights.values())
-        if w_sum <= 0.0 or any(v < 0.0 for v in weights.values()):
+        if any(not math.isfinite(float(v)) or float(v) < 0.0 for v in weights.values()):
+            raise ValueError("domain_weights must be finite and non-negative")
+        w_sum = sum(float(v) for v in weights.values())
+        if not math.isfinite(w_sum) or w_sum <= 0.0:
             raise ValueError("domain_weights must be non-negative and sum to > 0")
         self.domain_weights: dict[str, float] = {k: float(v) / w_sum for k, v in weights.items()}
         self.domain_min_coverage: dict[str, float] = {
@@ -830,12 +866,12 @@ class SpecVocabDomainAllocator:
             for tid, cnt in raw.items():
                 itid = int(tid)
                 val = float(cnt)
-                if 0 <= itid < vocab_size and val > 0.0:
+                if 0 <= itid < vocab_size and math.isfinite(val) and val > 0.0:
                     norm[itid] = val
         else:
             for tid, cnt in enumerate(raw):
                 val = float(cnt)
-                if tid < vocab_size and val > 0.0:
+                if tid < vocab_size and math.isfinite(val) and val > 0.0:
                     norm[tid] = val
         total = sum(norm.values())
         if total <= 0.0:
@@ -964,7 +1000,28 @@ class SpecVocabDomainAllocator:
             raise ValueError("Refusing to write draft_vocab.bin that exceeds 64 MiB MALL cap")
         path.parent.mkdir(parents=True, exist_ok=True)
         blob = struct.pack(f"<{len(ids)}I", *ids)
-        path.write_bytes(blob)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        fd_owned = True
+        try:
+            fh = os.fdopen(fd, "wb")
+            fd_owned = False
+            with fh:
+                fh.write(blob)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return len(blob)
 
 
@@ -1033,7 +1090,10 @@ class CurveKCeilingAdapter:
 
         self.draft_vocab_size = int(ceilings_payload.get("draft_vocab_size", FR_SPEC_VOCAB_SIZE))
         if sync_draft_step_ms and "draft_step_ms" in ceilings_payload:
-            self.controller.draft_step_ms = float(ceilings_payload["draft_step_ms"])
+            synced_ms = float(ceilings_payload["draft_step_ms"])
+            if not math.isfinite(synced_ms) or synced_ms < 0.0:
+                raise ValueError(f"draft_step_ms must be finite and >= 0, got {synced_ms!r}")
+            self.controller.draft_step_ms = synced_ms
 
     def ceiling_for(self, phase: Any, context_len: int) -> int:
         """Return the verification-cost-first k ceiling for (phase, context_len)."""
@@ -1095,6 +1155,8 @@ def build_cli_report(
     write_vocab_bin: Path | None = None,
 ) -> dict[str, Any]:
     """Run full verification-cost-first optimization + SpecVocab mixture allocation."""
+    if not (math.isfinite(mall_mib) and mall_mib > 0.0 and math.isfinite(max_mib) and max_mib > 0.0):
+        raise ValueError(f"--max-mib ({max_mib}) and --mall-mib ({mall_mib}) must be finite and > 0")
     mall_bytes = int(round(mall_mib * 1024 * 1024))
     target_bytes = int(round(max_mib * 1024 * 1024))
     if target_bytes >= mall_bytes:
@@ -1227,7 +1289,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         g = report["global_optimization"]
         a = report["specvocab_domain_allocation"]
@@ -1243,7 +1305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"LCR={a['domain_coverages']['long_context_reasoning']:.4f} | "
             f"Cov/MiB={a['coverage_per_mib']:.5f}"
         )
-        print("CurveK k ceilings:", json.dumps(report["curvek_k_ceilings"]["k_ceilings"]))
+        print("CurveK k ceilings:", json.dumps(report["curvek_k_ceilings"]["k_ceilings"], ensure_ascii=False, allow_nan=False))
     return 0
 
 

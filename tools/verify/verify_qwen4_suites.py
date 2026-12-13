@@ -35,6 +35,8 @@ NEEDLE_SPECS: List[Tuple[str, int, float, str]] = [
 def classify_kld_tier(mean_kld: float, quant: str = "") -> str:
     if "IQ2" in quant.upper():
         return "REJECT_IQ2_BLOCKED"
+    if isinstance(mean_kld, bool) or not isinstance(mean_kld, (int, float)) or not math.isfinite(mean_kld) or mean_kld < 0.0:
+        return "REJECT"
     if mean_kld <= KLD_GOLD_MAX:
         return "GOLD"
     if mean_kld <= KLD_SILVER_MAX:
@@ -48,10 +50,20 @@ def compute_step_kld(
     eps: float = 1e-7,
 ) -> float:
     support = set(ref_logprobs) | set(cand_logprobs)
-    p_ref = {tok: max(math.exp(ref_logprobs[tok]), eps) if tok in ref_logprobs else eps for tok in support}
-    p_cand = {tok: max(math.exp(cand_logprobs[tok]), eps) if tok in cand_logprobs else eps for tok in support}
+    if not support:
+        return 0.0
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be a positive finite number, got {eps!r}")
+    if (not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in ref_logprobs.values())
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in cand_logprobs.values())):
+        return float("inf")
+    p_ref = {tok: max(math.exp(min(ref_logprobs[tok], 700.0)), eps) if tok in ref_logprobs else eps for tok in support}
+    p_cand = {tok: max(math.exp(min(cand_logprobs[tok], 700.0)), eps) if tok in cand_logprobs else eps for tok in support}
     z_ref, z_cand = sum(p_ref.values()), sum(p_cand.values())
-    return max(0.0, sum((p_ref[t] / z_ref) * math.log((p_ref[t] / z_ref) / (p_cand[t] / z_cand)) for t in support))
+    if z_ref <= 0.0 or z_cand <= 0.0:
+        return float("inf")
+    kl = sum((p_ref[t] / z_ref) * math.log((p_ref[t] / z_ref) / (p_cand[t] / z_cand)) for t in support)
+    return max(0.0, kl) if math.isfinite(kl) else float("inf")
 
 
 def evaluate_kld_gate(
@@ -61,23 +73,33 @@ def evaluate_kld_gate(
     hard_limit: float = KLD_SILVER_MAX,
     quant: str = "",
 ) -> Dict[str, object]:
-    assert len(ref_steps) == len(cand_steps) and len(ref_steps) > 0
+    if len(ref_steps) != len(cand_steps) or len(ref_steps) == 0:
+        raise ValueError(f"ref_steps ({len(ref_steps)}) and cand_steps ({len(cand_steps)}) must be non-empty and equal length")
     klds = [compute_step_kld(r, c) for r, c in zip(ref_steps, cand_steps)]
+    def _step_finite(step: Dict[str, float]) -> bool:
+        return bool(step) and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            for v in step.values()
+        )
+
     top1_matches = sum(
         1 for r, c in zip(ref_steps, cand_steps)
-        if max(r, key=r.__getitem__) == max(c, key=c.__getitem__)
+        if _step_finite(r) and _step_finite(c) and max(r, key=r.__getitem__) == max(c, key=c.__getitem__)
     )
     mean_kld = sum(klds) / len(klds)
     iq2_blocked = "IQ2" in quant.upper()
     tier = classify_kld_tier(mean_kld, quant=quant)
+    finite_ok = math.isfinite(mean_kld) and mean_kld >= 0.0
+    warn_ok = isinstance(warn_limit, (int, float)) and not isinstance(warn_limit, bool) and math.isfinite(warn_limit)
+    hard_ok = isinstance(hard_limit, (int, float)) and not isinstance(hard_limit, bool) and math.isfinite(hard_limit)
     return {
         "mean_kld": mean_kld,
         "max_kld": max(klds),
         "top1_parity": top1_matches / len(ref_steps),
         "tier": tier,
         "iq2_blocked": iq2_blocked,
-        "pass_warn": (not iq2_blocked) and mean_kld <= warn_limit,
-        "pass_hard": (not iq2_blocked) and mean_kld <= hard_limit,
+        "pass_warn": (not iq2_blocked) and finite_ok and warn_ok and mean_kld <= warn_limit,
+        "pass_hard": (not iq2_blocked) and finite_ok and hard_ok and mean_kld <= hard_limit,
     }
 
 
@@ -90,7 +112,7 @@ def audit_ja_leakage(text: str) -> List[Dict[str, object]]:
         if "\u4e00" <= ch <= "\u9fff" and ch in ZH_SIMP_ONLY:
             try:
                 ch.encode("cp932")
-            except UnicodeEncodeError:
+            except (UnicodeEncodeError, LookupError):
                 hits.append({"type": "zh_hans", "char": ch, "cp": f"U+{ord(ch):04X}", "pos": idx})
     hits.extend({"type": "zh_bigram", "text": m.group(), "pos": m.start()} for m in ZH_BIGRAM_RE.finditer(text))
     return hits

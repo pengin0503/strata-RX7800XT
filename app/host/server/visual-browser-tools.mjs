@@ -158,18 +158,28 @@ export const VISUAL_BROWSER_VERBS = Object.freeze({
 });
 
 export function visualToolLabel(name, args = {}, state = 'running') {
+  const safeArgs = args && typeof args === 'object' ? args : {};
   const tuple = VISUAL_BROWSER_VERBS[name] ?? ['Using the browser', 'Used the browser', 'The browser step failed'];
   const verb = state === 'error' ? tuple[2] : state === 'done' ? tuple[1] : tuple[0];
-  const rawTarget = args.query ?? args.url ?? args.title ?? (args.ref ? `@${String(args.ref).replace(/^@/, '')}` : '') ?? args.preset ?? args.direction ?? args.key ?? '';
-  const target = String(rawTarget ?? '').trim().slice(0, 120);
+  const rawTarget =
+    safeArgs.query ??
+    safeArgs.url ??
+    safeArgs.title ??
+    (safeArgs.ref ? `@${String(safeArgs.ref).replace(/^@/, '')}` : null) ??
+    safeArgs.preset ??
+    safeArgs.direction ??
+    safeArgs.key ??
+    '';
+  const target = String(rawTarget).trim().slice(0, 120);
   return { verb, target };
 }
 
 /** Extract the newest complete HTML document from chat history (`\`\`\`html ... \`\`\`` or raw `<!doctype html>`) when `url === "current_html"`. */
 export function extractLatestHtmlFromHistory(history = [], currentStageHtml = null) {
   if (typeof currentStageHtml === 'string' && currentStageHtml.trim()) return currentStageHtml;
-  const items = Array.isArray(history) ? [...history].reverse() : [];
-  for (const msg of items) {
+  if (!Array.isArray(history)) return null;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const msg = history[i];
     const text = typeof msg?.content === 'string'
       ? msg.content
       : Array.isArray(msg?.content)
@@ -213,6 +223,8 @@ export function shouldUseVisualBrowser({ message = '', history = [], hasActiveBr
   return false;
 }
 
+const finiteCoord = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
 /** Execute one `browser_*` tool call against `visualBrowser` manager. */
 export async function executeVisualBrowserTool(visualBrowser, {
   sessionId,
@@ -223,44 +235,45 @@ export async function executeVisualBrowserTool(visualBrowser, {
   history = [],
   savedHtml = null,
   signal,
-}) {
+} = {}) {
+  const safeArgs = args && typeof args === 'object' ? args : {};
   const cleanName = String(name ?? '').replace(/^mcp__(?:strata-visual-browser|browser)__/, '');
   switch (cleanName) {
     case 'browser_search':
-      return visualBrowser.search(sessionId, { query: args.query, maxResults: 8 }, signal);
+      return visualBrowser.search(sessionId, { query: safeArgs.query, maxResults: 8 }, signal);
     case 'browser_open':
     case 'browser_navigate': {
-      const rawUrl = String(args.url ?? '').trim();
-      if ((rawUrl === 'current_html' || (!rawUrl && !args.html)) && !args.html) {
+      const rawUrl = String(safeArgs.url ?? '').trim();
+      if (!safeArgs.html && (rawUrl === 'current_html' || !rawUrl)) {
         const existingState = visualBrowser.getState(sessionId);
         const latestHtml = extractLatestHtmlFromHistory(history, existingState?.stageHtml ?? savedHtml ?? null);
         if (!latestHtml) throw new Error('No HTML page was found in this conversation yet. Pass `url` or `html`, or use `browser_update_html` to create one.');
-        return visualBrowser.open(sessionId, { html: latestHtml, title: args.title || 'Current HTML Design', workspacePath });
+        return visualBrowser.open(sessionId, { html: latestHtml, title: safeArgs.title || 'Current HTML Design', workspacePath });
       }
-      return visualBrowser.open(sessionId, { url: rawUrl, html: args.html, title: args.title, workspacePath });
+      return visualBrowser.open(sessionId, { url: rawUrl, html: safeArgs.html, title: safeArgs.title, workspacePath });
     }
     case 'browser_snapshot':
       return visualBrowser.snapshot(sessionId);
     case 'browser_click':
-      return visualBrowser.click(sessionId, { ref: args.ref, x: args.x, y: args.y, mode });
+      return visualBrowser.click(sessionId, { ref: safeArgs.ref, x: finiteCoord(safeArgs.x), y: finiteCoord(safeArgs.y), mode });
     case 'browser_hover':
-      return visualBrowser.hover(sessionId, { ref: args.ref, x: args.x, y: args.y });
+      return visualBrowser.hover(sessionId, { ref: safeArgs.ref, x: finiteCoord(safeArgs.x), y: finiteCoord(safeArgs.y) });
     case 'browser_type':
-      return visualBrowser.type(sessionId, { ref: args.ref, text: args.text, submit: args.submit === true, mode });
+      return visualBrowser.type(sessionId, { ref: safeArgs.ref, text: safeArgs.text, submit: safeArgs.submit === true, mode });
     case 'browser_press':
     case 'browser_press_key':
-      return visualBrowser.press(sessionId, { key: args.key });
+      return visualBrowser.press(sessionId, { key: safeArgs.key });
     case 'browser_scroll':
-      return visualBrowser.scroll(sessionId, { direction: args.direction, amount: args.amount, ref: args.ref });
+      return visualBrowser.scroll(sessionId, { direction: safeArgs.direction, amount: finiteCoord(safeArgs.amount), ref: safeArgs.ref });
     case 'browser_set_viewport':
-      return visualBrowser.setViewport(sessionId, { preset: args.preset });
+      return visualBrowser.setViewport(sessionId, { preset: safeArgs.preset });
     case 'browser_inspect_design':
       return visualBrowser.inspectDesign(sessionId);
     case 'browser_update_html':
       return visualBrowser.updateHtml(sessionId, {
-        html: args.html,
-        title: args.title || 'Improved HTML Design',
-        filePath: args.filePath ?? null,
+        html: safeArgs.html,
+        title: safeArgs.title || 'Improved HTML Design',
+        filePath: safeArgs.filePath ?? null,
         workspacePath,
         mode,
       });

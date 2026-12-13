@@ -142,8 +142,9 @@ def _compute_scales(
         levels = int(round(2.0 * max_q + 1.0)) if half_int else int(round(max_q))
         for r in clip_grid:
             cand_max = amax_sub * r
+            cand_safe = np.where(cand_max > 0.0, cand_max, 1.0)
             s = np.where(cand_max > 0.0, cand_max / max_q, 1.0)[:, :, None]
-            inv = np.where(cand_max > 0.0, max_q / cand_max, 0.0)[:, :, None]
+            inv = np.where(cand_max > 0.0, max_q / cand_safe, 0.0)[:, :, None]
             if half_int:
                 q = np.clip(np.floor(w_blocks * inv + max_q + 0.5), 0, levels - 1) - max_q
             else:
@@ -155,7 +156,7 @@ def _compute_scales(
         amax_sub = best_clip
 
     amax_sb = np.max(amax_sub, axis=1)  # [N]
-    D_f32 = amax_sb / max_q
+    D_f32 = np.clip(amax_sb / max_q, 0.0, 65504.0)
     D_f16 = D_f32.astype(np.float16)
     D_eff = D_f16.astype(np.float32)
     denom = np.where(amax_sb > 0.0, amax_sb, 1.0)[:, None]
@@ -168,13 +169,16 @@ def _compute_scales(
 def encode_sk(w: np.ndarray, code_name: str) -> bytes:
     """Encode a 1D/2D float32 array (last dim multiple of 256) into exact .strata v1.0 S_K bytes."""
     w = np.asarray(w, dtype=np.float32)
+    if not np.isfinite(w).all():
+        w = np.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0)
     assert w.size % QK_S == 0
     n_sb = w.size // QK_S
     wb = w.reshape(n_sb, NUM_SUB, SUB_G)
 
     if code_name == "S8_K":
         D_f16, u, eff = _compute_scales(wb, 127.0)
-        inv = np.where(eff > 0.0, 1.0 / eff, 0.0)[:, :, None]
+        eff_safe = np.where(eff > 0.0, eff, 1.0)
+        inv = np.where(eff > 0.0, 1.0 / eff_safe, 0.0)[:, :, None]
         q = np.clip(np.rint(wb * inv), -127, 127).astype(np.int8)
         hdr = _pack_header(D_f16, u)
         payload = q.reshape(n_sb, QK_S).view(np.uint8)
@@ -194,7 +198,8 @@ def encode_sk(w: np.ndarray, code_name: str) -> bytes:
         else:
             grid = (0.90, 0.96, 1.00)
         D_f16, u, eff = _compute_scales(wb, half, clip_grid=grid, half_int=True)
-        inv = np.where(eff > 0.0, 1.0 / eff, 0.0)[:, :, None]
+        eff_safe = np.where(eff > 0.0, eff, 1.0)
+        inv = np.where(eff > 0.0, 1.0 / eff_safe, 0.0)[:, :, None]
         q = np.clip(np.floor(wb * inv + half + 0.5), 0, levels - 1).astype(np.uint8).reshape(n_sb, QK_S)
         hdr = _pack_header(D_f16, u)
         if bits == 2:
@@ -242,13 +247,14 @@ def encode_sk(w: np.ndarray, code_name: str) -> bytes:
         cnt = np.maximum(np.sum(mask, axis=2), 1)
         opt_s = np.sum(abs_w * mask, axis=2) / cnt  # [N, 4]
         amax_s = np.max(opt_s, axis=1)
-        D_f16 = amax_s.astype(np.float16)
+        D_f16 = np.clip(amax_s, 0.0, 65504.0).astype(np.float16)
         D_eff = D_f16.astype(np.float32)
         denom = np.where(amax_s > 0.0, amax_s, 1.0)[:, None]
         u = np.clip(np.rint(opt_s / denom * 255.0), 0, 255).astype(np.uint8)
         u = np.where((opt_s > 0.0) & (u == 0), 1, u).astype(np.uint8)
         eff = D_eff[:, None] * (u.astype(np.float32) / 255.0)
-        inv = np.where(eff > 0.0, 1.0 / eff, 0.0)[:, :, None]
+        eff_safe = np.where(eff > 0.0, eff, 1.0)
+        inv = np.where(eff > 0.0, 1.0 / eff_safe, 0.0)[:, :, None]
         q = np.clip(np.rint(wb * inv), -1, 1).astype(np.int32).reshape(n_sb, QK_S)
         # Pack 5 trits in {0,1,2} per byte -> 52 bytes (last byte uses 1 trit)
         q_pad = np.ones((n_sb, 260), dtype=np.int32)
@@ -264,13 +270,14 @@ def encode_sk(w: np.ndarray, code_name: str) -> bytes:
         # Initial scale per sub-group: rms(wb)
         rms = np.sqrt(np.mean(wb * wb, axis=2) + 1e-12)  # [N, 4]
         amax_s = np.max(rms, axis=1)
-        D_f16 = amax_s.astype(np.float16)
+        D_f16 = np.clip(amax_s, 0.0, 65504.0).astype(np.float16)
         D_eff = D_f16.astype(np.float32)
         denom = np.where(amax_s > 0.0, amax_s, 1.0)[:, None]
         u = np.clip(np.rint(rms / denom * 255.0), 0, 255).astype(np.uint8)
         u = np.where((rms > 0.0) & (u == 0), 1, u).astype(np.uint8)
         eff = D_eff[:, None] * (u.astype(np.float32) / 255.0)
-        inv = np.where(eff > 0.0, 1.0 / eff, 0.0)[:, :, None]
+        eff_safe = np.where(eff > 0.0, eff, 1.0)
+        inv = np.where(eff > 0.0, 1.0 / eff_safe, 0.0)[:, :, None]
         wn = (wb * inv).reshape(n_sb, 64, 4)  # [N, 64, 4]
         # Nearest codebook entry: min_k ||wn - cb[k]||^2 = ||wn||^2 - 2 wn.cb + ||cb||^2
         dots = np.einsum("ngd,kd->ngk", wn, cb)  # [N, 64, 32]
@@ -447,11 +454,14 @@ def quantize_q8_1_g64(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray
     Returns (qs int8 [..., K//64, 64], d float32 [..., K//64], s float32 [..., K//64] where s = d * sum(qs)).
     """
     x = np.asarray(x, dtype=np.float32)
+    if not np.isfinite(x).all():
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     assert x.shape[-1] % SUB_G == 0
     xb = x.reshape(*x.shape[:-1], -1, SUB_G)
     amax = np.max(np.abs(xb), axis=-1)
     d = amax / 127.0
-    inv = np.where(d > 0.0, 1.0 / d, 0.0)[..., None]
+    d_safe = np.where(d > 0.0, d, 1.0)
+    inv = np.where(d > 0.0, 1.0 / d_safe, 0.0)[..., None]
     qs = np.clip(np.rint(xb * inv), -127, 127).astype(np.int8)
     s = d * np.sum(qs.astype(np.int32), axis=-1).astype(np.float32)
     return qs, d.astype(np.float32), s.astype(np.float32)
@@ -530,8 +540,10 @@ def dot_sk_q8_1(raw_row: bytes | np.ndarray, code_name: str, x_f32: np.ndarray) 
 
 
 def sqnr_db(orig: np.ndarray, recon: np.ndarray) -> float:
-    err = np.mean((orig.astype(np.float64) - recon.astype(np.float64)) ** 2)
-    sig = np.mean(orig.astype(np.float64) ** 2) + 1e-18
+    err = float(np.mean((orig.astype(np.float64) - recon.astype(np.float64)) ** 2))
+    sig = float(np.mean(orig.astype(np.float64) ** 2)) + 1e-18
+    if not (math.isfinite(err) and math.isfinite(sig)):
+        return float("nan")
     return 10.0 * math.log10(sig / max(err, 1e-18))
 
 

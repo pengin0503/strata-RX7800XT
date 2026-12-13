@@ -90,6 +90,11 @@ namespace detail {
 
 inline uint64_t align_up_u64(uint64_t value, uint64_t align) noexcept {
     if (align <= 1) return value;
+    if ((align & (align - 1)) == 0) {
+        const uint64_t mask = align - 1;
+        if (value > (std::numeric_limits<uint64_t>::max)() - mask) return 0;
+        return (value + mask) & ~mask;
+    }
     const uint64_t rem = value % align;
     if (rem == 0) return value;
     const uint64_t add = align - rem;
@@ -218,15 +223,17 @@ inline bool disable_win11_eco_qos(std::string* note = nullptr) noexcept {
     state.StateMask = 0;  // Explicitly disable EcoQoS
     const BOOL ok = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
     if (note != nullptr) {
-        *note = ok ? "EcoQoS disabled" : ("SetProcessInformation(ProcessPowerThrottling) failed: " + std::to_string(GetLastError()));
+        try {
+            *note = ok ? "EcoQoS disabled" : ("SetProcessInformation(ProcessPowerThrottling) failed: " + std::to_string(GetLastError()));
+        } catch (...) {}
     }
     return ok != 0;
 #else
-    if (note != nullptr) *note = "PROCESS_POWER_THROTTLING_EXECUTION_SPEED unavailable in SDK";
+    if (note != nullptr) { try { *note = "PROCESS_POWER_THROTTLING_EXECUTION_SPEED unavailable in SDK"; } catch (...) {} }
     return false;
 #endif
 #else
-    if (note != nullptr) *note = "EcoQoS is Windows-only";
+    if (note != nullptr) { try { *note = "EcoQoS is Windows-only"; } catch (...) {} }
     return true;
 #endif
 }
@@ -236,12 +243,12 @@ inline bool enable_win11_lock_memory_privilege(std::string* note = nullptr) noex
 #if defined(_WIN32)
     HANDLE tok = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
-        if (note != nullptr) *note = "OpenProcessToken failed (" + std::to_string(GetLastError()) + ")";
+        if (note != nullptr) { try { *note = "OpenProcessToken failed (" + std::to_string(GetLastError()) + ")"; } catch (...) {} }
         return false;
     }
     LUID luid{};
     bool ok = false;
-    if (LookupPrivilegeValueW(nullptr, SE_LOCK_MEMORY_NAME, &luid)) {
+    if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &luid)) {
         TOKEN_PRIVILEGES tp{};
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Luid = luid;
@@ -250,16 +257,18 @@ inline bool enable_win11_lock_memory_privilege(std::string* note = nullptr) noex
         const DWORD err = GetLastError();
         ok = (adj != 0 && err == ERROR_SUCCESS);
         if (note != nullptr) {
-            *note = ok ? "SeLockMemoryPrivilege enabled"
-                       : ("SeLockMemoryPrivilege not held (error " + std::to_string(err) + ")");
+            try {
+                *note = ok ? "SeLockMemoryPrivilege enabled"
+                           : ("SeLockMemoryPrivilege not held (error " + std::to_string(err) + ")");
+            } catch (...) {}
         }
     } else if (note != nullptr) {
-        *note = "LookupPrivilegeValueW(SeLockMemoryPrivilege) failed (" + std::to_string(GetLastError()) + ")";
+        try { *note = "LookupPrivilegeValueW(SeLockMemoryPrivilege) failed (" + std::to_string(GetLastError()) + ")"; } catch (...) {}
     }
     CloseHandle(tok);
     return ok;
 #else
-    if (note != nullptr) *note = "SeLockMemoryPrivilege is Windows-only";
+    if (note != nullptr) { try { *note = "SeLockMemoryPrivilege is Windows-only"; } catch (...) {} }
     return false;
 #endif
 }
@@ -438,6 +447,9 @@ public:
     /// Explicitly register an additional host sub-range with the GPU runtime for DMA tracking.
     bool register_arena_range(void* ptr, uint64_t bytes, std::string& err) {
         if (ptr == nullptr || bytes == 0) return true;
+        for (const RegisteredRange& r : registered_ranges_) {
+            if (r.ptr == ptr && r.bytes == bytes && r.gpu_registered) return true;
+        }
         if (!detail::gpu_host_register(ptr, bytes, err)) return false;
         registered_ranges_.push_back(RegisteredRange{ptr, bytes, true});
         return true;
@@ -446,23 +458,25 @@ public:
     /// Permanent VRAM sub-allocation (weights, static KV cache, fixed logits/speculative buffers).
     /// Must be called before freeze().
     ArenaSlice alloc_vram_permanent(uint64_t bytes, std::size_t align = kWddmDefaultAlign) noexcept {
-        if (!initialized_ || frozen_ || bytes == 0) return {};
+        if (!initialized_ || frozen_ || bytes == 0 || vram_base_ == nullptr) return {};
         const uint64_t off = detail::align_up_u64(vram_perm_used_, align);
         if (off == 0 && vram_perm_used_ > 0) return {};
         if (bytes > vram_capacity_ || off > vram_capacity_ - bytes) return {};
         vram_perm_used_ = off + bytes;
         vram_scratch_cursor_ = vram_perm_used_;
+        if (vram_perm_used_ > vram_peak_used_) vram_peak_used_ = vram_perm_used_;
         return ArenaSlice{static_cast<uint8_t*>(vram_base_) + off, bytes, off};
     }
 
     /// Permanent Host pinned sub-allocation (cold MoE experts, fixed H2D/D2H staging buffers).
     ArenaSlice alloc_host_permanent(uint64_t bytes, std::size_t align = kWddmDefaultAlign) noexcept {
-        if (!initialized_ || frozen_ || bytes == 0) return {};
+        if (!initialized_ || frozen_ || bytes == 0 || host_base_ == nullptr) return {};
         const uint64_t off = detail::align_up_u64(host_perm_used_, align);
         if (off == 0 && host_perm_used_ > 0) return {};
         if (bytes > host_capacity_ || off > host_capacity_ - bytes) return {};
         host_perm_used_ = off + bytes;
         host_scratch_cursor_ = host_perm_used_;
+        if (host_perm_used_ > host_peak_used_) host_peak_used_ = host_perm_used_;
         return ArenaSlice{static_cast<uint8_t*>(host_base_) + off, bytes, off};
     }
 
@@ -482,7 +496,7 @@ public:
 
     /// Allocate transient phase scratch (e.g., Prefill GEMM workspace or Decode activations) from frozen tail.
     ArenaSlice alloc_vram_scratch(uint64_t bytes, std::size_t align = kWddmDefaultAlign) noexcept {
-        if (!initialized_ || bytes == 0 || draining_.load(std::memory_order_acquire)) return {};
+        if (!initialized_ || bytes == 0 || vram_base_ == nullptr || draining_.load(std::memory_order_acquire)) return {};
         const uint64_t off = detail::align_up_u64(vram_scratch_cursor_, align);
         if (off == 0 && vram_scratch_cursor_ > 0) return {};
         if (bytes > vram_capacity_ || off > vram_capacity_ - bytes) return {};
@@ -492,7 +506,7 @@ public:
     }
 
     ArenaSlice alloc_host_scratch(uint64_t bytes, std::size_t align = kWddmDefaultAlign) noexcept {
-        if (!initialized_ || bytes == 0 || draining_.load(std::memory_order_acquire)) return {};
+        if (!initialized_ || bytes == 0 || host_base_ == nullptr || draining_.load(std::memory_order_acquire)) return {};
         const uint64_t off = detail::align_up_u64(host_scratch_cursor_, align);
         if (off == 0 && host_scratch_cursor_ > 0) return {};
         if (bytes > host_capacity_ || off > host_capacity_ - bytes) return {};
@@ -510,7 +524,8 @@ public:
             if (diag) *diag = "DXGI LOCAL usage exceeded 14.50 GiB ceiling";
             return false;
         }
-        if (dxgi_init_.valid && cur.non_local_usage_bytes > dxgi_init_.non_local_usage_bytes + non_local_tolerance_bytes) {
+        if (dxgi_init_.valid && cur.non_local_usage_bytes > dxgi_init_.non_local_usage_bytes &&
+            (cur.non_local_usage_bytes - dxgi_init_.non_local_usage_bytes) > non_local_tolerance_bytes) {
             if (diag) *diag = "WDDM shared-memory (NON_LOCAL) spillover detected";
             return false;
         }
@@ -549,6 +564,9 @@ public:
         host_capacity_ = host_perm_used_ = host_scratch_cursor_ = host_peak_used_ = 0;
         initialized_ = false;
         frozen_ = false;
+        eco_qos_disabled_ = false;
+        eco_qos_note_.clear();
+        large_page_note_.clear();
     }
 
     // ---- Introspection / Telemetry ------------------------------------------------------------------------
@@ -600,23 +618,29 @@ private:
         HANDLE self = GetCurrentProcess();
         SIZE_T min_ws = 0, max_ws = 0;
         DWORD flags = 0;
+        host_locked_bytes_ = 0;
         if (GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
             const SIZE_T margin = static_cast<SIZE_T>(512ull * kWddmMiB);
-            const SIZE_T req_min = static_cast<SIZE_T>(bytes) + margin;
-            const SIZE_T new_min = min_ws > req_min ? min_ws : req_min;
-            const SIZE_T new_max = max_ws > (new_min + margin) ? max_ws : (new_min + margin);
-            if (SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                           QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
-                bool all_locked = true;
-                const uint64_t chunk = kWddmGiB;
-                for (uint64_t off = 0; off < bytes; off += chunk) {
-                    const uint64_t n = (bytes - off) < chunk ? (bytes - off) : chunk;
-                    if (!VirtualLock(static_cast<uint8_t*>(p) + off, static_cast<SIZE_T>(n))) {
-                        all_locked = false;
-                        break;
+            const SIZE_T max_sz = (std::numeric_limits<SIZE_T>::max)();
+            if (bytes <= static_cast<uint64_t>(max_sz - margin)) {
+                const SIZE_T req_min = static_cast<SIZE_T>(bytes) + margin;
+                const SIZE_T new_min = min_ws > req_min ? min_ws : req_min;
+                const SIZE_T req_max = (new_min <= max_sz - margin) ? (new_min + margin) : max_sz;
+                const SIZE_T new_max = max_ws > req_max ? max_ws : req_max;
+                if (SetProcessWorkingSetSizeEx(self, new_min, new_max,
+                                               QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+                    const uint64_t chunk = kWddmGiB;
+                    uint64_t locked = 0;
+                    for (uint64_t off = 0; off < bytes; off += chunk) {
+                        const uint64_t n = (bytes - off) < chunk ? (bytes - off) : chunk;
+                        if (!VirtualLock(static_cast<uint8_t*>(p) + off, static_cast<SIZE_T>(n))) {
+                            break;
+                        }
+                        locked += n;
                     }
+                    host_locked_bytes_ = locked;
+                    host_virtual_locked_ = (locked == bytes);
                 }
-                host_virtual_locked_ = all_locked;
             }
         }
         return true;
@@ -633,10 +657,10 @@ private:
     void free_host_slab() noexcept {
         if (host_base_ == nullptr) return;
 #if defined(_WIN32)
-        if (host_virtual_locked_ && !host_used_large_pages_) {
+        if (host_locked_bytes_ > 0 && !host_used_large_pages_) {
             const uint64_t chunk = kWddmGiB;
-            for (uint64_t off = 0; off < host_capacity_; off += chunk) {
-                const uint64_t n = (host_capacity_ - off) < chunk ? (host_capacity_ - off) : chunk;
+            for (uint64_t off = 0; off < host_locked_bytes_; off += chunk) {
+                const uint64_t n = (host_locked_bytes_ - off) < chunk ? (host_locked_bytes_ - off) : chunk;
                 (void)VirtualUnlock(static_cast<uint8_t*>(host_base_) + off, static_cast<SIZE_T>(n));
             }
         }
@@ -647,6 +671,7 @@ private:
         host_base_ = nullptr;
         host_used_large_pages_ = false;
         host_virtual_locked_ = false;
+        host_locked_bytes_ = 0;
     }
 
     WddmArenaConfig cfg_{};
@@ -660,6 +685,7 @@ private:
     bool frozen_ = false;
     bool host_used_large_pages_ = false;
     bool host_virtual_locked_ = false;
+    uint64_t host_locked_bytes_ = 0;
     bool eco_qos_disabled_ = false;
     std::atomic<bool> draining_{false};
     std::string eco_qos_note_;

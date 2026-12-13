@@ -18,8 +18,10 @@ import https from 'node:https';
 /** The thinking budgets the composer offers (0 = no limit is not a budget). */
 export const BUDGETS = Object.freeze([256, 512, 768, 1024, 2048, 4096, 8192, 16384, 32768]);
 const NATIVE_AGENT_COMPLETION_FLOOR = 1024;
+const MAX_PROXY_BODY_BYTES = 64 * 1024 * 1024;
 /** The offered budget nearest to what a chat asks for (0 stays 0). */
 export function nearestBudget(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return 0;
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return 0;
   return BUDGETS.reduce((best, b) => (Math.abs(b - n) < Math.abs(best - n) ? b : best), BUDGETS[0]);
@@ -36,13 +38,15 @@ const SAMPLING = Object.freeze({
 
 /** The request fields for the Expert settings that are not at their default, or null when all are. */
 export function samplingFromExpert(expert) {
+  if (!expert || typeof expert !== 'object' || Array.isArray(expert)) return null;
   const out = {};
   for (const [id, [field, recommended]] of Object.entries(SAMPLING)) {
-    const v = expert?.[id];
+    const v = expert[id];
     if (typeof v === 'number' && Number.isFinite(v) && v !== recommended) out[field] = v;
   }
-  if (expert?.['sample.speedProjection'] === false) out.experimental_speed_projection = false;
-  const cap = Number(expert?.['sample.maxTokens']);
+  if (expert['sample.speedProjection'] === false) out.experimental_speed_projection = false;
+  const rawCap = expert['sample.maxTokens'];
+  const cap = (typeof rawCap === 'number' || (typeof rawCap === 'string' && rawCap.trim() !== '')) ? Number(rawCap) : NaN;
   if (Number.isFinite(cap) && cap > 0) out.max_tokens = Math.floor(cap);
   return Object.keys(out).length ? out : null;
 }
@@ -89,6 +93,7 @@ function isToolResultImageContainer(messages, idx) {
  */
 export function pruneSupersededToolImages(messages, keepLatest = 1) {
   if (!Array.isArray(messages) || messages.length <= 2) return messages;
+  const keep = Number.isFinite(keepLatest) && keepLatest >= 0 ? Math.floor(keepLatest) : 1;
   const coords = [];
   for (let i = 0; i < messages.length; i++) {
     if (!isToolResultImageContainer(messages, i)) continue;
@@ -97,9 +102,9 @@ export function pruneSupersededToolImages(messages, keepLatest = 1) {
       if (isImageContentPart(content[j])) coords.push([i, j]);
     }
   }
-  if (coords.length <= keepLatest) return messages;
+  if (coords.length <= keep) return messages;
   const drop = new Map();
-  for (const [mi, pj] of coords.slice(0, coords.length - keepLatest)) {
+  for (const [mi, pj] of coords.slice(0, coords.length - keep)) {
     let set = drop.get(mi);
     if (!set) { set = new Set(); drop.set(mi, set); }
     set.add(pj);
@@ -147,16 +152,17 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
       out.chat_template_kwargs = ctk;
     }
   }
-  for (const [field, value] of Object.entries(sampling ?? {})) {
+  const safeSampling = sampling && typeof sampling === 'object' && !Array.isArray(sampling) ? sampling : null;
+  for (const [field, value] of Object.entries(safeSampling ?? {})) {
     if (field === 'max_tokens' || field === 'max_completion_tokens') continue;
     if (out[field] === undefined) out[field] = value;
   }
-  if (sampling?.max_tokens) {
+  if (Number.isFinite(sampling?.max_tokens) && sampling.max_tokens > 0) {
     for (const key of ['max_tokens', 'max_completion_tokens']) if (Number.isFinite(out[key])) out[key] = Math.min(out[key], sampling.max_tokens);
     if (out.max_tokens === undefined && out.max_completion_tokens === undefined) out.max_tokens = sampling.max_tokens;
   }
   const thinkingOff = out.chat_template_kwargs?.enable_thinking === false;
-  if (budget > 0 && !thinkingOff && out.reasoning_budget_tokens === undefined) out.reasoning_budget_tokens = budget;
+  if (Number.isFinite(budget) && budget > 0 && !thinkingOff && out.reasoning_budget_tokens === undefined) out.reasoning_budget_tokens = Math.floor(budget);
   // The SDK can estimate a one-token completion even when the rendered prompt fits.
   // A native server can make the final decision with its own tokenizer. An explicit
   // small Expert output limit still wins. Titles and tool-free calls keep their cap.
@@ -193,7 +199,9 @@ export function isPrivateHost(url) {
   if (host === 'localhost' || host === '::1' || host.endsWith('.local') || host.endsWith('.lan')) return true;
   const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
   if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some(n => n > 255)) return false;
+  const [a, b] = octets;
   return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
 }
 
@@ -205,11 +213,11 @@ const MARKER_HINT = /strata_(?:rejected_tool_calls|unread_tool_markup)/;
 
 /** The two fields of one reply object, wherever the server puts them: top level (chat chunk or body, Anthropic message_delta or message), or the response object (/v1/responses). */
 export function markersOf(obj) {
-  if (!obj || typeof obj !== 'object') return null;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
   for (const o of [obj, obj.response, obj.message]) {
-    if (!o || typeof o !== 'object') continue;
+    if (!o || typeof o !== 'object' || Array.isArray(o)) continue;
     const rejected = Array.isArray(o.strata_rejected_tool_calls) && o.strata_rejected_tool_calls.length ? o.strata_rejected_tool_calls : null;
-    const unread = o.strata_unread_tool_markup && typeof o.strata_unread_tool_markup === 'object' ? o.strata_unread_tool_markup : null;
+    const unread = o.strata_unread_tool_markup && typeof o.strata_unread_tool_markup === 'object' && !Array.isArray(o.strata_unread_tool_markup) ? o.strata_unread_tool_markup : null;
     if (rejected || unread) return { rejected, unread };
   }
   return null;
@@ -222,6 +230,7 @@ const contentText = c => (typeof c === 'string' ? c : Array.isArray(c) ? c.map(p
 export function requestFacts(body) {
   let doc;
   try { doc = JSON.parse(Buffer.isBuffer(body) ? body.toString('utf8') : String(body ?? '')); } catch { return { users: [], declared: [] }; }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { users: [], declared: [] };
   const users = (Array.isArray(doc?.messages) ? doc.messages : []).filter(m => m?.role === 'user').map(m => contentText(m.content));
   if (Array.isArray(doc?.input)) for (const m of doc.input) if (m?.role === 'user') users.push(contentText(m.content));
   const declared = (Array.isArray(doc?.tools) ? doc.tools : []).map(t => t?.function?.name ?? t?.name).filter(n => typeof n === 'string' && n);
@@ -235,7 +244,7 @@ export function requestFacts(body) {
  */
 export class MarkerTap {
   constructor({ found, sse = true, limit = 8 << 20 }) {
-    this.found = found; this.sse = sse; this.limit = limit;
+    this.found = found; this.sse = sse; this.limit = Number.isFinite(limit) && limit > 0 ? limit : (8 << 20);
     this.decoder = new TextDecoder('utf-8'); this.line = ''; this.body = ''; this.done = false; this.overflow = false;
   }
   #take(text) {
@@ -246,7 +255,7 @@ export class MarkerTap {
     if (m) { this.done = true; this.found(m); }
   }
   push(chunk) {
-    if (this.done) return;
+    if (this.done || !chunk) return;
     const text = this.decoder.decode(chunk, { stream: true });
     if (!this.sse) { if (!this.overflow) { this.body += text; if (this.body.length > this.limit) { this.overflow = true; this.body = ''; } } return; }
     this.line += text;
@@ -280,25 +289,53 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
     const base = targetOf(key);
     if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
     const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('error', () => res.destroy());
+    let totalBytes = 0;
+    let tooLarge = false;
+    req.on('data', c => {
+      if (tooLarge) return;
+      totalBytes += c.length;
+      if (totalBytes > MAX_PROXY_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        if (!res.headersSent) { res.writeHead(413, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Request body too large.' })); }
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('error', () => { chunks.length = 0; res.destroy(); });
     req.on('end', () => {
+      if (tooLarge || res.destroyed || res.writableEnded) { chunks.length = 0; return; }
       let body = Buffer.concat(chunks);
+      chunks.length = 0;
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
-      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
+      if (req.method === 'POST' && /\/chat\/completions\/?(?:\?|$)/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
         try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
-      const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));
+      let target;
+      try {
+        if (typeof rest !== 'string' || rest.includes('\0')) throw new Error('bad path');
+        const suffix = rest.replace(/^\/v1(?=\/|$|\?)/, '');
+        if (suffix && !suffix.startsWith('/') && !suffix.startsWith('?')) throw new Error('bad suffix');
+        if (suffix.startsWith('//')) throw new Error('protocol-relative suffix');
+        const baseUrl = new URL(base);
+        if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') throw new Error('bad protocol');
+        target = new URL(base.replace(/\/+$/, '') + suffix);
+        if (target.origin !== baseUrl.origin) throw new Error('origin mismatch');
+      }
+      catch { if (!res.headersSent && !res.destroyed) { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Invalid model route address.' })); } return; }
       const headers = {};
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k) && !k.startsWith('x-strata-')) headers[k] = v;
       headers['content-length'] = String(body.length);
       const lib = target.protocol === 'https:' ? https : http;
+      const onResClose = () => { if (!res.writableEnded) upstream.destroy(); };
       const upstream = lib.request(target, { method: req.method, headers }, reply => {
+        if (res.destroyed || res.writableEnded) { reply.destroy(); return; }
         const out = { ...reply.headers }; delete out['transfer-encoding']; delete out.connection;
         res.writeHead(reply.statusCode ?? 502, out);
         // Read the reply for the two markers as it passes (this listener runs before pipe's own, so a marker is known before the assistant
@@ -311,12 +348,17 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
           reply.on('data', c => tap.push(c));
           reply.on('end', () => tap.end());
         }
+        reply.on('end', () => res.off('close', onResClose));
         reply.pipe(res);
-        reply.on('error', () => res.destroy());
+        reply.on('error', () => { res.off('close', onResClose); res.destroy(); });
       });
-      upstream.on('error', e => { if (!res.headersSent) { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: `The model server could not be reached: ${e.message}` })); } else res.destroy(); });
+      upstream.on('error', e => {
+        res.off('close', onResClose);
+        if (!res.headersSent && !res.destroyed) { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: `The model server could not be reached: ${e.message}` })); }
+        else res.destroy();
+      });
       // The assistant stopped waiting (Stop): stop the model too.
-      res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
+      res.on('close', onResClose);
       upstream.end(body);
     });
   };

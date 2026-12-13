@@ -1,7 +1,7 @@
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // src/models/qwen4exp.cpp; ggml/src/ggml-cuda/{set-rows.cu,norm.cu,rope.cu}.
-// PR #19 Wave 3 (W3-03): ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
-// 64-bit 1M-context block-index arithmetic, and deduplicated norm/RoPE/span/dispatch helpers (Delta-KLD = 0).
+// RX 7800 XT (gfx1101, Wave32, 60 CUs) exclusive: 128-thread (4 Wave32) exact D-width blocks,
+// pure Wave32 DPP reductions, STRATA_HIP_LDS_BARRIER(), and 128-bit float4 tail staging (Delta-KLD = 0).
 // MIT License - Copyright (c) 2023-2026 The ggml authors
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 // associated documentation files (the "Software"), to deal in the Software without restriction.
@@ -20,10 +20,14 @@
 #include <limits>
 #include <stdexcept>
 
+#ifndef STRATA_HIP_LDS_BARRIER
+#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
+
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
-constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;
+constexpr int D = 128, R = 4, ROT = 64, THREADS = D;  // 4 full Wave32 wavefronts, zero idle threads
 static_assert(D == strata::core::kCompiledGeometry.idx_key_dim && R == strata::core::kCompiledGeometry.idx_block && ROT == strata::core::kCompiledGeometry.n_rot,
               "native_qsa_indexer is compiled for core/geometry.hpp");
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -32,33 +36,37 @@ constexpr unsigned long long kWarpFullMask = 0xffffffffull;
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
-static_assert(sizeof(float) * (D + 32) <= kGfx1101MaxLdsBytes, "native_qsa_indexer LDS exceeds gfx1101 64 KB/CU");
+static_assert(sizeof(float) * (D + THREADS / 32) <= kGfx1101MaxLdsBytes, "native_qsa_indexer LDS exceeds gfx1101 64 KB/CU");
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
-static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_qsa_indexer RDNA3/RDNA4 path requires Wave32");
-#endif
-#if defined(__gfx1101__)
-#define STRATA_IDX_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
-#else
-#define STRATA_IDX_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), 1)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_qsa_indexer gfx1101 path requires Wave32");
 #endif
 
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
+    return x;
+#else
 #pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
+    for (int offset = 16; offset > 0; offset >>= 1)
         x += __shfl_xor_sync(kWarpFullMask, x, offset, 32);
     return x;
+#endif
 }
 
 __device__ __forceinline__ void norm_scale_store(float mean, const float* __restrict__ gamma, float epsilon,
                                                  float* values, float* partials, int d) {
-    float square_sum = warp_sum(d < D ? mean * mean : 0.0f);
+    float square_sum = warp_sum(mean * mean);
     const int lane = d & 31;
     if (lane == 0) partials[d >> 5] = square_sum;
-    __syncthreads();
-    square_sum = warp_sum(lane < (THREADS / 32) ? partials[lane] : 0.0f);
-    const float scale = rsqrtf(square_sum / D + epsilon);
-    if (d < D) values[d] = scale * mean * gamma[d];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
+    const float total_sq = (partials[0] + partials[1]) + (partials[2] + partials[3]);
+    const float scale = rsqrtf(total_sq / D + epsilon);
+    values[d] = scale * mean * __ldg(gamma + d);
+    STRATA_HIP_LDS_BARRIER();
 }
 
 // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.
@@ -69,7 +77,7 @@ __device__ __forceinline__ float pooled_value(const float* values, int d, int ro
                                               const RopeTab& rt) {
     float y = values[d];
     if (d < ROT) {
-        const int pair = d % (ROT / 2);
+        const int pair = d & (ROT / 2 - 1);
         float c, s;
         const int eff_pos = zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair);
         if (!(TAB && rope_tab_cs(rt, eff_pos, pair, c, s))) {
@@ -90,39 +98,31 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         float corr_low, float corr_high, float ext_factor, float mscale,
                         const int32_t* __restrict__ mtab, const RopeTab& rt) {
     __shared__ float values[D];
-    __shared__ float partials[32];
+    __shared__ float partials[THREADS / 32];
     const int d = threadIdx.x;
     for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
-        const int pos = pos_dev[int64_t(step_idx) * int64_t(pos_stride)];
+        const int pos = __ldg(pos_dev + int64_t(step_idx) * int64_t(pos_stride));
         if (pos >= 0 && pos < max_cells) {
             const float* raw_step = raw + std::size_t(step_idx) * D;
-            const int slot = pos % R;
-            float incoming = 0.0f;
-            if (d < D) {
-                incoming = __half2float(__float2half_rn(raw_step[d]));
-                if (slot < R - 1) tail[std::size_t(slot) * D + d] = incoming;
-            }
+            const int slot = pos & (R - 1);
+            const float incoming = __half2float(__float2half_rn(__ldg(raw_step + d)));
+            if (slot < R - 1) tail[std::size_t(slot) * D + d] = incoming;
             if (pos == 0 || slot == R - 1) {
-                float mean = 0.0f;
-                if (d < D) {
-                    float sum = pos == 0 ? incoming : tail[d];
+                float sum = pos == 0 ? incoming : tail[d];
 #pragma unroll
-                    for (int j = 1; j < R; ++j)
-                        sum = __fadd_rn(sum, pos == 0 || j == R - 1 ? incoming : tail[std::size_t(j) * D + d]);
-                    mean = __fmaf_rn(0.25f, sum, 0.0f);
-                }
+                for (int j = 1; j < R; ++j)
+                    sum = __fadd_rn(sum, pos == 0 || j == R - 1 ? incoming : tail[std::size_t(j) * D + d]);
+                const float mean = __fmaf_rn(0.25f, sum, 0.0f);
                 norm_scale_store(mean, gamma, epsilon, values, partials, d);
-                if (d < D) {
-                    const int64_t b = int64_t(pos) / R;
-                    const int64_t rope_pos64 = pos == 0 ? 0 : int64_t(pos_base) + int64_t(R) * b;
-                    const int rope_pos = static_cast<int>(rope_pos64);
-                    const float y = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low,
-                                                      corr_high, ext_factor, mscale, mtab, pos == 0, rt);
-                    pooled[std::size_t(b) * D + d] = y;
-                    if (pos == 0) dead[d] = y;
-                    else pooled[std::size_t(b + 1) * D + d] = dead[d];
-                    if (d == 0 && pos != 0) *block_pos = rope_pos;
-                }
+                const int64_t b = int64_t(pos) / R;
+                const int64_t rope_pos64 = pos == 0 ? 0 : int64_t(pos_base) + int64_t(R) * b;
+                const int rope_pos = static_cast<int>(rope_pos64);
+                const float y = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low,
+                                                  corr_high, ext_factor, mscale, mtab, pos == 0, rt);
+                pooled[std::size_t(b) * D + d] = y;
+                if (pos == 0) dead[d] = y;
+                else pooled[std::size_t(b + 1) * D + d] = dead[d];
+                if (d == 0 && pos != 0) *block_pos = rope_pos;
             }
         }
         if (n_steps > 1) __syncthreads();
@@ -130,8 +130,7 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
 }
 
 template <bool TAB>
-STRATA_IDX_LAUNCH_BOUNDS(THREADS, 2)
-__global__ void append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
+__global__ void __launch_bounds__(THREADS, 4) append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                         int pos_stride, int n_steps, int pos_base, const float* __restrict__ gamma, float epsilon,
                         float* __restrict__ tail, float* __restrict__ dead, float* __restrict__ pooled,
                         int32_t* __restrict__ block_pos, int max_cells, float theta_scale, float freq_scale,
@@ -142,15 +141,22 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
 }
 
 template <bool TAB>
-STRATA_IDX_LAUNCH_BOUNDS(THREADS, 2)
-__global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
+__global__ void __launch_bounds__(THREADS, 4) append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
                               float mscale, const int32_t* __restrict__ mtab, RopeTab rt) {
     const int i = blockIdx.x;
     float* tail = L.tail[i];
     if (L.tail_src[i] != nullptr) {
-        for (int j = threadIdx.x; j < (R - 1) * D; j += blockDim.x) tail[j] = L.tail_src[i][j];
+        const float* src = L.tail_src[i];
+        if ((((uintptr_t) tail | (uintptr_t) src) & 15u) == 0) {
+            constexpr int kVec4 = ((R - 1) * D) / 4;  // 96 float4s
+            if (threadIdx.x < kVec4) {
+                reinterpret_cast<float4*>(tail)[threadIdx.x] = __ldg(reinterpret_cast<const float4*>(src) + threadIdx.x);
+            }
+        } else {
+            for (int j = threadIdx.x; j < (R - 1) * D; j += THREADS) tail[j] = src[j];
+        }
         __syncthreads();
     }
     append_body<TAB>(raw0 + int64_t(i) * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
@@ -159,24 +165,19 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
 }
 
 template <bool TAB>
-STRATA_IDX_LAUNCH_BOUNDS(THREADS, 2)
-__global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
+__global__ void __launch_bounds__(THREADS, 4) append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
                              float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
                              const int32_t* __restrict__ mtab, RopeTab rt) {
     const int d = threadIdx.x;
     __shared__ float values[D];
-    __shared__ float partials[32];
-    float mean = 0.0f;
-    if (d < D) {
-        const float incoming = __half2float(__float2half_rn(raw[d]));
-        float sum = incoming;
+    __shared__ float partials[THREADS / 32];
+    const float incoming = __half2float(__float2half_rn(__ldg(raw + d)));
+    float sum = incoming;
 #pragma unroll
-        for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, incoming);
-        mean = __fmaf_rn(0.25f, sum, 0.0f);
-    }
+    for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, incoming);
+    const float mean = __fmaf_rn(0.25f, sum, 0.0f);
     norm_scale_store(mean, gamma, epsilon, values, partials, d);
-    if (d >= D) return;
     const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                       mtab, true, rt);
     pooled[d] = y;
@@ -184,8 +185,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
 }
 
 template <bool TAB>
-STRATA_IDX_LAUNCH_BOUNDS(THREADS, 2)
-__global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
+__global__ void __launch_bounds__(THREADS, 4) append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                               int64_t first_block, int64_t last_block, float theta_scale, float freq_scale,
@@ -194,39 +194,33 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
     const int64_t b = first_block + int64_t(blockIdx.x);
     const int d = threadIdx.x;
     __shared__ float values[D];
-    __shared__ float partials[32];
-    float mean = 0.0f;
-    if (d < D) {
-        auto key = [&](int j) -> float {
-            const int64_t cell = b * R + j;
-            return cell >= p0 ? __half2float(__float2half_rn(raw[std::size_t(cell - p0) * D + d]))
-                              : tail[std::size_t(j) * D + d];
-        };
-        float sum = key(0);
+    __shared__ float partials[THREADS / 32];
+    auto key = [&](int j) -> float {
+        const int64_t cell = b * R + j;
+        return cell >= p0 ? __half2float(__float2half_rn(__ldg(raw + std::size_t(cell - p0) * D + d)))
+                          : __ldg(tail + std::size_t(j) * D + d);
+    };
+    float sum = key(0);
 #pragma unroll
-        for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, key(j));
-        mean = __fmaf_rn(0.25f, sum, 0.0f);
-    }
+    for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, key(j));
+    const float mean = __fmaf_rn(0.25f, sum, 0.0f);
     norm_scale_store(mean, gamma, epsilon, values, partials, d);
-    if (d >= D) return;
     const int64_t rope_pos64 = int64_t(pos_base) + int64_t(R) * b;
     const int rope_pos = static_cast<int>(rope_pos64);
     pooled[std::size_t(b) * D + d] = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
                                                        ext_factor, mscale, mtab, false, rt);
     if (b == last_block) {
-        pooled[std::size_t(b + 1) * D + d] = dead[d];
+        pooled[std::size_t(b + 1) * D + d] = __ldg(dead + d);
         if (d == 0) *block_pos = rope_pos;
     }
 }
 
-STRATA_IDX_LAUNCH_BOUNDS(D, 2)
-__global__ void append_tail(const float* __restrict__ raw, int64_t n, int64_t p0, float* __restrict__ tail) {
+__global__ void __launch_bounds__(D, 4) append_tail(const float* __restrict__ raw, int64_t n, int64_t p0, float* __restrict__ tail) {
     const int s = blockIdx.x, d = threadIdx.x;
-    if (d >= D) return;
     const int64_t last = p0 + n - 1;
     const int64_t cell = last - ((last % R) - s + R) % R;
     if (cell < p0) return;
-    tail[std::size_t(s) * D + d] = __half2float(__float2half_rn(raw[std::size_t(cell - p0) * D + d]));
+    tail[std::size_t(s) * D + d] = __half2float(__float2half_rn(__ldg(raw + std::size_t(cell - p0) * D + d)));
 }
 
 struct Span { const void* p; std::size_t n; };

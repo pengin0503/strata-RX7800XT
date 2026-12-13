@@ -13,7 +13,9 @@ import argparse
 import csv
 import io
 import json
+import math
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -24,6 +26,8 @@ THERMAL_LIMITS_C: dict[str, dict[str, float]] = {
     "cpu_9700x": {"tctl": 90.0},
     "igpu_gfx1036": {"edge": 80.0},
     "dgpu_gfx1101": {"edge": 85.0, "junction": 105.0, "mem": 95.0},
+    "dgpu_nvidia_rtx3060": {"edge": 83.0},
+    "dgpu_nvidia": {"edge": 83.0},
 }
 
 DEFAULT_JPY_PER_KWH: float = 31.0
@@ -106,20 +110,29 @@ class AnalysisReport:
     cost: CostReport
 
 
+def _first_not_none(*values: float | None) -> float | None:
+    for v in values:
+        if v is not None:
+            return v
+    return None
+
+
 def _parse_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
     if isinstance(value, dict):
         return _parse_float(value.get("value")) if "value" in value else None
     if isinstance(value, str):
         cleaned = value.strip()
-        if cleaned.lower() in _NA_TOKENS:
+        if cleaned.lower() in _NA_TOKENS or "not supported" in cleaned.lower():
             return None
         match = _NUMBER_RE.search(cleaned)
         if match:
-            return float(match.group(0))
+            fval = float(match.group(0))
+            return fval if math.isfinite(fval) else None
     return None
 
 
@@ -158,6 +171,10 @@ def _classify_gpu_role(
     power_w: float | None = None,
 ) -> str:
     combined = f"{name} {arch}".lower()
+    if any(k in combined for k in ("nvidia", "geforce", "rtx", "quadro", "tesla", "sm_")):
+        if "3060" in combined or "sm_86" in combined:
+            return "dgpu_nvidia_rtx3060"
+        return "dgpu_nvidia"
     if any(k in combined for k in ("gfx1036", "igpu", "raphael", "granite ridge")):
         return "igpu_gfx1036"
     if any(k in combined for k in ("gfx1101", "7800", "navi 32", "navi32")):
@@ -196,17 +213,17 @@ def _extract_amd_smi_power(entry: dict[str, Any]) -> float | None:
 def _extract_amd_smi_temps(entry: dict[str, Any]) -> tuple[float | None, float | None, float | None]:
     temp_obj = entry.get("temperature")
     source = temp_obj if isinstance(temp_obj, dict) else entry
-    edge = _parse_float(source.get("edge")) or _parse_float(entry.get("temp_edge"))
-    junction = (
-        _parse_float(source.get("junction"))
-        or _parse_float(source.get("hotspot"))
-        or _parse_float(entry.get("temp_junction"))
-        or _parse_float(entry.get("temp_hotspot"))
+    edge = _first_not_none(_parse_float(source.get("edge")), _parse_float(entry.get("temp_edge")))
+    junction = _first_not_none(
+        _parse_float(source.get("junction")),
+        _parse_float(source.get("hotspot")),
+        _parse_float(entry.get("temp_junction")),
+        _parse_float(entry.get("temp_hotspot")),
     )
-    mem = (
-        _parse_float(source.get("mem"))
-        or _parse_float(source.get("memory"))
-        or _parse_float(entry.get("temp_mem"))
+    mem = _first_not_none(
+        _parse_float(source.get("mem")),
+        _parse_float(source.get("memory")),
+        _parse_float(entry.get("temp_mem")),
     )
     return edge, junction, mem
 
@@ -370,9 +387,15 @@ def parse_sensors_json(raw_data: Any) -> SensorsSummary:
             )
         elif lower_chip.startswith("amdgpu-pci-"):
             edge_c = _extract_sensor_input(chip_body.get("edge"))
-            junction_c = _extract_sensor_input(chip_body.get("junction")) or _extract_sensor_input(chip_body.get("hotspot"))
+            junction_c = _first_not_none(
+                _extract_sensor_input(chip_body.get("junction")),
+                _extract_sensor_input(chip_body.get("hotspot")),
+            )
             mem_c = _extract_sensor_input(chip_body.get("mem"))
-            power_w = _extract_sensor_input(chip_body.get("PPT")) or _extract_sensor_input(chip_body.get("power1"))
+            power_w = _first_not_none(
+                _extract_sensor_input(chip_body.get("PPT")),
+                _extract_sensor_input(chip_body.get("power1")),
+            )
             role = _classify_gpu_role(name=chip_name, temp_junction_c=junction_c, temp_mem_c=mem_c, power_w=power_w)
             summary.gpus.append(
                 GpuSensorMetric(
@@ -402,6 +425,9 @@ def evaluate_thermal_gate(gpus: list[GpuMetric], sensors: SensorsSummary) -> tup
         label = f"{gpu.name} ({gpu.arch})"
         if gpu.role == "igpu_gfx1036":
             _add(label, "edge", gpu.temp_edge_c, THERMAL_LIMITS_C["igpu_gfx1036"]["edge"], gpu.source)
+        elif gpu.role in ("dgpu_nvidia_rtx3060", "dgpu_nvidia"):
+            limits = THERMAL_LIMITS_C[gpu.role]
+            _add(label, "edge", gpu.temp_edge_c, limits["edge"], gpu.source)
         else:
             limits = THERMAL_LIMITS_C["dgpu_gfx1101"]
             _add(label, "edge", gpu.temp_edge_c, limits["edge"], gpu.source)
@@ -429,12 +455,55 @@ def resolve_gpu_power_w(gpus: list[GpuMetric], sensors: SensorsSummary) -> float
     return sum(sensor_powers) if sensor_powers else 0.0
 
 
+def parse_nvidia_smi_csv(csv_text: str) -> list[GpuMetric]:
+    """Parse `nvidia-smi --query-gpu=index,name,power.draw,temperature.gpu,memory.used,utilization.gpu --format=csv,noheader,nounits`."""
+    metrics: list[GpuMetric] = []
+    for idx, raw_line in enumerate(csv_text.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Skip header line if caller passed CSV with header
+        if line.lower().startswith("index,") or "power.draw" in line.lower():
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        gpu_id = parts[0] or str(idx)
+        name = parts[1] or f"NVIDIA GPU {gpu_id}"
+        power_w = _parse_float(parts[2]) if len(parts) >= 3 else None
+        temp_c = _parse_float(parts[3]) if len(parts) >= 4 else None
+        vram_used_mb = _parse_vram_mb(parts[4]) if len(parts) >= 5 else None
+        util_pct = _parse_float(parts[5]) if len(parts) >= 6 else None
+        role = _classify_gpu_role(name=name, arch="sm_86" if "3060" in name else "cuda", power_w=power_w)
+        metrics.append(
+            GpuMetric(
+                gpu_id=f"nv{gpu_id}",
+                name=name,
+                arch="sm_86" if "3060" in name else "cuda",
+                role=role,
+                power_w=power_w,
+                temp_edge_c=temp_c,
+                vram_used_mb=vram_used_mb,
+                gfx_activity_pct=util_pct,
+                source="nvidia-smi-csv",
+            )
+        )
+    return metrics
+
+
 def calculate_electricity_cost(
     gpu_power_w: float,
     system_overhead_w: float = DEFAULT_SYSTEM_OVERHEAD_W,
     jpy_per_kwh: float = DEFAULT_JPY_PER_KWH,
     tok_s: float | None = None,
 ) -> CostReport:
+    if not math.isfinite(gpu_power_w) or not math.isfinite(system_overhead_w) or not math.isfinite(jpy_per_kwh):
+        raise ValueError("Power and electricity rate inputs must be finite numbers.")
+    gpu_power_w = max(0.0, float(gpu_power_w))
+    system_overhead_w = max(0.0, float(system_overhead_w))
+    jpy_per_kwh = max(0.0, float(jpy_per_kwh))
+    if tok_s is not None and not math.isfinite(tok_s):
+        tok_s = None
     total_wall_w = gpu_power_w + system_overhead_w
     kwh_per_hour = total_wall_w / 1000.0
     jpy_per_hour = kwh_per_hour * jpy_per_kwh
@@ -497,10 +566,47 @@ def get_dry_run_samples() -> tuple[dict[str, Any], dict[str, Any]]:
     return amd_smi_sample, sensors_sample
 
 
-def collect_live_data() -> tuple[list[GpuMetric], SensorsSummary]:
-    smi_proc = subprocess.run(["amd-smi", "metric", "--json"], capture_output=True, text=True, check=True)
-    sensors_proc = subprocess.run(["sensors", "-j"], capture_output=True, text=True, check=True)
-    return parse_amd_smi_json(smi_proc.stdout), parse_sensors_json(sensors_proc.stdout)
+def collect_live_data(timeout: float = 10.0) -> tuple[list[GpuMetric], SensorsSummary]:
+    smi_proc = subprocess.run(
+        ["amd-smi", "metric", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=True,
+    )
+    sensors_proc = subprocess.run(
+        ["sensors", "-j"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=True,
+    )
+    gpus = parse_amd_smi_json(smi_proc.stdout)
+    nv_bin = shutil.which("nvidia-smi")
+    if nv_bin:
+        try:
+            nv_proc = subprocess.run(
+                [
+                    nv_bin,
+                    "--query-gpu=index,name,power.draw,temperature.gpu,memory.used,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+            if nv_proc.returncode == 0 and nv_proc.stdout.strip():
+                gpus.extend(parse_nvidia_smi_csv(nv_proc.stdout))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return gpus, parse_sensors_json(sensors_proc.stdout)
 
 
 def format_markdown(report: AnalysisReport) -> str:
@@ -555,13 +661,14 @@ def format_json(report: AnalysisReport) -> str:
         "sensors": asdict(report.sensors),
         "cost": asdict(report.cost),
     }
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="ROCm 10.2 power, thermal gate & JPY electricity cost analyzer.")
     p.add_argument("--amd-smi-json", type=Path, help="Path to amd-smi --json output")
     p.add_argument("--amd-smi-csv", type=Path, help="Path to amd-smi --csv output")
+    p.add_argument("--nvidia-smi-csv", type=Path, help="Optional path to nvidia-smi CSV output (secondary CUDA GPU)")
     p.add_argument("--sensors-json", type=Path, help="Path to sensors -j output")
     p.add_argument("--live", action="store_true", help="Run live amd-smi metric --json and sensors -j")
     p.add_argument("--dry-run", action="store_true", help="Use built-in RX 7800 XT + 9700X sample")
@@ -578,7 +685,15 @@ def main(argv: list[str] | None = None) -> int:
     gpus: list[GpuMetric] = []
     sensors = SensorsSummary()
 
-    if args.dry_run or not any((args.amd_smi_json, args.amd_smi_csv, args.sensors_json, args.live)):
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+    if args.dry_run or not any((args.amd_smi_json, args.amd_smi_csv, args.nvidia_smi_csv, args.sensors_json, args.live)):
         smi_sample, sensors_sample = get_dry_run_samples()
         gpus = parse_amd_smi_json(smi_sample)
         sensors = parse_sensors_json(sensors_sample)
@@ -589,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
             gpus.extend(parse_amd_smi_json(args.amd_smi_json.read_text(encoding="utf-8")))
         if args.amd_smi_csv:
             gpus.extend(parse_amd_smi_csv(args.amd_smi_csv.read_text(encoding="utf-8")))
+        if args.nvidia_smi_csv:
+            gpus.extend(parse_nvidia_smi_csv(args.nvidia_smi_csv.read_text(encoding="utf-8")))
         if args.sensors_json:
             sensors = parse_sensors_json(args.sensors_json.read_text(encoding="utf-8"))
 

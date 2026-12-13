@@ -4,10 +4,13 @@
  * (`strata-memory`) to the Agent Harness. Proxies calls to the host's `/api/internal/memory/call`
  * loopback endpoint with a per-launch 256-bit bearer token.
  */
-import { createInterface } from 'node:readline';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const API_BASE = process.env.STRATA_MEMORY_API || '';
 const TOKEN = process.env.STRATA_MEMORY_TOKEN || '';
+const LOOPBACK_HOST = /^(?:localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|\[::1\]|::1)$/i;
+const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024;
 
 export const STRATA_MEMORY_TOOLS = [
   {
@@ -88,39 +91,96 @@ export const STRATA_MEMORY_TOOLS = [
   },
 ];
 
-function write(msg) {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
+const TOOL_NAMES = new Set(STRATA_MEMORY_TOOLS.map(t => t.name));
+
+function resolveLoopbackBase(rawBase) {
+  let u;
+  try { u = new URL(rawBase); } catch { return null; }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !LOOPBACK_HOST.test(u.hostname)) return null;
+  return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
 }
 
 async function callHostTool(name, args) {
+  if (typeof name !== 'string' || !TOOL_NAMES.has(name)) {
+    throw new Error(`Unknown memory tool: ${String(name ?? '')}`);
+  }
   if (!API_BASE || !TOKEN) {
     throw new Error('Strata cognitive memory bridge is not configured on this host.');
   }
-  const response = await fetch(`${API_BASE}/call`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${TOKEN}`,
-    },
-    body: JSON.stringify({ name, args: args ?? {} }),
-    signal: AbortSignal.timeout(30_000),
-  });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(body?.error || `Memory tool failed (${response.status}).`);
+  const base = resolveLoopbackBase(API_BASE);
+  if (!base) {
+    throw new Error('Strata cognitive memory bridge endpoint must be a loopback HTTP(S) URL.');
   }
-  return { content: [{ type: 'text', text: String(body.text ?? 'Done.') }] };
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 30_000);
+  timer.unref?.();
+  try {
+    const response = await fetch(`${base}/call`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${TOKEN}`,
+      },
+      body: JSON.stringify({ name, args: args && typeof args === 'object' && !Array.isArray(args) ? args : {} }),
+      signal: ac.signal,
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(body?.error || `Memory tool failed (${response.status}).`);
+    }
+    return { content: [{ type: 'text', text: String(body.text ?? 'Done.') }] };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('strata-memory-mcp.mjs')) {
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', async line => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let req;
-    try { req = JSON.parse(trimmed); } catch { return; }
-    if (req.id === undefined || req.id === null) return;
+const isEntrypoint = Boolean(process.argv[1]) && (
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href ||
+  process.argv[1].endsWith('strata-memory-mcp.mjs')
+);
 
+if (isEntrypoint) {
+  let useContentLength = false;
+  let buffer = Buffer.alloc(0);
+  let inFlight = 0;
+  let stdinClosed = false;
+
+  process.stdout.on('error', err => {
+    if (err?.code === 'EPIPE') process.exit(0);
+  });
+
+  function write(msg) {
+    const json = JSON.stringify(msg);
+    if (useContentLength) {
+      process.stdout.write(`Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n${json}`);
+    } else {
+      process.stdout.write(`${json}\n`);
+    }
+  }
+
+  function maybeExit() {
+    if (!stdinClosed || inFlight !== 0) return;
+    process.exitCode = 0;
+    process.stdout.write('', () => process.exit(0));
+  }
+
+  async function handleMessage(raw) {
+    let req;
+    try { req = JSON.parse(raw); } catch {
+      write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
+    }
+    if (!req || typeof req !== 'object' || Array.isArray(req)) {
+      write({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+      return;
+    }
+    if (req.id === undefined || req.id === null) return;
+    if (typeof req.method !== 'string') {
+      write({ jsonrpc: '2.0', id: req.id, error: { code: -32600, message: 'Invalid Request' } });
+      return;
+    }
+
+    inFlight += 1;
     try {
       if (req.method === 'initialize') {
         write({
@@ -174,6 +234,62 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
       write({ jsonrpc: '2.0', id: req.id, error: { code: -32601, message: `Method not found: ${req.method}` } });
     } catch (err) {
       write({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: String(err?.message ?? err) } });
+    } finally {
+      inFlight -= 1;
+      maybeExit();
     }
+  }
+
+  function drainBuffer() {
+    while (buffer.length > 0) {
+      if (useContentLength) {
+        let start = 0;
+        while (start < buffer.length && (buffer[start] === 0x0d || buffer[start] === 0x0a)) start += 1;
+        if (start > 0) buffer = buffer.subarray(start);
+        if (buffer.length === 0) return;
+      }
+      const head = buffer.subarray(0, Math.min(buffer.length, 64)).toString('ascii');
+      if (useContentLength || /^(?:Content-Length|Content-Type):/i.test(head)) {
+        const sep = buffer.indexOf('\r\n\r\n');
+        if (sep === -1) return;
+        const headers = buffer.subarray(0, sep).toString('ascii');
+        const match = /(?:^|\r\n)Content-Length:\s*(\d+)(?:\r\n|$)/i.exec(headers);
+        if (!match) {
+          buffer = buffer.subarray(sep + 4);
+          write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid Content-Length header' } });
+          continue;
+        }
+        const bodyLen = Number(match[1]);
+        if (!Number.isSafeInteger(bodyLen) || bodyLen < 0 || bodyLen > MAX_MCP_BODY_BYTES) {
+          buffer = buffer.subarray(sep + 4);
+          write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Content-Length out of range' } });
+          continue;
+        }
+        const totalLen = sep + 4 + bodyLen;
+        if (buffer.length < totalLen) return;
+        useContentLength = true;
+        const body = buffer.subarray(sep + 4, totalLen).toString('utf8');
+        buffer = buffer.subarray(totalLen);
+        void handleMessage(body);
+        continue;
+      }
+      const nl = buffer.indexOf(0x0a);
+      if (nl === -1) return;
+      const line = buffer.subarray(0, nl).toString('utf8').trim();
+      buffer = buffer.subarray(nl + 1);
+      if (line) void handleMessage(line);
+    }
+  }
+
+  process.stdin.on('data', chunk => {
+    buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    drainBuffer();
+  });
+  process.stdin.on('end', () => {
+    const trailing = buffer.toString('utf8').trim();
+    buffer = Buffer.alloc(0);
+    if (trailing && !/^Content-Length:/i.test(trailing)) void handleMessage(trailing);
+    stdinClosed = true;
+    maybeExit();
   });
 }

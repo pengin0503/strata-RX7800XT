@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -115,7 +116,9 @@ int ragged_rows(const Case& cs, long long n_out) {
     check(cudaMemcpy(d_scales, scales.data(), scales.size() * 4, cudaMemcpyHostToDevice), "rcs");
     check(cudaMemcpy(d_offs, offs.data(), offs.size() * 4, cudaMemcpyHostToDevice), "rco");
     strata::kernels::quantize_q8_K(d_xf, d_xk, n_in, nullptr);
+    check(cudaGetLastError(), "rquant_q8k");
     strata::kernels::quantize_q8_0(d_xf, d_x0, n_in, nullptr);
+    check(cudaGetLastError(), "rquant_q80");
     check(cudaMemcpy(xk.data(), d_xk, xk.size(), cudaMemcpyDeviceToHost), "rcxk");
     check(cudaMemcpy(x0.data(), d_x0, x0.size(), cudaMemcpyDeviceToHost), "rcx0");
 
@@ -151,20 +154,23 @@ int ragged_rows(const Case& cs, long long n_out) {
         else
             strata::kernels::s_gemv_q8_0_split(d_x0, d_codes, d_scales, cs.has_offset ? d_offs : nullptr, d_y, n_in,
                                                n_out, f, nullptr);
+        check(cudaGetLastError(), "ragged split launch");
         check(cudaDeviceSynchronize(), "ragged split");
         std::vector<uint32_t> got_bits(sentinel.size());
         check(cudaMemcpy(got_bits.data(), d_y, got_bits.size() * 4, cudaMemcpyDeviceToHost), "rcy");
         double m = 0, d = 0;
+        bool finite = true;
         for (long long o = 0; o < n_out; ++o) {
             float v;
             std::memcpy(&v, &got_bits[(size_t) o], 4);
+            if (!std::isfinite(v) || !std::isfinite(want[(size_t) o])) finite = false;
             m += mag[(size_t) o];
             d += std::fabs((double) want[(size_t) o] - (double) v);
         }
         long long touched = 0;
         for (long long o = n_out; o < n_out + guard; ++o) touched += got_bits[(size_t) o] != 0x7FC0DEADu;
         const double rel = d / (m > 1e-30 ? m : 1e-30);
-        const bool ok = rel <= 1e-5 && touched == 0;
+        const bool ok = finite && rel <= 1e-5 && touched == 0;
         std::printf("  %-28s %s n_out %3lld: rel %.3e, guard words written %lld  %s\n", cs.what,
                     kind == 0 ? "Q8_K" : "Q8_0", n_out, rel, touched, ok ? "ok" : "*** WRONG ***");
         if (!ok) ++bad;
@@ -181,6 +187,11 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
         else { std::fprintf(stderr, "usage: s_gemv_q8k_parity [--selftest]\n"); return 2; }
+    }
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("SKIP: no CUDA/HIP device available\n");
+        return 77;
     }
     int bad = 0;
 
@@ -224,6 +235,7 @@ int main(int argc, char** argv) {
         check(cudaMalloc(&d_xq, xq8k.size()), "xq");
         check(cudaMemcpy(d_xf, xf.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice), "cxf");
         strata::kernels::quantize_q8_K(d_xf, d_xq, n_in, nullptr);
+        check(cudaGetLastError(), "quant_q8k");
         check(cudaMemcpy(xq8k.data(), d_xq, xq8k.size(), cudaMemcpyDeviceToHost), "cxq");
 
         // ---- host reference in double, over the same bytes
@@ -249,21 +261,32 @@ int main(int argc, char** argv) {
         std::vector<float> naive((size_t) n_out), warp((size_t) n_out);
         strata::kernels::s_gemv_q8k(d_xq, d_codes, d_scales, cs.has_offset ? d_offs : nullptr, d_y, n_in, n_out,
                                     f, nullptr);
+        check(cudaGetLastError(), "s_gemv_q8k launch");
         check(cudaMemcpy(naive.data(), d_y, (size_t) n_out * 4, cudaMemcpyDeviceToHost), "cy1");
         strata::kernels::s_gemv_q8k_split(d_xq, d_codes, d_scales, cs.has_offset ? d_offs : nullptr, d_y, n_in,
                                           n_out, f, nullptr);
+        check(cudaGetLastError(), "s_gemv_q8k_split launch");
         check(cudaMemcpy(warp.data(), d_y, (size_t) n_out * 4, cudaMemcpyDeviceToHost), "cy2");
 
         double mag = 0, d1 = 0, d2 = 0;
+        bool finite_q8k = true;
         for (long long o = 0; o < n_out; ++o) {
+            if (!std::isfinite(naive[(size_t) o]) || !std::isfinite(warp[(size_t) o]) ||
+                !std::isfinite(want[(size_t) o])) {
+                finite_q8k = false;
+            }
             mag += std::fabs((double) want[(size_t) o]);
             d1 += std::fabs((double) want[(size_t) o] - (double) naive[(size_t) o]);
             d2 += std::fabs((double) want[(size_t) o] - (double) warp[(size_t) o]);
         }
-        std::printf("  %-28s naive %.3e   warp %.3e\n", cs.what, d1 / mag, d2 / mag);
+        const double safe_mag = mag > 1e-30 ? mag : 1e-30;
+        std::printf("  %-28s naive %.3e   warp %.3e\n", cs.what, d1 / safe_mag, d2 / safe_mag);
         // The kernel accumulates in f32, the reference in f64, over 512 terms with values of similar size.
         // 1e-5 is the arithmetic's floor, not a structural allowance.
-        if (!(d1 / mag <= 1e-5 && d2 / mag <= 1e-5)) { std::printf("    *** over 1e-5 ***\n"); ++bad; }
+        if (!(finite_q8k && d1 / safe_mag <= 1e-5 && d2 / safe_mag <= 1e-5)) {
+            std::printf("    *** over 1e-5 ***\n");
+            ++bad;
+        }
 
         // ---- 2b. THE Q8_0 ACTIVATION, on the SAME weight planes.  `s_gemv_q8_0_split` exists because the
         // legacy block formats want Q8_0 and `ffn_down_shexp` cannot use Q8_K at all (n_in = 640 is not a
@@ -274,6 +297,7 @@ int main(int argc, char** argv) {
             uint8_t* d_x0 = nullptr;
             check(cudaMalloc(&d_x0, xq0.size()), "x0");
             strata::kernels::quantize_q8_0(d_xf, d_x0, n_in, nullptr);
+            check(cudaGetLastError(), "quant_q80");
             check(cudaMemcpy(xq0.data(), d_x0, xq0.size(), cudaMemcpyDeviceToHost), "cx0");
 
             // the host reference over the SAME Q8_0 bytes, with the same weight decode
@@ -292,15 +316,19 @@ int main(int argc, char** argv) {
             }
             strata::kernels::s_gemv_q8_0_split(d_x0, d_codes, d_scales, cs.has_offset ? d_offs : nullptr, d_y,
                                                n_in, n_out, f, nullptr);
+            check(cudaGetLastError(), "s_gemv_q8_0_split launch");
             std::vector<float> got0((size_t) n_out);
             check(cudaMemcpy(got0.data(), d_y, (size_t) n_out * 4, cudaMemcpyDeviceToHost), "cy0");
             double m0 = 0, dd0 = 0;
+            bool finite_q80 = true;
             for (long long o = 0; o < n_out; ++o) {
+                if (!std::isfinite(got0[(size_t) o]) || !std::isfinite(want0[(size_t) o])) finite_q80 = false;
                 m0 += std::fabs((double) want0[(size_t) o]);
                 dd0 += std::fabs((double) want0[(size_t) o] - (double) got0[(size_t) o]);
             }
-            std::printf("  %-28s Q8_0 act %.3e\n", cs.what, dd0 / (m0 > 1e-30 ? m0 : 1e-30));
-            if (!(dd0 / (m0 > 1e-30 ? m0 : 1e-30) <= 1e-5)) {
+            const double safe_m0 = m0 > 1e-30 ? m0 : 1e-30;
+            std::printf("  %-28s Q8_0 act %.3e\n", cs.what, dd0 / safe_m0);
+            if (!(finite_q80 && dd0 / safe_m0 <= 1e-5)) {
                 std::printf("    *** the Q8_0 activation loader is WRONG ***\n");
                 ++bad;
             }
@@ -317,12 +345,16 @@ int main(int argc, char** argv) {
             std::vector<float> fp16out((size_t) n_out);
             strata::kernels::s_gemv(d_x16, d_codes, d_scales, cs.has_offset ? d_offs : nullptr, d_y, n_in, n_out,
                                     f);
+            check(cudaGetLastError(), "s_gemv fp16 launch");
             check(cudaMemcpy(fp16out.data(), d_y, (size_t) n_out * 4, cudaMemcpyDeviceToHost), "cy3");
             double dd = 0;
-            for (long long o = 0; o < n_out; ++o)
+            bool finite_fp16 = true;
+            for (long long o = 0; o < n_out; ++o) {
+                if (!std::isfinite(fp16out[(size_t) o])) finite_fp16 = false;
                 dd += std::fabs((double) naive[(size_t) o] - (double) fp16out[(size_t) o]);
-            const double rel = dd / mag;
-            const bool visible = rel > 1e-3;
+            }
+            const double rel = dd / safe_mag;
+            const bool visible = finite_fp16 && rel > 1e-3;
             std::printf("      %-24s %s (%.4f%% apart, tolerance 0.1%%)\n", "Q8_K vs fp16 activation",
                         visible ? "yes" : "*** NO ***", rel * 100);
             if (!visible) ++bad;

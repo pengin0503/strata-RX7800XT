@@ -116,6 +116,8 @@ class LaunchMonitor(MonitorApp):
             pass
 
     def _ask_from_thread(self, question: str, default: bool) -> bool:
+        if self.closing:
+            return default
         box: dict = {}
         done = threading.Event()
 
@@ -123,14 +125,23 @@ class LaunchMonitor(MonitorApp):
             def got(choice: str | None) -> None:
                 box["yes"] = choice == "yes"
                 done.set()
-            self.push_screen(ConfirmScreen(question, "An engine update needs the model stopped first. Nothing is changed unless you choose Yes.",
-                                           [("yes", "Yes"), ("no", "No")]), got)
-        self.call_from_thread(show)
-        done.wait()
+            try:
+                self.push_screen(ConfirmScreen(question, "An engine update needs the model stopped first. Nothing is changed unless you choose Yes.",
+                                               [("yes", "Yes"), ("no", "No")]), got)
+            except Exception:                    # noqa: BLE001 - never leave worker thread waiting forever
+                done.set()
+        try:
+            self.call_from_thread(show)
+        except Exception:                        # noqa: BLE001 - monitor closed before prompt could open
+            return default
+        while not done.wait(0.25):
+            if self.closing:
+                return default
         return bool(box.get("yes", default))
 
     def _update_worker(self) -> None:
         from strata_control import engine_update, updater
+        text = ""
         try:
             self._say_line("Checking for a newer engine...")
             out = engine_update.run_flow(ask=self._ask_from_thread, say=self._say_line)
@@ -139,7 +150,8 @@ class LaunchMonitor(MonitorApp):
             text = str(exc)
         except Exception as exc:                 # noqa: BLE001 - a sentence, never a trace
             text = f"The update did not run: {exc}"
-        self.updating = False
+        finally:
+            self.updating = False
 
         def finish() -> None:
             self.selection_notice = text
@@ -240,9 +252,9 @@ class LaunchMonitor(MonitorApp):
     def _rendered(self) -> dict:
         h = self._harness()
         key = self.info.get("key") or ""
-        if not self.info.get("model"):
-            self.info["model"] = ((self.latest or {}).get("model") or {}).get("id") or "strata"
-        return harness.render(h, harness.target(self.info["url"], key, self.info.get("model") or ((self.latest or {}).get("model") or {}).get("id") or "strata", self.info.get("context")))
+        model = self.info.get("model") or ((self.latest or {}).get("model") or {}).get("id") or "strata"
+        self.info["model"] = model
+        return harness.render(h, harness.target(self.info.get("url", ""), key, model, self.info.get("context")))
 
     def _copy(self) -> None:
         out = self._rendered()
@@ -272,7 +284,7 @@ class LaunchMonitor(MonitorApp):
                 try:
                     r = harness.write_file(f)
                     lines.append(f"{r['action']} {r['path']}" + (f" (backup {r['backup']})" if r["backup"] else ""))
-                except OSError as e:
+                except (OSError, ValueError) as e:
                     lines.append(f"could not write {f['path']}: {e}")
             self.notice = "; ".join(lines)
             self._paint()
@@ -283,17 +295,23 @@ class LaunchMonitor(MonitorApp):
 
     def _check(self) -> None:
         h = self._harness()
+        if self.check_results.get(h.id) == "running":
+            return
         self.check_results[h.id] = "running"
         self.notice = "Checking: one prompt and one tool call. This can take a minute on a big model."
         self._paint()
         key = self.info.get("key") or ""
-        url = self.info["url"]
+        url = self.info.get("url", "")
         model = self.info.get("model") or "strata"
 
         def work() -> None:
-            res = check.run_checks(h.id, url, key, model)
-            self.check_results[h.id] = res
-            self.notice = "Checked: " + ("both worked." if all(c.ok for c in res) else "something did not work; see the lines below the setup.")
+            try:
+                res = check.run_checks(h.id, url, key, model)
+                self.check_results[h.id] = res
+                self.notice = "Checked: " + ("both worked." if all(c.ok for c in res) else "something did not work; see the lines below the setup.")
+            except Exception as exc:                         # noqa: BLE001 - never leave check stuck in 'running'
+                self.check_results.pop(h.id, None)
+                self.notice = f"! Check failed: {exc}"
             try:
                 self.call_from_thread(self._paint)
             except Exception:                                # noqa: BLE001
@@ -363,8 +381,9 @@ class LaunchMonitor(MonitorApp):
         bold_accent = f"bold {accent}".strip()
         state = {"connected": "[LIVE]", "stale": "[STALE]", "connecting": "[CONNECTING]", "disconnected": "[DISCONNECTED]",
                  "auth_required": "[AUTH REQUIRED]"}.get(self.connection_state, "[LIVE]")
+        url = self.info.get("url", "")
         t = Text(no_wrap=True, overflow="crop")
-        head = f"STRATA  Connect   {self.info['url']}"
+        head = f"STRATA  Connect   {url}"
         if len(head) + len(state) + 2 <= width:
             t.append(head, style=bold_accent)
             t.append(" " * max(2, width - len(head) - len(state)) + state + "\n", style=bold_accent)
@@ -376,16 +395,16 @@ class LaunchMonitor(MonitorApp):
         key = self.info.get("key") or ""
         shown = key if self.show_key else (key[:10] + g.mask * 4 if key else "off")
         if compact:
-            t.append(self.fit(f"Connect an app  {self.info['url']}/v1  key {shown} (k {'hide' if self.show_key else 'show'})", width) + "\n", style=bold_accent)
+            t.append(self.fit(f"Connect an app  {url}/v1  key {shown} (k {'hide' if self.show_key else 'show'})", width) + "\n", style=bold_accent)
         else:
             t.append("Connect an app", style=bold_accent)
-            line = f"     URL {self.info['url']}/v1    model {self.info.get('model') or 'strata'}    key {shown}  "
+            line = f"     URL {url}/v1    model {self.info.get('model') or 'strata'}    key {shown}  "
             if len(line) > width - 9:                        # too long for the line: the model name goes, the address and the key stay
-                line = f"     URL {self.info['url']}/v1    key {shown}  "
+                line = f"     URL {url}/v1    key {shown}  "
             t.append(self.fit(line, width - 9))
             t.append("(k hide)" if self.show_key else "(k show)", style=mute)
             t.append("\n")
-            t.append(self.fit(f"     Claude Code and other Anthropic apps use {self.info['url']} (no /v1)", width) + "\n", style=mute)
+            t.append(self.fit(f"     Claude Code and other Anthropic apps use {url} (no /v1)", width) + "\n", style=mute)
             for u in self.info.get("urls", [])[1:]:
                 t.append(self.fit(f"     also reachable at {u}/v1", width) + "\n", style=mute)
         # columns by width: App | Works with | Vendor tested | This server (the narrow ones drop "Works with", then "Vendor tested")

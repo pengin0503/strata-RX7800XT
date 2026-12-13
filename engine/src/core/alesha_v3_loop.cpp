@@ -6,8 +6,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
+#include <string_view>
 #include <variant>
 
 namespace strata::loop::alesha_v3 {
@@ -50,8 +52,10 @@ public:
     }
 
 private:
+    static constexpr int kMaxDepth = 64;
     std::string s_;
     size_t pos_ = 0;
+    int depth_ = 0;
 
     void skip_ws() {
         while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
@@ -61,8 +65,13 @@ private:
         skip_ws();
         if (pos_ >= s_.size()) { err = "unexpected end of JSON"; return false; }
         const char c = s_[pos_];
-        if (c == '{') return parse_object(out, err);
-        if (c == '[') return parse_array(out, err);
+        if (c == '{' || c == '[') {
+            if (depth_ >= kMaxDepth) { err = "JSON nesting depth exceeded"; return false; }
+            ++depth_;
+            const bool ok = (c == '{') ? parse_object(out, err) : parse_array(out, err);
+            --depth_;
+            return ok;
+        }
         if (c == '"') {
             std::string str;
             if (!parse_string(str, err)) return false;
@@ -164,7 +173,7 @@ private:
         const char* start = s_.c_str() + pos_;
         char* end = nullptr;
         const double val = std::strtod(start, &end);
-        if (end == start) { err = "invalid JSON number"; return false; }
+        if (end == start || !std::isfinite(val)) { err = "invalid JSON number"; return false; }
         pos_ = static_cast<size_t>(end - s_.c_str());
         out.v = val;
         return true;
@@ -201,12 +210,21 @@ bool decode_tensor_f32(const uint8_t* data_base, size_t data_size, const TensorM
     size_t numel = 1;
     for (int64_t d : expected_shape) {
         if (d <= 0) { err = "invalid non-positive shape dimension for " + name; return false; }
-        numel *= static_cast<size_t>(d);
+        const size_t ud = static_cast<size_t>(d);
+        if (numel > (std::numeric_limits<size_t>::max)() / ud) {
+            err = "alesha-v3 tensor '" + name + "' element count overflow";
+            return false;
+        }
+        numel *= ud;
     }
     size_t elem_bytes = 0;
     if (meta.dtype == "F32") elem_bytes = 4;
     else if (meta.dtype == "BF16") elem_bytes = 2;
     else { err = "alesha-v3 tensor '" + name + "' unsupported dtype: " + meta.dtype; return false; }
+    if (numel > (std::numeric_limits<size_t>::max)() / elem_bytes) {
+        err = "alesha-v3 tensor '" + name + "' byte size overflow";
+        return false;
+    }
 
     if (meta.end < meta.begin || meta.end > data_size) {
         err = "alesha-v3 tensor '" + name + "' data_offsets out of file bounds";
@@ -215,6 +233,10 @@ bool decode_tensor_f32(const uint8_t* data_base, size_t data_size, const TensorM
     const size_t byte_len = static_cast<size_t>(meta.end - meta.begin);
     if (byte_len != numel * elem_bytes) {
         err = "alesha-v3 tensor '" + name + "' byte length mismatch";
+        return false;
+    }
+    if (byte_len > 0 && data_base == nullptr) {
+        err = "alesha-v3 tensor '" + name + "' null data buffer";
         return false;
     }
     out.resize(numel);
@@ -238,24 +260,37 @@ bool verify_tensor_all_zero(const uint8_t* data_base, size_t data_size, const Te
         return false;
     }
     const size_t byte_len = static_cast<size_t>(meta.end - meta.begin);
+    if (byte_len > 0 && data_base == nullptr) {
+        err = "alesha-v3 lora_b tensor '" + name + "' null data buffer";
+        return false;
+    }
     const uint8_t* src = data_base + meta.begin;
     if (meta.dtype == "F32") {
+        if (byte_len % 4 != 0) {
+            err = "alesha-v3 lora_b tensor '" + name + "' F32 byte length not a multiple of 4";
+            return false;
+        }
         for (size_t i = 0; i < byte_len / 4; ++i) {
             float v = 0.0f;
             std::memcpy(&v, src + i * 4, 4);
-            if (std::fabs(v) > 0.0f) {
-                err = "alesha-v3 zero-LoRA check failed: '" + name + "' has non-zero element";
+            if (!(v == 0.0f)) {
+                err = "alesha-v3 zero-LoRA check failed: '" + name + "' has non-zero or NaN element";
                 return false;
             }
         }
         return true;
     }
     if (meta.dtype == "BF16") {
+        if (byte_len % 2 != 0) {
+            err = "alesha-v3 lora_b tensor '" + name + "' BF16 byte length not a multiple of 2";
+            return false;
+        }
         for (size_t i = 0; i < byte_len / 2; ++i) {
             uint16_t raw = 0;
             std::memcpy(&raw, src + i * 2, 2);
-            if (std::fabs(bf16_to_f32(raw)) > 0.0f) {
-                err = "alesha-v3 zero-LoRA check failed: '" + name + "' has non-zero BF16 element";
+            const float v = bf16_to_f32(raw);
+            if (!(v == 0.0f)) {
+                err = "alesha-v3 zero-LoRA check failed: '" + name + "' has non-zero or NaN BF16 element";
                 return false;
             }
         }
@@ -310,9 +345,29 @@ bool parse_sidecar_json(const std::string& path, AdapterSidecarConfig& cfg, std:
     return true;
 }
 
+inline void prefetch_l1(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#else
+    (void) p;
+#endif
+}
+
 float stream_rms_f32(const float* x_stream, float eps) noexcept {
-    double sum_sq = 0.0;
-    for (int d = 0; d < kHiddenDim; ++d) {
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    int d = 0;
+    for (; d + 3 < kHiddenDim; d += 4) {
+        const double v0 = static_cast<double>(x_stream[d]);
+        const double v1 = static_cast<double>(x_stream[d + 1]);
+        const double v2 = static_cast<double>(x_stream[d + 2]);
+        const double v3 = static_cast<double>(x_stream[d + 3]);
+        s0 += v0 * v0;
+        s1 += v1 * v1;
+        s2 += v2 * v2;
+        s3 += v3 * v3;
+    }
+    double sum_sq = (s0 + s1) + (s2 + s3);
+    for (; d < kHiddenDim; ++d) {
         const double v = static_cast<double>(x_stream[d]);
         sum_sq += v * v;
     }
@@ -355,6 +410,7 @@ int mixer_index_for_layer(int global_layer) noexcept {
 }
 
 void grouped_rms_norm_f32(const float* x, const float* weight, float* out, float eps) noexcept {
+    if (x == nullptr || weight == nullptr || out == nullptr) return;
     for (int h = 0; h < kNumStreams; ++h) {
         const float* xh = x + h * kHiddenDim;
         const float* wh = weight + h * kHiddenDim;
@@ -389,7 +445,7 @@ bool AleshaV3Adapter::load(const std::string& safetensors_path,
 
     uint64_t header_len = 0;
     ifs.read(reinterpret_cast<char*>(&header_len), 8);
-    if (!ifs || header_len == 0 || 8 + header_len > file_size) {
+    if (!ifs || header_len == 0 || header_len > file_size - 8 || header_len > (64ULL << 20)) {
         err = "invalid safetensors header length in " + safetensors_path;
         return false;
     }
@@ -439,11 +495,25 @@ bool AleshaV3Adapter::load(const std::string& safetensors_path,
         tm.dtype = it_dt->second.as_string();
         for (const auto& d : it_sh->second.as_array()) {
             if (!d.is_number()) { err = "non-numeric shape dim for '" + k + "'"; return false; }
-            tm.shape.push_back(static_cast<int64_t>(d.as_number()));
+            const double dv = d.as_number();
+            if (!std::isfinite(dv) || dv < 0.0 || dv > 9.0e15) {
+                err = "invalid shape dim for '" + k + "'";
+                return false;
+            }
+            tm.shape.push_back(static_cast<int64_t>(dv));
         }
         const auto& offs = it_of->second.as_array();
-        tm.begin = static_cast<uint64_t>(offs[0].as_number());
-        tm.end   = static_cast<uint64_t>(offs[1].as_number());
+        if (!offs[0].is_number() || !offs[1].is_number()) {
+            err = "non-numeric data_offsets for '" + k + "'";
+            return false;
+        }
+        const double ob = offs[0].as_number(), oe = offs[1].as_number();
+        if (!std::isfinite(ob) || !std::isfinite(oe) || ob < 0.0 || oe < 0.0 || ob > 9.0e15 || oe > 9.0e15) {
+            err = "invalid data_offsets range for '" + k + "'";
+            return false;
+        }
+        tm.begin = static_cast<uint64_t>(ob);
+        tm.end   = static_cast<uint64_t>(oe);
         index[k] = std::move(tm);
     }
 
@@ -501,29 +571,58 @@ bool AleshaV3Adapter::load(const std::string& safetensors_path,
 
 void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
                                             int pass_idx, int total_passes, float* out) const {
+    if (!loaded_ || s_prev == nullptr || a == nullptr || out == nullptr) return;
     const PassSlot slot = compute_pass_slot(pass_idx, total_passes, cfg_.max_trained_slot());
-    std::array<float, kStateDim> n_s{};
-    std::array<float, kStateDim> n_a{};
+    alignas(64) std::array<float, kStateDim> n_s;
+    alignas(64) std::array<float, kStateDim> n_a;
     grouped_rms_norm_f32(s_prev, entry_.norm_s_weight.data(), n_s.data(), kRmsEps);
     grouped_rms_norm_f32(a,      entry_.norm_a_weight.data(), n_a.data(), kRmsEps);
 
-    std::array<float, kRank> h_mid{};
+    alignas(64) std::array<float, kRank> h_mid;
     for (int r = 0; r < kRank; ++r) {
         const float* row = entry_.entry_a.data() + static_cast<size_t>(r) * kEntryInDim;
-        double acc = 0.0;
-        for (int i = 0; i < kStateDim; ++i) acc += static_cast<double>(n_s[i]) * static_cast<double>(row[i]);
-        for (int i = 0; i < kStateDim; ++i) acc += static_cast<double>(n_a[i]) * static_cast<double>(row[kStateDim + i]);
-        h_mid[r] = static_cast<float>(acc);
+        if (r + 1 < kRank) prefetch_l1(row + kEntryInDim);
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        int i = 0;
+        for (; i + 3 < kStateDim; i += 4) {
+            if ((i & 15) == 0 && i + 64 < kStateDim) prefetch_l1(row + i + 64);
+            a0 += static_cast<double>(n_s[i])     * static_cast<double>(row[i]);
+            a1 += static_cast<double>(n_s[i + 1]) * static_cast<double>(row[i + 1]);
+            a2 += static_cast<double>(n_s[i + 2]) * static_cast<double>(row[i + 2]);
+            a3 += static_cast<double>(n_s[i + 3]) * static_cast<double>(row[i + 3]);
+        }
+        for (; i < kStateDim; ++i) a0 += static_cast<double>(n_s[i]) * static_cast<double>(row[i]);
+        const float* row2 = row + kStateDim;
+        i = 0;
+        for (; i + 3 < kStateDim; i += 4) {
+            if ((i & 15) == 0 && i + 64 < kStateDim) prefetch_l1(row2 + i + 64);
+            a0 += static_cast<double>(n_a[i])     * static_cast<double>(row2[i]);
+            a1 += static_cast<double>(n_a[i + 1]) * static_cast<double>(row2[i + 1]);
+            a2 += static_cast<double>(n_a[i + 2]) * static_cast<double>(row2[i + 2]);
+            a3 += static_cast<double>(n_a[i + 3]) * static_cast<double>(row2[i + 3]);
+        }
+        for (; i < kStateDim; ++i) a0 += static_cast<double>(n_a[i]) * static_cast<double>(row2[i]);
+        h_mid[r] = static_cast<float>((a0 + a1) + (a2 + a3));
     }
 
-    std::array<float, kStateDim> delta{};
+    alignas(64) std::array<float, kStateDim> delta;
     for (int i = 0; i < kStateDim; ++i) {
         const float* row = entry_.entry_b.data() + static_cast<size_t>(i) * kRank;
-        double acc = 0.0;
-        for (int r = 0; r < kRank; ++r) acc += static_cast<double>(h_mid[r]) * static_cast<double>(row[r]);
-        delta[i] = static_cast<float>(acc);
+        if (i + 4 < kStateDim) prefetch_l1(row + static_cast<size_t>(4) * kRank);
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        int r = 0;
+        for (; r + 3 < kRank; r += 4) {
+            a0 += static_cast<double>(h_mid[r])     * static_cast<double>(row[r]);
+            a1 += static_cast<double>(h_mid[r + 1]) * static_cast<double>(row[r + 1]);
+            a2 += static_cast<double>(h_mid[r + 2]) * static_cast<double>(row[r + 2]);
+            a3 += static_cast<double>(h_mid[r + 3]) * static_cast<double>(row[r + 3]);
+        }
+        for (; r < kRank; ++r) a0 += static_cast<double>(h_mid[r]) * static_cast<double>(row[r]);
+        delta[i] = static_cast<float>((a0 + a1) + (a2 + a3));
     }
 
+    const float* gs_base = entry_.g_state_base.data();
+    const float* gm_base = entry_.g_mix_base.data();
     const float* gs_pass = entry_.g_state_pass.data() + static_cast<size_t>(slot.p_eff) * kStateDim;
     const float* gs_rem  = entry_.g_state_rem.data()  + static_cast<size_t>(slot.r_eff) * kStateDim;
     const float* gm_pass = entry_.g_mix_pass.data()   + static_cast<size_t>(slot.p_eff) * kStateDim;
@@ -533,46 +632,75 @@ void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
         const int base = h * kHiddenDim;
         const float rms_a     = stream_rms_f32(a + base, kRmsEps);
         const float rms_ns    = stream_rms_f32(n_s.data() + base, kRmsEps);
-        const float rms_delta = cfg_.delta_rms_match ? stream_rms_f32(delta.data() + base, kRmsEps) : 1.0f;
         const float s_scale   = (cfg_.s_hat_mode == SHatMode::RmsMatch) ? (rms_a / rms_ns) : rms_a;
-        const float d_scale   = cfg_.delta_rms_match ? (rms_a / rms_delta) : 1.0f;
 
-        for (int d = 0; d < kHiddenDim; ++d) {
-            const int i = base + d;
-            const float s_hat = n_s[i] * s_scale;
-            const float g_s   = entry_.g_state_base[i] + gs_pass[i] + gs_rem[i];
-            const float g_m   = entry_.g_mix_base[i]   + gm_pass[i] + gm_rem[i];
-            const float mixed = a[i] + std::tanh(g_s) * (s_hat - a[i]);
-            out[i] = cfg_.delta_rms_match ? (mixed + std::tanh(g_m) * (delta[i] * d_scale))
-                                          : (mixed + g_m * delta[i]);
+        if (cfg_.delta_rms_match) {
+            const float d_scale = rms_a / stream_rms_f32(delta.data() + base, kRmsEps);
+            for (int d = 0; d < kHiddenDim; ++d) {
+                const int i = base + d;
+                const float s_hat = n_s[i] * s_scale;
+                const float g_s   = gs_base[i] + gs_pass[i] + gs_rem[i];
+                const float g_m   = gm_base[i] + gm_pass[i] + gm_rem[i];
+                const float mixed = a[i] + std::tanh(g_s) * (s_hat - a[i]);
+                out[i] = mixed + std::tanh(g_m) * (delta[i] * d_scale);
+            }
+        } else {
+            for (int d = 0; d < kHiddenDim; ++d) {
+                const int i = base + d;
+                const float s_hat = n_s[i] * s_scale;
+                const float g_s   = gs_base[i] + gs_pass[i] + gs_rem[i];
+                const float g_m   = gm_base[i] + gm_pass[i] + gm_rem[i];
+                const float mixed = a[i] + std::tanh(g_s) * (s_hat - a[i]);
+                out[i] = mixed + g_m * delta[i];
+            }
         }
     }
 }
 
 void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, const float* m_prev,
                                              int pass_idx, int total_passes, float* out) const {
+    if (!loaded_ || mixer_idx < 0 || mixer_idx >= kNumMixers || x == nullptr || m_prev == nullptr || out == nullptr) return;
     const auto& mw = mixers_[mixer_idx];
     const PassSlot slot = compute_pass_slot(pass_idx, total_passes, cfg_.max_trained_slot());
 
-    std::array<float, kStateDim> u{};
+    alignas(64) std::array<float, kStateDim> u;
     grouped_rms_norm_f32(m_prev, mw.norm_weight.data(), u.data(), kRmsEps);
 
-    std::array<float, kRank> h_mid{};
+    alignas(64) std::array<float, kRank> h_mid;
     for (int r = 0; r < kRank; ++r) {
         const float* row = mw.mix_a.data() + static_cast<size_t>(r) * kStateDim;
-        double acc = 0.0;
-        for (int i = 0; i < kStateDim; ++i) acc += static_cast<double>(u[i]) * static_cast<double>(row[i]);
-        h_mid[r] = static_cast<float>(acc);
+        if (r + 1 < kRank) prefetch_l1(row + kStateDim);
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        int i = 0;
+        for (; i + 3 < kStateDim; i += 4) {
+            if ((i & 15) == 0 && i + 64 < kStateDim) prefetch_l1(row + i + 64);
+            a0 += static_cast<double>(u[i])     * static_cast<double>(row[i]);
+            a1 += static_cast<double>(u[i + 1]) * static_cast<double>(row[i + 1]);
+            a2 += static_cast<double>(u[i + 2]) * static_cast<double>(row[i + 2]);
+            a3 += static_cast<double>(u[i + 3]) * static_cast<double>(row[i + 3]);
+        }
+        for (; i < kStateDim; ++i) a0 += static_cast<double>(u[i]) * static_cast<double>(row[i]);
+        h_mid[r] = static_cast<float>((a0 + a1) + (a2 + a3));
     }
 
-    std::array<float, kStateDim> delta{};
+    alignas(64) std::array<float, kStateDim> delta;
     for (int i = 0; i < kStateDim; ++i) {
         const float* row = mw.mix_b.data() + static_cast<size_t>(i) * kRank;
-        double acc = 0.0;
-        for (int r = 0; r < kRank; ++r) acc += static_cast<double>(h_mid[r]) * static_cast<double>(row[r]);
-        delta[i] = static_cast<float>(acc);
+        if (i + 4 < kStateDim) prefetch_l1(row + static_cast<size_t>(4) * kRank);
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        int r = 0;
+        for (; r + 3 < kRank; r += 4) {
+            a0 += static_cast<double>(h_mid[r])     * static_cast<double>(row[r]);
+            a1 += static_cast<double>(h_mid[r + 1]) * static_cast<double>(row[r + 1]);
+            a2 += static_cast<double>(h_mid[r + 2]) * static_cast<double>(row[r + 2]);
+            a3 += static_cast<double>(h_mid[r + 3]) * static_cast<double>(row[r + 3]);
+        }
+        for (; r < kRank; ++r) a0 += static_cast<double>(h_mid[r]) * static_cast<double>(row[r]);
+        delta[i] = static_cast<float>((a0 + a1) + (a2 + a3));
     }
 
+    const float* dk_base = mw.delta_kappa.data();
+    const float* gm_base = mw.gamma.data();
     const float* dk_pass = mw.dkappa_pass.data() + static_cast<size_t>(slot.p_eff) * kStateDim;
     const float* dk_rem  = mw.dkappa_rem.data()  + static_cast<size_t>(slot.r_eff) * kStateDim;
     const float* gm_pass = mw.gamma_pass.data()  + static_cast<size_t>(slot.p_eff) * kStateDim;
@@ -580,16 +708,21 @@ void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, cons
 
     for (int h = 0; h < kNumStreams; ++h) {
         const int base = h * kHiddenDim;
-        const float rms_x     = cfg_.delta_rms_match ? stream_rms_f32(x + base, kRmsEps) : 1.0f;
-        const float rms_delta = cfg_.delta_rms_match ? stream_rms_f32(delta.data() + base, kRmsEps) : 1.0f;
-        const float d_scale   = cfg_.delta_rms_match ? (rms_x / rms_delta) : 1.0f;
-
-        for (int d = 0; d < kHiddenDim; ++d) {
-            const int i = base + d;
-            const float dk = mw.delta_kappa[i] + dk_pass[i] + dk_rem[i];
-            const float gm = mw.gamma[i]       + gm_pass[i] + gm_rem[i];
-            out[i] = cfg_.delta_rms_match ? ((1.0f + std::tanh(dk)) * x[i] + std::tanh(gm) * (delta[i] * d_scale))
-                                          : ((1.0f + dk) * x[i] + gm * delta[i]);
+        if (cfg_.delta_rms_match) {
+            const float d_scale = stream_rms_f32(x + base, kRmsEps) / stream_rms_f32(delta.data() + base, kRmsEps);
+            for (int d = 0; d < kHiddenDim; ++d) {
+                const int i = base + d;
+                const float dk = dk_base[i] + dk_pass[i] + dk_rem[i];
+                const float gm = gm_base[i] + gm_pass[i] + gm_rem[i];
+                out[i] = (1.0f + std::tanh(dk)) * x[i] + std::tanh(gm) * (delta[i] * d_scale);
+            }
+        } else {
+            for (int d = 0; d < kHiddenDim; ++d) {
+                const int i = base + d;
+                const float dk = dk_base[i] + dk_pass[i] + dk_rem[i];
+                const float gm = gm_base[i] + gm_pass[i] + gm_rem[i];
+                out[i] = (1.0f + dk) * x[i] + gm * delta[i];
+            }
         }
     }
 }
@@ -650,10 +783,10 @@ bool AleshaV3LoopRuntime::execute_40_layers(float* R_8192, const LayerStepFn& st
     for (int l = 0; l < kCoreStartLayer; ++l) {
         if (!step_fn(l, 0, l, R_8192, err)) return false;
     }
-    std::array<float, kStateDim> a_prelude{};
+    alignas(64) std::array<float, kStateDim> a_prelude;
     std::memcpy(a_prelude.data(), R_8192, kStateDim * sizeof(float));
-    std::array<float, kStateDim> s_prev{};
-    std::array<float, kStateDim> tmp_buf{};
+    alignas(64) std::array<float, kStateDim> s_prev;
+    alignas(64) std::array<float, kStateDim> tmp_buf;
 
     for (int pass = 0; pass < T; ++pass) {
         if (pass >= 1) {
@@ -711,7 +844,7 @@ int AleshaV3StateLayout::qsa_pool(int global_layer, int pass_idx) const noexcept
 
 bool parse_cli_args(int argc, const char* const* argv, RuntimeSwitches& sw, bool& mtp_requested, std::string& err) {
     for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i] ? argv[i] : "";
+        const std::string_view a = argv[i] ? argv[i] : "";
         auto need_val = [&](const char* flag) -> const char* {
             if (i + 1 >= argc || argv[i + 1] == nullptr) {
                 err = std::string("missing value for ") + flag;
@@ -768,15 +901,21 @@ bool AleshaV3LoopRuntime::execute_40_layers_batched(int n_tokens, float* R_batch
     }
 
     const int T = switches_.loop_passes;
+    if (static_cast<size_t>(n_tokens) > (std::numeric_limits<size_t>::max)() / (static_cast<size_t>(kStateDim) * sizeof(float))) {
+        err = "alesha-v3 execute_40_layers_batched: batch size overflow";
+        return false;
+    }
     const size_t total_floats = static_cast<size_t>(n_tokens) * kStateDim;
     for (int l = 0; l < kCoreStartLayer; ++l) {
         if (!step_fn(l, 0, l, n_tokens, R_batch_Tx8192, err)) return false;
     }
 
-    std::vector<float> a_prelude(total_floats);
+    thread_local std::vector<float> a_prelude;
+    thread_local std::vector<float> s_prev;
+    a_prelude.resize(total_floats);
+    s_prev.resize(total_floats);
     std::memcpy(a_prelude.data(), R_batch_Tx8192, total_floats * sizeof(float));
-    std::vector<float> s_prev(total_floats, 0.0f);
-    std::array<float, kStateDim> tmp_tok{};
+    alignas(64) std::array<float, kStateDim> tmp_tok;
 
     for (int pass = 0; pass < T; ++pass) {
         if (pass >= 1) {

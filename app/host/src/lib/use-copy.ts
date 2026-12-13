@@ -14,7 +14,8 @@ export const COPIED_MENU_MS = 900;
 export function useCopy(hold = COPIED_MS) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(timer.current); }; }, []);
   const copy = useCallback(async (text: string | (() => string | Promise<string>), label: string): Promise<boolean> => {
     // The toast store needs a browser, so it is loaded when someone copies: a renderer using this hook must render without one.
     const { pushToast } = await import('./store');
@@ -23,10 +24,10 @@ export function useCopy(hold = COPIED_MS) {
     catch { pushToast('warn', 'Couldn’t copy'); return false; }
     // A copy that worked is shown on the control itself (the icon turns into a check): no "Copied" popover at the corner. A copy that failed still says so.
     const ok = await copyText(value, label, { toast: (tone, title, body) => { if (tone !== 'success') pushToast(tone, title, body); } });
-    if (ok) {
+    if (ok && mounted.current) {
       setCopied(true);
       clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), hold);
+      timer.current = setTimeout(() => { if (mounted.current) setCopied(false); }, hold);
     }
     return ok;
   }, [hold]);

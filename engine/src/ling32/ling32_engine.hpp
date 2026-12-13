@@ -10,11 +10,18 @@
 #include "ling32_model.hpp"
 #include "strata/ling32/ling32_lookahead.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace strata::ling32 {
+
+// RX 7800 XT (gfx1101) architectural reference constants for HIP scheduling & sizing.
+constexpr int kGfx1101CUs = 60;
+constexpr int kGfx1101WaveSize = 32;
+constexpr size_t kGfx1101InfinityCacheBytes = size_t{64} * 1024u * 1024u;
 
 struct EngineOptions {
     bool act_q8 = true;            // activations of the trunk GEMVs as Q8_1 (the engine's native path); false: float activations (accuracy reference)
@@ -85,15 +92,17 @@ public:
     ~Ling32Engine() { destroy(); }
     Ling32Engine(const Ling32Engine&) = delete;
     Ling32Engine& operator=(const Ling32Engine&) = delete;
+    Ling32Engine(Ling32Engine&&) = delete;
+    Ling32Engine& operator=(Ling32Engine&&) = delete;
 
     bool init(GpuModel& model, const EngineOptions& opt, std::string& err);
     void destroy();
 
     void reset();                       // empty context: position 0, zero KDA state and conv history
     void fake_context(int n);           // L32-LONG: position n with zeroed caches and state, no prefill (decode-cost studies only)
-    int pos() const { return pos_; }
-    bool tiered() const { return provider_ != nullptr; }   // an expert store is attached (Mode B / C): prefill goes layer-major (forward_span)
-    int checkpoint_pos() const { return ckpt_pos_; }   // the position of the last checkpoint() (-1: none)
+    int pos() const noexcept { return pos_; }
+    bool tiered() const noexcept { return provider_ != nullptr; }   // an expert store is attached (Mode B / C): prefill goes layer-major (forward_span)
+    int checkpoint_pos() const noexcept { return ckpt_pos_; }   // the position of the last checkpoint() (-1: none)
     // Runs `ids[0..N)` at positions pos .. pos+N-1.  The logits of the LAST n_logits of them (0: none) go to `logits` [n_logits][V].
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
     // Pictures: the tokens of this call whose is_embed[t] != 0 take the host row embeds[t * D .. +D) instead of the embedding of their id (the placeholder), and, when mpos is given, their MLA
@@ -111,7 +120,7 @@ public:
     bool forward_mm(const int* ids, int N, int n_logits, std::vector<float>* logits, const MmChunk& mm, std::string& err);
     // Text tokens after a prompt that carried pictures sit at angle position (cache row + delta); delta = max T position + 1 - prompt length (vision_mrope_positions().delta).  reset() clears it.
     void set_rope_delta(int delta);
-    int rope_delta() const { return rope_delta_; }
+    int rope_delta() const noexcept { return rope_delta_; }
     // The same for a single layer fed from the host (tests): x [N, D] in, out [N, D].  Layer state advances like a real pass.
     bool run_layer(int il, const float* x_in, int N, std::vector<float>& x_out, std::string& err, int pos0 = 0);
     std::string profile_report(bool reset = true);   // ms per section since the last report, per forward() call and per token
@@ -124,7 +133,7 @@ public:
     // opt.cuda_graph), accepts / samples on the GPU, rolls the KDA state back to the accepted prefix, runs the MTP layer over the verified rows and drafts the next block; it hands back
     // the committed tokens (accepted drafts then the bonus token).  Output tokens: first token, then the cycles' tokens in order.
     bool spec_init(const SpecParams& p, std::string& err);
-    bool spec_active() const { return spec_on_; }
+    bool spec_active() const noexcept { return spec_on_; }
     // per request (serve): the target sampling the draft / accept kernels use; temp <= 0 is greedy; top_k 1..64 when temp > 0.  The cycle graphs are keyed by it.
     bool spec_set_sampling(float temp, float top_p, int top_k, uint64_t seed, std::string& err);
     // the hidden rows of a token sequence, no drafter needed: pre = the residual stream after the last layer (the input of the final norm), post = after the final norm (what the lm_head reads); [n][D] each
@@ -142,14 +151,14 @@ public:
     bool spec_cycle(std::vector<int>& committed, std::string& err);
     // MTP on, nothing to gain from it (the calibrated cost model says every K >= 1 loses against a plain decode step): the request runs as plain decode steps through forward() (lookahead prefetch,
     // CUDA graph where the tier store allows it, no top-k / accept kernels, no MTP layer, no extra host sync); same ids as MTP off.  spec_start decides, spec_cycle runs one step.
-    bool spec_plain() const { return plain_on_; }
-    const SpecStats& spec_stats() const { return sstats_; }
+    bool spec_plain() const noexcept { return plain_on_; }
+    const SpecStats& spec_stats() const noexcept { return sstats_; }
     std::string mtp_controller_report() const;   // MTP: per-slot acceptance EMAs and the measured steady cycle times (ms) per verify length
-    void spec_reset_stats() { sstats_ = SpecStats{}; }
+    void spec_reset_stats() noexcept { sstats_ = SpecStats{}; }
     // test hook (greedy identity with controlled acceptance): called before each verify with the number of drafted tokens; may overwrite the drafts the drafter produced
     std::function<void(int n_drafts, std::vector<int>& drafts)> spec_inject;
 
-    void set_demand_sink(DemandSink* sink) { sink_ = sink; }
+    void set_demand_sink(DemandSink* sink) noexcept { sink_ = sink; }
     // Expert store hook (Mode B / C, tiering). Called in every MoE layer right after the router, on the compute stream, before the routed-expert kernels. The provider returns the
     // device table of slab addresses (indexed by the global expert id = (il - first_k_dense) * n_exp + e) that the kernels of this layer read; it may enqueue copies or waits on
     // `stream` first and must keep the entries valid until the layer's kernels are done. nullptr or no provider: the slabs of the resident Section 4 (Mode A, bit-identical).
@@ -184,10 +193,10 @@ public:
         virtual void cpu_after_act(void* /*stream*/) {}
         virtual void cpu_before_combine(void* /*stream*/) {}
     };
-    void set_expert_provider(ExpertProvider* p) { provider_ = p; }
-    const LookaheadStats& lookahead_stats() const { return stats_; }
-    const std::vector<LayerCapture>& captures() const { return cap_; }
-    const GpuModel& model() const { return *m_; }
+    void set_expert_provider(ExpertProvider* p) noexcept { provider_ = p; }
+    const LookaheadStats& lookahead_stats() const noexcept { return stats_; }
+    const std::vector<LayerCapture>& captures() const noexcept { return cap_; }
+    const GpuModel& model() const noexcept { return *m_; }
     EngineOptions opt;
     double last_forward_ms = 0;
 
@@ -196,7 +205,7 @@ private:
     struct Impl;       // the list of stages
     Impl* p_ = nullptr;
     GpuModel* m_ = nullptr;
-    int pos_ = 0, ckpt_pos_ = 0, rope_delta_ = 0;
+    int pos_ = 0, ckpt_pos_ = -1, rope_delta_ = 0;
     DemandSink* sink_ = nullptr;
     ExpertProvider* provider_ = nullptr;
     LookaheadStats stats_;

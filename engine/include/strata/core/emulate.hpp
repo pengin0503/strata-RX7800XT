@@ -55,14 +55,11 @@ inline const char* volta_forever_version() {
 
 inline bool volta_forever_active() { return volta_forever_version()[0] != '\0'; }
 
-/// the emulated compute capability as 10 * major + minor, or 0 (off)
-inline int emulated_cc() {
-    static const int cc = [] {
-        const char* e = std::getenv("STRATA_EMULATE_CC");
-        const int v = e ? std::atoi(e) : 0;
-        return v >= 75 && v < 120 ? v : 0;
-    }();
-    return cc;
+/// the emulated compute capability as 10 * major + minor, or 0 (off) (read dynamically)
+inline int emulated_cc() noexcept {
+    const char* e = std::getenv("STRATA_EMULATE_CC");
+    const int v = e ? std::atoi(e) : 0;
+    return v >= 75 && v < 120 ? v : 0;
 }
 /// Effective compute capability (10 * major + minor).  STRATA_EMULATE_CC wins; otherwise under
 /// nbald/volta-forever (which spoofs physical Volta 7.0 as 7.5 for CUDA 13 binaries), remap 7.5 -> 7.0.

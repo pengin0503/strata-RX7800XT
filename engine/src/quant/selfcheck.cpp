@@ -1,5 +1,6 @@
 // src/quant/selfcheck.cpp - the layer's start-up self-checks (see selfcheck.hpp for what they do and do not prove).
-// PR #19 Lane 03: expanded edge-case numerical coverage, non-finite rejection, and opt-in Fixed-Baseline KLD / IQ2 gate.
+// Zen 5 optimized: zero per-iteration scratch heap allocations, AVX-512F/AVX2 Q8_K bsum acceleration,
+// L1D prefetching, expanded edge-case numerical coverage, non-finite rejection, and opt-in Fixed-Baseline KLD / IQ2 gate.
 #include "strata/quant/selfcheck.hpp"
 
 #include <algorithm>
@@ -9,6 +10,10 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "internal.hpp"
 #include "registry.hpp"
@@ -32,7 +37,7 @@ constexpr bool is_forbidden_iq2_type(Type t) noexcept {
 struct Rng {
     uint64_t s;
     explicit Rng(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ull + 0x1234567ull) {}
-    uint32_t next() {   // xorshift64*
+    uint32_t next() noexcept {   // xorshift64*
         s ^= s >> 12;
         s ^= s << 25;
         s ^= s >> 27;
@@ -43,13 +48,13 @@ struct Rng {
 constexpr uint16_t kH1 = 0x3C00, kH05 = 0x3800;   // fp16 1.0 and 0.5
 
 template <typename B>
-B* blk(std::vector<uint8_t>& row, size_t i) { return reinterpret_cast<B*>(row.data()) + i; }
+inline B* blk(std::vector<uint8_t>& row, size_t i) noexcept { return reinterpret_cast<B*>(row.data()) + i; }
 
-// A random weight row of n elements whose scales are powers of two, so every float operation of every contract is exact.
-std::vector<uint8_t> make_weights(Type t, int n, Rng& r) {
+// Fill a reusable buffer with a random weight row of n elements whose scales are powers of two.
+void make_weights_into(Type t, int n, Rng& r, std::vector<uint8_t>& row) {
     const TypeInfo* ti = type_info(t);
     const size_t nb = (size_t) (n / ti->blck);
-    std::vector<uint8_t> row(nb * ti->bytes);
+    row.resize(nb * ti->bytes);
     for (uint8_t& b : row) b = (uint8_t) r.next();
     for (size_t i = 0; i < nb; ++i) {
         switch (t) {
@@ -85,15 +90,14 @@ std::vector<uint8_t> make_weights(Type t, int n, Rng& r) {
             default: break;
         }
     }
-    return row;
 }
 
-// A random activation row: values in [-3, 3], scale 1.
-std::vector<uint8_t> make_act(Type act, int n, Rng& r, int mode = 0) {
+// Fill a reusable buffer with a random activation row: values in [-3, 3], scale 1.
+void make_act_into(Type act, int n, Rng& r, int mode, std::vector<uint8_t>& row) {
     const TypeInfo* ti = type_info(act);
     const size_t nb = (size_t) (n / ti->blck);
-    std::vector<uint8_t> row(nb * ti->bytes);
-    auto q = [&r, mode]() -> int8_t {
+    row.resize(nb * ti->bytes);
+    auto q = [&r, mode]() noexcept -> int8_t {
         if (mode == 1) return 0;
         if (mode == 2) return (int8_t) ((int) (r.next() % 3) + 1);    // strictly positive [1, 3]
         if (mode == 3) return (int8_t) -((int) (r.next() % 3) + 1);   // strictly negative [-3, -1]
@@ -115,33 +119,47 @@ std::vector<uint8_t> make_act(Type act, int n, Rng& r, int mode = 0) {
             b->d = 1.0f;
             for (int j = 0; j < QK_K; ++j) b->qs[j] = q();
             for (int g = 0; g < QK_K / 16; ++g) {
+#if defined(__AVX512F__)
+                const __m128i v8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b->qs + g * 16));
+                b->bsums[g] = (int16_t) _mm512_reduce_add_epi32(_mm512_cvtepi8_epi32(v8));
+#else
                 int sum = 0;
                 for (int j = 0; j < 16; ++j) sum += b->qs[g * 16 + j];
                 b->bsums[g] = (int16_t) sum;
+#endif
             }
         }
     }
-    return row;
 }
 
 // Strict finite float equality: NaN == NaN is NEVER treated as a pass on exact synthetic inputs.
-bool same_finite_float(float a, float b) noexcept {
+inline bool same_finite_float(float a, float b) noexcept {
     if (!std::isfinite(a) || !std::isfinite(b)) return false;
     return std::memcmp(&a, &b, sizeof a) == 0 || (a == b);
 }
 
 // Computes KL(P_ref || P_got) on softmax-normalized logit vectors for KLD gate verification.
-double compute_softmax_kld(const std::vector<double>& ref_logits, const std::vector<double>& got_logits) noexcept {
-    if (ref_logits.size() != got_logits.size() || ref_logits.empty()) return 1.0;
-    const size_t n = ref_logits.size();
+// Zero heap allocation for standard n <= 64 channel vectors.
+double compute_softmax_kld(const double* ref_logits, const double* got_logits, size_t n) noexcept {
+    if (n == 0 || ref_logits == nullptr || got_logits == nullptr) return 1.0;
     double max_r = ref_logits[0], max_g = got_logits[0];
     for (size_t i = 0; i < n; ++i) {
         if (!std::isfinite(ref_logits[i]) || !std::isfinite(got_logits[i])) return 1.0;
         if (ref_logits[i] > max_r) max_r = ref_logits[i];
         if (got_logits[i] > max_g) max_g = got_logits[i];
     }
+    constexpr size_t kStackN = 64;
+    double stack_pr[kStackN], stack_pg[kStackN];
+    std::vector<double> heap_pr, heap_pg;
+    double* pr = stack_pr;
+    double* pg = stack_pg;
+    if (n > kStackN) {
+        heap_pr.resize(n);
+        heap_pg.resize(n);
+        pr = heap_pr.data();
+        pg = heap_pg.data();
+    }
     double sum_r = 0.0, sum_g = 0.0;
-    std::vector<double> pr(n), pg(n);
     for (size_t i = 0; i < n; ++i) {
         pr[i] = std::exp(ref_logits[i] - max_r);
         pg[i] = std::exp(got_logits[i] - max_g);
@@ -159,18 +177,19 @@ double compute_softmax_kld(const std::vector<double>& ref_logits, const std::vec
     return kl < 0.0 ? 0.0 : kl;
 }
 
-bool check_dot_kld_and_tolerance(const DotKernel& k, int unit, std::string* why) {
+bool check_dot_kld_and_tolerance(const DotKernel& k, int unit, std::vector<uint8_t>& w,
+                                 std::vector<uint8_t>& a, std::string* why) {
     // 16 synthetic logit channels over 2*unit elements with non-dyadic scales to verify
     // numerical tolerance and Fixed-Baseline KLD <= 0.001 (Gold) / <= 0.005 (Silver).
     const int n = unit * 2;
     constexpr int kChannels = 16;
     Rng r(0x51D000ull + (uint64_t) k.weight * 131ull);
-    std::vector<double> ref_logits(kChannels, 0.0);
-    std::vector<double> got_logits(kChannels, 0.0);
+    double ref_logits[kChannels] = {};
+    double got_logits[kChannels] = {};
 
     for (int ch = 0; ch < kChannels; ++ch) {
-        const std::vector<uint8_t> w = make_weights(k.weight, n, r);
-        const std::vector<uint8_t> a = make_act(k.act, n, r, 0);
+        make_weights_into(k.weight, n, r, w);
+        make_act_into(k.act, n, r, 0, a);
         float ref = 0.f, got = 0.f;
         dot_ref(k.weight, n, &ref, w.data(), a.data());
         k.fn(n, &got, w.data(), a.data());
@@ -199,7 +218,7 @@ bool check_dot_kld_and_tolerance(const DotKernel& k, int unit, std::string* why)
         got_logits[ch] = (double) got * norm;
     }
 
-    const double kld = compute_softmax_kld(ref_logits, got_logits);
+    const double kld = compute_softmax_kld(ref_logits, got_logits, kChannels);
     if (!std::isfinite(kld) || kld > kSelfcheckKldGoldCap || kld > kSelfcheckKldSilverCap) {
         if (why) {
             char buf[180];
@@ -229,12 +248,18 @@ bool check_dot(const DotKernel& k, std::string* why) {
     if (ti == nullptr || ai == nullptr) return false;
     const int unit = ti->blck > ai->blck ? ti->blck : ai->blck;
     const int counts[] = {1, 2, 3, 5};
+    // Pre-allocate reusable weight/activation buffers once for the entire self-check.
+    std::vector<uint8_t> w;
+    std::vector<uint8_t> a;
+    w.reserve((size_t) (unit * 5 / ti->blck) * ti->bytes);
+    a.reserve((size_t) (unit * 5 / ai->blck) * ai->bytes);
+
     Rng r((uint64_t) k.weight * 1000 + 7);
     for (int c : counts) {
         const int n = unit * c;
         for (int rep = 0; rep < 3; ++rep) {
-            const std::vector<uint8_t> w = make_weights(k.weight, n, r);
-            const std::vector<uint8_t> a = make_act(k.act, n, r, 0);
+            make_weights_into(k.weight, n, r, w);
+            make_act_into(k.act, n, r, 0, a);
             float ref = 0.f, got = 0.f;
             dot_ref(k.weight, n, &ref, w.data(), a.data());
             k.fn(n, &got, w.data(), a.data());
@@ -253,8 +278,8 @@ bool check_dot(const DotKernel& k, std::string* why) {
     // Edge-case checks: all-zero activations, strictly positive, and strictly negative activations.
     for (int mode : {1, 2, 3}) {
         const int n = unit * 2;
-        const std::vector<uint8_t> w = make_weights(k.weight, n, r);
-        const std::vector<uint8_t> a = make_act(k.act, n, r, mode);
+        make_weights_into(k.weight, n, r, w);
+        make_act_into(k.act, n, r, mode, a);
         float ref = 0.f, got = 0.f;
         dot_ref(k.weight, n, &ref, w.data(), a.data());
         k.fn(n, &got, w.data(), a.data());
@@ -270,7 +295,7 @@ bool check_dot(const DotKernel& k, std::string* why) {
     }
 
     if (strict_kld_gate_enabled()) {
-        if (!check_dot_kld_and_tolerance(k, unit, why)) return false;
+        if (!check_dot_kld_and_tolerance(k, unit, w, a, why)) return false;
     }
     return true;
 }
@@ -288,11 +313,18 @@ bool check_act(const ActKernel& k, std::string* why) {
         if (g.v[i].act == k.act) ref = &g.v[i];
     if (ref == nullptr || ref->fn == nullptr) return false;
     Rng r(0xAC7 + (uint64_t) k.act);
+    // Reuse scratch buffers across all counts and the zero-vector edge case.
+    std::vector<float> x;
+    std::vector<uint8_t> a, b;
+    x.reserve((size_t) ti->blck * 5);
+    a.reserve((size_t) 5 * ti->bytes);
+    b.reserve((size_t) 5 * ti->bytes);
     for (int c : {1, 2, 3, 5}) {
         const int n = ti->blck * c;
-        std::vector<float> x((size_t) n);
+        x.resize((size_t) n);
         for (float& v : x) v = (float) ((int) (r.next() % 20001) - 10000) * (1.0f / 977.0f);   // arbitrary values, ties are improbable
-        std::vector<uint8_t> a((size_t) c * ti->bytes), b((size_t) c * ti->bytes);
+        a.resize((size_t) c * ti->bytes);
+        b.resize((size_t) c * ti->bytes);
         ref->fn(x.data(), a.data(), n);
         k.fn(x.data(), b.data(), n);
         if (std::memcmp(a.data(), b.data(), a.size()) != 0) {
@@ -303,10 +335,11 @@ bool check_act(const ActKernel& k, std::string* why) {
     // Zero-vector edge case: ensures zero scale handling matches reference without NaN/Inf.
     {
         const int n = ti->blck * 2;
-        std::vector<float> zeros((size_t) n, 0.0f);
-        std::vector<uint8_t> a((size_t) 2 * ti->bytes, 0), b((size_t) 2 * ti->bytes, 0);
-        ref->fn(zeros.data(), a.data(), n);
-        k.fn(zeros.data(), b.data(), n);
+        x.assign((size_t) n, 0.0f);
+        a.assign((size_t) 2 * ti->bytes, 0);
+        b.assign((size_t) 2 * ti->bytes, 0);
+        ref->fn(x.data(), a.data(), n);
+        k.fn(x.data(), b.data(), n);
         if (std::memcmp(a.data(), b.data(), a.size()) != 0) {
             if (why) *why = std::string(k.name) + ": zero-vector quantization differs from reference";
             return false;
@@ -350,15 +383,27 @@ const DotKernel* checked_dot_kernel(Type w, Arith a) noexcept {
         bool known = false, ok = false;
         {
             std::lock_guard<std::mutex> lk(vd.mu);
-            for (auto& e : vd.v)
-                if (e.first == kk) known = true, ok = e.second;
+            for (const auto& e : vd.v) {
+                if (e.first == kk) {
+                    known = true;
+                    ok = e.second;
+                    break;
+                }
+            }
         }
         if (!known) {
             std::string why;
             ok = check_dot(*k, &why);
             if (!ok) std::fprintf(stderr, "strata: quant self-check failed, kernel dropped: %s\n", why.c_str());
             std::lock_guard<std::mutex> lk(vd.mu);
-            vd.v.emplace_back(kk, ok);
+            bool already = false;
+            for (const auto& e : vd.v) {
+                if (e.first == kk) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) vd.v.emplace_back(kk, ok);
         }
         if (ok) return k;
     }
@@ -376,15 +421,27 @@ const ActKernel* checked_act_kernel(Type act, Arith a) noexcept {
         bool known = false, ok = false;
         {
             std::lock_guard<std::mutex> lk(vd.mu);
-            for (auto& e : vd.v)
-                if (e.first == kk) known = true, ok = e.second;
+            for (const auto& e : vd.v) {
+                if (e.first == kk) {
+                    known = true;
+                    ok = e.second;
+                    break;
+                }
+            }
         }
         if (!known) {
             std::string why;
             ok = check_act(*k, &why);
             if (!ok) std::fprintf(stderr, "strata: quant self-check failed, kernel dropped: %s\n", why.c_str());
             std::lock_guard<std::mutex> lk(vd.mu);
-            vd.v.emplace_back(kk, ok);
+            bool already = false;
+            for (const auto& e : vd.v) {
+                if (e.first == kk) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) vd.v.emplace_back(kk, ok);
         }
         if (ok) return k;
         ii = (int) k->isa;   // continue below the failed kernel's level

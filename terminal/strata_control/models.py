@@ -906,7 +906,7 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
     """(what is wrong, what to do) when the path a person gave for their own model files is not there or holds no model file, in plain
     words; None when there is something to look at. Said before anything is installed or downloaded, with the path the person typed."""
     path = Path(absolute(picked))
-    kind = "file" if path.name.lower().endswith((".gguf", ".strata")) else "folder"
+    kind = "file" if path.name.lower().endswith((".gguf", ".strata", ".mix")) else "folder"
     try:
         if not path.exists():
             if path.is_symlink():
@@ -916,7 +916,7 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
                     "Check the spelling, and that the drive or folder is connected (in Docker or a virtual machine it has to be shared with it). "
                     "Nothing was downloaded or changed.")
         if path.is_dir():
-            has_files = any(entry.name.lower().endswith((".gguf", ".strata")) for entry in os.scandir(path))
+            has_files = any(entry.name.lower().endswith((".gguf", ".strata", ".mix")) for entry in os.scandir(path))
             if not has_files and not _folders_with_models(path):
                 return (f"There are no .gguf or .strata model files in {path}, nor in the folders inside it.",
                         "Point it at the folder that holds the model's .gguf or .strata files (names like ...-00001-of-00002.gguf), or at one of the files. "
@@ -924,6 +924,54 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
     except OSError:
         return None
     return None
+
+
+def _list_mix(folder: Path) -> list[Path]:
+    try:
+        return sorted([p for p in folder.iterdir() if p.is_file() and p.name.lower().endswith(".mix")], key=lambda p: p.name.lower())
+    except OSError:
+        return []
+
+
+def _plan_import_mix(path: Path, is_dir: bool) -> dict:
+    folder = path if is_dir else path.parent
+    mix_files = _list_mix(folder) if is_dir else [path]
+    if not mix_files:
+        raise ProfileError("no .mix files found at the model import path", 5)
+    primary = mix_files[0]
+    total_bytes = sum(p.stat().st_size for p in mix_files)
+    ple_files = sorted([p.name for p in folder.iterdir() if p.is_file() and "ple" in p.name.lower() and p.name.lower().endswith(".gguf")]) if folder.is_dir() else []
+    candidate = {
+        "family": "qwen36",
+        "family_title": "Qwen4-35B-A3B (mix-s)",
+        "model": "UD-Q4_K_XL",
+        "custom": True,
+        "suggested_label": primary.stem,
+    }
+    return {
+        "model_dir": str(folder),
+        "file_count": len(mix_files),
+        "total_bytes": total_bytes,
+        "files": [p.name for p in mix_files],
+        "metadata": {},
+        "candidate_selection": candidate,
+        "plain_issues": [],
+        "observed_expert_types": [],
+        "observed_tensor_count": 0,
+        "ignored_auxiliary_files": ple_files,
+        "projectors": [],
+        "messages": [f"Detected .mix model: {primary.name}" + (f" (PLE: {ple_files[0]})" if ple_files else "")],
+        "already_set_up": None,
+        "reads_pictures": False,
+        "folder_holds": [],
+        "missing_shards": [],
+        "file_set_status": "plausible",
+        "issues": [],
+        "adoption_status": "requires_architecture_quantization_tokenizer_and_engine_checks",
+        "execution_compatibility": "unverified",
+        "would_write": False,
+        "notes": ["Local .mix file inspected read-only; no model is adopted or copied by this preview"],
+    }
 
 
 def plan_import(raw_path: str) -> dict:
@@ -948,6 +996,9 @@ def plan_import(raw_path: str) -> dict:
     issues: list[str] = []
     missing_shards: list[str] = []
     if stat.S_ISDIR(details.st_mode):
+        mix_here = _list_mix(path)
+        if mix_here:
+            return _plan_import_mix(path, is_dir=True)
         shards, ignored_auxiliary, cut = _list_gguf(path)
         if cut:
             notes.append(f"This folder holds more than {MAX_LISTED} GGUF files; only the first {MAX_LISTED} were looked at.")
@@ -976,6 +1027,8 @@ def plan_import(raw_path: str) -> dict:
                     folder_holds = _holds([(p, _split_groups(f)) for p, f, _r in scanned])
                 else:
                     notes.append(f"The model files are in {place}.")
+    elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".mix"):
+        return _plan_import_mix(path, is_dir=False)
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".strata"):
         return _plan_import_strata(path, is_dir=False)
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".gguf"):

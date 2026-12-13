@@ -111,6 +111,10 @@ class BudgetDecision:
     reason: str
 
 
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
 def _sanitize_json_value(obj: Any) -> Any:
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
@@ -172,11 +176,20 @@ def coerce_arguments(args: dict[str, Any], schema: dict[str, Any] | None = None)
         if isinstance(v, str):
             s = v.strip()
             if "integer" in types and _INT_LITERAL_RE.match(s):
-                out[k] = int(s)
-                continue
-            if "number" in types and _FLOAT_LITERAL_RE.match(s) and math.isfinite(float(s)):
-                out[k] = int(s) if _INT_LITERAL_RE.match(s) else float(s)
-                continue
+                try:
+                    out[k] = int(s)
+                    continue
+                except ValueError:
+                    pass
+            if "number" in types and _FLOAT_LITERAL_RE.match(s):
+                fval = float(s)
+                if math.isfinite(fval):
+                    try:
+                        out[k] = int(s) if _INT_LITERAL_RE.match(s) else fval
+                        continue
+                    except ValueError:
+                        out[k] = fval
+                        continue
             if "boolean" in types and s.lower() in ("true", "false", "1", "0"):
                 out[k] = s.lower() in ("true", "1")
                 continue
@@ -216,7 +229,7 @@ def _stdlib_repair_json(raw: str) -> Any:
         elif ch in ("}", "]") and stack and stack[-1] == ch:
             stack.pop()
     if in_str:
-        text += '"'
+        text += '\\"' if esc else '"'
     text = _TRAILING_COMMA_RE.sub(r"\1", text + "".join(reversed(stack)))
     return json.loads(text)
 
@@ -366,19 +379,23 @@ def guard_tool_calls(
             return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason="Malformed tool call function payload", cleaned_content=cleaned)
         name = str(fn.get("name", "")).strip()
         schema = schemas.get(name)
+        raw_args_val = fn.get("arguments")
+        if raw_args_val is None:
+            raw_args_val = {}
         try:
-            args_dict, _ = repair_json_arguments(fn.get("arguments", {}), schema=None)
+            args_dict, _ = repair_json_arguments(raw_args_val, schema=None)
         except ValueError as exc:
             return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason=str(exc), cleaned_content=cleaned)
         fixed_args, was_reparsed, err = repair_swallowed_arguments(args_dict)
         if err:
             return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason=err, cleaned_content=cleaned)
         reparsed_any = reparsed_any or was_reparsed
-        coerced, canon = repair_json_arguments(fixed_args, schema=schema)
-        tc_copy = copy.deepcopy(tc)
-        tc_copy.setdefault("function", {})["arguments"] = canon
-        tc_copy["parsed_arguments"] = coerced
-        normalized_calls.append(tc_copy)
+        coerced = coerce_arguments(fixed_args, schema)
+        canon = canonical_json(coerced)
+        fn["arguments"] = canon
+        tc["function"] = fn
+        tc["parsed_arguments"] = coerced
+        normalized_calls.append(tc)
 
     return ToolCallGuardResult(
         tool_calls=normalized_calls,
@@ -413,7 +430,7 @@ class StuckDetector:
         self._locked_effort: str | None = None
 
     def record_tool_call(self, tool_name: str, arguments: dict[str, Any]) -> StuckCheckResult:
-        digest = hashlib.sha256(f"{tool_name}:{canonical_json(arguments)}".encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(f"{tool_name}:{canonical_json(arguments)}".encode("utf-8", errors="replace")).hexdigest()
         if digest in self._call_counts:
             count = self._call_counts.pop(digest) + 1
         else:
@@ -428,7 +445,7 @@ class StuckDetector:
         return StuckCheckResult(GuardAction.ALLOW, "ok", digest=digest, repeat_count=count)
 
     def record_file_state(self, path: str, content: str | bytes) -> StuckCheckResult:
-        raw = content.encode("utf-8") if isinstance(content, str) else content
+        raw = content.encode("utf-8", errors="replace") if isinstance(content, str) else bytes(content)
         digest = hashlib.sha256(raw).hexdigest()
         if path in self._file_hashes:
             hist = self._file_hashes.pop(path)
@@ -473,8 +490,8 @@ def compact_tool_output(
     """Write-once deterministic ingress compactor preserving error lines and file:line anchors."""
     if not text:
         return ""
-    safe_max_tokens = max(1, int(max_tokens)) if isinstance(max_tokens, (int, float)) and math.isfinite(max_tokens) else DEFAULT_COMPACT_MAX_TOKENS
-    safe_cpt = max(1, int(chars_per_token)) if isinstance(chars_per_token, (int, float)) and math.isfinite(chars_per_token) else 4
+    safe_max_tokens = max(1, int(max_tokens)) if _is_finite_number(max_tokens) else DEFAULT_COMPACT_MAX_TOKENS
+    safe_cpt = max(1, int(chars_per_token)) if _is_finite_number(chars_per_token) else 4
     max_chars = safe_max_tokens * safe_cpt
     if len(text) <= max_chars:
         return text
@@ -499,7 +516,7 @@ def compact_tool_output(
         footer += f", full_log={spool_path}"
     footer += "]"
     compacted = "\n".join(out_lines)
-    budget = max(256, max_chars - len(footer))
+    budget = max(min(256, max_chars), max_chars - len(footer))
     if len(compacted) > budget:
         compacted = compacted[:budget]
     return compacted + footer
@@ -540,13 +557,13 @@ class ThinkingBudgetController:
     def __init__(self, *, min_think_max_tokens: int = DEFAULT_MIN_THINK_MAX_TOKENS, soft_close_tokens: int | None = None) -> None:
         safe_min = (
             int(min_think_max_tokens)
-            if isinstance(min_think_max_tokens, (int, float)) and math.isfinite(min_think_max_tokens)
+            if _is_finite_number(min_think_max_tokens)
             else DEFAULT_MIN_THINK_MAX_TOKENS
         )
         self.min_think_max_tokens = max(DEFAULT_MIN_THINK_MAX_TOKENS, safe_min)
         self._default_soft_close_tokens = (
             int(soft_close_tokens)
-            if isinstance(soft_close_tokens, (int, float)) and math.isfinite(soft_close_tokens)
+            if _is_finite_number(soft_close_tokens)
             else None
         )
         self._last_decision: BudgetDecision | None = None
@@ -563,11 +580,11 @@ class ThinkingBudgetController:
         requested_max_tokens: int | None = None,
     ) -> BudgetDecision:
         prompt_text = prompt if isinstance(prompt, str) else ""
-        safe_retry = max(0, int(retry_count)) if isinstance(retry_count, (int, float)) and math.isfinite(retry_count) else 0
-        safe_ctx = max(0, int(context_tokens)) if isinstance(context_tokens, (int, float)) and math.isfinite(context_tokens) else 0
+        safe_retry = max(0, int(retry_count)) if _is_finite_number(retry_count) else 0
+        safe_ctx = max(0, int(context_tokens)) if _is_finite_number(context_tokens) else 0
         safe_req = (
             max(0, int(requested_max_tokens))
-            if isinstance(requested_max_tokens, (int, float)) and math.isfinite(requested_max_tokens)
+            if _is_finite_number(requested_max_tokens)
             else 0
         )
         if is_agent_turn:
@@ -599,12 +616,12 @@ class ThinkingBudgetController:
         budget: int | None = None,
     ) -> bool:
         """Guard vllm#44676: never force-insert `</think>` inside an active/unclosed `<tool_call>`."""
-        if not isinstance(think_tokens_used, (int, float)) or not math.isfinite(think_tokens_used) or think_tokens_used < 0:
+        if not _is_finite_number(think_tokens_used) or think_tokens_used < 0:
             return False
         if inside_tool_call or _has_unclosed_tool_call(recent_text):
             return False
         if budget is not None:
-            if not isinstance(budget, (int, float)) or not math.isfinite(budget):
+            if not _is_finite_number(budget):
                 return False
             threshold = int(budget)
         elif self._last_decision is not None:

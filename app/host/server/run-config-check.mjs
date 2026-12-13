@@ -30,6 +30,7 @@ export const KNOWN_KEYS = new Set([
 
 const NATIVE_FIELD_MAP = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
 const MANAGED_ARGS = new Set(['--host', '--port', '--api-key']);
+const MANAGED_ARG_PREFIXES = [...MANAGED_ARGS].map(f => `${f}=`);
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery', 'inkling_budget_cap']);
 const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
@@ -40,6 +41,7 @@ const TRUTHY_ENV_RE = /^(?:1|true|on|yes)$/i;
 const SAFE_CAP_KEYS = new Set(['elastic_mib', 'vram_segment_mib']);
 
 function distance(a, b) {
+  if (a.length < b.length) [a, b] = [b, a];
   const row = Array.from({ length: b.length + 1 }, (_, i) => i);
   for (let i = 1; i <= a.length; i++) {
     let prev = row[0]; row[0] = i;
@@ -49,13 +51,16 @@ function distance(a, b) {
 }
 /** The real key a mistyped one most likely meant, or null. */
 export function nearestKey(key, known = KNOWN_KEYS) {
+  if (typeof key !== 'string' || !key || key.length > 128 || !known) return null;
+  const maxDist = Math.max(2, Math.floor(key.length / 4));
   let best = null, score = Infinity;
   const lower = key.toLowerCase().replace(/[-\s]/g, '_');
   for (const candidate of known) {
+    if (Math.abs(lower.length - candidate.length) > Math.min(maxDist, score)) continue;
     const d = lower === candidate ? 0 : distance(lower, candidate);
-    if (d < score) { score = d; best = candidate; }
+    if (d < score) { score = d; best = candidate; if (score === 0) break; }
   }
-  return score <= Math.max(2, Math.floor(key.length / 4)) ? best : null;
+  return score <= maxDist ? best : null;
 }
 
 const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -70,6 +75,7 @@ function lineAt(text, index) {
 
 /** 1-based line of a top-level key in the text, or null. */
 function lineOf(text, key) {
+  if (typeof key !== 'string' || !key || key.length > 256) return null;
   const m = new RegExp(`^[ \\t]{0,8}"${escape(key)}"\\s*:`, 'm').exec(text);
   return m ? lineAt(text, m.index) : null;
 }
@@ -81,7 +87,7 @@ const show = v => { const t = JSON.stringify(v); return t === undefined ? 'nothi
  * Flags GPU_MAX_HW_QUEUES when set and STRATA_HIP_GRAPH when enabled (=1/true/on/yes).
  */
 export function checkRx7800XtWin11Env(env) {
-  if (!env || typeof env !== 'object') return [];
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return [];
   const warnings = [];
   const hwQueues = env.GPU_MAX_HW_QUEUES;
   if (typeof hwQueues === 'string' && hwQueues.trim() !== '') {
@@ -106,15 +112,16 @@ export function checkRx7800XtWin11Env(env) {
   return warnings;
 }
 
-function validateRunConfig(text, { known = KNOWN_KEYS, hardware = null } = {}) {
-  text = String(text ?? '');
+function validateRunConfig(text, opts) {
+  const { known = KNOWN_KEYS, hardware = null } = opts && typeof opts === 'object' ? opts : {};
+  const clean = stripBom(String(text ?? ''));
   const issues = [];
-  const add = (level, code, key, params, message) => issues.push({ level, code, key, line: key ? lineOf(text, key) : null, params, message });
+  const add = (level, code, key, params, message) => issues.push({ level, code, key, line: key ? lineOf(clean, key) : null, params, message });
   let config;
-  try { config = JSON.parse(stripBom(text)); }
+  try { config = JSON.parse(clean); }
   catch (e) {
     const position = /position (\d+)/.exec(e.message ?? '');
-    const line = position ? lineAt(text, Number(position[1])) : null;
+    const line = position ? lineAt(clean, Number(position[1])) : null;
     issues.push({
       level: 'error', code: 'json', key: null, line, params: { line: line ?? 0 },
       message: `The settings file is not valid JSON${line ? `; look near line ${line}` : ''}. Check for a missing comma between two entries, a comma after the last entry, or a missing quote.`,
@@ -125,7 +132,7 @@ function validateRunConfig(text, { known = KNOWN_KEYS, hardware = null } = {}) {
     issues.push({ level: 'error', code: 'not-object', key: null, line: null, params: {}, message: 'The settings file must hold one object, { … }, with the settings inside.' });
     return { ok: false, issues, config: null };
   }
-  const hasRx7800Xt = Boolean(hardware?.gpus?.some(isRx7800Xt) || isRx7800Xt(hardware));
+  const hasRx7800Xt = Boolean((Array.isArray(hardware?.gpus) && hardware.gpus.some(g => g && isRx7800Xt(g))) || isRx7800Xt(hardware));
   for (const [key, value] of Object.entries(config)) {
     if (!known.has(key) && !key.startsWith('ui_')) {   // ui_* are the app's own notes in the file (resource profile, picture device)
       const near = nearestKey(key, known);
@@ -134,13 +141,13 @@ function validateRunConfig(text, { known = KNOWN_KEYS, hardware = null } = {}) {
     }
     if (value === null) continue;
     if (key === 'args') {
-      if (!Array.isArray(value) || value.some(v => typeof v !== 'string')) add('error', 'args-type', key, {}, '"args" must be a list of quoted text entries, for example ["--ple-io", "mmap"]. Numbers need quotes too.');
-      else if (value.some(v => MANAGED_ARGS.has(v))) add('warning', 'args-managed', key, {}, 'Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
+      if (!Array.isArray(value) || value.some(v => typeof v !== 'string' || v.includes('\0'))) add('error', 'args-type', key, {}, '"args" must be a list of quoted text entries, for example ["--ple-io", "mmap"]. Numbers need quotes too.');
+      else if (value.some(v => MANAGED_ARGS.has(v) || MANAGED_ARG_PREFIXES.some(p => v.startsWith(p)))) add('warning', 'args-managed', key, {}, 'Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
     } else if (key === 'env') {
       if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'env-type', key, {}, '"env" must be an object of names with quoted text values, for example { "STRATA_X": "1" }.');
       else {
         for (const [name, v] of Object.entries(value)) {
-          if (typeof v !== 'string') add('error', 'env-value', key, { name }, `"env" entry ${name} must be quoted text, for example "1", not ${show(v)}.`);
+          if (typeof v !== 'string' || name.includes('\0') || v.includes('\0')) add('error', 'env-value', key, { name }, `"env" entry ${name} must be quoted text, for example "1", not ${show(v)}.`);
         }
         for (const w of checkRx7800XtWin11Env(value)) add(w.level, w.code, w.key, w.params, w.message);
       }
@@ -149,7 +156,7 @@ function validateRunConfig(text, { known = KNOWN_KEYS, hardware = null } = {}) {
       else for (const [name, n] of Object.entries(value)) {
         if (n === null) continue;
         if (name === 'experimental_speed_projection') { if (typeof n !== 'boolean') add('error', 'bool', key, { key: `sampling.${name}` }, `"sampling.${name}" must be true or false.`); continue; }
-        if (!SAMPLING[name]) { add('warning', 'unknown-key', key, { key: `sampling.${name}`, near: '' }, `"sampling.${name}" is not a setting Strata reads, so it is ignored.`); continue; }
+        if (!Object.hasOwn(SAMPLING, name)) { add('warning', 'unknown-key', key, { key: `sampling.${name}`, near: '' }, `"sampling.${name}" is not a setting Strata reads, so it is ignored.`); continue; }
         const [lo, hi] = SAMPLING[name];
         const whole = WHOLE.has(name);
         if (typeof n !== 'number' || !Number.isFinite(n) || n < lo || n > hi || (whole && !Number.isInteger(n))) add('error', whole ? 'whole-range' : 'number-range', key, { key: `sampling.${name}`, min: lo, max: hi, value: show(n) }, `"sampling.${name}" must be ${whole ? 'a whole ' : 'a '}number from ${lo} to ${hi}, not ${show(n)}.`);
@@ -161,10 +168,10 @@ function validateRunConfig(text, { known = KNOWN_KEYS, hardware = null } = {}) {
       if (f.type === 'number' && (typeof value !== 'number' || !Number.isInteger(value) || value < f.min || value > maxVal)) add('error', 'whole-range', key, { key, min: f.min, max: maxVal, value: show(value) }, `"${key}" must be a whole number from ${f.min} to ${maxVal}, not ${show(value)}.`);
       else if (f.type === 'boolean' && typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
       else if (f.type === 'enum' && !(key === 'drafting' && ((value === 'dfly2' && isHy4(config)) || (value === 'dspark' && isInkling(config)))) && !f.choices.includes(value)) add('error', 'choice', key, { key, choices: f.choices.join(', '), value: show(value) }, `"${key}" must be one of ${f.choices.join(', ')}, not ${show(value)}.`);
-      else if (f.type === 'string' && (typeof value !== 'string' || value.length > 256)) add('error', 'text', key, { key }, `"${key}" must be text of at most 256 characters.`);
+      else if (f.type === 'string' && (typeof value !== 'string' || value.length > 256 || value.includes('\0'))) add('error', 'text', key, { key }, `"${key}" must be text of at most 256 characters.`);
       else if (f.type === 'array') {
         const list = typeof value === 'string' ? value.split(',').map(v => v.trim()).filter(Boolean) : value;
-        if (!Array.isArray(list) || list.length > 24 || list.some(v => typeof v !== 'string' || !v.trim() || v.length > 80)) add('error', 'text', key, { key }, `"${key}" must be a list of short names, for example ["chat", "coding"].`);
+        if (!Array.isArray(list) || list.length > 24 || list.some(v => typeof v !== 'string' || !v.trim() || v.length > 80 || v.includes('\0'))) add('error', 'text', key, { key }, `"${key}" must be a list of short names, for example ["chat", "coding"].`);
       }
       if (key === 'layer_split' && typeof value === 'string' && value !== 'auto') {
         const points = value.split(',').map(Number);
@@ -172,11 +179,11 @@ function validateRunConfig(text, { known = KNOWN_KEYS, hardware = null } = {}) {
       }
     } else if (BOOLS.has(key)) {
       if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
-    } else if (key in NUMBERS) {
+    } else if (Object.hasOwn(NUMBERS, key)) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
-      const allowed = isInkling(config) ? REASONING : isHy4(config) ? HY4_REASONING : REASONING;
+      const allowed = !isInkling(config) && isHy4(config) ? HY4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
     } else if (key === 'gpu') {
       const ok = Number.isInteger(value) && value >= 0 || Array.isArray(value) && value.length > 0 && value.every(n => Number.isInteger(n) && n >= 0);
@@ -204,5 +211,6 @@ export function checkAndParseRunConfig(text, options) {
 
 /** The English lines of the issues, `Line 12: …`, for the Details of a refused start. */
 export function describeIssues(issues, level) {
-  return issues.filter(i => !level || i.level === level).map(i => `${i.line ? `Line ${i.line}: ` : ''}${i.message}`);
+  if (!Array.isArray(issues)) return [];
+  return issues.filter(i => i && (!level || i.level === level)).map(i => `${i.line ? `Line ${i.line}: ` : ''}${i.message ?? ''}`);
 }

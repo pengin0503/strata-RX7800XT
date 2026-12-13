@@ -19,14 +19,17 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
 import re
+import sys
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 ENV_VAR_AUTOTEST = "STRATA_LOCAL_RLHF_AUTOTEST"
+_MAX_XML_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
 
 _FENCED_BLOCK_RE = re.compile(
     r"```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n(.*?)```",
@@ -63,14 +66,17 @@ def shorter_better_sol_reward(
     sample_optimal_len: int = 512,
     max_len: int = 4096,
 ) -> float:
+    tokens = max(0, int(think_tokens))
+    opt_len = max(1, int(sample_optimal_len))
+    max_l = max(1, int(max_len))
     base = 1.0 if correct else 0.0
     if not correct:
         overlong = max(
-            0.0, (think_tokens - int(0.85 * max_len)) / max(1, int(0.15 * max_len))
+            0.0, (tokens - int(0.85 * max_l)) / max(1, int(0.15 * max_l))
         )
         return round(base - 0.5 * min(1.0, overlong), 6)
-    excess = max(0, think_tokens - sample_optimal_len)
-    sol_penalty = 0.25 * min(1.0, excess / max(1, sample_optimal_len))
+    excess = max(0, tokens - opt_len)
+    sol_penalty = 0.25 * min(1.0, excess / opt_len)
     return round(max(0.2, base - sol_penalty), 6)
 
 
@@ -87,8 +93,26 @@ def _check_balanced_delimiters(code: str) -> Tuple[bool, str]:
     stack: List[str] = []
     pairs = {")": "(", "}": "{", "]": "["}
     in_quote: Optional[str] = None
+    in_line_comment = False
+    in_block_comment = False
     escaped = False
-    for ch in code:
+    n = len(code)
+    i = 0
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
         if in_quote is not None:
             if escaped:
                 escaped = False
@@ -96,6 +120,15 @@ def _check_balanced_delimiters(code: str) -> Tuple[bool, str]:
                 escaped = True
             elif ch == in_quote:
                 in_quote = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
             continue
         if ch in ("'", '"', "`"):
             in_quote = ch
@@ -105,6 +138,11 @@ def _check_balanced_delimiters(code: str) -> Tuple[bool, str]:
             if not stack or stack[-1] != pairs[ch]:
                 return False, f"Unmatched closing '{ch}'"
             stack.pop()
+        i += 1
+    if in_block_comment:
+        return False, "Unclosed block comment '/*'"
+    if in_quote is not None:
+        return False, f"Unclosed string literal {in_quote}"
     if stack:
         return False, f"Unclosed delimiter '{stack[-1]}'"
     return True, "balanced"
@@ -115,9 +153,9 @@ def parse_tap_report(tap_text: str) -> Dict[str, Any]:
     failed = 0
     for line in (tap_text or "").splitlines():
         s = line.strip()
-        if s.startswith("ok "):
+        if s == "ok" or s.startswith("ok "):
             passed += 1
-        elif s.startswith("not ok "):
+        elif s == "not ok" or s.startswith("not ok "):
             failed += 1
     total = passed + failed
     return {
@@ -129,14 +167,38 @@ def parse_tap_report(tap_text: str) -> Dict[str, Any]:
     }
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
 def parse_junit_xml_report(xml_text: str) -> Dict[str, Any]:
-    root = ET.fromstring(xml_text)
+    empty = {
+        "format": "junit_xml",
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "all_passed": False,
+    }
+    if not xml_text or len(xml_text) > _MAX_XML_BYTES:
+        return empty
+    lowered = xml_text.lower()
+    if "<!doctype" in lowered or "<!entity" in lowered:
+        return empty
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return empty
     suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
     total = 0
     failed = 0
     for suite in suites:
-        total += int(suite.attrib.get("tests", 0))
-        failed += int(suite.attrib.get("failures", 0)) + int(suite.attrib.get("errors", 0))
+        total += _safe_nonneg_int(suite.attrib.get("tests", 0))
+        failed += _safe_nonneg_int(suite.attrib.get("failures", 0)) + _safe_nonneg_int(
+            suite.attrib.get("errors", 0)
+        )
     passed = max(0, total - failed)
     return {
         "format": "junit_xml",
@@ -263,11 +325,22 @@ def verify_ab_candidates(
     res_b = verify_code_response(
         cand_b, preferred_lang=lang, external_test_passed=external_pass_b, force_enable=force_enable
     )
-    alpha = max(0.0, min(1.0, float(alpha_rlvr)))
+    def _unit(v: Any, default: float) -> float:
+        if isinstance(v, bool) or v is None:
+            return default
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return default
+        return max(0.0, min(1.0, fv)) if math.isfinite(fv) else default
+
+    alpha = _unit(alpha_rlvr, 0.6)
+    pref_a = _unit(human_pref_a, 0.5)
+    pref_b = _unit(human_pref_b, 0.5)
     score_a = res_a.rlvr_score if res_a.rlvr_score is not None else 0.5
     score_b = res_b.rlvr_score if res_b.rlvr_score is not None else 0.5
-    hybrid_a = round(alpha * score_a + (1.0 - alpha) * human_pref_a, 6)
-    hybrid_b = round(alpha * score_b + (1.0 - alpha) * human_pref_b, 6)
+    hybrid_a = round(alpha * score_a + (1.0 - alpha) * pref_a, 6)
+    hybrid_b = round(alpha * score_b + (1.0 - alpha) * pref_b, 6)
     recommended = "A" if hybrid_a > hybrid_b else ("B" if hybrid_b > hybrid_a else "tie")
     return {
         "enabled": res_a.enabled,
@@ -329,16 +402,23 @@ def main() -> int:
         return run_self_test()
 
     if args.json_in:
-        payload = json.loads(args.json_in.read_text(encoding="utf-8"))
+        try:
+            payload = json.loads(args.json_in.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"ERROR reading --json-in {args.json_in}: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(payload, dict):
+            print("ERROR: --json-in payload must be a JSON object", file=sys.stderr)
+            return 2
         out = verify_ab_candidates(
             cand_a=payload.get("cand_a", ""),
             cand_b=payload.get("cand_b", ""),
             lang=payload.get("lang"),
             external_pass_a=payload.get("external_pass_a"),
             external_pass_b=payload.get("external_pass_b"),
-            alpha_rlvr=float(payload.get("alpha_rlvr", 0.6)),
-            human_pref_a=float(payload.get("human_pref_a", 0.5)),
-            human_pref_b=float(payload.get("human_pref_b", 0.5)),
+            alpha_rlvr=payload.get("alpha_rlvr", 0.6),
+            human_pref_a=payload.get("human_pref_a", 0.5),
+            human_pref_b=payload.get("human_pref_b", 0.5),
             force_enable=args.force_enable,
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))

@@ -7,7 +7,7 @@
  *
  * `asks` is only a plain-words hint for the screen: in Manual mode the approval gate asks before anything that is not provably look-only.
  */
-export const TOOL_GROUPS = [
+export const TOOL_GROUPS = Object.freeze([
   { id: 'shell', area: 'computer', name: 'Run commands', about: 'Lets the assistant run commands, for example to open a folder or start a program.', asks: true, plugins: ['tool-pwsh', 'tool-bash'] },
   { id: 'files', area: 'computer', name: 'Read and change files', about: 'Lets the assistant read, create and edit files in your chat folder.', asks: true, plugins: ['tool-fs'] },
   { id: 'find', area: 'computer', name: 'Find files and text', about: 'Lets the assistant look for files by name and search inside them. It only reads.', asks: false, plugins: ['tool-fs-search'] },
@@ -20,13 +20,16 @@ export const TOOL_GROUPS = [
   { id: 'todo', area: 'together', name: 'To-do list', about: 'Lets the assistant keep a checklist while it works on a big task.', asks: false, plugins: ['tool-todo'] },
   { id: 'skills', area: 'together', name: 'Skills', about: 'Lets the assistant use your saved skills when they fit the task.', asks: false, plugins: ['skill-filesystem', 'tool-skill'] },
   { id: 'present', area: 'together', name: 'Show results', about: 'Lets the assistant show a page or file in the preview next to the chat.', asks: false, plugins: ['present'] },
-];
+].map(g => Object.freeze({ ...g, ...(g.plugins ? { plugins: Object.freeze(g.plugins) } : {}) })));
 
-export const GROUP_IDS = TOOL_GROUPS.map(g => g.id);
+export const GROUP_IDS = Object.freeze(TOOL_GROUPS.map(g => g.id));
 
 /** The preset's plugin rows without the groups the person switched off. */
 export function withoutDisabled(plugins, off) {
+  if (!Array.isArray(plugins)) return [];
+  const offSet = off instanceof Set ? off : new Set(Array.isArray(off) ? off : []);
+  if (!offSet.size) return plugins.slice();
   const gone = new Set();
-  for (const group of TOOL_GROUPS) if (off.has(group.id)) for (const id of group.plugins ?? []) gone.add(id);
-  return plugins.filter(p => !gone.has(p.id));
+  for (const group of TOOL_GROUPS) if (offSet.has(group.id)) for (const id of group.plugins ?? []) gone.add(id);
+  return plugins.filter(p => p && !gone.has(p.id));
 }

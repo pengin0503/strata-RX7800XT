@@ -1,0 +1,109 @@
+# Hardware-free C++17 unit tests in ../tests/.
+# Opt-in via -DSTRATA_BUILD_HARDWARE_FREE_TESTS=ON so default ROCm/Vulkan builds
+# are completely unaffected.
+
+include_guard(GLOBAL)
+
+option(STRATA_BUILD_HARDWARE_FREE_TESTS "Build hardware-free C++17 unit tests" OFF)
+
+if(STRATA_BUILD_HARDWARE_FREE_TESTS)
+  enable_testing()
+  find_package(Threads REQUIRED)
+
+  get_filename_component(_strata_hf_repo_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+  set(_strata_hf_tests_dir "${_strata_hf_repo_root}/tests")
+
+  set(_strata_hardware_free_tests
+    test_mix_composite_drafter
+    test_mix_longctx_yarn_leansparse
+    test_mix_lossless_sampler
+    test_mix_quality_guards
+    test_mix_serve_session
+    test_mix_track1_4_runtime_facade
+    test_adversarial_cpp_edge_cases
+    test_adversarial_mix_numerical_safety
+    hipblaslt_algo_cache_test
+    hipblaslt_secondary_layout_test
+    kv_mall_dispatch_test
+    expert_activation_test
+    layer_lookup_test
+    fused_gr_device_test
+    mix_prefill_workspace_test
+    weight_staging_test
+    universal_h2d_test
+    sampler_penalty_count_test
+    sampler_scratch_cache_test
+    prompt_wire_test
+    batch_graph_key_test
+    slot_sample_runs_test
+    verify_mapped_test
+    batch_layout_fast_test
+    guarded_head_test
+    gdn_rolling_test
+  )
+
+  foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
+    set(_strata_hf_src "${_strata_hf_tests_dir}/${_strata_hf_test}.cpp")
+    if(NOT EXISTS "${_strata_hf_src}")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/${_strata_hf_test}.cpp")
+    endif()
+    if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
+      add_executable(${_strata_hf_test} "${_strata_hf_src}")
+      if(_strata_hf_test STREQUAL "weight_staging_test")
+        target_include_directories(weight_staging_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
+        target_sources(weight_staging_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
+      elseif(_strata_hf_test STREQUAL "layer_lookup_test")
+        target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
+      endif()
+      target_include_directories(${_strata_hf_test} PRIVATE
+        "${_strata_hf_repo_root}"
+        "${_strata_hf_repo_root}/engine/include"
+      )
+      target_compile_features(${_strata_hf_test} PRIVATE cxx_std_17)
+      set_target_properties(${_strata_hf_test} PROPERTIES CXX_EXTENSIONS OFF)
+      target_compile_definitions(${_strata_hf_test} PRIVATE
+        $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+        $<$<BOOL:${WIN32}>:NOMINMAX>
+      )
+      target_compile_options(${_strata_hf_test} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
+      )
+      if(STRATA_WERROR)
+        target_compile_options(${_strata_hf_test} PRIVATE
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
+        )
+      endif()
+      target_link_libraries(${_strata_hf_test} PRIVATE Threads::Threads)
+      add_test(
+        NAME ${_strata_hf_test}
+        COMMAND ${_strata_hf_test}
+        WORKING_DIRECTORY "${_strata_hf_repo_root}"
+      )
+      set_tests_properties(${_strata_hf_test} PROPERTIES LABELS "hardware_free")
+    endif()
+  endforeach()
+
+  if(TEST gdn_rolling_test)
+    add_executable(gdn_rolling_grouped_test "${_strata_hf_repo_root}/engine/tests/gdn_rolling_test.cpp")
+    target_compile_features(gdn_rolling_grouped_test PRIVATE cxx_std_17)
+    target_include_directories(gdn_rolling_grouped_test PRIVATE "${_strata_hf_repo_root}/engine/include")
+    target_compile_definitions(gdn_rolling_grouped_test PRIVATE STRATA_GDN_PAIR_GROUPED=1)
+    add_test(NAME gdn_rolling_grouped_test COMMAND gdn_rolling_grouped_test)
+    set_tests_properties(gdn_rolling_grouped_test PROPERTIES LABELS hardware_free)
+    set_property(TEST gdn_rolling_test gdn_rolling_grouped_test APPEND PROPERTY LABELS gdn_host)
+    add_custom_target(strata_gdn_host_checks DEPENDS gdn_rolling_test gdn_rolling_grouped_test)
+  endif()
+
+  set(_head_tests guarded_head_test sampler_penalty_count_test sampler_scratch_cache_test slot_sample_runs_test)
+  add_custom_target(strata_head_host_checks)
+  foreach(_head_test IN LISTS _head_tests)
+    if(TEST ${_head_test})
+      add_dependencies(strata_head_host_checks ${_head_test})
+      set_property(TEST ${_head_test} APPEND PROPERTY LABELS head_host)
+    endif()
+  endforeach()
+endif()

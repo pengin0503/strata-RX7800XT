@@ -373,7 +373,6 @@ export function createSseStream(req, res, options = {}) {
     headers = null,
     writeHeaders = true,
     evictClosesResponse = true,
-    abortController = new AbortController(),
     onClose = null,
     onDrop = null,
     onEvict = null,
@@ -386,6 +385,10 @@ export function createSseStream(req, res, options = {}) {
     safeOpts.maxConsecutiveDrops,
     DEFAULT_MAX_CONSECUTIVE_DROPS,
   );
+  const abortController =
+    safeOpts.abortController && typeof safeOpts.abortController.abort === 'function' && safeOpts.abortController.signal
+      ? safeOpts.abortController
+      : new AbortController();
   const heartbeatMs = parseBoundedNonNegativeInt(safeOpts.heartbeatMs, 0);
 
   let isClosed = false;
@@ -461,7 +464,7 @@ export function createSseStream(req, res, options = {}) {
 
   if (writeHeaders && res && typeof res.writeHead === 'function' && !res.headersSent && !res.writableEnded && !res.destroyed) {
     try {
-      res.writeHead(200, headers ? { ...SSE_HEADERS, ...headers } : { ...SSE_HEADERS });
+      res.writeHead(200, headers && typeof headers === 'object' ? { ...SSE_HEADERS, ...headers } : { ...SSE_HEADERS });
     } catch {
       close('write_head_error');
     }
@@ -611,14 +614,15 @@ export function createSseHub(options = {}) {
     if (maxClients > 0 && streams.size >= maxClients) {
       return null;
     }
+    const safeSubOpts = opts && typeof opts === 'object' ? opts : {};
     let streamRef = null;
-    const userOnClose = opts.onClose;
+    const userOnClose = safeSubOpts.onClose;
     streamRef = createSseStream(req, res, {
       maxWritableBytes,
       maxConsecutiveDrops,
       heartbeatMs,
       evictClosesResponse,
-      ...opts,
+      ...safeSubOpts,
       onClose: (reason) => {
         if (streamRef) streams.delete(streamRef);
         if (typeof userOnClose === 'function') userOnClose(reason);

@@ -1,3 +1,99 @@
+// src/prefill/moe_fp8_mxf_tc.cu - Clean-room MIT Blackwell (sm_120a / sm_121a) mxf8f6f4 Tensor Core MoE prefill
+// with RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) stub.
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_USE_HIP)
+// src/prefill/moe_fp8_mxf_tc.cu - RX 7800 XT (gfx1101, Wave32, 60 CUs, ROCm 10.2 / HIP) exclusive stub.
+//
+// MIT License
+// Copyright (c) 2026 Niko1221 and the Strata contributors
+//
+// Hardware MXFP8 (mxf8f6f4 UE8M0 block-scaled E4M3) tensor-core MoE prefill is Blackwell (sm_120) only and
+// absent on RX 7800 XT (gfx1101 / RDNA3). All dead CUDA sm_120 PTX (cp.async, ldmatrix, mma.mxf8f6f4,
+// __nv_fp8_e4m3) and CUDA device-attribute probes are stripped; the public interface and STRATA_PF_MXFP8_MOE
+// env toggle are preserved for clean HIP-exclusive builds.
+#include "strata/prefill/moe_fp8_mxf_tc.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+#include "strata/quant/types.hpp"
+
+namespace strata::prefill::fp8_mxf_tc {
+namespace {
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_fp8_mxf_tc requires Wave32 (gfx1101)");
+#endif
+
+constexpr int T_Q5_1 = static_cast<int>(strata::quant::Type::Q5_1);
+constexpr int T_Q8_0 = static_cast<int>(strata::quant::Type::Q8_0);
+constexpr int T_Q4_K = static_cast<int>(strata::quant::Type::Q4_K);
+constexpr int T_Q5_K = static_cast<int>(strata::quant::Type::Q5_K);
+constexpr int T_IQ3_XXS = static_cast<int>(strata::quant::Type::IQ3_XXS);
+constexpr int T_IQ4_NL = static_cast<int>(strata::quant::Type::IQ4_NL);
+constexpr int T_IQ3_S = static_cast<int>(strata::quant::Type::IQ3_S);
+constexpr int T_IQ2_S = static_cast<int>(strata::quant::Type::IQ2_S);
+constexpr int T_IQ4_XS = static_cast<int>(strata::quant::Type::IQ4_XS);
+
+constexpr int K_STEP = 64;
+
+inline bool gu_covered(int t) {
+    return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ2_S || t == T_IQ4_XS ||
+           t == T_Q4_K || t == T_Q5_K || t == T_Q8_0;
+}
+
+inline bool d_covered(int t) {
+    return t == T_IQ4_NL || t == T_Q5_1 || t == T_Q8_0;
+}
+
+}  // namespace
+
+bool built() { return false; }
+
+bool available() { return false; }
+
+bool wanted(int gu_type, int d_type) {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_PF_MXFP8_MOE");
+        if (v == nullptr || v[0] == '\0') return 0;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    if (env == 0) return false;
+    return available() && gu_covered(gu_type) && d_covered(d_type);
+}
+
+void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
+    (void) x;
+    (void) xa;
+    (void) stream;
+    if (cols < 0 || cols % K_STEP != 0) {
+        std::fprintf(stderr, "fp8_mxf_tc::quantize_act: cols=%lld must be a non-negative multiple of %d\n",
+                     static_cast<long long>(cols), K_STEP);
+        std::exit(1);
+    }
+    if (rows <= 0 || cols == 0) return;
+    std::fprintf(stderr, "fp8_mxf_tc::quantize_act: MXFP8 tensor-core path is not available on RX 7800 XT (gfx1101)\n");
+    std::exit(1);
+}
+
+void experts(const strata::prefill::fused::Batch& b, const strata::prefill::fused::NativeGeom& g, int n_expert,
+             int64_t n, const void* scratch, const void* xa, const int32_t* src, void* ha, float* dm, void* stream) {
+    (void) g;
+    (void) n_expert;
+    (void) scratch;
+    (void) xa;
+    (void) src;
+    (void) ha;
+    (void) dm;
+    (void) stream;
+    if (b.e1 <= b.e0 || n <= 0) return;
+    std::fprintf(stderr, "fp8_mxf_tc::experts: MXFP8 tensor-core path is not available on RX 7800 XT (gfx1101)\n");
+    std::exit(1);
+}
+
+}  // namespace strata::prefill::fp8_mxf_tc
+
+#else
 // src/prefill/moe_fp8_mxf_tc.cu - Clean-room MIT Blackwell (sm_120a / sm_121a) mxf8f6f4 Tensor Core MoE prefill.
 //
 // MIT License
@@ -15,6 +111,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -408,6 +505,19 @@ __device__ __forceinline__ void decode_half16_mxfp8(const uint8_t* row, int ib_g
 }
 #endif
 
+template <int O>
+__device__ __forceinline__ float warp_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    const int x = __float_as_int(v);
+    if constexpr (O == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
 __global__ void __launch_bounds__(256) quant_act_mxfp8_kernel(const float* __restrict__ x, int64_t nblk,
                                                               uint8_t* __restrict__ xa) {
 #if defined(STRATA_FP8_MXF_DEV)
@@ -421,11 +531,16 @@ __global__ void __launch_bounds__(256) quant_act_mxfp8_kernel(const float* __res
         const float v1 = isfinite(r1) ? r1 : 0.0f;
         float a0 = fabsf(v0);
         float a1 = fabsf(v1);
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
-            a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
-        }
+        a0 = fmaxf(a0, warp_xor_f32<16>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<16>(a1));
+        a0 = fmaxf(a0, warp_xor_f32<8>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<8>(a1));
+        a0 = fmaxf(a0, warp_xor_f32<4>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<4>(a1));
+        a0 = fmaxf(a0, warp_xor_f32<2>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<2>(a1));
+        a0 = fmaxf(a0, warp_xor_f32<1>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<1>(a1));
         uint8_t sc0 = 1u, sc1 = 1u;
         float inv0 = 0.0f, inv1 = 0.0f;
         amax_to_ue8m0(a0, sc0, inv0);
@@ -625,8 +740,9 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_kernel(Batch b, NativeGeom g
                             hv[i] = isfinite(hv_raw) ? hv_raw : 0.0f;
                             am = fmaxf(am, fabsf(hv[i]));
                         }
-#pragma unroll
-                        for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                        am = fmaxf(am, warp_xor_f32<4>(am));
+                        am = fmaxf(am, warp_xor_f32<8>(am));
+                        am = fmaxf(am, warp_xor_f32<16>(am));
                         if (r < nrows) {
                             uint8_t sc = 1u;
                             float inv = 0.0f;
@@ -675,14 +791,15 @@ struct DevState {
 const DevState& dev_state() {
     static std::mutex mu;
     static DevState per[32];
-    static bool done[32] = {};
+    static std::atomic<bool> done[32]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         static const DevState none{};
         return none;
     }
+    if (done[dev].load(std::memory_order_acquire)) return per[dev];
     std::lock_guard<std::mutex> lock(mu);
-    if (!done[dev]) {
+    if (!done[dev].load(std::memory_order_relaxed)) {
         DevState st;
         int major = 0, minor = 0, sms = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -706,7 +823,7 @@ const DevState& dev_state() {
             (void) cudaGetLastError();
         }
         per[dev] = st;
-        done[dev] = true;
+        done[dev].store(true, std::memory_order_release);
     }
     return per[dev];
 }
@@ -789,3 +906,5 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
 }
 
 }  // namespace strata::prefill::fp8_mxf_tc
+
+#endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_USE_HIP)

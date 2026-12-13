@@ -6,9 +6,10 @@ Enforces strict 13-gram decontamination across splits (docs/09-EVALUATION.md §1
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
+import os
 import random
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -21,7 +22,7 @@ def _ngrams13(tokens: List[int]) -> Set[Tuple[int, ...]]:
 
 def build_rich_prompts(seed: int = 20261118) -> Dict[str, List[Dict]]:
     """Build diverse, realistic multi-domain prompts for calibration, dev, and locked test."""
-    rng = random.Random(seed)
+    _ = seed
 
     # Templates across all 5 target domains (agent/tool, code, reasoning/math, multilingual, long-doc)
     agent_tasks = [
@@ -132,7 +133,11 @@ def load_hf_calibration_texts(target_chars: int = 3_500_000) -> List[Dict]:
         ("openai/gsm8k", "main", "train", "reasoning", 450_000),
         ("wikitext", "wikitext-103-raw-v1", "train", "other", 600_000),
     ]
+    total_got = 0
     for repo, cfg, split, seg, char_budget in sources:
+        if target_chars > 0 and total_got >= target_chars:
+            break
+        effective_budget = min(char_budget, target_chars - total_got) if target_chars > 0 else char_budget
         got = 0
         try:
             ds = load_dataset(repo, cfg, split=split, streaming=True) if cfg else load_dataset(repo, split=split, streaming=True)
@@ -152,8 +157,9 @@ def load_hf_calibration_texts(target_chars: int = 3_500_000) -> List[Dict]:
                 txt = txt[:8192]
                 samples.append({"id": f"{seg}_{repo.split('/')[-1]}_{idx}", "segment": seg, "text": txt})
                 got += len(txt)
-                if got >= char_budget:
+                if got >= effective_budget:
                     break
+            total_got += got
             print(f"  [Datasets] Loaded {got/1e3:.0f} KB from {repo} ({seg})", flush=True)
         except Exception as e:
             print(f"  [Datasets] Skipped {repo}: {e}", flush=True)
@@ -171,15 +177,17 @@ def build_tokenized_splits(
     """Create strictly 13-gram decontaminated calibration, dev, and locked final-test token blocks."""
     from transformers import AutoTokenizer
 
+    if seq_len <= 0:
+        raise ValueError(f"seq_len must be > 0, got {seq_len}")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    eos_id = tok.eos_token_id if tok.eos_token_id is not None else 120025
 
     base = build_rich_prompts()
     hf_extra = load_hf_calibration_texts()
 
-    # Combine & partition with strict 13-gram decontamination: final_test & dev first, then filter calibration!
-    all_items = base["final_test"] + base["development"] + base["calibration"] + hf_extra
-    # Tokenize into fixed seq_len chunks
+    # Tokenize into fixed seq_len chunks with strict 13-gram decontamination
     rng = random.Random(20261118)
     rng.shuffle(hf_extra)
 
@@ -199,7 +207,8 @@ def build_tokenized_splits(
                 continue
             if not buf:
                 cur_seg = item["segment"]
-            buf.extend(ids + [tok.eos_token_id or 120025])
+            buf.extend(ids)
+            buf.append(eos_id)
             while len(buf) >= seq_len and total < target_toks:
                 chunk = buf[:seq_len]
                 buf = buf[seq_len:]
@@ -224,15 +233,40 @@ def build_tokenized_splits(
     dev_seqs, dev_segs, dev_13 = pack_items(base["development"] + hf_dev, dev_tokens, test_13)
     cal_seqs, cal_segs, cal_13 = pack_items(base["calibration"] + hf_cal, cal_tokens, test_13 | dev_13)
 
-    # Verify zero 13-gram overlap!
-    assert len(cal_13 & dev_13) == 0, "13-gram leak between cal and dev!"
-    assert len(cal_13 & test_13) == 0, "13-gram leak between cal and test!"
-    assert len(dev_13 & test_13) == 0, "13-gram leak between dev and test!"
+    # Verify zero 13-gram overlap (explicit RuntimeError so -O cannot strip it)
+    if cal_13 & dev_13:
+        raise RuntimeError("13-gram leak between cal and dev!")
+    if cal_13 & test_13:
+        raise RuntimeError("13-gram leak between cal and test!")
+    if dev_13 & test_13:
+        raise RuntimeError("13-gram leak between dev and test!")
 
     summary = {}
     for name, seqs, segs in [("calibration", cal_seqs, cal_segs), ("development", dev_seqs, dev_segs), ("final_test", test_seqs, test_segs)]:
         p = out_dir / f"{name}.json"
-        p.write_text(json.dumps({"seq_len": seq_len, "n_seqs": len(seqs), "tokens": len(seqs) * seq_len, "segments": segs, "seqs": seqs}), encoding="utf-8")
+        payload = json.dumps({"seq_len": seq_len, "n_seqs": len(seqs), "tokens": len(seqs) * seq_len, "segments": segs, "seqs": seqs})
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(out_dir))
+        tmp_path = Path(tmp_name)
+        fd_owned = True
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = False
+            with fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, p)
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         summary[name] = {"n_seqs": len(seqs), "tokens": len(seqs) * seq_len, "path": str(p)}
     print(f"[Datasets] 13-gram decontamination PASS (0 overlaps): {summary}")
     return summary

@@ -25,17 +25,20 @@ export interface Outcome {
 }
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const nonNeg = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
 export function readOutcome(result: TuneResult | null | undefined, jobState: 'done' | 'error' | 'cancelled' | 'running' | undefined): Outcome {
   const v = result?.values ?? {};
   const facts = {
     gainPct: num(v.gain_pct) ?? num(result?.gain_pct),
-    baseTokS: num(v.base_tok_s) ?? num(result?.base?.decode_tok_s),
-    tunedTokS: num(v.tuned_tok_s) ?? num(result?.chosen?.decode_tok_s),
-    noisePct: num(v.noise_pct), minutes: num(v.minutes),
-    presetName: v.preset_name ?? result?.preset?.name ?? null,
+    baseTokS: nonNeg(v.base_tok_s) ?? nonNeg(result?.base?.decode_tok_s),
+    tunedTokS: nonNeg(v.tuned_tok_s) ?? nonNeg(result?.chosen?.decode_tok_s),
+    noisePct: nonNeg(v.noise_pct), minutes: nonNeg(v.minutes),
+    presetName: text(v.preset_name) ?? text(result?.preset?.name),
   };
-  const make = (code: OutcomeCode, tone: Tone, icon: Outcome['icon'], reason = '', retry = true): Outcome => ({ code, tone, icon, reason, retry, ...facts });
+  const canRetry = jobState !== 'running';
+  const make = (code: OutcomeCode, tone: Tone, icon: Outcome['icon'], reason = '', retry = canRetry): Outcome => ({ code, tone, icon, reason, retry, ...facts });
   if (jobState === 'cancelled') return make('stopped', 'neutral', 'stop');
   if (jobState === 'error' && !result) return make('failed', 'bad', 'x', 'other');
   const code = result?.code;
@@ -59,7 +62,7 @@ export function readOutcome(result: TuneResult | null | undefined, jobState: 'do
   }
 }
 
-export const tokS = (n: number | null): string => (n == null ? '—' : `${(Math.round(n * 10) / 10).toFixed(1)}`);
+export const tokS = (n: number | null): string => (n == null || !Number.isFinite(n) || n < 0 ? '—' : `${(Math.round(n * 10) / 10).toFixed(1)}`);
 
 /**
  * What the Details of a tuning that did not finish say (#4805): the tuner's own sentence for why (for a start that failed, the engine's last words;
@@ -68,12 +71,17 @@ export const tokS = (n: number | null): string => (n == null ? '—' : `${(Math.
  */
 export function failureDetails(result: TuneResult | null | undefined, hardware?: { ram_gb?: number; gpus?: { name: string; vram_gb: number }[] } | null): string | null {
   const lines: string[] = [];
-  const say = (text: unknown) => { if (typeof text === 'string' && text.trim() && !lines.includes(text.trim())) lines.push(text.trim()); };
+  const say = (line: unknown) => { if (typeof line === 'string' && line.trim() && !lines.includes(line.trim())) lines.push(line.trim()); };
   say(result?.message);
-  for (const note of result?.notes ?? []) say(note);
+  if (Array.isArray(result?.notes)) for (const note of result.notes) say(note);
   if (!lines.length) return null;
   const machine: string[] = [];
-  if (typeof hardware?.ram_gb === 'number' && hardware.ram_gb > 0) machine.push(`Memory: ${Math.round(hardware.ram_gb)} GB in this PC`);
-  for (const g of hardware?.gpus ?? []) if (g?.name) machine.push(`Graphics card: ${g.name}${g.vram_gb ? `, ${Math.round(g.vram_gb)} GB` : ''}`);
+  if (typeof hardware?.ram_gb === 'number' && Number.isFinite(hardware.ram_gb) && hardware.ram_gb > 0) machine.push(`Memory: ${Math.round(hardware.ram_gb)} GB in this PC`);
+  if (Array.isArray(hardware?.gpus)) {
+    for (const g of hardware.gpus) {
+      const name = typeof g?.name === 'string' ? g.name.trim() : '';
+      if (name) machine.push(`Graphics card: ${name}${typeof g.vram_gb === 'number' && Number.isFinite(g.vram_gb) && g.vram_gb > 0 ? `, ${Math.round(g.vram_gb)} GB` : ''}`);
+    }
+  }
   return [...lines, ...(machine.length ? ['', ...machine] : [])].join('\n');
 }

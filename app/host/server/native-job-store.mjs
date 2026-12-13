@@ -15,10 +15,12 @@ export function createJobStore(path, {
     timer = null;
     if (pending === null) return;
     const text = pending, temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    let renamed = false;
     try {
       // Write beside the destination, then replace it: preserve the last good JSON on failure.
       io.writeFileSync(temporary, text, { mode: 0o600 });
       io.renameSync(temporary, path);
+      renamed = true;
       saved = text;
       pending = null;
       retries = 0;
@@ -26,21 +28,24 @@ export function createJobStore(path, {
       if (failed) report('[strata host] Job history persistence recovered.');
       failed = false;
     } catch (error) {
+      const code = error?.code ?? 'UNKNOWN';
       if (!failed || now() - warningAt >= 60000) {
         warningAt = now();
-        report(`[strata host] Job history save failed (${error.code ?? 'UNKNOWN'}, errno ${error.errno ?? '?'}, ${error.syscall ?? 'write'}): ${error.message}. Keeping in-memory state; inference continues.`);
+        report(`[strata host] Job history save failed (${code}, errno ${error?.errno ?? '?'}, ${error?.syscall ?? 'write'}): ${error?.message ?? String(error)}. Keeping in-memory state; inference continues.`);
       }
       failed = true;
-      if (!closed && retries < delays.length) {
+      if (!closed && code !== 'EROFS' && retries < delays.length) {
         timer = setTimer(attempt, delays[retries++]);
-        timer.unref?.();
+        timer?.unref?.();
       } else {
         retries = 0;
         retryAfter = now() + 30000;
       }
     } finally {
-      // Only our uniquely named temporary file is eligible for cleanup.
-      try { io.rmSync(temporary, { force: true }); } catch { /* try no other files */ }
+      // Only our uniquely named temporary file is eligible for cleanup when rename did not consume it.
+      if (!renamed) {
+        try { io.rmSync?.(temporary, { force: true }); } catch { /* try no other files */ }
+      }
     }
   }
 
@@ -51,7 +56,11 @@ export function createJobStore(path, {
       try { text = JSON.stringify(jobs); }
       catch (error) {
         // A value JSON cannot hold (a BigInt, a cycle) is a programming error, not a disk problem: say so and keep the last good file.
-        report(`[strata host] Job history could not be turned into JSON (${error.message}); the last saved history is kept, inference continues.`);
+        report(`[strata host] Job history could not be turned into JSON (${error?.message ?? String(error)}); the last saved history is kept, inference continues.`);
+        return;
+      }
+      if (typeof text !== 'string') {
+        report('[strata host] Job history could not be turned into JSON (undefined result); the last saved history is kept, inference continues.');
         return;
       }
       if (text === saved) {

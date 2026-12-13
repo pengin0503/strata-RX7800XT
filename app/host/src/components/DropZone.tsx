@@ -30,6 +30,8 @@ export function DropZone({ children, className }: { children: ReactNode; classNa
       void fetchDropped(refs).then(files => {
         if (files.length) window.dispatchEvent(new CustomEvent(DROP_EVENT, { detail: files }));
         else pushToast('error', tr('The file was not added'), tr('Try dropping it again.'));
+      }).catch(() => {
+        pushToast('error', tr('The file was not added'), tr('Try dropping it again.'));
       });
     };
     window.addEventListener(NATIVE_DRAG_EVENT, drag); window.addEventListener(NATIVE_DROP_EVENT, drop);

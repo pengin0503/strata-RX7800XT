@@ -33,9 +33,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
-#include <thread>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -85,12 +86,22 @@ int report(const std::vector<std::vector<float>>& mine, const std::vector<std::v
     int bad = 0;
     for (int t = 0; t < nt; ++t) {
         double scale = 0;
-        for (int r = 0; r < rows; ++r) scale = std::fmax(scale, std::fabs(ref[t][r]));
         for (int r = 0; r < rows; ++r) {
-            const double e = std::fabs((double) mine[t][r] - ref[t][r]) / (scale > 0 ? scale : 1);
-            worst = std::fmax(worst, e);
+            if (std::isfinite(ref[t][r])) scale = std::fmax(scale, std::fabs((double) ref[t][r]));
+        }
+        for (int r = 0; r < rows; ++r) {
+            const float mv = mine[t][r];
+            const float rv = ref[t][r];
+            if (!std::isfinite(mv) || !std::isfinite(rv)) {
+                worst = std::numeric_limits<double>::quiet_NaN();
+                ++bad;
+                differ += std::memcmp(&mv, &rv, sizeof(float)) != 0;
+                continue;
+            }
+            const double e = std::fabs((double) mv - (double) rv) / (scale > 0 ? scale : 1);
+            if (!std::isnan(worst) && (std::isnan(e) || e > worst)) worst = e;   // NaN-propagating max
             if (!(e <= 1e-5)) ++bad;
-            differ += std::memcmp(&mine[t][r], &ref[t][r], sizeof(float)) != 0;
+            differ += std::memcmp(&mv, &rv, sizeof(float)) != 0;
         }
     }
     return bad;
@@ -194,12 +205,16 @@ void speed(const std::vector<uint8_t>& w, std::mt19937& rng, bool has512, bool h
                 t2 = std::fmin(t2, now_ms() - t0);
             }
         }
-        std::printf("%-6d %10.3f %10.3f %7.2fx %10.3f %7.2fx\n", nt, tg, has512 ? tm : 0.0, has512 ? tg / tm : 0.0,
-                    has256 ? t2 : 0.0, has256 ? tg / t2 : 0.0);
+        std::printf("%-6d %10.3f %10.3f %7.2fx %10.3f %7.2fx\n", nt, tg, has512 ? tm : 0.0,
+                    (has512 && tm > 0.0) ? tg / tm : 0.0, has256 ? t2 : 0.0, (has256 && t2 > 0.0) ? tg / t2 : 0.0);
     }
 }
 
 int bandwidth(int threads, int nt, bool use_ggml, const Kern& k) {
+    if (threads <= 0 || nt <= 0) {
+        std::fprintf(stderr, "invalid --bw arguments: threads=%d tokens=%d\n", threads, nt);
+        return 2;
+    }
     constexpr int E = 1536;
     std::vector<uint8_t> blobs((size_t) E * BLOB);
     {
@@ -251,17 +266,28 @@ int bandwidth(int threads, int nt, bool use_ggml, const Kern& k) {
         best = std::fmin(best, now_ms() - t0);
     }
     const char* pf = std::getenv("STRATA_NVFP4_PREFETCH");
+    const double gbps = best > 0.0 ? (double) E * BLOB / best / 1e6 : 0.0;
     std::printf("%s  threads %d  tokens %d  prefetch %s: %.1f ms for %d experts -> %.1f GB/s, %.1f us/expert/thread\n",
                 use_ggml ? "ggml  " : k.name, threads, nt, use_ggml ? "-" : (pf ? pf : "2048"), best, E,
-                (double) E * BLOB / best / 1e6, best * 1000.0 * threads / E);
+                gbps, best * 1000.0 * threads / E);
     return 0;
 }
 
 int expert_e2e(const char* path, int layer, int e) {
+    if (layer < 0 || e < 0 || e >= 512) {
+        std::fprintf(stderr, "invalid --expert indices: layer=%d expert=%d\n", layer, e);
+        return 2;
+    }
+    const bool has512 = strata::kernels::cpu::cpu_avx512_ok();
+    const bool has256 = strata::kernels::cpu::cpu_avx2_ok();
+    if (!has512 && !has256) {
+        std::printf("SKIP: CPU has neither AVX-512 nor AVX2\n");
+        return 77;
+    }
     constexpr size_t STRIDE = 2764816, LAYER = 512 * STRIDE;
     std::vector<uint8_t> b(BLOB);
     std::ifstream f(path, std::ios::binary);
-    f.seekg((std::streamoff) (layer * LAYER + (size_t) e * STRIDE));
+    f.seekg((std::streamoff) ((size_t) layer * LAYER + (size_t) e * STRIDE));
     if (!f.read((char*) b.data(), (std::streamsize) b.size())) { std::fprintf(stderr, "cannot read %s\n", path); return 2; }
     float tail[4];
     std::memcpy(tail, b.data() + BLOB - 16, sizeof tail);
@@ -277,19 +303,20 @@ int expert_e2e(const char* path, int layer, int e) {
     std::mt19937 rng(9);
     std::normal_distribution<float> nd(0.f, 1.f);
     double e_fold = 0, e_out = 0, den = 0, hmax_fold = 0;
+    const Kern& k = has512 ? k512 : k256;
     for (int trial = 0; trial < 8; ++trial) {
         std::vector<float> x(N);
         for (float& v : x) v = nd(rng);
         std::vector<double> h(F), y(N, 0.0);
         for (int r = 0; r < F; ++r) {
             double g = 0, u = 0;
-            for (int k = 0; k < N; ++k) { g += (double) wg[(size_t) r * N + k] * x[k]; u += (double) wu[(size_t) r * N + k] * x[k]; }
+            for (int j = 0; j < N; ++j) { g += (double) wg[(size_t) r * N + j] * x[j]; u += (double) wu[(size_t) r * N + j] * x[j]; }
             g *= sg; u *= s_up;
             h[r] = g / (1 + std::exp(-g)) * u;
         }
         for (int r = 0; r < N; ++r) {
             double s = 0;
-            for (int k = 0; k < F; ++k) s += (double) wd[(size_t) r * FF + k] * h[k];
+            for (int j = 0; j < F; ++j) s += (double) wd[(size_t) r * FF + j] * h[j];
             y[r] = s * s_down;
         }
         std::vector<uint8_t> xq(ggml_row_size(GGML_TYPE_Q8_0, N)), hq(ggml_row_size(GGML_TYPE_Q8_0, FF));
@@ -299,7 +326,6 @@ int expert_e2e(const char* path, int layer, int e) {
         float* fp[1] = {ff.data()};
         float* op[1] = {out.data()};
         for (int mode = 0; mode < 2; ++mode) {             // 0: s_down folded into up; 1: s_down on the output
-            const Kern& k = strata::kernels::cpu::cpu_avx512_ok() ? k512 : k256;
             k.gu(b.data(), ROW_BYTES, up_off, N, ap, 1, fp, 0, F, sg, mode == 0 ? s_up * s_down : s_up);
             if (mode == 0) for (float v : ff) hmax_fold = std::fmax(hmax_fold, std::fabs(v));
             q8->from_float(ff.data(), hq.data(), FF);
@@ -314,10 +340,11 @@ int expert_e2e(const char* path, int layer, int e) {
         }
         for (int r = 0; r < N; ++r) den += y[r] * y[r];
     }
+    const double safe_den = den > 0.0 ? den : 1.0;
     std::printf("layer %d expert %d: s_gate %.3g s_up %.3g s_down %.3g; folded hidden max |h| %.3g (Q8_0 d %.3g, FP16 "
                 "normal from 6.1e-05)\n", layer, e, sg, s_up, s_down, hmax_fold, hmax_fold / 127);
-    std::printf("  s_down folded into up : expert output rel. error %.3f%%\n", 100 * std::sqrt(e_fold / den));
-    std::printf("  s_down on the output  : expert output rel. error %.3f%%\n", 100 * std::sqrt(e_out / den));
+    std::printf("  s_down folded into up : expert output rel. error %.3f%%\n", 100 * std::sqrt(e_fold / safe_den));
+    std::printf("  s_down on the output  : expert output rel. error %.3f%%\n", 100 * std::sqrt(e_out / safe_den));
     return 0;
 }
 
@@ -330,11 +357,20 @@ int main(int argc, char** argv) {
     const bool has512 = strata::kernels::cpu::cpu_avx512_ok(), has256 = strata::kernels::cpu::cpu_avx2_ok();
     if (argc >= 4 && std::string(argv[1]) == "--bw") {
         const std::string how = argc >= 5 ? argv[4] : "";
-        return bandwidth(std::atoi(argv[2]), std::atoi(argv[3]), how == "ggml", how == "avx2" || !has512 ? k256 : k512);
+        const bool use_ggml = (how == "ggml");
+        if (!use_ggml && !has512 && !has256) {
+            std::printf("SKIP: CPU has neither AVX-512 nor AVX2\n");
+            return 77;
+        }
+        return bandwidth(std::atoi(argv[2]), std::atoi(argv[3]), use_ggml, how == "avx2" || !has512 ? k256 : k512);
     }
     std::vector<const Kern*> ks;
     if (has512) ks.push_back(&k512);
     if (has256) ks.push_back(&k256);
+    if (ks.empty()) {
+        std::printf("SKIP: CPU has neither AVX-512 nor AVX2\n");
+        return 77;
+    }
     std::mt19937 rng(20260929);
     std::vector<uint8_t> w(BLOB);
     // random blocks: every code, scales 0x20..0x5f (sign bit clear, never 0x7F), as ModelOpt writes them

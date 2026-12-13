@@ -4,8 +4,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <string>
 
 namespace strata::program::env_cfg {
+
+namespace detail {
+
+/// Snapshots a process environment variable into an owned std::string so the
+/// cached pointer remains valid across later setenv()/unsetenv()/_putenv_s()
+/// mutations in generate.cpp (POSIX/C++ allow getenv() pointers to be
+/// invalidated by environment modifications).
+inline std::optional<std::string> copy_env(const char* key) {
+    const char* v = std::getenv(key);
+    return v != nullptr ? std::optional<std::string>(v) : std::nullopt;
+}
+
+}  // namespace detail
 
 /// Raw process environment lookup (uncached).
 inline const char* raw(const char* key) {
@@ -38,8 +52,8 @@ inline bool is_nonzero_int(const char* key) {
 // ---- Process-immutable STRATA_* environment settings (cached on first read) ----
 
 inline const char* trace_raw() {
-    static const char* const v = std::getenv("STRATA_TRACE");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_TRACE");
+    return v ? v->c_str() : nullptr;
 }
 
 inline bool trace_on() {
@@ -63,8 +77,8 @@ inline std::optional<double> resident_headroom_gib() {
 }
 
 inline const char* stage_trim_raw() {
-    static const char* const v = std::getenv("STRATA_STAGE_TRIM");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_STAGE_TRIM");
+    return v ? v->c_str() : nullptr;
 }
 
 inline bool stage_trim_off() {
@@ -98,17 +112,20 @@ inline int primary_device() {
 }
 
 inline const char* resident_pin_raw() {
-    static const char* const v = std::getenv("STRATA_RESIDENT_PIN");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_RESIDENT_PIN");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* io_stats_raw() {
-    static const char* const v = std::getenv("STRATA_IO_STATS");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_IO_STATS");
+    return v ? v->c_str() : nullptr;
 }
 
 inline bool io_stats_on() {
-    static const bool v = is_nonzero_int("STRATA_IO_STATS");
+    static const bool v = [] {
+        const char* s = io_stats_raw();
+        return s != nullptr && std::atoi(s) != 0;
+    }();
     return v;
 }
 
@@ -118,48 +135,48 @@ inline bool park_trace_on() {
 }
 
 inline const char* kfd_quiet_raw() {
-    static const char* const v = std::getenv("STRATA_KFD_QUIET");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_KFD_QUIET");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* gfx1151_defaults_raw() {
-    static const char* const v = std::getenv("STRATA_GFX1151_DEFAULTS");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_GFX1151_DEFAULTS");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* prefill_borrow_raw() {
-    static const char* const v = std::getenv("STRATA_PREFILL_BORROW");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_PREFILL_BORROW");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* split_cover_b_raw() {
-    static const char* const v = std::getenv("STRATA_SPLIT_COVER_B");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_SPLIT_COVER_B");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* prefill_lend_pct_raw() {
-    static const char* const v = std::getenv("STRATA_PREFILL_LEND_PCT");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_PREFILL_LEND_PCT");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* prefill_equal_raw() {
-    static const char* const v = std::getenv("STRATA_PREFILL_EQUAL");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_PREFILL_EQUAL");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* pipe_adapt_every_raw() {
-    static const char* const v = std::getenv("STRATA_PIPE_ADAPT_EVERY");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_PIPE_ADAPT_EVERY");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* adapt_mid_raw() {
-    static const char* const v = std::getenv("STRATA_ADAPT_MID");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_ADAPT_MID");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* logpos_raw() {
-    static const char* const v = std::getenv("STRATA_LOGPOS");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_LOGPOS");
+    return v ? v->c_str() : nullptr;
 }
 
 inline bool logpos_on() {
@@ -177,13 +194,13 @@ inline bool spec_cost_on() {
 }
 
 inline const char* adapt_fetch_min_raw() {
-    static const char* const v = std::getenv("STRATA_ADAPT_FETCH_MIN");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_ADAPT_FETCH_MIN");
+    return v ? v->c_str() : nullptr;
 }
 
 inline const char* adapt_fetch_margin_raw() {
-    static const char* const v = std::getenv("STRATA_ADAPT_FETCH_MARGIN");
-    return v;
+    static const std::optional<std::string> v = detail::copy_env("STRATA_ADAPT_FETCH_MARGIN");
+    return v ? v->c_str() : nullptr;
 }
 
 inline bool adapt_fetch_verify_on() {

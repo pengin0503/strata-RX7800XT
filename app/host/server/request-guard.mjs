@@ -15,27 +15,42 @@
 //   5. CORS. Only /v1 (the OpenAI-compatible API, for local web UIs) answers any origin; /api and the page answer none.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
-const LOOPBACK_NAME = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
+const OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const LOOPBACK_IPV4 = new RegExp(`^127(?:\\.${OCTET}){3}$`);
+const LOOPBACK_NAME = new RegExp(`^(?:localhost|127(?:\\.${OCTET}){3}|\\[::1\\])$`, 'i');
 const DOCKER_HOST = /^(?:host\.docker\.internal|gateway\.docker\.internal|[a-z0-9-]+\.docker\.internal)$/i;
 export const TOKEN_HEADER = 'x-strata-token';
 const DEV_PORTS = [5199];
 
 export const isLoopbackName = name => LOOPBACK_NAME.test(String(name ?? ''));
 export const isDockerHostName = name => DOCKER_HOST.test(String(name ?? ''));
-export const isLoopbackBind = bind => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(bind ?? '').toLowerCase()) || /^127(\.\d{1,3}){3}$/.test(String(bind ?? ''));
+export const isLoopbackBind = bind => {
+  const s = String(bind ?? '').toLowerCase();
+  return s === 'localhost' || s === '::1' || s === '[::1]' || LOOPBACK_IPV4.test(s);
+};
 
 function sameToken(given, token) {
-  const a = Buffer.from(typeof given === 'string' ? given : '');
+  if (typeof given !== 'string' || typeof token !== 'string' || !token) return false;
+  const a = Buffer.from(given);
   const b = Buffer.from(token);
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function hostName(hostHeader) {
-  try { return new URL(`http://${hostHeader}`).hostname.toLowerCase(); } catch { return null; }
+  if (typeof hostHeader !== 'string' || !hostHeader || /[\s/\\@#?]/.test(hostHeader)) return null;
+  try {
+    const u = new URL(`http://${hostHeader}`);
+    return u.username || u.password || u.pathname !== '/' || u.search || u.hash ? null : u.hostname.toLowerCase();
+  } catch { return null; }
+}
+
+function escapeAttr(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /** `env`: process.env. `port`: the port the host listens on. `bind`: the address it listens on. */
 export function createRequestGuard({ port, bind, env = process.env, token = randomBytes(32).toString('hex'), allowV1Auth = () => false } = {}) {
+  const listenPort = Number(port);
   const packaged = env.STRATA_PACKAGED === '1';
   const loopbackOnly = isLoopbackBind(bind);
   const allowDockerHost = env.STRATA_ALLOW_DOCKER_HOST === '1';
@@ -43,7 +58,7 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
   const devOrigins = new Set();
   if (!packaged) {
     for (const p of DEV_PORTS) for (const n of ['localhost', '127.0.0.1', '[::1]']) devOrigins.add(`http://${n}:${p}`);
-    for (const o of String(env.STRATA_DEV_ORIGINS ?? '').split(',').map(s => s.trim()).filter(Boolean)) devOrigins.add(o);
+    for (const o of String(env.STRATA_DEV_ORIGINS ?? '').split(',').map(s => s.trim().toLowerCase().replace(/\/+$/, '')).filter(Boolean)) devOrigins.add(o);
   }
 
   function hostRefusal(req, path = '') {
@@ -55,11 +70,12 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     return { status: 403, message: 'Open the local Strata app to use host controls.', code: 'bad-host' };
   }
 
-  /** The origin header's own origin, or the reason it is not one ("null", an unreadable value). */
+  /** The origin header's own origin, or null if it is not a valid HTTP(S) origin ("null", credentials, path/query/hash, or unreadable). */
   function parseOrigin(value) {
+    if (typeof value !== 'string') return null;
     try {
-      const u = new URL(String(value).trim());
-      return /^https?:$/.test(u.protocol) && u.host ? u : null;
+      const u = new URL(value.trim());
+      return (u.protocol === 'http:' || u.protocol === 'https:') && u.host && !u.username && !u.password && u.pathname === '/' && !u.search && !u.hash ? u : null;
     } catch { return null; }
   }
 
@@ -68,7 +84,7 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     const u = parseOrigin(value);
     if (!u) return null;
     const effectivePort = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
-    if (u.protocol === 'http:' && isLoopbackName(u.hostname) && effectivePort === port) return 'self';
+    if (u.protocol === 'http:' && isLoopbackName(u.hostname) && effectivePort === listenPort) return 'self';
     const host = req.headers?.host;
     if (typeof host === 'string' && u.host.toLowerCase() === host.toLowerCase() && (!loopbackOnly || isLoopbackName(u.hostname) || allowedHosts.has(u.hostname.toLowerCase()))) return 'self';
     if (devOrigins.has(`${u.protocol}//${u.host.toLowerCase()}`)) return 'dev';
@@ -84,7 +100,7 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
       if (!kind) return { status: 403, message: 'Open the local Strata app to use host controls.', code: 'bad-origin' };
     }
     if ((site === 'cross-site' || site === 'same-site') && kind !== 'dev') return { status: 403, message: 'Open the local Strata app to use host controls.', code: 'bad-site' };
-    const changes = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+    const changes = !['GET', 'HEAD', 'OPTIONS'].includes(String(method ?? '').toUpperCase());
     const browser = origin !== undefined || site !== '';
     if (changes && browser && kind !== 'dev' && !sameToken(req.headers?.[TOKEN_HEADER], token)) return { status: 403, message: 'Reload the Strata page and try again.', code: 'bad-token' };
     return null;
@@ -94,16 +110,21 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     token,
     /** null when the request may go on, else { status, message, code }. Run before routing, for every method including OPTIONS. */
     refusal(req, path, method) {
-      const host = hostRefusal(req, path);
+      const p = String(path ?? '');
+      const host = hostRefusal(req, p);
       if (host) return host;
-      if (path.startsWith('/api/')) return apiRefusal(req, method);
+      if (p === '/api' || p.startsWith('/api/')) return apiRefusal(req, method);
       return null;
     },
     /** The CORS headers for this response: only /v1 answers any page; /api answers its own page's origin (needed by none today). */
     cors(req, path) {
-      if (path.startsWith('/v1/')) return { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, authorization, x-api-key, x-strata-client', 'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS' };
+      const p = String(path ?? '');
+      if (p.startsWith('/v1/')) return { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, authorization, x-api-key, x-strata-client', 'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS' };
       const origin = req.headers?.origin;
-      if (path.startsWith('/api/') && origin !== undefined && originKind(origin, req)) return { 'access-control-allow-origin': String(origin), vary: 'Origin', 'access-control-allow-headers': `content-type, x-strata-client, x-strata-window, x-strata-base-rev, ${TOKEN_HEADER}`, 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS' };
+      if ((p === '/api' || p.startsWith('/api/')) && origin !== undefined && originKind(origin, req)) {
+        const u = parseOrigin(origin);
+        if (u) return { 'access-control-allow-origin': u.origin, vary: 'Origin', 'access-control-allow-headers': `content-type, x-strata-client, x-strata-window, x-strata-base-rev, ${TOKEN_HEADER}`, 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS' };
+      }
       return {};
     },
     /** May this static request be given the token? Only the page's own origin, or a navigation with no Origin. */
@@ -115,8 +136,8 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     },
     /** The page with this launch's token in it (and the same-origin framing rule). */
     inject(html) {
-      const tag = `<meta name="strata-token" content="${token}">`;
-      return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${tag}</head>`) : `${tag}${html}`;
+      const tag = `<meta name="strata-token" content="${escapeAttr(token)}">`;
+      return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, () => `${tag}</head>`) : `${tag}${html}`;
     },
   };
 }

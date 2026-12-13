@@ -1,5 +1,6 @@
 import {sessionTitle} from '../lib/session-title';
 import { tr } from '../lib/i18n';
+import { useImeKeys } from '../lib/ime-keys';
 import { nativeState, useNative } from '../lib/native';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { chosenRemote } from '../lib/composer-model';
@@ -48,15 +49,33 @@ export function Sidebar({ containerRef }: {
     // The chats that have a turn running now (the board reads the same list). The count is what makes this redraw when one starts or ends.
     const liveCount = useStore(s => s.liveChats);
     const working = new Set(liveCount ? liveChatIds() : []);
+    const ime = useImeKeys();
+    const mountedRef = useRef(true);
+    const searchFocusRaf = useRef<number | null>(null);
     const [query, setQuery] = useState('');
     const [searchOpen, setSearchOpen] = useState(false);
     const searchInput = useRef<HTMLInputElement>(null);
     const searchTrigger = useRef<HTMLButtonElement>(null);
     useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            if (searchFocusRaf.current !== null) cancelAnimationFrame(searchFocusRaf.current);
+        };
+    }, []);
+    useEffect(() => {
         if (searchOpen)
             searchInput.current?.focus();
     }, [searchOpen, collapsed]);
-    function closeSearch() { setQuery(''); setSearchOpen(false); requestAnimationFrame(() => searchTrigger.current?.focus()); }
+    function closeSearch() {
+        setQuery('');
+        setSearchOpen(false);
+        if (searchFocusRaf.current !== null) cancelAnimationFrame(searchFocusRaf.current);
+        searchFocusRaf.current = requestAnimationFrame(() => {
+            searchFocusRaf.current = null;
+            searchTrigger.current?.focus();
+        });
+    }
     const [recentOpen, setRecentOpen] = useState(false);
     const [removeWorkspaceId, setRemoveWorkspaceId] = useState<string | null>(null);
     const [menuId, setMenuId] = useState<string | null>(null);
@@ -93,7 +112,7 @@ export function Sidebar({ containerRef }: {
         if (!inst) return '';
         const fam = n?.catalog?.families.find(f => f.sizes.some(s => s.id === inst.model));
         const sz = fam?.sizes.find(s => s.id === inst.model);
-        return `1\x1f${fam?.title ?? ''}\x1f${inst.label}\x1f${inst.model}\x1f${sz?.model ?? ''}\x1f${inst.gpus.join(',')}\x1f${inst.status}\x1f${inst.phase}`;
+        return `1\x1f${fam?.title ?? ''}\x1f${inst.label}\x1f${inst.model}\x1f${sz?.model ?? ''}\x1f${(inst.gpus ?? []).join(',')}\x1f${inst.status}\x1f${inst.phase}`;
     });
     const native = nativeChipKey ? nativeState() : null;
     const nativeCurrent = native?.instances.find(i => i.id === native.defaultId);
@@ -104,7 +123,7 @@ export function Sidebar({ containerRef }: {
     const remoteChosen = !current && !nativeCurrent ? chosenRemote(remoteProviders, remoteChoice) : null;
     const modelName = nativeFamily?.title ?? nativeCurrent?.label ?? (current?.local ? current.name : current?.family) ?? remoteChosen?.model.name ?? tr('No model loaded');
     // The version from the catalog and the card it runs on ("Q2_0 · GPU 2"), not the file id.
-    const nativeSecond = nativeCurrent ? [nativeSize?.model ?? nativeCurrent.model.toUpperCase(), nativeCurrent.gpus.length ? nativeCurrent.gpus.map(g => `GPU ${g + 1}`).join(' + ') : ''].filter(Boolean).join(' · ') : null;
+    const nativeSecond = nativeCurrent ? [nativeSize?.model ?? (nativeCurrent.model ?? '').toUpperCase(), (nativeCurrent.gpus ?? []).length ? nativeCurrent.gpus.map(g => `GPU ${g + 1}`).join(' + ') : ''].filter(Boolean).join(' · ') : null;
     const modelQuant = nativeSecond ?? current?.quant ?? remoteChosen?.connection.name ?? tr('View model versions');
     const phase = nativeCurrent ? (nativeCurrent.status === 'ready' ? nativeCurrent.phase : nativeCurrent.status) : monitorPhase ?? 'idle';
     const status = phase === 'unavailable' ? 'Status unavailable' : phase === 'error' ? 'Error' : phase === 'loading' ? 'Loading' : !current && !nativeCurrent && !remoteChosen ? 'No model loaded' : phase === 'reading' ? 'Reading prompt' : phase === 'thinking' ? 'Thinking' : phase === 'generating' ? 'Generating' : 'Ready';
@@ -114,8 +133,8 @@ export function Sidebar({ containerRef }: {
     const workingLine = awayChats.length === 1 && awayTitle ? tr("Working · {0}", [sessionTitle(awayTitle)]) : awayChats.length > 1 ? tr("{0} chats working", [awayChats.length]) : null;
     const menuSession = sessions.find(s => s.id === menuId);
     const q = query.trim().toLowerCase();
-    const matchesQuery = (s: Session) => !q || `${sessionTitle(s)} ${s.messages.map(m => m.content).join(' ')}`.toLowerCase().includes(q);
-    const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt);
+    const matchesQuery = (s: Session) => !q || `${sessionTitle(s)} ${(s.messages ?? []).map(m => m.content ?? '').join(' ')}`.toLowerCase().includes(q);
+    const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
     const matching = sessions.filter(s => (!s.archived || !!q) && matchesQuery(s)).sort(sortSessions);
     const allMatching = sessions.filter(matchesQuery).sort(sortSessions);
     function openMenu(id: string, trigger: HTMLElement) { menuTrigger.current = trigger; setMenuId(id); }
@@ -128,12 +147,13 @@ export function Sidebar({ containerRef }: {
         {tr(collapsed ? <button type="button" className="navitem nav__search-rail" title={tr("Search chats")} aria-label={tr("Search chats")} onClick={() => setRecentOpen(true)}><Icon name="search"/></button> : null)}
         {tr(collapsed ? <div className="nav-recent" aria-label={tr("Recent chats")}>{tr(recentChats(sessions, activeSession).map((session, index) => <RecentChatLink key={session.id} session={session} slot={index + 1} active={activeSession === session.id && location.route === 'chat'} unread={!working.has(session.id) && isUnread(session, activeSession)}/>))}</div> : null)}
         {!collapsed ? <div className="ws">
-          <div className="ws__head">{tr(searchOpen ? <div className="nav-search"><Icon name="search" size={16}/><input ref={searchInput} className="st-input st-input--bare" type="search" placeholder={tr("Search chats…")} aria-label={tr("Search chats")} value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => {
+          <div className="ws__head">{tr(searchOpen ? <div className="nav-search"><Icon name="search" size={16}/><input ref={searchInput} className="st-input st-input--bare" type="search" placeholder={tr("Search chats…")} aria-label={tr("Search chats")} value={query} onChange={e => setQuery(e.target.value)} {...ime.events} onKeyDown={e => {
+                    if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; }
                     if (e.key === 'Escape') {
                         e.preventDefault();
                         closeSearch();
                     }
-                }}/><IconBtn name="x" title={tr("Close chat search")} onClick={closeSearch}/></div> : <><span className="navgroup__label">{tr(workspaces.length <= 1 ? 'Chats' : 'Workspaces')}</span><div className="ws__tools"><button ref={searchTrigger} type="button" className="st-btn st-btn--icon" aria-label={tr("Search chats")} title={tr("Search chats")} onClick={() => setSearchOpen(true)}><Icon name="search" size={18}/></button><IconBtn name="folder-plus" title={tr("Add a workspace folder")} onClick={() => { void pickWorkspace().then(path => path ? addWorkspace(path) : undefined); }}/></div></>)}</div>
+                }}/><IconBtn name="x" title={tr("Close chat search")} onClick={closeSearch}/></div> : <><span className="navgroup__label">{tr(workspaces.length <= 1 ? 'Chats' : 'Workspaces')}</span><div className="ws__tools"><button ref={searchTrigger} type="button" className="st-btn st-btn--icon" aria-label={tr("Search chats")} title={tr("Search chats")} onClick={() => setSearchOpen(true)}><Icon name="search" size={18}/></button><IconBtn name="folder-plus" title={tr("Add a workspace folder")} onClick={() => { void pickWorkspace().then(path => path ? addWorkspace(path) : undefined).catch(() => {}); }}/></div></>)}</div>
           {workspaces.length <= 1 && workspaces[0]?.id === 'root' ? (() => {
                 const w = workspaces[0];
                 const rows = matching;
@@ -193,16 +213,22 @@ export function Sidebar({ containerRef }: {
                 if (renameId)
                     renameSession(renameId, name.trim());
                 setRenameId(null);
-            }}>{tr("Save name")}</Btn></>}><label className="input-field" htmlFor="chat-name"><span>{tr("Chat name")}</span><input className="st-input" id="chat-name" value={name} onFocus={e => e.currentTarget.select()} onChange={e => setName(e.target.value)}/></label></Dialog>
+            }}>{tr("Save name")}</Btn></>}><label className="input-field" htmlFor="chat-name"><span>{tr("Chat name")}</span><input className="st-input" id="chat-name" value={name} onFocus={e => e.currentTarget.select()} onChange={e => setName(e.target.value)} {...ime.events} onKeyDown={e => {
+                if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) { if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); } return; }
+                if (e.key === 'Enter' && renameId && name.trim()) { e.preventDefault(); renameSession(renameId, name.trim()); setRenameId(null); }
+            }}/></label></Dialog>
     {tr(moveId ? <Dialog open compact title={tr("Move chat to another workspace")} onClose={() => setMoveId(null)} actions={<><Btn onClick={() => setMoveId(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!moveTo || working.has(moveId)} onClick={() => {
                 moveSession(moveId, moveTo);
                 setMoveId(null);
             }}>{tr("Move chat")}</Btn></>}><div className="input-field"><span>{tr("Workspace")}</span><Select ariaLabel={tr("Workspace")} translateLabels={false} value={moveTo} options={workspaces.filter(w => w.id !== workspaceIdForSession(workspaces, sessions.find(s => s.id === moveId))).map(w => ({ value: w.id, label: w.name, title: w.path }))} onChange={setMoveTo}/></div><p className="small muted">{tr(working.has(moveId) ? "This chat is still working. Stop it or wait for it to finish, then move it." : "The chat is listed under this workspace. Its next answer works in that workspace’s folder, unless you chose a folder for this chat.")}</p></Dialog> : null)}
     <Dialog open={!!renameWsId} compact title={tr("Rename workspace")} onClose={() => setRenameWsId(null)} actions={<><Btn onClick={() => setRenameWsId(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!wsName.trim()} onClick={() => {
                 if (renameWsId)
-                    void renameWorkspace(renameWsId, wsName.trim());
+                    void renameWorkspace(renameWsId, wsName.trim()).catch(() => {});
                 setRenameWsId(null);
-            }}>{tr("Save name")}</Btn></>}><label className="input-field" htmlFor="workspace-name"><span>{tr("Workspace name")}</span><input className="st-input" id="workspace-name" value={wsName} onFocus={e => e.currentTarget.select()} onChange={e => setWsName(e.target.value)}/></label><p className="small muted">{tr("Only the name changes. The folder stays where it is.")}</p></Dialog>
+            }}>{tr("Save name")}</Btn></>}><label className="input-field" htmlFor="workspace-name"><span>{tr("Workspace name")}</span><input className="st-input" id="workspace-name" value={wsName} onFocus={e => e.currentTarget.select()} onChange={e => setWsName(e.target.value)} {...ime.events} onKeyDown={e => {
+                if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) { if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); } return; }
+                if (e.key === 'Enter' && renameWsId && wsName.trim()) { e.preventDefault(); void renameWorkspace(renameWsId, wsName.trim()).catch(() => {}); setRenameWsId(null); }
+            }}/></label><p className="small muted">{tr("Only the name changes. The folder stays where it is.")}</p></Dialog>
     <Dialog open={!!deleteId} compact title={tr("Delete this chat?")} onClose={() => setDeleteId(null)} actions={<><Btn onClick={() => setDeleteId(null)}>{tr("Keep chat")}</Btn><Btn variant="danger" onClick={() => {
                 if (deleteId)
                     deleteSession(deleteId);
@@ -210,14 +236,14 @@ export function Sidebar({ containerRef }: {
             }}>{tr("Delete chat")}</Btn></>}><p>{tr("This chat will be permanently deleted.")}</p></Dialog>
     <Dialog open={!!deleteDamagedId} compact title={tr("Delete this chat file?")} onClose={() => setDeleteDamagedId(null)} actions={<><Btn onClick={() => setDeleteDamagedId(null)}>{tr("Keep file")}</Btn><Btn variant="danger" onClick={() => {
                 if (deleteDamagedId)
-                    void deleteDamagedChat(deleteDamagedId);
+                    void deleteDamagedChat(deleteDamagedId).catch(() => {});
                 setDeleteDamagedId(null);
             }}>{tr("Delete file")}</Btn></>}><p>{tr("Strata could not read this chat file, so its messages are not shown.")}</p></Dialog>
     <Dialog open={!!removeWorkspaceId} title={tr("Remove workspace from sidebar?")} onClose={() => setRemoveWorkspaceId(null)} actions={<><Btn onClick={() => setRemoveWorkspaceId(null)}>{tr("Keep workspace")}</Btn><Btn onClick={() => {
                 if (removeWorkspaceId)
-                    void removeWorkspace(removeWorkspaceId).then(() => setRemoveWorkspaceId(null));
+                    void removeWorkspace(removeWorkspaceId).then(() => { if (mountedRef.current) setRemoveWorkspaceId(null); }).catch(() => {});
             }}>{tr("Remove from sidebar")}</Btn></>}><p>{tr("Files stay on your computer. Add this folder again to reopen its chats.")}</p></Dialog>
-    <Dialog open={recentOpen} title={tr("All chats")} onClose={() => setRecentOpen(false)}><div className="stack"><input type="search" className="st-input" placeholder={tr("Search chats…")} aria-label={tr("Search all chats")} value={query} onChange={e => setQuery(e.target.value)}/>{tr(allMatching.map(s => <button className="recent-chat" key={s.id} onClick={() => { selectSession(s.id); go('chat', s.id); setRecentOpen(false); }}><span>{sessionTitle(s)}</span><span className="xs muted">{tr(relTime(s.updatedAt))}{s.archived ? ` · ${tr("Archived")}` : ''}</span></button>))}{tr(!allMatching.length ? <p className="small muted">{tr("No matching chats. Try another search.")}</p> : null)}</div></Dialog>
+    <Dialog open={recentOpen} title={tr("All chats")} onClose={() => setRecentOpen(false)}><div className="stack"><input type="search" className="st-input" placeholder={tr("Search chats…")} aria-label={tr("Search all chats")} value={query} onChange={e => setQuery(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } if (e.key === 'Escape' && query) { e.preventDefault(); setQuery(''); } }}/>{tr(allMatching.map(s => <button className="recent-chat" key={s.id} onClick={() => { selectSession(s.id); go('chat', s.id); setRecentOpen(false); }}><span>{sessionTitle(s)}</span><span className="xs muted">{tr(relTime(s.updatedAt))}{s.archived ? ` · ${tr("Archived")}` : ''}</span></button>))}{tr(!allMatching.length ? <p className="small muted">{tr("No matching chats. Try another search.")}</p> : null)}</div></Dialog>
   </>;
 }
 function RecentChatLink({ session, active, slot, unread }: {
@@ -241,8 +267,9 @@ function RecentChatLink({ session, active, slot, unread }: {
             if (!rect)
                 return;
             const { scale, viewport } = measureFrame();
-            const height = tooltip.current?.getBoundingClientRect().height ?? 80 * scale;
-            setPosition({ left: (rect.right + 12) / scale, top: Math.max(12, Math.min(rect.top, viewport.height - height - 12)) / scale });
+            const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+            const height = tooltip.current?.getBoundingClientRect().height ?? 80 * safeScale;
+            setPosition({ left: (rect.right + 12) / safeScale, top: Math.max(12, Math.min(rect.top, viewport.height - height - 12)) / safeScale });
         };
         place();
         window.addEventListener('resize', place);
@@ -251,13 +278,14 @@ function RecentChatLink({ session, active, slot, unread }: {
     }, [open]);
     return <>
     <a ref={anchor} className="navitem nav-recent__chat" href={href('chat', session.id)} aria-label={sessionTitle(session)} aria-current={active ? 'page' : undefined} aria-describedby={open ? id : undefined} onClick={() => { setOpen(false); selectSession(session.id); }} onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Process') return;
             if (event.key === 'Escape' && open) {
                 event.preventDefault();
                 event.stopPropagation();
                 setOpen(false);
             }
         }}><Icon name="chat"/><span className="nav-chat-number" aria-hidden="true">{tr(slot)}</span>{unread ? <span className="nav-recent__dot" aria-hidden="true"/> : null}</a>
-    {open ? createPortal(<div ref={tooltip} id={id} role="tooltip" className="nav-chat-tooltip" style={position}><strong>{sessionTitle(session)}</strong><span>{session.messages.length ? recentChatDescription(session) : tr(recentChatDescription(session))}</span>{tr(binding ? <kbd className="nav-chat-shortcut">{tr(keys.join(" "))}</kbd> : null)}</div>, document.body) : null}
+    {open ? createPortal(<div ref={tooltip} id={id} role="tooltip" className="nav-chat-tooltip" style={position}><strong>{sessionTitle(session)}</strong><span>{(session.messages ?? []).length ? recentChatDescription(session) : tr(recentChatDescription(session))}</span>{tr(binding ? <kbd className="nav-chat-shortcut">{tr(keys.join(" "))}</kbd> : null)}</div>, document.body) : null}
   </>;
 }
 function NavLink({ route, label, icon, current, meta, badge }: {

@@ -253,8 +253,8 @@ def _l2_norm_py(v: Sequence[float]) -> float:
 
 def _normalize_py(v: Sequence[float]) -> List[float]:
     nrm = _l2_norm_py(v)
-    if nrm <= 0.0:
-        raise ValueError("Cannot L2-normalize a zero vector.")
+    if not math.isfinite(nrm) or nrm <= 0.0:
+        raise ValueError("Cannot L2-normalize a zero or non-finite vector.")
     inv = 1.0 / nrm
     return [x * inv for x in v]
 
@@ -271,6 +271,8 @@ def extract_pc1_numpy(
     neg = _np.asarray(neg_states, dtype=_np.float64)
     if pos.shape != neg.shape or pos.ndim != 2 or pos.shape[0] < 2:
         raise ValueError(f"Expected matching 2D arrays with >= 2 samples, got {pos.shape} vs {neg.shape}")
+    if not _np.all(_np.isfinite(pos)) or not _np.all(_np.isfinite(neg)):
+        raise ValueError("Hidden states contain non-finite values (NaN or Inf).")
 
     diff = pos - neg  # (M, D)
     mean_diff = diff.mean(axis=0)
@@ -287,12 +289,12 @@ def extract_pc1_numpy(
         pc1 = -pc1
 
     norm = float(_np.linalg.norm(pc1))
-    if norm <= 0.0:
-        raise ValueError("Degenerate zero PC1 vector.")
+    if not math.isfinite(norm) or norm <= 0.0:
+        raise ValueError("Degenerate zero or non-finite PC1 vector.")
     pc1 /= norm
 
     total_var = float(_np.sum(s_vals * s_vals))
-    evr = float((s_vals[0] * s_vals[0]) / total_var) if total_var > 0.0 else 0.0
+    evr = float((s_vals[0] * s_vals[0]) / total_var) if (math.isfinite(total_var) and total_var > 0.0) else 0.0
     margin = float(_np.mean(pos @ pc1) - _np.mean(neg @ pc1))
     return [float(x) for x in pc1], evr, margin
 
@@ -314,10 +316,18 @@ def extract_pc1_pure(
     if d == 0:
         raise ValueError("Embedding dimension must be > 0.")
 
-    diff: List[List[float]] = [
-        [float(pos_states[i][j]) - float(neg_states[i][j]) for j in range(d)]
-        for i in range(m)
-    ]
+    diff: List[List[float]] = []
+    for i in range(m):
+        if len(pos_states[i]) != d or len(neg_states[i]) != d:
+            raise ValueError(f"Inconsistent embedding dimension at sample {i}: expected {d}.")
+        row_diff: List[float] = []
+        for j in range(d):
+            pv = float(pos_states[i][j])
+            nv = float(neg_states[i][j])
+            if not (math.isfinite(pv) and math.isfinite(nv)):
+                raise ValueError(f"Non-finite hidden state at sample {i}, dim {j}.")
+            row_diff.append(pv - nv)
+        diff.append(row_diff)
     mean_diff = [sum(diff[i][j] for i in range(m)) / m for j in range(d)]
 
     # Initialize deterministically from mean_diff (or deterministic unit vector if near-zero).
@@ -336,7 +346,7 @@ def extract_pc1_pure(
             for j in range(d):
                 w[j] += proj * row[j]
         wnorm = _l2_norm_py(w)
-        if wnorm <= 1e-15:
+        if not math.isfinite(wnorm) or wnorm <= 1e-15:
             break
         v_next = [x / wnorm for x in w]
         delta = math.sqrt(sum((a - b) * (a - b) for a, b in zip(v_next, v)))
@@ -350,7 +360,7 @@ def extract_pc1_pure(
     v = _normalize_py(v)
 
     total_energy = sum(sum(x * x for x in row) for row in diff)
-    evr = (eigval / total_energy) if total_energy > 0.0 else 0.0
+    evr = (eigval / total_energy) if (math.isfinite(total_energy) and total_energy > 0.0) else 0.0
     pos_proj = sum(_dot_py(row, v) for row in pos_states) / m
     neg_proj = sum(_dot_py(row, v) for row in neg_states) / m
     margin = pos_proj - neg_proj
@@ -463,6 +473,8 @@ def write_control_vector_gguf(
     for l in sorted_layers:
         if len(layer_vectors[l]) != n_embd:
             raise ValueError(f"Layer {l} length {len(layer_vectors[l])} != {n_embd}")
+        if any(not math.isfinite(float(x)) for x in layer_vectors[l]):
+            raise ValueError(f"Layer {l} contains non-finite value (NaN or Inf).")
 
     layer_range_str = f"{sorted_layers[0]}..{sorted_layers[-1]}"
     kv_entries: List[Tuple[str, int, Any]] = [
@@ -515,8 +527,18 @@ def write_control_vector_gguf(
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(buf)
+    fd, tmp_path = tempfile.mkstemp(dir=parent or ".", prefix=".tmp_cvec_", suffix=".gguf")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(buf)
+            f.flush()
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
     return {
         "path": out_path,
@@ -715,15 +737,15 @@ def load_hidden_states_file(path: str) -> Dict[int, Tuple[List[List[float]], Lis
     if path.lower().endswith(".npz"):
         if not HAS_NUMPY:
             raise RuntimeError("Loading .npz hidden states requires numpy.")
-        npz = _np.load(path)
         out: Dict[int, Tuple[List[List[float]], List[List[float]]]] = {}
-        for k in npz.files:
-            if k.startswith("pos_"):
-                l = int(k.split("_", 1)[1])
-                nk = f"neg_{l}"
-                if nk not in npz.files:
-                    raise ValueError(f"Missing matching key '{nk}' in {path}")
-                out[l] = (npz[k].tolist(), npz[nk].tolist())
+        with _np.load(path) as npz:
+            for k in npz.files:
+                if k.startswith("pos_"):
+                    l = int(k.split("_", 1)[1])
+                    nk = f"neg_{l}"
+                    if nk not in npz.files:
+                        raise ValueError(f"Missing matching key '{nk}' in {path}")
+                    out[l] = (npz[k].tolist(), npz[nk].tolist())
         return out
 
     with open(path, "r", encoding="utf-8") as f:
@@ -743,6 +765,8 @@ def build_control_vector_from_states(
     layer_profile: str = "flat",
     backend: str = "auto",
 ) -> Tuple[Dict[int, List[float]], Dict[int, Dict[str, Any]]]:
+    if not math.isfinite(scale):
+        raise ValueError(f"scale must be finite, got {scale}")
     valid_layers = sorted(l for l in states_by_layer.keys() if 1 <= l < n_layers)
     if not valid_layers:
         raise ValueError(f"No valid layers in range 1..{n_layers - 1}.")
@@ -939,8 +963,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             "pair_count": len(CONTRASTIVE_PROMPT_PAIRS),
             "pairs": CONTRASTIVE_PROMPT_PAIRS,
         }
-        with open(args.dump_prompts, "w", encoding="utf-8") as f:
-            json.dump(out_obj, f, ensure_ascii=False, indent=2)
+        dp_parent = os.path.dirname(os.path.abspath(args.dump_prompts))
+        if dp_parent:
+            os.makedirs(dp_parent, exist_ok=True)
+        fd, dp_tmp = tempfile.mkstemp(dir=dp_parent or ".", prefix=".tmp_prompts_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(out_obj, f, ensure_ascii=False, indent=2)
+                f.flush()
+            os.replace(dp_tmp, args.dump_prompts)
+        except Exception:
+            try:
+                os.unlink(dp_tmp)
+            except OSError:
+                pass
+            raise
         print(f"Wrote {len(CONTRASTIVE_PROMPT_PAIRS)} bilingual contrastive prompt pairs to {args.dump_prompts}")
         return 0
 

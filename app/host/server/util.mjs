@@ -70,9 +70,10 @@ export async function readBody(req, limit = 4 * 1024 * 1024) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
-    size += chunk.length;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
     if (size > limit) throw new Error('Request body too large');
-    chunks.push(chunk);
+    chunks.push(buf);
   }
   if (!chunks.length) return {};
   const raw = Buffer.concat(chunks).toString('utf8');
@@ -86,7 +87,7 @@ export async function readBody(req, limit = 4 * 1024 * 1024) {
 /** Run a command, returning stdout or '' when it is missing or fails. */
 export async function probe(cmd, args = [], timeout = 4000) {
   try {
-    const { stdout } = await exec(cmd, args, { timeout, maxBuffer: 4 * 1024 * 1024 });
+    const { stdout } = await exec(cmd, args, { timeout, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
     return stdout.trim();
   } catch {
     return '';
@@ -107,14 +108,40 @@ export async function which(binary, { env = process.env, platform = process.plat
  * event may queue up to this much, then the client is let go: the page reconnects by itself and asks for the state again.
  */
 export const EVENT_BACKLOG_MAX = 4 * 1024 * 1024;
+export const EVENT_CLIENTS_MAX = 64;
 /** Events that are a full snapshot of the current state: a client that is behind loses nothing by missing one. */
 const REPLACEABLE = new Set(['monitor']);
 
 /** Minimal SSE hub. */
 export class EventHub {
   #clients = new Set();
+  #pings = new Map();
+  #cleanups = new Map();
+
+  #drop(res) {
+    const ping = this.#pings.get(res);
+    if (ping) {
+      clearInterval(ping);
+      this.#pings.delete(res);
+    }
+    const cleanup = this.#cleanups.get(res);
+    if (cleanup) {
+      res.off?.('close', cleanup);
+      res.off?.('error', cleanup);
+      this.#cleanups.delete(res);
+    }
+    this.#clients.delete(res);
+  }
 
   add(res) {
+    if (!res || res.destroyed || res.writableEnded) return;
+    if (this.#clients.size >= EVENT_CLIENTS_MAX) {
+      const oldest = this.#clients.values().next().value;
+      if (oldest) {
+        this.#drop(oldest);
+        try { oldest.destroy?.(); } catch {}
+      }
+    }
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -122,25 +149,33 @@ export class EventHub {
       'x-accel-buffering': 'no',
     });
     res.write(': connected\n\n');
+    if (res.destroyed || res.writableEnded) return;
     this.#clients.add(res);
-    const ping = setInterval(() => { if (!res.writableNeedDrain) res.write(': ping\n\n'); }, 15000);
+    const ping = setInterval(() => {
+      if (res.destroyed || res.writableEnded) { this.#drop(res); return; }
+      if (res.writableNeedDrain) return;
+      try { res.write(': ping\n\n'); } catch { this.#drop(res); }
+    }, 15000);
     ping.unref?.();
-    res.on('close', () => {
-      clearInterval(ping);
-      this.#clients.delete(res);
-    });
+    this.#pings.set(res, ping);
+    const cleanup = () => this.#drop(res);
+    this.#cleanups.set(res, cleanup);
+    res.once('close', cleanup);
+    res.once('error', cleanup);
   }
 
   send(event, payload) {
     if (!this.#clients.size) return;
-    const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const safeEvent = String(event).replace(/[\r\n]+/g, '');
+    const frame = `event: ${safeEvent}\ndata: ${JSON.stringify(payload ?? null)}\n\n`;
     for (const res of this.#clients) {
       try {
-        if (res.writableNeedDrain && REPLACEABLE.has(event)) continue;
-        if (res.writableLength > EVENT_BACKLOG_MAX) { this.#clients.delete(res); res.destroy(); continue; }
+        if (res.destroyed || res.writableEnded) { this.#drop(res); continue; }
+        if (res.writableNeedDrain && REPLACEABLE.has(safeEvent)) continue;
+        if (res.writableLength > EVENT_BACKLOG_MAX) { this.#drop(res); res.destroy?.(); continue; }
         res.write(frame);
       } catch {
-        this.#clients.delete(res);
+        this.#drop(res);
       }
     }
   }
@@ -155,9 +190,10 @@ export async function readRaw(req, limit = 16 * 1024 * 1024) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
-    size += chunk.length;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
     if (size > limit) throw new Error('That upload is too big.');
-    chunks.push(chunk);
+    chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }

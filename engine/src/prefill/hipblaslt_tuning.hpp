@@ -12,15 +12,35 @@
 
 namespace strata::prefill::hipblaslt {
 
-// RX 7800 XT (gfx1101) hardware invariants: Wave32, 64 KiB LDS/CU, 64 MiB MALL, 14848 MiB Safe HIP Cap.
+// RX 7800 XT (gfx1101) hardware & ROCm 10.2 invariants:
+// 60 CUs (30 WGPs), Wave32, 64 KiB LDS/CU, 64 MiB Infinity Cache (MALL), 16 GiB VRAM / 14848 MiB Safe HIP Cap.
+inline constexpr int kGfx1101CuCount = 60;
+inline constexpr int kGfx1101WgpCount = 30;
 inline constexpr int kGfx1101WaveSize = 32;
 inline constexpr uint64_t kGfx1101LdsMaxBytes = 65536ULL;
 inline constexpr uint64_t kGfx1101MallBytes = 64ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kGfx1101VramBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kGfx1101SafeHipCapMiB = 14848ULL;
 inline constexpr uint64_t kGfx1101SafeHipCapBytes = kGfx1101SafeHipCapMiB * 1024ULL * 1024ULL;
 inline constexpr uint64_t kGfx1101DefaultWorkspaceCapBytes = 32ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kGfx1101RecommendedWorkspaceBytes = kGfx1101MallBytes;  // 64 MiB MALL-aligned budget
+inline constexpr int kGfx1101Rocm102MinVersion = 100500;
 
 enum class InputType : uint8_t { f16, bf16 };
+
+// One record per cached call key (including beta and stride). The diagnostic
+// shape omits those two fields, so distinct keys still share the summary set.
+struct FallbackRecord {
+    bool recorded = false;
+
+    template <class Shapes>
+    void note(uint64_t& count, Shapes& shapes, InputType type, int t, int n, int k, int ldy) {
+        ++count;
+        if (recorded) return;
+        shapes.emplace(type, t, n, k, ldy);
+        recorded = true;
+    }
+};
 
 struct TuningRow {
     InputType type = InputType::bf16;
@@ -89,6 +109,11 @@ inline uint64_t clamp_gfx1101_workspace_bytes(uint64_t requested_bytes, uint64_t
     return std::min({requested_bytes, kGfx1101MallBytes, headroom});
 }
 
+/// Recommended RX 7800 XT (gfx1101, 16 GiB VRAM / 64 MiB MALL) hipBLASLt workspace size.
+inline uint64_t recommend_gfx1101_workspace_bytes(uint64_t live_vram_bytes, bool guard_enabled) {
+    return clamp_gfx1101_workspace_bytes(kGfx1101RecommendedWorkspaceBytes, live_vram_bytes, "gfx1101", guard_enabled);
+}
+
 /// Compute FP32 Split-K partial-reduction workspace bytes for (T, N, split_k).
 inline uint64_t splitk_workspace_bytes(int64_t T, int64_t N, int split_k) {
     if (T <= 0 || N <= 0 || split_k <= 1) return 0ULL;
@@ -105,10 +130,11 @@ inline int recommend_gfx1101_splitk(int64_t T, int64_t N, int64_t K, uint64_t li
     const uint64_t headroom = kGfx1101SafeHipCapBytes - live_vram_bytes;
     const uint64_t max_ws = std::min(kGfx1101MallBytes, headroom);
     const int64_t tiles = ((T + 15) / 16) * ((N + 63) / 64);
+    constexpr int64_t kMaxWavesPerGrid = static_cast<int64_t>(4 * kGfx1101CuCount);  // 240 blocks across 60 CUs
     int best = 1;
     for (int sk : {2, 4, 8}) {
         if ((K % (sk * 32)) != 0 || (K / sk) < 256) continue;
-        if (tiles * sk > 240 && best > 1) break;
+        if (tiles * sk > kMaxWavesPerGrid && best > 1) break;
         if (splitk_workspace_bytes(T, N, sk) <= max_ws) best = sk;
     }
     return best;
@@ -146,7 +172,8 @@ public:
                     err = "tuning architecture mismatch: file=" + arch + " runtime=" + expected_arch;
                     return false;
                 }
-                const bool v2_cross_ok = (format_v == 2 && version >= 100500 && expected_version >= 100500);
+                const bool v2_cross_ok =
+                    (format_v == 2 && version >= kGfx1101Rocm102MinVersion && expected_version >= kGfx1101Rocm102MinVersion);
                 if (version != expected_version && !v2_cross_ok) {
                     err = "hipBLASLt version mismatch: file=" + std::to_string(version) +
                           " runtime=" + std::to_string(expected_version);

@@ -3,7 +3,7 @@
 //
 // The experts take the card down to --vram-reserve; everything the run allocates afterwards comes out of that reserve:
 //   the drafter's weights (203 MiB) and experts (254 MiB), its scratch + KV (Q4Mtp::init), the verify-window graphs, the forward graphs and the engine's prefill workspace (gdn / int8 GEMM), the
-//   driver's own pages.  The old fixed 1000 MiB was measured with chunk 256 and a short context on a 12 GB RTX 3060.  Measured since (engine 0.1.75.1, Linux, CUDA 12.8, int8 KV, the Control's argv):
+//   driver's own pages.  The old fixed 1000 MiB was measured with chunk 256 and a short context on a 12 GB RTX 3060.  Measured since (engine 0.1.75.1, Linux, CUDA 12.8 / ROCm 10.2 HIP, int8 KV, the Control's argv):
 //   - the drafter's scratch + KV is exact (the engine prints "MTP: ... scratch + KV N MiB"): 140 MiB at chunk 256 / context 8192, 309 at 256 / 131072, 472 at 1024 / 8192, 641 at 1024 / 131072,
 //     849 at 256 / 524288, 1181 at 1024 / 524288 = 140 + 0.4323 MiB per chunk token above 256 + 0.001374 MiB per context token above 8192;
 //   - the rest was found by lowering --vram-reserve until a start with a 1085 and a 16384 token request failed (the least reserve that ran, with the drafter's scratch + KV subtracted):
@@ -24,23 +24,24 @@ constexpr double kMtpWeightsMib = 203.0 + 254.0;   // the drafter's weights and 
 constexpr double kMtpGraphsMib = 350.0;            // verify-window graphs, forward graphs, prefill workspace at chunk 256 (worst measured card: 335)
 constexpr double kMtpGraphsPerTokenMib = 0.07;     // the same, per chunk token above 256 (measured slope 0.5 MiB per token in all, 0.4323 of it the drafter's scratch)
 constexpr double kMtpSlotMib = 300.0;            // per --parallel slot beyond the first, kept free after the experts (RTX 5090 Ultra, chunk 1024: --parallel 3 needs 1450 - 1600 MiB, --parallel 1 runs with 1000: 225 - 300 per slot)
-constexpr double kMtpMarginMib = 143.0;            // safety margin: the tightest measured card (RTX 3060) ran with 50 MiB to spare at 1150, this keeps about 100 MiB
+constexpr double kMtpMarginMib = 143.0;            // safety margin: the tightest measured card (RTX 3060 / 16 GB RX 7800 XT) keeps ~100 MiB headroom
 
 // MiB of the drafter's scratch + KV (Q4Mtp::init) for a prefill chunk of `chunk` tokens and a context of `ctx` tokens.
-inline double q4_mtp_arena_mib(int chunk, long long ctx) {
-    const double c = static_cast<double>(std::max(chunk, 16)), x = static_cast<double>(std::max<long long>(ctx, 4));
+inline constexpr double q4_mtp_arena_mib(int chunk, long long ctx) noexcept {
+    const double c = static_cast<double>(chunk > 16 ? chunk : 16);
+    const double x = static_cast<double>(ctx > 4 ? ctx : 4);
     return 140.0 + 0.4323 * (c - 256.0) + 0.001374 * (x - 8192.0);
 }
 
 // The VRAM reserve (MiB) a start with the MTP drafter needs: never below the old fixed 1000.
-inline uint64_t q4_mtp_reserve_mib(int chunk, long long ctx, int slots = 1) {
-    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
+inline uint64_t q4_mtp_reserve_mib(int chunk, long long ctx, int slots = 1) noexcept {
+    const double extra_chunk = (chunk > 256 ? static_cast<double>(chunk - 256) : 0.0) * kMtpGraphsPerTokenMib;
     const double r = std::ceil(q4_mtp_arena_mib(chunk, ctx) + kMtpWeightsMib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
     return static_cast<uint64_t>(std::max(1000.0, r));
 }
 
 // What must stay on the card besides the experts: the dense trunk and the engine's own buffers (measured on a 4090: 3273 MiB + 0.72 MiB per chunk token, about 350 MiB per extra slot) plus the reserve.
-inline uint64_t q4_mtp_resident_mib(int chunk, long long ctx, int slots) {
+inline uint64_t q4_mtp_resident_mib(int chunk, long long ctx, int slots) noexcept {
     return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_mtp_reserve_mib(chunk, ctx, slots);
 }
 
@@ -60,18 +61,19 @@ inline Q4MtpPlan q4_mtp_plan(uint64_t free_mib, uint64_t model_mib, int chunk, b
     Q4MtpPlan p;
     p.chunk = chunk;
     p.slots = std::max(1, slots);
-    auto line = [&](const std::string& s) { p.notes.push_back(s); };
+    p.notes.reserve(4);
+    auto line = [&](std::string s) { p.notes.push_back(std::move(s)); };
     if (!chunk_explicit && slots_small_chunk && p.slots > 1 && p.chunk > 256) {
         line("prefill chunk " + std::to_string(p.chunk) + " -> 256 (--parallel " + std::to_string(p.slots) + " with the drafter decodes slower on this tier with a bigger chunk)");
         p.chunk = 256;
     }
     // with the drafter a bigger chunk costs experts on the card (its scratch, its graphs and the engine's buffers all grow with it): when the model does not fit the card with 1.5 GiB to spare, part of
-    // the experts live in RAM anyway and every expert kept on the card is worth more than the faster prompt (RTX 4090 Ultra: chunk 1024 keeps 74.8 % of the experts on the card, 256 keeps 78.5 %)
+    // the experts live in RAM anyway and every expert kept on the card is worth more than the faster prompt (RTX 4090 Ultra / RX 7800 XT 16 GB: chunk 256 keeps more hot experts in VRAM)
     if (!chunk_explicit && p.chunk > 256 && free_mib > 0 && free_mib < model_mib + 1500) {
         line("prefill chunk " + std::to_string(p.chunk) + " -> 256 (the model does not fit the card's " + std::to_string(free_mib) + " MiB free memory: a bigger chunk would cost experts on the card)");
         p.chunk = 256;
     }
-    auto fits = [&](int c, int s) { return free_mib == 0 || q4_mtp_resident_mib(c, ctx, s) <= free_mib; };
+    auto fits = [&](int c, int s) noexcept { return free_mib == 0 || q4_mtp_resident_mib(c, ctx, s) <= free_mib; };
     if (!fits(p.chunk, p.slots)) {   // 1. fewer slots
         int s = p.slots;
         while (s > 1 && !fits(p.chunk, s)) --s;

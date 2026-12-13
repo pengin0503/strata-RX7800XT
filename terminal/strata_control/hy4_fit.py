@@ -36,6 +36,9 @@ per-file byte counts and SHA-256 of the download are in hy4_family.FILES.  `ctx`
 
 from __future__ import annotations
 
+import math
+import os
+
 GIB_TO_GB = 1.073741824
 VRAM_NON_EXPERT_GB = 2.00        # 1.00 GB driver/WDDM + 0.32 GB fp16 MLA KV at 20K context + 0.68 GB buffers
 PEER_OVERHEAD_GB = 1.00          # driver / workspace overhead on helper GPU(s) holding routed experts only
@@ -78,12 +81,21 @@ ORDER = ("SQ-128", "SQ-96", "SQ-64")      # best quality first; SQ-64 is the sma
 NOT_OFFERED = {"SQ-32": {"file": "Hy4-Flash-SQ-32.strata", "footprint_gb": 37.98, "dense_gb": 5.25, "bodies_gb": 32.73, "file_gb": 38.09}}
 
 
+def _finite_nonneg(value: float | None, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if (math.isfinite(v) and v >= 0.0) else default
+
+
 def wddm_vram_floor_gb(vram_gib: float, *, windows: bool | None = None) -> float:
     """Hard free-VRAM floor kept clear of experts (GB) so Windows WDDM compositor, DFly2, and cuBLAS never OOM (#6528):
     >= 1.0 GiB on >= 12 GB cards, >= 600 MiB on 6-8 GB cards, >= 450 MiB on 4 GB cards."""
-    import os as _os
-    is_win = (_os.name == "nt") if windows is None else bool(windows)
-    v = float(vram_gib or 0.0)
+    is_win = (os.name == "nt") if windows is None else bool(windows)
+    v = _finite_nonneg(vram_gib)
     if is_win:
         if v >= 11.0:
             return 1.074
@@ -99,10 +111,10 @@ def wddm_vram_floor_gb(vram_gib: float, *, windows: bool | None = None) -> float
 
 def elastic_kv_init_slots(vram_gib: float | None, max_ctx: int = DEFAULT_CONTEXT, *, unified: bool = False) -> int:
     """Initial elastic sparse-KV allocation (tokens) matching plan_memory: 4096 on <= 8 GB, 8192 on 12 GB, 16384 on 16..48 GB."""
-    ctx = int(max_ctx or DEFAULT_CONTEXT)
+    ctx = int(max_ctx) if (max_ctx is not None and int(max_ctx) > 0) else DEFAULT_CONTEXT
     if unified or vram_gib is None:
         return ctx
-    v_gb = float(vram_gib) * GIB_TO_GB
+    v_gb = _finite_nonneg(vram_gib) * GIB_TO_GB
     if v_gb >= 48.0 * GIB_TO_GB:
         return ctx
     init = 4096 if v_gb <= 9.0 else (8192 if v_gb <= 13.5 else 16384)
@@ -111,20 +123,29 @@ def elastic_kv_init_slots(vram_gib: float | None, max_ctx: int = DEFAULT_CONTEXT
 
 def should_layer_split(cards: list[dict], *, windows: bool | None = None) -> bool:
     """Whether multi-GPU HY-4 should pass `--layer-split auto` (layer-partitioned experts across 2..4 GPUs):
-    recommended whenever cards have unequal VRAM (> 15% diff), mixed architectures, Windows WDDM, or 2+ discrete GPUs without NVLink."""
-    import os as _os
+    recommended whenever cards have unequal VRAM (> 15% diff), mixed architectures/vendors, Windows WDDM, or 2+ discrete GPUs without full NVLink."""
     if not cards or len(cards) < 2:
         return False
-    is_win = (_os.name == "nt") if windows is None else bool(windows)
+    is_win = (os.name == "nt") if windows is None else bool(windows)
     if is_win:
         return True
-    vrams = [float(c.get("vram_gb") or 0.0) for c in cards if float(c.get("vram_gb") or 0.0) > 0.0]
+    vrams = []
+    for c in cards:
+        raw_v = c.get("vram_gb")
+        if raw_v is None and c.get("vram_gib") is not None:
+            raw_v = _finite_nonneg(c.get("vram_gib")) * GIB_TO_GB
+        v = _finite_nonneg(raw_v)
+        if v > 0.0:
+            vrams.append(v)
     if len(vrams) >= 2 and (max(vrams) / max(min(vrams), 0.1)) > 1.15:
         return True
-    archs = {str(c.get("arch") or "").lower() for c in cards if c.get("arch")}
+    archs = {a for c in cards if (a := str(c.get("arch") or "").strip().lower())}
     if len(archs) > 1:
         return True
-    return not any(c.get("nvlink") is True for c in cards)
+    vendors = {v for c in cards if (v := str(c.get("vendor") or c.get("backend") or "").strip().lower())}
+    if len(vendors) > 1:
+        return True
+    return not all(c.get("nvlink") is True for c in cards)
 
 
 def build_names() -> list[str]:
@@ -148,11 +169,12 @@ def engine_plan(vram_gib: float, ctx: int | None = None, dense_gb: float = 5.80,
     - Single discrete cards (< 48 GiB) with ctx > 16384 start with 16K KV+IndexPool slots and grow incrementally by reclaiming adaptive vcache slabs.
     - Optional compressed Q8 MLA KV (`kv_q8=True`, 656 B/slot vs 1152 B/slot FP16, lossless FP16 RoPE) is available via `--kv q8` / `HY4_KV_Q8=1`.
     Returns {chunk, work_gb, mask, dev_pos, trunk_gb, reserve_gb, host_need_gb, kv_q8, init_slots, host_embed}."""
-    n = DEFAULT_CONTEXT if ctx is None else int(ctx)
-    v = float(vram_gib)
+    n = DEFAULT_CONTEXT if ctx is None else max(1, int(ctx))
+    v = _finite_nonneg(vram_gib)
+    dense = _finite_nonneg(dense_gb)
     tot = v * GIB_TO_GB
     host_embed = v < 48.0
-    trunk = dense_gb + ENGINE_DENSE_EXTRA_GB - (ENGINE_EMBED_HOST_GB if host_embed and dense_gb > 0.5 else 0.0)
+    trunk = dense + ENGINE_DENSE_EXTRA_GB - (ENGINE_EMBED_HOST_GB if host_embed and dense > 0.5 else 0.0)
     kv_q8 = bool(kv_q8)
     kv_row_b = 656.0 if kv_q8 else 1152.0
     per_pos = 12.0 * kv_row_b + ENGINE_IDX_B
@@ -222,17 +244,20 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
     buffers and the KV state it holds free of experts (on an 8 GiB card the first ~94K positions: growable KV), helper GPUs hold routed experts only, and mapped embed_tokens
     (0.38 GB on < 48 GiB cards) plus any spilled host KV and pinned headroom come out of RAM."""
     info = BUILDS[build]
-    n = DEFAULT_CONTEXT if ctx is None else int(ctx)
-    if n > AUTHOR_CONTEXT and vram_gib > 0:
-        plan = engine_plan(vram_gib, n, info["dense_gb"])
-        primary_room = max(0.0, vram_gib * GIB_TO_GB - plan["trunk_gb"] - plan["reserve_gb"])
+    n = DEFAULT_CONTEXT if ctx is None else max(1, int(ctx))
+    v = _finite_nonneg(vram_gib)
+    r = _finite_nonneg(ram_gib)
+    extra_v = _finite_nonneg(extra_vram_gib)
+    if n > AUTHOR_CONTEXT and v > 0:
+        plan = engine_plan(v, n, info["dense_gb"])
+        primary_room = max(0.0, v * GIB_TO_GB - plan["trunk_gb"] - plan["reserve_gb"])
         host = plan["host_need_gb"]
     else:
-        primary_room = max(0.0, vram_gib * GIB_TO_GB - info["dense_gb"] - non_expert_gb(ctx))
+        primary_room = max(0.0, v * GIB_TO_GB - info["dense_gb"] - non_expert_gb(ctx))
         host = 0.0
-    extra_room = max(0.0, float(extra_vram_gib) * GIB_TO_GB - PEER_OVERHEAD_GB) if extra_vram_gib and extra_vram_gib > 0 else 0.0
+    extra_room = max(0.0, extra_v * GIB_TO_GB - PEER_OVERHEAD_GB) if extra_v > 0 else 0.0
     gpu_room = primary_room + extra_room
-    ram_room = max(0.0, ram_gib * GIB_TO_GB - OS_RESERVE_GB - HOT_ENGRAM_GB - (VISION_GB if vision else 0.0) - ((host + HOST_PIN_HEADROOM_GB) if host > 0 else 0.0))
+    ram_room = max(0.0, r * GIB_TO_GB - OS_RESERVE_GB - HOT_ENGRAM_GB - (VISION_GB if vision else 0.0) - ((host + HOST_PIN_HEADROOM_GB) if host > 0 else 0.0))
     in_vram = min(info["bodies_gb"], gpu_room)
     in_ram = min(info["bodies_gb"] - in_vram, ram_room)
     on_ssd = max(0.0, info["bodies_gb"] - in_vram - in_ram)
@@ -242,7 +267,8 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
 def compute_unified(build: str, pool_gib: float, ctx: int | None = None, vision: bool = False) -> dict:
     """One memory pool of `pool_gib` GiB (Strix Halo: what the GPU can map; Mac: the unified memory): everything in it, the rest on the SSD."""
     info = BUILDS[build]
-    room = max(0.0, pool_gib * GIB_TO_GB - UMA_RESERVE_GB - kv_extra_gb(ctx) - (VISION_GB if vision else 0.0))
+    pool = _finite_nonneg(pool_gib)
+    room = max(0.0, pool * GIB_TO_GB - UMA_RESERVE_GB - kv_extra_gb(ctx) - (VISION_GB if vision else 0.0))
     held = min(info["footprint_gb"], room)
     return {"vram_gb": round(held, 2), "ram_gb": 0.0, "ssd_gb": round(max(0.0, info["footprint_gb"] - held), 2)}
 
@@ -304,11 +330,11 @@ def build_of_model_name(model_name: str | None) -> str | None:
 
 
 def ssd_mode_flags(build: str, vram_gib: float | None, ram_gib: float, unified: bool = False,
-                   ctx: int | None = None, vision: bool = False) -> dict:
+                   ctx: int | None = None, vision: bool = False, extra_vram_gib: float = 0.0) -> dict:
     """First-class GPU+SSD Only / CPU+SSD Only runner flags for Hy4-Flash (never blocks or overcommits RAM)."""
-    placed = place(build, vram_gib, ram_gib, unified, ctx, vision)
-    v = float(vram_gib or 0.0)
-    r = float(ram_gib or 0.0)
+    placed = place(build, vram_gib, ram_gib, unified, ctx, vision, extra_vram_gib=extra_vram_gib)
+    v = _finite_nonneg(vram_gib) + _finite_nonneg(extra_vram_gib)
+    r = _finite_nonneg(ram_gib)
     ssd = placed["ssd_gb"]
     if ssd <= 0.05:
         return {"tier": "in_memory", "runnable": True, "placement": placed, "flags": []}

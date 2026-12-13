@@ -17,4 +17,10 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
 // bytes (the caller's oc buffer).  Returns false, having launched nothing, on any other device (CUDA builds: always) or for T < 64: the caller keeps the FP32 chunk scan + out_norm_kernel.
 bool gdn_wmma_scan(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma, float eps, void* scratch, int64_t T, float* y, cudaStream_t stream);
 
+// Wave 18 (Muse #5 GDN conv-fold): HIP (gfx11 / gfx12) causal conv + SiLU + L2 norm written as compact FP16 into hbuf
+// (halving h VRAM traffic), followed by H16 WMMA prep + scan + norm. Returns false if unsupported or T < 64.
+bool gdn_wmma_conv_scan(const float* hist, const float* qkv, const float* conv_w, void* hbuf, float* state,
+                        const float* gate, const float* beta, const float* z, const float* gamma, float eps,
+                        float l2eps, void* scratch, int64_t T, float* y, cudaStream_t stream);
+
 }  // namespace strata::q4lite

@@ -45,15 +45,26 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
 
 namespace cpu = strata::kernels::cpu;
 
+static void ck(cudaError_t err, const char* what) {
+    if (err == cudaSuccess) return;
+    std::fprintf(stderr, "CUDA error at %s: %s\n", what, cudaGetErrorString(err));
+    std::exit(1);
+}
+
 static double rel(const std::vector<float>& a, const std::vector<float>& b) {
     double n = 0, d = 0;
-    for (size_t i = 0; i < a.size(); ++i) { n += std::fabs((double) a[i] - b[i]); d += std::fabs((double) b[i]); }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<double>::quiet_NaN();
+        n += std::fabs((double) a[i] - b[i]);
+        d += std::fabs((double) b[i]);
+    }
     return n / (d + 1e-30);
 }
 
@@ -171,7 +182,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 const double rg = rel(g, gref);
                 std::printf("          %s %s gate rows vs ggml vec_dot: rel %.2e\n",
                             ggml_type_name((ggml_type) f.gu_type), tag, rg);
-                if (rg > 1e-5) {   // ggml's own vec_dot is the reference: above 1e-5 it is a real mismatch,
+                if (!(rg <= 1e-5)) {   // ggml's own vec_dot is the reference: above 1e-5 it is a real mismatch (NaN-safe),
                     std::printf("          %s %s gate rows MISMATCH (rel %.2e > 1e-5)\n",
                                 ggml_type_name((ggml_type) f.gu_type), tag, rg);   // not rounding (measured 3e-8)
                     ++failures;
@@ -247,7 +258,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             const double rg = std::sqrt(num / (den + 1e-30));
             std::printf("          %s %s rows: scalar kernel vs ggml vec_dot rel %.2e", ggml_type_name((ggml_type) type),
                         role == 0 ? "gate" : "down", rg);
-            if (rg > 1e-5) ++failures;
+            if (!(rg <= 1e-5)) ++failures;
             for (cpu::TqIsa isa : {cpu::TqIsa::avx2, cpu::TqIsa::avx512}) {
                 if (!cpu::tq_isa_ok(isa)) continue;
                 cpu::tq_rows(isa, type, w, rb, n, acts, NT, gp, 0, rows);
@@ -314,7 +325,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             const double us_g = std::chrono::duration<double, std::micro>(t2 - t1).count() / it;
             std::printf("          %s %s rows, AVX2 multi-token vs ggml vec_dot: %zu of 36 token-sets differ in any bit; "
                         "4 tokens one thread %.0f us vs ggml %.0f us (%.2fx)\n", ggml_type_name((ggml_type) type),
-                        role == 0 ? "gate" : "down", differ, us_k, us_g, us_g / us_k);
+                        role == 0 ? "gate" : "down", differ, us_k, us_g, us_k > 0 ? us_g / us_k : 0.0);
             if (differ) ++failures;
         }
         if (cpu::q2_native_kernels(f.d_type)) {
@@ -348,7 +359,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                                  blob.data() + f.down_off + (size_t) r * f.d_row, 0, hp[k], 0, 1);
             const double rdn = rel(alt, refd);
             std::printf("          iq4_nl AVX-2 multi-token down vs ggml down: rel %.2e\n", rdn);
-            if (rdn > 1e-5) {   // measured 1e-7; same reasoning as the gate/up rows above
+            if (!(rdn <= 1e-5)) {   // measured 1e-7; same reasoning as the gate/up rows above (NaN-safe)
                 std::printf("          iq4_nl down MISMATCH (rel %.2e > 1e-5)\n", rdn);
                 ++failures;
             }
@@ -374,29 +385,29 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     {
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = strata::kernels::hadamard_device_signs(f.d_signs, (int) FF); }
-        void *dblob, *dx, *dxq, *dscr;
-        float* dout;
-        unsigned long long* dptr;
-        int32_t *dstart, *dn, *ddst, *dtok;
-        cudaMalloc(&dblob, blob.size());
-        cudaMalloc(&dx, x.size() * 4);
-        cudaMalloc(&dxq, (size_t) NT * H / 32 * 36);
-        cudaMalloc(&dscr, strata::kernels::native_expert_scratch_bytes(NT, FF));
-        cudaMalloc((void**) &dout, (size_t) NT * H * 4);
-        cudaMalloc((void**) &dptr, 8);
-        cudaMalloc((void**) &dstart, 8);
-        cudaMalloc((void**) &dn, 4);
-        cudaMalloc((void**) &ddst, NT * 4);
-        cudaMalloc((void**) &dtok, NT * 4);
-        cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        void *dblob = nullptr, *dx = nullptr, *dxq = nullptr, *dscr = nullptr;
+        float* dout = nullptr;
+        unsigned long long* dptr = nullptr;
+        int32_t *dstart = nullptr, *dn = nullptr, *ddst = nullptr, *dtok = nullptr;
+        ck(cudaMalloc(&dblob, blob.size()), "cudaMalloc(dblob)");
+        ck(cudaMalloc(&dx, x.size() * 4), "cudaMalloc(dx)");
+        ck(cudaMalloc(&dxq, (size_t) NT * H / 32 * 36), "cudaMalloc(dxq)");
+        ck(cudaMalloc(&dscr, strata::kernels::native_expert_scratch_bytes(NT, FF)), "cudaMalloc(dscr)");
+        ck(cudaMalloc((void**) &dout, (size_t) NT * H * 4), "cudaMalloc(dout)");
+        ck(cudaMalloc((void**) &dptr, 8), "cudaMalloc(dptr)");
+        ck(cudaMalloc((void**) &dstart, 8), "cudaMalloc(dstart)");
+        ck(cudaMalloc((void**) &dn, 4), "cudaMalloc(dn)");
+        ck(cudaMalloc((void**) &ddst, NT * 4), "cudaMalloc(ddst)");
+        ck(cudaMalloc((void**) &dtok, NT * 4), "cudaMalloc(dtok)");
+        ck(cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice), "H2D(dblob)");
+        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "H2D(dx)");
         const unsigned long long p = (unsigned long long) dblob;
         const int32_t st[2] = {0, NT}, one = 1, idx[NT] = {0, 1, 2};
-        cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice);
+        ck(cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice), "H2D(dptr)");
+        ck(cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice), "H2D(dstart)");
+        ck(cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice), "H2D(dn)");
+        ck(cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice), "H2D(ddst)");
+        ck(cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice), "H2D(dtok)");
         if (f.had_gu) {   // APR: the GPU rotation of x (in place here), then its floats against the CPU's
             strata::kernels::hadamard_rows((const float*) dx, (float*) dx, NT, H, f.had_block,
                                            strata::kernels::hadamard_device_signs(f.gu_signs, (int) H), s);
@@ -477,7 +488,9 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 cudaStreamSynchronize(s);
                 cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
                 cudaMemcpy(got_h.data(), dh, got_h.size() * 2, cudaMemcpyDeviceToHost);
-                dq_err = (std::max)(dq_err, rel(got_dq, *m.want));
+                const double r_dq = rel(got_dq, *m.want);
+                if (!std::isfinite(r_dq)) dq_err = std::numeric_limits<double>::quiet_NaN();
+                else if (std::isfinite(dq_err)) dq_err = (std::max)(dq_err, r_dq);
                 for (size_t i = 0; i < got_dq.size(); ++i) {
                     differ += std::memcmp(&got_dq[i], &(*m.want)[i], 4) != 0;
                     if (got_h[i] != ggml_fp32_to_fp16(got_dq[i]) && !((got_h[i] & 0x7fff) == 0 && got_dq[i] == 0.0f)) {   // (+0 for -0 is no difference)
@@ -757,6 +770,7 @@ int check_gguf_embd(const char* path, int n, cudaStream_t s) {
     if (!t || t->shape.size() != 2 || t->shape[0] != (uint64_t) H) { std::printf("%s: no token_embd [2560, V]\n", path); return 1; }
     const int type = (int) t->type;
     const int64_t V = (int64_t) t->shape[1];
+    if (n <= 0 || V <= 0) { std::printf("%s: invalid token_embd count (n=%d, V=%lld)\n", path, n, (long long) V); return 1; }
     if (!strata::kernels::embed_type_supported(type)) { std::printf("token_embd type %d: no GPU dequantizer\n", type); return 1; }
     const size_t rb = strata::kernels::iq_row_bytes(type, H);
     if (rb != ggml_row_size((ggml_type) type, H)) { std::printf("row bytes %zu != ggml %zu\n", rb, ggml_row_size((ggml_type) type, H)); return 1; }
@@ -771,11 +785,11 @@ int check_gguf_embd(const char* path, int n, cudaStream_t s) {
     std::vector<int32_t> idx((size_t) n);
     for (int i = 0; i < n; ++i) idx[(size_t) i] = n - 1 - i;     // gathered in reverse
     void* dt = nullptr; int32_t* dtok = nullptr; float* dout = nullptr;
-    cudaMalloc(&dt, small.size());
-    cudaMalloc((void**) &dtok, (size_t) n * 4);
-    cudaMalloc((void**) &dout, (size_t) n * H * 4);
-    cudaMemcpy(dt, small.data(), small.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dtok, idx.data(), (size_t) n * 4, cudaMemcpyHostToDevice);
+    ck(cudaMalloc(&dt, small.size()), "cudaMalloc(dt)");
+    ck(cudaMalloc((void**) &dtok, (size_t) n * 4), "cudaMalloc(dtok)");
+    ck(cudaMalloc((void**) &dout, (size_t) n * H * 4), "cudaMalloc(dout)");
+    ck(cudaMemcpy(dt, small.data(), small.size(), cudaMemcpyHostToDevice), "H2D(dt)");
+    ck(cudaMemcpy(dtok, idx.data(), (size_t) n * 4, cudaMemcpyHostToDevice), "H2D(dtok)");
     strata::kernels::iq_embed_rows(type, dt, rb, dtok, n, H, dout, s);
     cudaStreamSynchronize(s);
     std::vector<float> got((size_t) n * H), want((size_t) H);
@@ -812,7 +826,8 @@ int check_gguf_ple(const char* path, int n) {
     const uint8_t* table = model.shard(at).tensor_data(*t);
     const int type = (int) t->type;
     const size_t rb = ggml_row_size((ggml_type) type, 160);
-    const uint64_t rows = t->shape[1];
+    const uint64_t rows = t->shape.size() > 1 ? t->shape[1] : 0;
+    if (n <= 0 || rows == 0) { std::printf("%s: invalid PLE count (n=%d, rows=%llu)\n", path, n, (unsigned long long) rows); return 1; }
     const auto* tr = ggml_get_type_traits((ggml_type) type);
     std::mt19937 rng(23);
     std::vector<uint32_t> r16((size_t) n * 16);
@@ -859,6 +874,7 @@ int check_load(const char* pack, const char* gguf) {
             fail("layer " + std::to_string(l) + ": no GPU expert kernels for " + std::to_string(f.gu_type) + "/" +
                  std::to_string(f.d_type));
     }
+    if (lay.fmt.empty()) { fail("expert_layout_load: empty layer format table"); return failures; }
     std::printf("  experts: native_experts.txt v%d, %zu layers (%s/%s ...), %.2f GiB; hadamard block %d, %d layers folded\n",
                 lay.version, lay.fmt.size(), ggml_type_name((ggml_type) lay.fmt[0].gu_type),
                 ggml_type_name((ggml_type) lay.fmt[0].d_type), lay.total / 1073741824.0, hs.block, folded);
@@ -887,8 +903,10 @@ int check_load(const char* pack, const char* gguf) {
         if (!ok) fail(name + " (" + t->type_name() + "): served from the GGUF but no kernel takes it");
         else ++ok_rows;
     }
+    const strata::TensorInfo* te_info = model.find("token_embd.weight");
+    const strata::TensorInfo* out_info = model.find("output.weight");
     std::printf("  index: %d tensors served from the GGUF, %d with a kernel (incl. token_embd %s, output %s)\n",
-                from_gguf, ok_rows, model.find("token_embd.weight")->type_name(), model.find("output.weight")->type_name());
+                from_gguf, ok_rows, te_info ? te_info->type_name() : "<missing>", out_info ? out_info->type_name() : "<missing>");
     size_t pat = 0;
     if (model.find("per_layer_token_embd.weight", &pat)) {
         strata::kernels::PleTable ple;
@@ -929,8 +947,12 @@ int main(int argc, char** argv) {
 #endif
     }
     int failures = 0;
-    cudaStream_t s;
-    cudaStreamCreate(&s);
+    struct StreamGuard {
+        cudaStream_t s = nullptr;
+        ~StreamGuard() { if (s) (void) cudaStreamDestroy(s); }
+    } sg;
+    ck(cudaStreamCreate(&sg.s), "cudaStreamCreate");
+    cudaStream_t s = sg.s;
     const std::string mode = argv[1];
     if (mode == "--load-check" && argc >= 4) {
         std::printf("load check: pack %s, GGUF %s\n", argv[2], argv[3]);

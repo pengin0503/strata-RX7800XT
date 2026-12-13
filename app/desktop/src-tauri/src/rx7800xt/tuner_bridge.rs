@@ -147,6 +147,62 @@ pub fn build_tuner_command_args(config: &TunerLaunchConfig) -> Result<Vec<String
     Ok(args)
 }
 
+/// Merge `$ROCM_PATH/lib` and `$ROCM_PATH/lib64` (defaulting to `/opt/rocm`) ahead of existing
+/// `LD_LIBRARY_PATH` entries when those directories exist on disk.
+pub fn merge_rocm_ld_library_path(rocm_path: Option<&str>, existing_ld: Option<&str>) -> Option<String> {
+    let root = rocm_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
+    let mut entries: Vec<String> = Vec::new();
+    for sub in ["lib", "lib64"] {
+        let dir = root.join(sub);
+        if dir.is_dir() {
+            let text = dir.to_string_lossy().into_owned();
+            if !entries.iter().any(|e| e == &text) {
+                entries.push(text);
+            }
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    if let Some(existing) = existing_ld {
+        for part in existing.split(':').filter(|p| !p.is_empty()) {
+            if !entries.iter().any(|e| e == part) {
+                entries.push(part.to_string());
+            }
+        }
+    }
+    Some(entries.join(":"))
+}
+
+/// Build a ready-to-spawn `Command` for the auto-tuner with validated arguments,
+/// Linux ROCm `LD_LIBRARY_PATH` preservation, and dedicated process-group isolation.
+pub fn build_tuner_command(
+    python_bin: &Path,
+    config: &TunerLaunchConfig,
+) -> Result<std::process::Command, TunerBridgeError> {
+    let py_text = validate_path_text(python_bin, "python_bin")?;
+    let args = build_tuner_command_args(config)?;
+    let mut cmd = std::process::Command::new(py_text);
+    cmd.args(args)
+        .current_dir(&config.repo_root)
+        .stdin(std::process::Stdio::null());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let rocm_path = std::env::var("ROCM_PATH").ok();
+        let existing_ld = std::env::var("LD_LIBRARY_PATH").ok();
+        if let Some(ld) = merge_rocm_ld_library_path(rocm_path.as_deref(), existing_ld.as_deref()) {
+            cmd.env("LD_LIBRARY_PATH", ld);
+        }
+        cmd.process_group(0);
+    }
+    Ok(cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +304,33 @@ mod tests {
         let flag = stop_flag_path(&temp_dir);
         assert!(flag.ends_with(STOP_REQUESTED_FLAG));
         assert!(!is_stop_requested(&temp_dir));
+    }
+
+    #[test]
+    fn builds_tuner_command_and_merges_rocm_library_paths() {
+        let root = std::env::temp_dir().join(format!("strata-tuner-rocm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rocm_lib = root.join("rocm/lib");
+        let rocm_lib64 = root.join("rocm/lib64");
+        std::fs::create_dir_all(&rocm_lib).unwrap();
+        std::fs::create_dir_all(&rocm_lib64).unwrap();
+
+        let rocm_root = root.join("rocm");
+        let merged = merge_rocm_ld_library_path(
+            rocm_root.to_str(),
+            Some("/usr/local/lib:/opt/custom/lib"),
+        )
+        .expect("merged LD_LIBRARY_PATH");
+        assert!(merged.starts_with(&rocm_lib.to_string_lossy().into_owned()));
+        assert!(merged.contains(&rocm_lib64.to_string_lossy().into_owned()));
+        assert!(merged.ends_with("/usr/local/lib:/opt/custom/lib"));
+
+        let cfg = TunerLaunchConfig::default_15m(&root);
+        assert!(build_tuner_command(Path::new("/usr/bin/python3"), &cfg).is_ok());
+        assert_eq!(
+            build_tuner_command(Path::new("--bad-python"), &cfg).unwrap_err(),
+            TunerBridgeError::InvalidPath("python_bin")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

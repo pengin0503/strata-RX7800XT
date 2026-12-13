@@ -59,14 +59,19 @@ int main(int argc, char** argv) {
     const int G = std::atoi(argv[3]), T = std::atoi(argv[4]), mref = std::atoi(argv[5]), mode = std::atoi(argv[6]);
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
-    if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
+    if (T < 1 || T > NTOK || G < 1 || iters < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1, iters >= 1\n"); return 2; }
     const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
     int failures = 0;
-    cudaStream_t s;
-    cudaStreamCreate(&s);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    cudaStream_t s = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    if (cudaStreamCreate(&s) != cudaSuccess || cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess) {
+        std::fprintf(stderr, "native_expert_bench: failed to create CUDA stream/events
+");
+        if (e1) cudaEventDestroy(e1);
+        if (e0) cudaEventDestroy(e0);
+        if (s) cudaStreamDestroy(s);
+        return 1;
+    }
     for (int l : layers) {
         const strata::TensorInfo* t[3] = {};
         const char* roles[3] = {"gate", "up", "down"};
@@ -100,25 +105,36 @@ int main(int argc, char** argv) {
         for (auto& v : x) v = nd(rng);
         const int NE = G * T;
         // BENCH_CAP=n: the launch is sized for n possible groups (the engine passes n_tokens * K), G of them real: what the empty block rows cost
-        const int CAP = std::getenv("BENCH_CAP") ? std::max(G, std::atoi(std::getenv("BENCH_CAP"))) : G, CAPE = std::max(NE, CAP);
+        const char* bench_cap_env = std::getenv("BENCH_CAP");
+        const int CAP = bench_cap_env ? std::max(G, std::atoi(bench_cap_env)) : G, CAPE = std::max(NE, CAP);
         std::vector<unsigned long long> ptr(G);
         std::vector<int32_t> start(G + 1), dst(NE), tok(NE);
         const auto L = K::native_expert_layout(f.gu_type, f.d_type, H, FF);
-        uint8_t* dblob;
-        void *dx, *dxq, *dscr;
-        float* dout;
-        unsigned long long* dptr;
-        int32_t *dstart, *dn, *ddst, *dtok;
-        cudaMalloc((void**) &dblob, blobs.size());
-        cudaMalloc(&dx, x.size() * 4);
-        cudaMalloc(&dxq, (size_t) NTOK * H / 32 * 36);
-        cudaMalloc(&dscr, K::native_expert_scratch_bytes(CAPE, FF));
-        cudaMalloc((void**) &dout, (size_t) NE * H * 4);
-        cudaMalloc((void**) &dptr, (size_t) G * 8);
-        cudaMalloc((void**) &dstart, (size_t) (G + 1) * 4);
-        cudaMalloc((void**) &dn, 4);
-        cudaMalloc((void**) &ddst, (size_t) NE * 4);
-        cudaMalloc((void**) &dtok, (size_t) NE * 4);
+        uint8_t* dblob = nullptr;
+        void *dx = nullptr, *dxq = nullptr, *dscr = nullptr;
+        float* dout = nullptr;
+        unsigned long long* dptr = nullptr;
+        int32_t *dstart = nullptr, *dn = nullptr, *ddst = nullptr, *dtok = nullptr;
+        auto free_layer_dev = [&]() {
+            if (dblob) cudaFree(dblob); if (dx) cudaFree(dx); if (dxq) cudaFree(dxq);
+            if (dscr) cudaFree(dscr); if (dout) cudaFree(dout); if (dptr) cudaFree(dptr);
+            if (dstart) cudaFree(dstart); if (dn) cudaFree(dn); if (ddst) cudaFree(ddst); if (dtok) cudaFree(dtok);
+        };
+        if (cudaMalloc((void**) &dblob, blobs.size()) != cudaSuccess ||
+            cudaMalloc(&dx, x.size() * 4) != cudaSuccess ||
+            cudaMalloc(&dxq, (size_t) NTOK * H / 32 * 36) != cudaSuccess ||
+            cudaMalloc(&dscr, K::native_expert_scratch_bytes(CAPE, FF)) != cudaSuccess ||
+            cudaMalloc((void**) &dout, (size_t) NE * H * 4) != cudaSuccess ||
+            cudaMalloc((void**) &dptr, (size_t) G * 8) != cudaSuccess ||
+            cudaMalloc((void**) &dstart, (size_t) (G + 1) * 4) != cudaSuccess ||
+            cudaMalloc((void**) &dn, 4) != cudaSuccess ||
+            cudaMalloc((void**) &ddst, (size_t) NE * 4) != cudaSuccess ||
+            cudaMalloc((void**) &dtok, (size_t) NE * 4) != cudaSuccess) {
+            std::fprintf(stderr, "layer %d: cudaMalloc failed\n", l);
+            free_layer_dev();
+            ++failures;
+            continue;
+        }
         for (int g = 0; g < G; ++g) {
             ptr[g] = (unsigned long long) (dblob + (size_t) g * f.bytes);
             start[g] = g * T;
@@ -147,13 +163,19 @@ int main(int argc, char** argv) {
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
         run(mode, 0);
         cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s);
-        if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
+        if (cudaStreamSynchronize(s) != cudaSuccess) {
+            std::printf("layer %d: CUDA error\n", l);
+            free_layer_dev();
+            cudaEventDestroy(e0); cudaEventDestroy(e1); cudaStreamDestroy(s);
+            return 1;
+        }
         size_t ndiff = 0;
         double worst = 0;
         for (size_t i = 0; i < ref.size(); ++i)
             if (std::memcmp(&ref[i], &got[i], 4) != 0) {
                 ++ndiff;
-                worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
+                const double rel = std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6);
+                if (!(rel <= worst)) worst = rel;
             }
         auto time = [&](int m, int phase) {
             for (int i = 0; i < 10; ++i) run(m, phase);
@@ -176,17 +198,19 @@ int main(int argc, char** argv) {
         std::printf("layer %2d %-7s/%-6s G %d T %d | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s)"
                     " | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s) | %s\n",
                     l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T,
-                    mref, us[0][0], us[0][1], gu_b / us[0][1] / 1e3, us[0][2], d_b / us[0][2] / 1e3,
-                    mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
+                    mref, us[0][0], us[0][1], us[0][1] > 0.0 ? gu_b / us[0][1] / 1e3 : 0.0, us[0][2], us[0][2] > 0.0 ? d_b / us[0][2] / 1e3 : 0.0,
+                    mode, us[1][0], us[1][1], us[1][1] > 0.0 ? gu_b / us[1][1] / 1e3 : 0.0, us[1][2], us[1][2] > 0.0 ? d_b / us[1][2] / 1e3 : 0.0,
                     ndiff ? "DIFFERS" : "bitwise equal");
         if (ndiff) {
             std::printf("          %zu of %zu outputs differ, worst rel %.2e\n", ndiff, ref.size(), worst);
             ++failures;
         }
         K::native_expert_set_mode(-1, 0);
-        cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
-        cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
+        free_layer_dev();
     }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
     std::printf("native_expert_bench: %d differing\n", failures);
     return failures ? 1 : 0;
 }
@@ -219,9 +243,10 @@ NbPlan nb_route(std::mt19937& rng, int t, int share) {
         cur.clear();
         const bool sh = k > 0 && share > 0;
         if (sh) {
+            const int clamped = std::max(0, std::min(100, share));
             std::vector<int> p = prev;
             std::shuffle(p.begin(), p.end(), rng);
-            cur.assign(p.begin(), p.begin() + 10 * share / 100);
+            cur.assign(p.begin(), p.begin() + 10 * clamped / 100);
         }
         while ((int) cur.size() < 10) {
             const int e = (int) (rng() % 512u);
@@ -320,6 +345,10 @@ int nibble_main(int argc, char** argv) {
             return 2;
         }
     }
+    if (plans < 1 || trials < 1) {
+        std::fprintf(stderr, "native_expert_bench --nibble: plans >= 1 and trials >= 1 required\n");
+        return 2;
+    }
     std::unique_ptr<strata::GgufModel> model;
     try {
         model = std::make_unique<strata::GgufModel>(strata::GgufModel::open(shard));
@@ -402,7 +431,12 @@ int nibble_main(int argc, char** argv) {
         NB_CK(cudaMemcpy(dp, hp.data(), 512 * 8, cudaMemcpyHostToDevice));
         NB_CK(cudaMemset(dbad, 0, 8));
         for (int b0 = 0; b0 < 512; b0 += 64)
-            if (nib::transcode(V, raw + (size_t) b0 * V.raw_bytes, 64, dp + b0, dbad, s) != 0) return 2;
+            if (nib::transcode(V, raw + (size_t) b0 * V.raw_bytes, 64, dp + b0, dbad, s) != 0) {
+                cudaFree(raw); cudaFree(slots); cudaFree(dp); cudaFree(dbad);
+                cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout);
+                cudaEventDestroy(e0); cudaEventDestroy(e1); cudaStreamDestroy(s);
+                return 2;
+            }
         for (int e = 0; e < 512; ++e)
             NB_CK(cudaMemcpyAsync(slots + (size_t) e * V.slot_bytes + nib::kDownOff, raw + (size_t) e * V.raw_bytes + V.raw_down_off,
                                   V.down_bytes, cudaMemcpyDeviceToDevice, s));
@@ -411,6 +445,7 @@ int nibble_main(int argc, char** argv) {
         NB_CK(cudaStreamSynchronize(s));
         if (bad) {
             std::printf("layer %d: %llu items do not round-trip\n", l, bad);
+            cudaFree(raw); cudaFree(slots); cudaFree(dp); cudaFree(dbad);
             ++failures;
             continue;
         }
@@ -547,7 +582,7 @@ int nibble_main(int argc, char** argv) {
                         const double med = tm[a][tm[a].size() / 2];
                         if (a == 0) base = med;
                         std::printf("    %4d: %8.2f  (%7.2f..%7.2f)  x%.3f  %s\n", arms[a], med, tm[a].front(), tm[a].back(),
-                                    base / med, a == 0 ? "reference" : drows[a] ? ("rows differ: " + std::to_string(drows[a])).c_str() : "bitwise equal");
+                                    med > 0.0 ? base / med : 0.0, a == 0 ? "reference" : drows[a] ? ("rows differ: " + std::to_string(drows[a])).c_str() : "bitwise equal");
                     }
                     for (size_t i = 0; i < ps.size(); ++i) nb_free(dn[i]);
                 }
@@ -570,8 +605,8 @@ int nibble_main(int argc, char** argv) {
                 double us[2][2];
                 const long long diff = bench(ps, tt, us);
                 std::printf("  T=%d share %2d%% (G %.2f): step P %7.2f N %7.2f us x%.3f | gate/up+swiglu P %7.2f N %7.2f us x%.3f | %s\n",
-                            tt, share, G / plans, us[0][0], us[0][1], us[0][0] / us[0][1], us[1][0], us[1][1],
-                            us[1][0] / us[1][1], diff ? "DIFFERS" : "bitwise equal");
+                            tt, share, G / plans, us[0][0], us[0][1], us[0][1] > 0.0 ? us[0][0] / us[0][1] : 0.0, us[1][0], us[1][1],
+                            us[1][1] > 0.0 ? us[1][0] / us[1][1] : 0.0, diff ? "DIFFERS" : "bitwise equal");
                 if (diff) {
                     std::printf("      %lld of %d plans differ\n", diff, plans);
                     ++failures;
@@ -585,6 +620,8 @@ int nibble_main(int argc, char** argv) {
     }
     K::native_expert_set_mode(-1, 0);
     K::native_expert_nib_set_variant(-1);
+    cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout);
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaStreamDestroy(s);
     std::printf("native_expert_bench --nibble: %d failing\n", failures);
     return failures ? 1 : 0;
 }

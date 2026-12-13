@@ -27,6 +27,12 @@ const VISUAL_SYSTEM_GUIDANCE = [
   '- Keep your final chat reply concise: summarize what you checked or improved without pasting a giant duplicate HTML code block if you already called `browser_update_html`.',
 ].join('\n');
 
+const throwIfAborted = signal => {
+  if (!signal?.aborted) return;
+  signal.throwIfAborted?.();
+  throw (signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+};
+
 function openAiToolsSpec() {
   return VISUAL_BROWSER_TOOLS.map(t => ({
     type: 'function',
@@ -51,11 +57,12 @@ async function streamOpenAiStep({
   onDelta,
   fetcher = fetch,
 }) {
+  throwIfAborted(signal);
   const headers = {
     'content-type': 'application/json',
     ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
   };
-  const response = await fetcher(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+  const response = await fetcher(`${String(baseUrl ?? '').replace(/\/+$/, '')}/chat/completions`, {
     method: 'POST',
     headers,
     signal,
@@ -72,8 +79,14 @@ async function streamOpenAiStep({
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
     let parsedMsg = '';
-    try { parsedMsg = JSON.parse(errText)?.error?.message || ''; } catch {}
+    try {
+      const parsed = JSON.parse(errText);
+      parsedMsg = parsed && typeof parsed === 'object' ? (parsed.error?.message || '') : '';
+    } catch { /* ignore non-JSON error body */ }
     throw new Error(parsedMsg || `Model server returned HTTP ${response.status}`);
+  }
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    throw new Error('Model server returned an empty stream');
   }
 
   const reader = response.body.getReader();
@@ -88,20 +101,24 @@ async function streamOpenAiStep({
   let tps = null;
   let promptTps = null;
   let finishReason = null;
+  let streamDone = false;
 
   const handlePacket = packet => {
-    if (packet.usage) {
-      if (typeof packet.usage.prompt_tokens === 'number') tokensIn = packet.usage.prompt_tokens;
-      if (typeof packet.usage.completion_tokens === 'number') tokensOut = packet.usage.completion_tokens;
+    if (!packet || typeof packet !== 'object' || Array.isArray(packet)) return;
+    if (packet.usage && typeof packet.usage === 'object') {
+      if (Number.isFinite(packet.usage.prompt_tokens)) tokensIn = packet.usage.prompt_tokens;
+      if (Number.isFinite(packet.usage.completion_tokens)) tokensOut = packet.usage.completion_tokens;
     }
-    if (packet.timings) {
-      if (typeof packet.timings.predicted_per_second === 'number') tps = packet.timings.predicted_per_second;
-      if (typeof packet.timings.prompt_per_second === 'number') promptTps = packet.timings.prompt_per_second;
+    if (packet.timings && typeof packet.timings === 'object') {
+      if (Number.isFinite(packet.timings.predicted_per_second)) tps = packet.timings.predicted_per_second;
+      if (Number.isFinite(packet.timings.prompt_per_second)) promptTps = packet.timings.prompt_per_second;
     }
-    const choice = packet.choices?.[0];
-    if (!choice) return;
+    const choice = Array.isArray(packet.choices) ? packet.choices[0] : null;
+    if (!choice || typeof choice !== 'object') return;
     if (choice.finish_reason) finishReason = choice.finish_reason;
-    const delta = choice.delta ?? choice.message ?? {};
+    const delta = (choice.delta && typeof choice.delta === 'object') ? choice.delta
+      : (choice.message && typeof choice.message === 'object') ? choice.message
+        : {};
     const rChunk = delta.reasoning_content ?? delta.reasoning ?? '';
     if (typeof rChunk === 'string' && rChunk) {
       reasoning += rChunk;
@@ -113,33 +130,55 @@ async function streamOpenAiStep({
     }
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
-        const idx = typeof tc.index === 'number' ? tc.index : 0;
+        if (!tc || typeof tc !== 'object') continue;
+        const idx = Number.isInteger(tc.index) && tc.index >= 0 ? tc.index : 0;
         const cur = toolCallsByIndex.get(idx) ?? { id: tc.id || `call_${randomUUID().slice(0, 8)}`, name: '', arguments: '' };
         if (tc.id) cur.id = tc.id;
-        if (tc.function?.name) cur.name += tc.function.name;
+        if (typeof tc.function?.name === 'string' && tc.function.name) cur.name += tc.function.name;
         if (typeof tc.function?.arguments === 'string') cur.arguments += tc.function.arguments;
         toolCallsByIndex.set(idx, cur);
       }
     }
   };
 
+  const processLine = rawLine => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    try { handlePacket(JSON.parse(payload)); } catch { /* ignore comment/partial */ }
+  };
+
+  const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+
   try {
     for (;;) {
+      throwIfAborted(signal);
       const { done, value } = await reader.read();
-      if (done) break;
+      throwIfAborted(signal);
+      if (done) {
+        streamDone = true;
+        buffer += decoder.decode();
+        if (buffer.trim()) processLine(buffer);
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       let nl;
       while ((nl = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, nl).trim();
+        processLine(buffer.slice(0, nl));
         buffer = buffer.slice(nl + 1);
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        try { handlePacket(JSON.parse(payload)); } catch { /* ignore comment/partial */ }
       }
     }
   } finally {
-    try { reader.releaseLock(); } catch {}
+    signal?.removeEventListener('abort', onAbort);
+    if (!streamDone) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+    }
+    try { reader.releaseLock(); } catch { /* ignore */ }
   }
 
   const toolCalls = [...toolCallsByIndex.entries()]
@@ -181,33 +220,35 @@ export async function runVisualBrowserTurn({
   onFrame({
     type: 'start',
     agent: true,
-    model: endpoint.label,
-    contextMax: endpoint.contextMax,
-    remoteModel: endpoint.remoteModel === true,
+    model: endpoint?.label,
+    contextMax: endpoint?.contextMax,
+    remoteModel: endpoint?.remoteModel === true,
     skills,
   });
 
-  const hasPriorHtml = Boolean(extractLatestHtmlFromHistory(history, visualBrowser.getState(sessionId)?.stageHtml ?? savedHtml ?? null));
+  const safeHistory = Array.isArray(history) ? history.filter(m => m && typeof m === 'object') : [];
+  const safeImages = Array.isArray(images) ? images.filter(img => img && (img.dataUrl || img.url)) : [];
+  const hasPriorHtml = Boolean(extractLatestHtmlFromHistory(safeHistory, visualBrowser?.getState?.(sessionId)?.stageHtml ?? savedHtml ?? null));
   const fullSystem = [
     systemPrompt,
     VISUAL_SYSTEM_GUIDANCE,
     hasPriorHtml ? 'Note: This conversation already contains an HTML page (`"url": "current_html"`).' : '',
   ].filter(Boolean).join('\n\n');
 
-  const userContent = images.length && endpoint.vision
-    ? [{ type: 'text', text: message }, ...images.map(img => ({ type: 'image_url', image_url: { url: img.dataUrl ?? img.url } }))]
+  const userContent = safeImages.length && endpoint?.vision
+    ? [{ type: 'text', text: message }, ...safeImages.map(img => ({ type: 'image_url', image_url: { url: img.dataUrl ?? img.url } }))]
     : message;
 
   const messages = [
     { role: 'system', content: fullSystem },
-    ...history.map(m => ({ role: m.role, content: m.content })),
+    ...safeHistory.map(m => ({ role: m.role, content: m.content })),
     { role: 'user', content: userContent },
   ];
 
   const tools = openAiToolsSpec();
 
   for (let step = 0; step < MAX_STEPS; step++) {
-    signal?.throwIfAborted?.();
+    throwIfAborted(signal);
     onFrame({ type: 'status', phase: 'thinking', text: step === 0 ? 'Thinking…' : 'Reviewing browser view…' });
 
     const turn = await streamOpenAiStep({
@@ -229,10 +270,10 @@ export async function runVisualBrowserTurn({
       },
     });
 
-    if (typeof turn.tokensIn === 'number') lastTokensIn = turn.tokensIn;
-    if (typeof turn.tokensOut === 'number') totalTokensOut += turn.tokensOut;
-    if (typeof turn.tps === 'number') lastTps = turn.tps;
-    if (typeof turn.promptTps === 'number') lastPromptTps = turn.promptTps;
+    if (Number.isFinite(turn.tokensIn)) lastTokensIn = turn.tokensIn;
+    if (Number.isFinite(turn.tokensOut)) totalTokensOut += turn.tokensOut;
+    if (Number.isFinite(turn.tps)) lastTps = turn.tps;
+    if (Number.isFinite(turn.promptTps)) lastPromptTps = turn.promptTps;
     if (lastTps !== null || lastPromptTps !== null) {
       onFrame({ type: 'stats', tokensOut: totalTokensOut || undefined, tps: lastTps ?? undefined, promptTps: lastPromptTps ?? undefined });
     }
@@ -253,9 +294,12 @@ export async function runVisualBrowserTurn({
     });
 
     for (const tc of turn.toolCalls) {
-      signal?.throwIfAborted?.();
+      throwIfAborted(signal);
       let parsedArgs = {};
-      try { parsedArgs = JSON.parse(tc.arguments || '{}') ?? {}; } catch { parsedArgs = {}; }
+      try {
+        const parsed = JSON.parse(tc.arguments || '{}');
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) parsedArgs = parsed;
+      } catch { parsedArgs = {}; }
       const runningLabel = visualToolLabel(tc.name, parsedArgs, 'running');
       const cardBase = {
         id: tc.id,
@@ -278,7 +322,7 @@ export async function runVisualBrowserTurn({
           args: parsedArgs,
           workspacePath,
           mode,
-          history,
+          history: safeHistory,
           savedHtml,
           signal,
         });
@@ -322,7 +366,7 @@ export async function runVisualBrowserTurn({
           content: String(out?.text ?? 'Done.'),
         });
 
-        if (endpoint.vision && tc.name === 'browser_inspect_design' && typeof out?.frame === 'string' && out.frame.startsWith('data:image/')) {
+        if (endpoint?.vision && tc.name === 'browser_inspect_design' && typeof out?.frame === 'string' && out.frame.startsWith('data:image/')) {
           messages.push({
             role: 'user',
             content: [
@@ -332,6 +376,7 @@ export async function runVisualBrowserTurn({
           });
         }
       } catch (err) {
+        if (signal?.aborted) throw err;
         const errText = String(err?.message ?? err);
         const errLabel = visualToolLabel(tc.name, parsedArgs, 'error');
         onFrame({

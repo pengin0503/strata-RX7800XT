@@ -21,9 +21,11 @@ import math
 import os
 import re
 import socket
+import stat
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -222,9 +224,15 @@ def stream_chat(target: Target, spec: dict, model: str | None, *, timeout_s: flo
             text = response.read(4096).decode("utf-8", "replace")
             raw["error"] = {"kind": f"http_{response.status}", "message": text.strip()[:300] or f"HTTP {response.status}"}
         else:
+            stream_bytes = 0
+            max_stream_bytes = 16 << 20
             while True:
                 line = response.readline(1 << 20)
                 if not line:
+                    break
+                stream_bytes += len(line)
+                if stream_bytes > max_stream_bytes:
+                    raw["error"] = {"kind": "stream_too_large", "message": "stream exceeded 16 MiB capture limit"}
                     break
                 if not line.startswith(b"data:"):
                     continue
@@ -368,7 +376,9 @@ def evaluate(spec: dict, status: str, answer: str, calls: list[dict]) -> dict:
 
 # ------------------------------------------------------------------------------------------------------------ one request
 def _round(value: float | None) -> float | None:
-    return None if value is None else round(value, 6)
+    if value is None or isinstance(value, bool) or not math.isfinite(value):
+        return None
+    return round(float(value), 6)
 
 
 def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None) -> tuple[dict, dict, dict]:
@@ -421,13 +431,17 @@ def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None) -
     if note is None and output_tokens is not None and decode_tokens is not None and output_tokens != decode_tokens:
         note = (f"API usage.completion_tokens is {output_tokens}; the engine's decode count is {decode_tokens}. The engine count "
                 "feeds decode_tps; the API count feeds the concurrent aggregate")
-    prompt_tps = read / prompt_s if read and prompt_s else None
-    decode_tps = decode_tokens / decode_s if decode_tokens and decode_s else None
+    prompt_tps = (read / prompt_s) if (read and prompt_s and prompt_s > 0 and math.isfinite(prompt_s)) else None
+    decode_tps = (decode_tokens / decode_s) if (decode_tokens and decode_s and decode_s > 0 and math.isfinite(decode_s)) else None
+    if prompt_tps is not None and not math.isfinite(prompt_tps):
+        prompt_tps = None
+    if decode_tps is not None and not math.isfinite(decode_tps):
+        decode_tps = None
 
     text = "".join(raw["content"])
     calls = [raw["tool_calls"][k] for k in sorted(raw["tool_calls"], key=lambda k: (not isinstance(k, int), k))]
     ttft, first_answer = (first[0] if first else None), (answer[0] if answer else None)
-    total = round((raw["t_end"] - t0) / 1e9, 6)
+    total = round(max(0.0, (raw["t_end"] - t0) / 1e9), 6)
     kind_names = {"reasoning": "reasoning", "answer": "answer", "tool_call": "tool_call"}
     record = {
         "id": spec["id"], "phase": spec["phase"], "case_id": spec["case_id"], "repetition": spec["repetition"],
@@ -530,6 +544,9 @@ class Collector:
                 self.abort = f"the server stopped answering after {spec['id']} ({record['error']['kind']})"
 
     def concurrent_round(self, specs: list[dict]) -> dict:
+        if not specs:
+            return {"round": None, "request_ids": [], "wall_s": 0.0,
+                    "output_tokens": None, "aggregate_tps": None, "failed": 0}
         gate = threading.Event()
         raws: dict[str, dict] = {}
 
@@ -537,8 +554,10 @@ class Collector:
             raws[spec["id"]] = stream_chat(self.target, spec, self.model, timeout_s=self.timeout_s, gate=gate)
         with ThreadPoolExecutor(max_workers=len(specs)) as pool:
             futures = [pool.submit(work, spec) for spec in specs]
-            time.sleep(0.05)
-            gate.set()
+            try:
+                time.sleep(0.05)
+            finally:
+                gate.set()
             for future in futures:
                 future.result()
         records = [self.finish(spec, raws[spec["id"]]) for spec in specs]
@@ -574,10 +593,10 @@ def summaries_of(records: list[dict], extras: dict, phase: str, cases: tuple[str
                               f"{extras[r['id']]['max_shared_prefix_tokens']}-token shared template prefix")
                 else:
                     value = r["metrics"].get(metric) if metric in ("prompt_tps", "decode_tps") else r["timings"].get(metric)
-                    if value is None:
+                    if value is None or isinstance(value, bool) or not math.isfinite(value):
                         reason = f"{metric} is not available for this request"
                     else:
-                        values.append(value)
+                        values.append(float(value))
                         included.append(r["id"])
                 if reason:
                     excluded.append({"request_id": r["id"], "reason": reason})
@@ -617,8 +636,17 @@ def scan_nulls(value, path: str = ""):
 
 def default_reason(doc: dict, pointer: str) -> str:
     parts = [p.replace("~1", "/").replace("~0", "~") for p in pointer.split("/")[1:]]
+    if not parts:
+        return "not available"
     if parts[0] == "requests" and len(parts) >= 3:
-        record = doc["requests"][int(parts[1])]
+        reqs = doc.get("requests") or []
+        try:
+            req_idx = int(parts[1])
+        except ValueError:
+            return "not available"
+        if not 0 <= req_idx < len(reqs):
+            return "not available"
+        record = reqs[req_idx]
         field = ".".join(parts[2:])
         if record["status"] == "skipped":
             return "not measured: the request was skipped (" + record["error"]["message"] + ")"
@@ -645,13 +673,20 @@ def default_reason(doc: dict, pointer: str) -> str:
             return f"the request failed ({record['error']['kind']}) before this value was reported"
         return "the server's response did not include this value (usage or timings)"
     if parts[0] == "summaries" and len(parts) >= 3:
-        row = doc["summaries"][int(parts[1])]
+        sums = doc.get("summaries") or []
+        try:
+            sum_idx = int(parts[1])
+        except ValueError:
+            return "not available"
+        if not 0 <= sum_idx < len(sums):
+            return "not available"
+        row = sums[sum_idx]
         return f"no valid samples of {row['metric']} for {row['case_id']} ({len(row['excluded'])} excluded)"
     if parts[0] == "concurrency_rounds":
         return "an included request has no output token count, or the round wall time is zero"
-    if parts[0] == "run" and parts[1] == "optional_duration_s":
+    if parts[0] == "run" and len(parts) >= 2 and parts[1] == "optional_duration_s":
         return "the optional concurrency stage was not selected or did not run"
-    if parts[0] == "protocol" and parts[1] == "model_card_revision":
+    if parts[0] == "protocol" and len(parts) >= 2 and parts[1] == "model_card_revision":
         return "the profile's model-card revision is not pinned yet (protocol draft)"
     return "not available"
 
@@ -676,12 +711,16 @@ def start_engine(ref: str, target: Target, log_path: Path, log, timeout_s: float
     root = Path(__file__).resolve().parents[1]
     command = [sys.executable, str(root / "strata.py"), "serve", "--profile", ref, "--quiet"]
     handle = open(log_path, "wb")
-    kwargs = {}
+    kwargs = {"stdin": subprocess.DEVNULL}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(command, cwd=str(root), stdout=handle, stderr=subprocess.STDOUT, **kwargs)
+    try:
+        proc = subprocess.Popen(command, cwd=str(root), stdout=handle, stderr=subprocess.STDOUT, **kwargs)
+    except BaseException:
+        handle.close()
+        raise
     proc._strata_log = handle                              # closed by stop_engine
     if os.name == "nt":
         # Windows has no process group to signal: the engine tree is put in a job object this run owns, which ends every process in it in one call
@@ -711,13 +750,34 @@ def engine_log_since(console_log: Path, run_log: Path | None, offset: int) -> Pa
     console capture is empty; the engine's own lines are in the run config's `log` file, from `offset` (its size before
     the start). Falls back to the console capture when there is no such file or nothing new in it."""
     try:
-        if run_log is not None and run_log.is_file() and run_log.stat().st_size > offset:
-            with run_log.open("rb") as stream:
-                stream.seek(offset)
-                data = stream.read()
+        max_log_bytes = 4 << 20
+        data = b""
+        if run_log is not None and run_log.is_file():
+            file_size = run_log.stat().st_size
+            if file_size > offset:
+                start_pos = max(offset, file_size - max_log_bytes)
+                with run_log.open("rb") as stream:
+                    stream.seek(start_pos)
+                    data = stream.read(max_log_bytes)
             if data.strip():
                 merged = console_log.with_name("engine-run.log")
-                merged.write_bytes(data)
+                fd, tmp_name = tempfile.mkstemp(prefix=".engine-run-", suffix=".tmp", dir=merged.parent)
+                try:
+                    try:
+                        out = os.fdopen(fd, "wb")
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    with out:
+                        out.write(data)
+                        out.flush()
+                    os.replace(tmp_name, merged)
+                finally:
+                    try:
+                        if os.path.exists(tmp_name):
+                            os.unlink(tmp_name)
+                    except OSError:
+                        pass
                 return merged
     except OSError:
         pass
@@ -777,7 +837,7 @@ def stop_engine(proc) -> str | None:
                         pass
                 if proc.poll() is None:
                     try:
-                        done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
+                        done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
                         if done.returncode != 0 and proc.poll() is None:
                             said = (done.stderr or done.stdout or b"").decode("utf-8", errors="replace").strip()
                             problem = f"taskkill for process {proc.pid} failed (exit {done.returncode}){': ' + said[:200] if said else ''}"
@@ -794,15 +854,25 @@ def stop_engine(proc) -> str | None:
                 import signal
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
                 except OSError:
-                    proc.terminate()
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
                 try:
                     proc.wait(90)
                 except subprocess.TimeoutExpired:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     except OSError:
-                        proc.kill()
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
             try:
                 proc.wait(30)
             except subprocess.TimeoutExpired:
@@ -814,7 +884,11 @@ def stop_engine(proc) -> str | None:
     finally:
         handle = getattr(proc, "_strata_log", None)
         if handle is not None:
-            handle.close()
+            try:
+                handle.close()
+            except OSError:
+                pass
+            proc._strata_log = None
     return problem
 
 
@@ -1209,8 +1283,8 @@ def format_plain(doc: dict) -> str:
     lines += ["", f"Sanity checks: {quality['passed']} of 12 passed "
               f"(instruction {quality['categories']['instruction']['passed']}/4, retrieval "
               f"{quality['categories']['retrieval']['passed']}/4, tool calls {quality['categories']['tool_call']['passed']}/4)."]
-    failed = [r["evaluation"] and f"{r['case_id']}: {r['evaluation']['reason']}" for r in doc["requests"]
-              if r["phase"] == "sanity" and not r["evaluation"]["passed"]]
+    failed = [f"{r['case_id']}: {r['evaluation'].get('reason', 'failed')}" for r in doc["requests"]
+              if r["phase"] == "sanity" and isinstance(r.get("evaluation"), dict) and not r["evaluation"].get("passed")]
     lines += ["  Not passed: " + "; ".join(failed)] if failed else []
     if doc["run"]["optional_concurrency"]:
         rounds = [r["aggregate_tps"] for r in doc["concurrency_rounds"] if r["aggregate_tps"] is not None]
@@ -1220,7 +1294,8 @@ def format_plain(doc: dict) -> str:
     reasons = doc["extensions"]["status_reasons"]
     if run_block["status"] != "complete" and reasons:
         lines += ["", "Why this is not a complete standard result:"] + [f"  - {r}" for r in reasons]
-    failures = [f"{r['id']}: {r['error']['kind']}" for r in doc["requests"] if r["status"] == "failed"]
+    failures = [f"{r['id']}: {r['error'].get('kind', 'error') if isinstance(r.get('error'), dict) else 'error'}"
+                for r in doc["requests"] if r["status"] == "failed"]
     if failures:
         lines += ["", "Failed requests: " + "; ".join(failures)]
     return "\n".join(lines)
@@ -1326,6 +1401,9 @@ def load_if_standard(path: Path) -> dict | None:
     """The validated result at `path` when it is a standard benchmark result; None when it is another kind of report."""
     target = path / "results.json" if path.is_dir() else path
     try:
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 64 << 20:
+            return None
         head = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         return None
@@ -1349,7 +1427,12 @@ def compare(base: dict, cand: dict) -> dict:
             a, b = _find(base, "performance", case, metric), _find(cand, "performance", case, metric)
             am = a["median"] if a and a["n"] else None
             bm = b["median"] if b and b["n"] else None
-            change = round((bm - am) / am * 100, 1) if am and bm is not None else None
+            valid_pair = (
+                isinstance(am, (int, float)) and not isinstance(am, bool) and math.isfinite(am) and am > 0
+                and isinstance(bm, (int, float)) and not isinstance(bm, bool) and math.isfinite(bm)
+            )
+            raw_change = ((bm - am) / am * 100.0) if valid_pair else None
+            change = round(raw_change, 1) if (raw_change is not None and math.isfinite(raw_change)) else None
             better = None if not change else ("candidate" if (change > 0) == higher else "baseline")
             rows.append({"case_id": case, "metric": metric, "label": label, "digits": digits, "baseline": am, "candidate": bm,
                          "change_pct": change, "better": better})

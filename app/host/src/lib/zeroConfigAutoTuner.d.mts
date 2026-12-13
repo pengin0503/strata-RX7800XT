@@ -7,6 +7,7 @@ export interface OsProfileSpec {
   readonly id: OsProfileId;
   readonly label: string;
   readonly vramBudgetMib: number;
+  readonly safeCeilingMib: number;
   readonly maxCtxTokens: number;
 }
 
@@ -85,7 +86,6 @@ export interface ContextRingState {
 export const DEFAULT_INITIAL_CTX: number;
 export const OS_PROFILES: Readonly<Record<OsProfileId, OsProfileSpec>>;
 export const CONTEXT_TIERS: readonly number[];
-export const INTENT_PRESETS: Readonly<Record<IntentId, IntentPreset>>;
 
 export function classifyPromptIntent(promptText?: string): IntentPreset;
 

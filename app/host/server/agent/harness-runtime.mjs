@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join, resolve } from 'node:path';
 import { externalEnvironment } from '../external-env.mjs';
 import { utf8Script } from '../powershell-utf8.mjs';
+import { endTree, endTreeThenKill, groupAlive, ownGroup } from '../process-tree.mjs';
 
 const URL_PATTERN = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/;
 
@@ -41,25 +42,30 @@ export function agentEnvironment(base = process.env, extra = {}) {
  * is user-readable because it becomes the capability state shown in the app.
  */
 export function resolveHarness({ env = process.env, componentsDir = null, bundledDir = null } = {}) {
+  const safeEnv = env && typeof env === 'object' ? env : process.env;
   // Order: an explicit folder, the folder the installer ships next to the host, the user's component folder,
   // and (in a source/dev run with no explicit component/harness override) a per-user installed Strata copy.
-  const installedDir = componentsDir && !env.STRATA_HARNESS_DIR && !env.STRATA_COMPONENTS_DIR
-    ? (process.platform === 'win32' && env.LOCALAPPDATA
-      ? join(env.LOCALAPPDATA, 'Programs', 'Strata', 'harness')
+  const installedDir = componentsDir && !safeEnv.STRATA_HARNESS_DIR && !safeEnv.STRATA_COMPONENTS_DIR
+    ? (process.platform === 'win32' && safeEnv.LOCALAPPDATA
+      ? join(safeEnv.LOCALAPPDATA, 'Programs', 'Strata', 'harness')
       : process.platform === 'darwin'
         ? '/Applications/Strata.app/Contents/Resources/harness'
         : null)
     : null;
-  const candidates = [env.STRATA_HARNESS_DIR, bundledDir, componentsDir ? join(componentsDir, 'harness') : null, installedDir].filter(Boolean);
+  const candidates = [safeEnv.STRATA_HARNESS_DIR, bundledDir, componentsDir ? join(componentsDir, 'harness') : null, installedDir].filter(Boolean);
   if (!candidates.length) return { ok: false, reason: 'The agent component (DeepSeek Harness) is not installed.' };
   for (const dir of candidates.map(c => resolve(c))) {
     // A source checkout keeps the CLI in apps/cli; the installer's pruned production copy IS the CLI package.
     const nested = join(dir, 'apps', 'cli', 'lib', 'bin.js');
-    const bin = existsSync(nested) ? nested : join(dir, 'lib', 'bin.js');
+    const hasNested = existsSync(nested);
+    const bin = hasNested ? nested : join(dir, 'lib', 'bin.js');
     if (!existsSync(bin)) continue;
     if (!existsSync(join(dir, 'node_modules'))) return { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
     let version = null;
-    try { version = JSON.parse(readFileSync(existsSync(nested) ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8')).version ?? null; } catch { /* version is informational */ }
+    try {
+      const pkg = JSON.parse(readFileSync(hasNested ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8'));
+      version = pkg && typeof pkg === 'object' && !Array.isArray(pkg) ? (pkg.version ?? null) : null;
+    } catch { /* version is informational */ }
     return { ok: true, dir, bin, version };
   }
   return { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
@@ -74,7 +80,7 @@ export class HarnessProcess {
 
   constructor({ harness, home, patchFile, cwd, env = {}, nodePath = process.execPath, logFile = null, pidFile = null, onExit = () => {} }) {
     Object.assign(this, { harness, home, patchFile, cwd, extraEnv: env, nodePath, logFile, pidFile });
-    this.#onExit = onExit;
+    this.#onExit = typeof onExit === 'function' ? onExit : () => {};
   }
 
   get pid() { return this.#child?.pid ?? null; }
@@ -82,34 +88,51 @@ export class HarnessProcess {
 
   /** Start the agent and resolve with its loopback URL and launch token. */
   async start({ timeoutMs = 120_000 } = {}) {
+    const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000;
+    this.exited = null;
+    this.info = null;
     mkdirSync(this.home, { recursive: true });
     mkdirSync(this.cwd, { recursive: true });
     const args = [this.harness.bin, '--profile', 'web', '--patch', this.patchFile, '--port', '0', '--no-open'];
     const child = spawn(this.nodePath, args, {
-      cwd: this.cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: this.cwd, windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'pipe', 'pipe'],
       env: agentEnvironment(process.env, { ...this.extraEnv, DSH_HOME: this.home }),
     });
     this.#child = child;
+    // Keep a persistent error listener so post-startup child errors cannot crash the host process.
+    child.on('error', () => {});
     let text = '';
     const log = [];
-    const keep = chunk => { log.push(chunk.toString()); if (log.length > 200) log.shift(); };
+    const keep = chunk => { log.push(chunk.toString().slice(0, 8192)); if (log.length > 200) log.shift(); };
     child.on('exit', (code, signal) => {
       this.exited = { code, signal };
       if (this.logFile) { try { writeFileSync(this.logFile, redact(log.join(''), Object.values(this.extraEnv))); } catch { /* best effort */ } }
-      this.#onExit(this.exited);
+      log.length = 0;
+      try { this.#onExit(this.exited); } catch { /* best effort */ }
     });
     child.stderr.on('data', keep);
     const info = await new Promise((resolveInfo, reject) => {
-      const timer = setTimeout(() => reject(new Error(`the agent did not print its address within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+      const cleanup = () => {
+        clearTimeout(timer);
+        child.stdout.removeListener('data', onData);
+        child.removeListener('exit', onExitStart);
+        child.removeListener('error', onErrorStart);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`the agent did not print its address within ${Math.round(waitMs / 1000)}s`));
+      }, waitMs);
+      timer.unref?.();
+      const onExitStart = code => { cleanup(); reject(new Error(`the agent exited during start (code ${code}): ${redact(log.join('').slice(-600), Object.values(this.extraEnv))}`)); };
+      const onErrorStart = e => { cleanup(); reject(e); };
       const onData = chunk => {
         keep(chunk);
         text += chunk.toString();
         const m = URL_PATTERN.exec(text);
         if (m) {
-          clearTimeout(timer);
+          cleanup();
           // The address is out: the rest of the agent's life streams its log to stdout, and nothing here reads it. Without
           // this the string and the regex grew with the whole uptime of one long session (the app's memory climbed until WebView2 OOMed).
-          child.stdout.removeListener('data', onData);
           child.stdout?.resume?.();
           text = '';
           resolveInfo({ port: Number(m[1]), token: m[2], baseUrl: `http://127.0.0.1:${m[1]}` });
@@ -118,8 +141,8 @@ export class HarnessProcess {
         }
       };
       child.stdout.on('data', onData);
-      child.on('exit', code => { clearTimeout(timer); reject(new Error(`the agent exited during start (code ${code}): ${redact(log.join('').slice(-600), Object.values(this.extraEnv))}`)); });
-      child.on('error', e => { clearTimeout(timer); reject(e); });
+      child.on('exit', onExitStart);
+      child.on('error', onErrorStart);
     }).catch(async error => { await this.stop(); throw error; });
     this.info = info;
     if (this.pidFile) { try { writeFileSync(this.pidFile, JSON.stringify({ pid: child.pid, at: new Date().toISOString() })); } catch { /* the record is a courtesy */ } }
@@ -128,18 +151,32 @@ export class HarnessProcess {
 
   /** Stop this process and its children. Only ever touches the PID this object started. */
   async stop({ graceMs = 3000 } = {}) {
+    graceMs = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : 3000;
     const child = this.#child;
-    if (!child || this.exited) return;
-    const done = new Promise(r => child.once('exit', r));
+    if (!child) return;
+    if (this.exited) {
+      if (process.platform !== 'win32' && groupAlive(child)) endTree(child, 'SIGKILL');
+      if (this.pidFile) { try { rmSync(this.pidFile, { force: true }); } catch { /* best effort */ } }
+      return;
+    }
+    let onDone;
+    const done = new Promise(r => { onDone = r; child.once('exit', r); });
+    let killTimer = null, waitTimer = null;
     if (process.platform === 'win32') {
       // /T takes the shells and PTYs the agent started; /PID is this child only.
       taskkillTree(child.pid);
     } else {
-      child.kill('SIGTERM');
-      setTimeout(() => { if (!this.exited) child.kill('SIGKILL'); }, graceMs).unref();
+      killTimer = endTreeThenKill(child, graceMs);
     }
-    await Promise.race([done, new Promise(r => setTimeout(r, graceMs + 2000))]);
-    if (this.pidFile) rmSync(this.pidFile, { force: true });
+    try {
+      await Promise.race([done, new Promise(r => { waitTimer = setTimeout(r, graceMs + 2000); waitTimer.unref?.(); })]);
+    } finally {
+      child.removeListener('exit', onDone);
+      clearTimeout(killTimer);
+      clearTimeout(waitTimer);
+      if (process.platform !== 'win32' && groupAlive(child)) endTree(child, 'SIGKILL');
+    }
+    if (this.pidFile) { try { rmSync(this.pidFile, { force: true }); } catch { /* best effort */ } }
   }
 }
 
@@ -148,10 +185,12 @@ function commandLineOf(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === 'win32') {
     const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', utf8Script(`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`)], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-    return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+    const out = typeof r.stdout === 'string' ? r.stdout.trim() : '';
+    return r.status === 0 && out ? out : null;
   }
-  const r = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' });
-  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+  const r = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 5000 });
+  const out = typeof r.stdout === 'string' ? r.stdout.trim() : '';
+  return r.status === 0 && out ? out : null;
 }
 
 /**
@@ -160,14 +199,21 @@ function commandLineOf(pid) {
  * a recorded PID is stopped only when it is still a `dsh` web launch (never a reused PID).
  */
 export function stopStaleAgent(pidFile) {
-  if (!existsSync(pidFile)) return null;
+  if (typeof pidFile !== 'string' || !pidFile || !existsSync(pidFile)) return null;
   let pid = null;
-  try { pid = Number(JSON.parse(readFileSync(pidFile, 'utf8')).pid); } catch { /* unreadable record */ }
-  rmSync(pidFile, { force: true });
+  try {
+    const parsed = JSON.parse(readFileSync(pidFile, 'utf8'));
+    pid = parsed && typeof parsed === 'object' ? Number(parsed.pid) : null;
+  } catch { /* unreadable record */ }
+  try { rmSync(pidFile, { force: true }); } catch { /* best effort */ }
   const cmd = commandLineOf(pid);
   if (!cmd || !/lib[\\/]bin\.js/.test(cmd) || !/--profile web/.test(cmd)) return null;
   if (process.platform === 'win32') taskkillTree(pid);
-  else { try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ } }
+  else {
+    try { process.kill(-pid, 'SIGTERM'); } catch {
+      try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+    }
+  }
   return pid;
 }
 
@@ -185,6 +231,6 @@ export function taskkillTree(pid, run = spawnSync) {
 /** Remove any occurrence of a secret value from text bound for a log. */
 export function redact(text, secrets) {
   let out = String(text);
-  for (const s of secrets) if (typeof s === 'string' && s.length >= 6) out = out.split(s).join('[redacted]');
+  for (const s of Array.isArray(secrets) ? secrets : []) if (typeof s === 'string' && s.length >= 6) out = out.split(s).join('[redacted]');
   return out.replace(/token=[A-Za-z0-9_-]+/g, 'token=[redacted]');
 }

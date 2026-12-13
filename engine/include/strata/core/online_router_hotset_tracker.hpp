@@ -21,9 +21,15 @@ namespace strata::core {
 
 inline constexpr const char* kEnvOnlineHotsetTracker = "STRATA_ONLINE_HOTSET_TRACKER";
 
+#ifndef STRATA_CORE_KQWEN4_NUM_LAYERS_DEFINED
+#define STRATA_CORE_KQWEN4_NUM_LAYERS_DEFINED
 inline constexpr uint32_t kQwen4NumLayers = 40;
+#endif
 inline constexpr uint32_t kQwen4ExpertsPerLayer = 128;
-inline constexpr uint32_t kQwen4TopK = 8;
+#ifndef STRATA_CORE_KQWEN4_TOPK_DEFINED
+#define STRATA_CORE_KQWEN4_TOPK_DEFINED
+inline constexpr std::size_t kQwen4TopK = 8;
+#endif
 inline constexpr double kDefaultSafeVramCapMiB = opt::kRx7800XtSafeHipCapMiB;
 
 inline bool is_online_hotset_tracker_enabled() noexcept {
@@ -101,9 +107,12 @@ public:
     }
 
     void record_activation(uint32_t layer_id, uint32_t expert_id, double gate_weight = 1.0) noexcept {
+        if (layer_id >= config_.num_layers || expert_id >= config_.experts_per_layer) return;
         const std::size_t idx = flat_index(layer_id, expert_id);
-        ewma_hotness_[idx] = decayed_hotness_by_index(idx, current_token_) +
-                             config_.ewma_alpha * std::max(0.0, gate_weight);
+        if (idx >= ewma_hotness_.size()) return;
+        const double alpha = std::isfinite(config_.ewma_alpha) ? std::clamp(config_.ewma_alpha, 0.001, 0.999) : 0.14;
+        const double gw = std::isfinite(gate_weight) ? std::max(0.0, gate_weight) : 0.0;
+        ewma_hotness_[idx] = decayed_hotness_by_index(idx, current_token_) + alpha * gw;
         last_update_token_[idx] = current_token_;
     }
 
@@ -218,7 +227,8 @@ private:
 
     void init_decay_lut() {
         decay_lut_.resize(kDecayLutSize);
-        const double decay = 1.0 - std::clamp(config_.ewma_alpha, 0.001, 0.999);
+        const double alpha = std::isfinite(config_.ewma_alpha) ? std::clamp(config_.ewma_alpha, 0.001, 0.999) : 0.14;
+        const double decay = 1.0 - alpha;
         decay_lut_[0] = 1.0;
         for (std::size_t i = 1; i < kDecayLutSize; ++i) {
             decay_lut_[i] = decay_lut_[i - 1] * decay;
@@ -232,17 +242,21 @@ private:
         if (now_token <= last) return raw;
         const uint64_t dt = now_token - last;
         if (dt < kDecayLutSize) return raw * decay_lut_[static_cast<std::size_t>(dt)];
-        return raw * std::pow(1.0 - std::clamp(config_.ewma_alpha, 0.001, 0.999),
-                              static_cast<double>(dt));
+        const double alpha = std::isfinite(config_.ewma_alpha) ? std::clamp(config_.ewma_alpha, 0.001, 0.999) : 0.14;
+        return raw * std::pow(1.0 - alpha, static_cast<double>(dt));
     }
 
     void init_default_placement() {
         const double available_mib =
             std::max(0.0, config_.safe_vram_cap_mib - config_.base_vram_overhead_mib);
-        const uint32_t max_total_vram_experts =
-            (config_.expert_size_mib > 0.0)
-                ? static_cast<uint32_t>(std::floor(available_mib / config_.expert_size_mib))
-                : 0U;
+        uint32_t max_total_vram_experts = 0U;
+        if (config_.expert_size_mib > 0.0 && std::isfinite(config_.expert_size_mib)) {
+            const double raw_cnt = std::floor(available_mib / config_.expert_size_mib);
+            if (std::isfinite(raw_cnt) && raw_cnt > 0.0) {
+                const double cap_all = static_cast<double>(config_.num_layers) * static_cast<double>(config_.experts_per_layer);
+                max_total_vram_experts = static_cast<uint32_t>(std::min(raw_cnt, cap_all));
+            }
+        }
         const uint32_t max_per_layer =
             (config_.num_layers > 0) ? (max_total_vram_experts / config_.num_layers) : 0U;
         const uint32_t pinned_per_layer = std::min({
@@ -294,7 +308,7 @@ struct WorkloadShiftSimConfig {
     uint32_t phase1_tokens = 128;
     uint32_t phase2_tokens = 128;
     uint32_t tail_window_tokens = 32;
-    uint32_t top_k = kQwen4TopK;
+    uint32_t top_k = static_cast<uint32_t>(kQwen4TopK);
     uint32_t hotset_size_per_layer = 6;
     double hotset_selection_prob = 0.85;
     uint64_t rng_seed = 20261206ULL;

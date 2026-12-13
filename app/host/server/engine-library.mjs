@@ -15,7 +15,10 @@ export async function listEngines(control) {
   if (typeof control?.engines !== 'function') return { status: 200, body: { available: false, families: [], total_bytes: 0 } };
   try {
     const listing = await control.engines();
-    return { status: 200, body: { available: true, families: listing.families ?? [], total_bytes: listing.total_bytes ?? 0, serving: listing.serving === true } };
+    const families = Array.isArray(listing?.families) ? listing.families : [];
+    const bytes = Number(listing?.total_bytes);
+    const total_bytes = Number.isFinite(bytes) && bytes >= 0 ? bytes : 0;
+    return { status: 200, body: { available: true, families, total_bytes, serving: listing?.serving === true } };
   } catch (error) {
     return { status: 500, body: { error: "The installed engines couldn't be read.", details: String(error?.message ?? error) } };
   }
@@ -26,17 +29,22 @@ export async function listEngines(control) {
  * answers at once with the one next step (stop it first); a delete of an engine nothing uses is allowed, Control refuses the one in use.
  */
 export async function changeEngine(control, action, body, { modelsRunning = () => false } = {}) {
-  if (typeof control?.useEngine !== 'function') return { status: 501, body: { error: 'Engines can be switched and deleted in the installed Strata app.' } };
+  if (action !== 'use' && action !== 'remove') {
+    return { status: 400, body: { error: 'Choose an engine from the list.' } };
+  }
+  const handler = action === 'use' ? control?.useEngine : control?.removeEngine;
+  if (typeof handler !== 'function') return { status: 501, body: { error: 'Engines can be switched and deleted in the installed Strata app.' } };
   const family = body?.family, folder = body?.folder;
-  if (!(FAMILIES.includes(family) || SHAPE_FAMILY.test(String(family ?? ''))) || typeof folder !== 'string' || !/^[0-9A-Za-z][\w.+-]*$/.test(folder)) {
+  if (typeof family !== 'string' || !(FAMILIES.includes(family) || SHAPE_FAMILY.test(family)) || typeof folder !== 'string' || !/^[0-9A-Za-z][\w.+-]*$/.test(folder)) {
     return { status: 400, body: { error: 'Choose an engine from the list.' } };
   }
   if (action === 'use' && modelsRunning()) {
     return { status: 409, body: { error: 'A model is running, so nothing was changed. Unload the model in Models, then try again.' } };
   }
   try {
-    const result = action === 'use' ? await control.useEngine({ family, folder }) : await control.removeEngine({ family, folder });
-    return { status: 200, body: { ok: true, ...result } };
+    const result = await handler.call(control, { family, folder });
+    const payload = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
+    return { status: 200, body: { ok: true, ...payload } };
   } catch (error) {
     const plain = plainEngineError(error, action === 'use' ? 'switch' : 'delete');
     return { status: plain.message.startsWith('A model is running') ? 409 : 400, body: { error: plain.message, details: plain.details } };

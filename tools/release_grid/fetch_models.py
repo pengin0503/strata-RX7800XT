@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +29,33 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / "models.lock.json"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(text)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 # ---------------------------------------------------------------------------------------------------------------- pin
@@ -95,29 +124,49 @@ def load_lock(path=None) -> dict:
 
 def download(url: str, part: Path, want: int, tries=4):
     """Resume-capable download to `part` until it holds `want` bytes."""
+    if want < 0:
+        raise ValueError("want must be >= 0, got %r" % (want,))
     for attempt in range(1, tries + 1):
-        have = part.stat().st_size if part.exists() else 0
-        if have == want:
+        exists = part.exists()
+        have = part.stat().st_size if exists else 0
+        if exists and have == want:
             return
         if have > want:
-            part.unlink()
+            part.unlink(missing_ok=True)
             have = 0
         req = urllib.request.Request(url, headers={"User-Agent": "release-grid", **({"Range": "bytes=%d-" % have} if have else {})})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r, open(part, "ab" if have else "wb") as f:
-                if have and r.status != 206:
-                    f.seek(0)
-                    f.truncate()
-                last = time.time()
-                while True:
-                    b = r.read(4 << 20)
-                    if not b:
-                        break
-                    f.write(b)
-                    if time.time() - last > 60:
-                        print("  %s: %.1f of %.1f GB" % (part.name, f.tell() / 1e9, want / 1e9), flush=True)
-                        last = time.time()
-        except (urllib.error.URLError, OSError, TimeoutError) as e:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                resume = bool(have and r.status == 206)
+                mode = "r+b" if resume else "wb"
+                with open(part, mode) as f:
+                    if resume:
+                        f.seek(have)
+                        written = have
+                    else:
+                        written = 0
+                    last = time.time()
+                    while True:
+                        b = r.read(4 << 20)
+                        if not b:
+                            break
+                        written += len(b)
+                        if written > want:
+                            f.close()
+                            part.unlink(missing_ok=True)
+                            raise OSError("received %d bytes, exceeding pinned size %d" % (written, want))
+                        f.write(b)
+                        if time.time() - last > 60:
+                            print("  %s: %.1f of %.1f GB" % (part.name, written / 1e9, want / 1e9), flush=True)
+                            last = time.time()
+            if part.exists() and part.stat().st_size == want:
+                return
+        except urllib.error.HTTPError as e:
+            print("  attempt %d: %s" % (attempt, e), flush=True)
+            if e.code == 416 and part.exists():
+                part.unlink(missing_ok=True)
+            time.sleep(5 * attempt)
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as e:
             print("  attempt %d: %s" % (attempt, e), flush=True)
             time.sleep(5 * attempt)
     if (part.stat().st_size if part.exists() else 0) != want:
@@ -141,21 +190,30 @@ def fetch(key: str, dest: Path, lock=None, floor_gb=25.0) -> list:
     got = []
     for f in spec["files"]:
         target = dest / f["name"]
+        marker = target.with_name(target.name + ".sha-ok")
         if target.exists() and target.stat().st_size == f["bytes"]:
-            marker = target.with_name(target.name + ".sha-ok")
-            if marker.exists() and marker.read_text().strip() == f["sha256"]:
+            if marker.exists() and marker.read_text(encoding="utf-8").strip() == f["sha256"]:
                 got.append(str(target))
                 continue
-        else:
-            print("fetching %s (%.1f GB)" % (f["name"], f["bytes"] / 1e9), flush=True)
-            part = target.with_name(target.name + ".part")
-            download(f["url"], part, f["bytes"])
-            os.replace(part, target)
-        digest = sha256_of(target)
+            digest = sha256_of(target)
+            if digest != f["sha256"]:
+                target.unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+                raise SystemExit("SHA-256 of %s is %s, pinned %s: file deleted" % (f["name"], digest, f["sha256"]))
+            _atomic_write_text(marker, digest)
+            got.append(str(target))
+            continue
+
+        print("fetching %s (%.1f GB)" % (f["name"], f["bytes"] / 1e9), flush=True)
+        part = target.with_name(target.name + ".part")
+        download(f["url"], part, f["bytes"])
+        digest = sha256_of(part)
         if digest != f["sha256"]:
-            target.unlink()
+            part.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
             raise SystemExit("SHA-256 of %s is %s, pinned %s: file deleted" % (f["name"], digest, f["sha256"]))
-        target.with_name(target.name + ".sha-ok").write_text(digest)
+        os.replace(part, target)
+        _atomic_write_text(marker, digest)
         got.append(str(target))
     return got
 
@@ -175,6 +233,8 @@ def verify(key: str, dest: Path, quick=False, lock=None) -> list:
 
 
 def main(argv=None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pin")
@@ -193,7 +253,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "pin":
         data = make_pins(Path(a.repo))
-        Path(a.out).write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        _atomic_write_text(Path(a.out), json.dumps(data, indent=1, sort_keys=True) + "\n")
         print("wrote %s: %d keys" % (a.out, len(data["models"])))
     elif a.cmd == "list":
         for k, v in sorted(load_lock(a.lock).items()):

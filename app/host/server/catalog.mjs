@@ -10,28 +10,33 @@
 import { REAL_VARIANTS } from './real-model-catalog.mjs';
 import { DATA_DIR } from './store.mjs';
 import { createLocalModels } from './local-models.mjs';
+
 // Design model versions are isolated from real downloadable artifacts.
 const DESIGN_VERSIONS = [
- ['Q2_K','Smallest',2.9], ['Q3_K_M','Compact',3.9], ['Q4_K_M','Balanced',4.9],
- ['Q5_K_M','High quality',5.7], ['Q6_K','Very high',6.6], ['Q8_0','Near-original',8.5], ['BF16','Original',16],
+  ['Q2_K', 'Smallest', 2.9], ['Q3_K_M', 'Compact', 3.9], ['Q4_K_M', 'Balanced', 4.9],
+  ['Q5_K_M', 'High quality', 5.7], ['Q6_K', 'Very high', 6.6], ['Q8_0', 'Near-original', 8.5], ['BF16', 'Original', 16],
 ];
 const DESIGN_FAMILIES = [
- {id:'qwen38',family:'Qwen3.8-Flash-Next',params:30.5,contextMax:1048576,layerCount:48,experts:128,kvKbPerToken:24},
- // Architecture metadata follows Qwen's config; file sizes and speeds remain illustrative.
- // kvKbPerToken: 47,104 B per token (strata_control/own_path_fit.py BYTES_PER_TOKEN: fp32 K / V of 11 layers + the fp16 copy, #5715)
- {id:'qwen36',family:'Qwen3.6-35B-A3B',params:35,contextMax:262144,layerCount:40,experts:256,kvKbPerToken:46},
+  { id: 'qwen38', family: 'Qwen3.8-Flash-Next', params: 30.5, contextMax: 1048576, layerCount: 48, experts: 128, kvKbPerToken: 24 },
+  // Architecture metadata follows Qwen's config; file sizes and speeds remain illustrative.
+  // kvKbPerToken: 47,104 B per token (strata_control/own_path_fit.py BYTES_PER_TOKEN: fp32 K / V of 11 layers + the fp16 copy, #5715)
+  { id: 'qwen36', family: 'Qwen3.6-35B-A3B', params: 35, contextMax: 262144, layerCount: 40, experts: 256, kvKbPerToken: 46 },
 ];
-const BUILT_IN_VARIANTS = process.env.STRATA_REAL_ENGINE === '1' ? REAL_VARIANTS : DESIGN_FAMILIES.flatMap(f=>DESIGN_VERSIONS.map(([quant,name,bits])=>{
- const diskGb=Math.round(f.params*bits/8*10)/10;
- return {id:`${f.id}-${quant.toLowerCase()}`,name,family:f.family,quant,label:`${f.family} · ${name} (${quant})`,params:`${f.params}B`,
- blurb:'The same model at a different precision.',role:quant==='Q4_K_M'?'best-fit':'option',tier:quant==='Q2_K'?'starter':'balanced',
- ramClass:{minGb:diskGb+3,maxGb:diskGb+6,label:`${Math.ceil(diskGb+6)} GB memory`},diskGb,downloadGb:diskGb,contextMax:f.contextMax,
- layerCount:f.layerCount,experts:f.experts,kvKbPerToken:f.kvKbPerToken,hasDraft:true,kvModes:['INT8','FP16'],tags:[],minMemoryGb:diskGb+3,
- source:{repo:'design-preview',file:`${quant}.gguf`,bytes:Math.round(diskGb*1024**3)},designOnly:true};
+const BUILT_IN_VARIANTS = process.env.STRATA_REAL_ENGINE === '1' ? REAL_VARIANTS : DESIGN_FAMILIES.flatMap(f => DESIGN_VERSIONS.map(([quant, name, bits]) => {
+  const diskGb = Math.round(f.params * bits / 8 * 10) / 10;
+  return {
+    id: `${f.id}-${quant.toLowerCase()}`, name, family: f.family, quant, label: `${f.family} · ${name} (${quant})`, params: `${f.params}B`,
+    blurb: 'The same model at a different precision.', role: quant === 'Q4_K_M' ? 'best-fit' : 'option', tier: quant === 'Q2_K' ? 'starter' : 'balanced',
+    ramClass: { minGb: diskGb + 3, maxGb: diskGb + 6, label: `${Math.ceil(diskGb + 6)} GB memory` }, diskGb, downloadGb: diskGb, contextMax: f.contextMax,
+    layerCount: f.layerCount, experts: f.experts, kvKbPerToken: f.kvKbPerToken, hasDraft: true, kvModes: ['INT8', 'FP16'], tags: [], minMemoryGb: diskGb + 3,
+    source: { repo: 'design-preview', file: `${quant}.gguf`, bytes: Math.round(diskGb * 1024 ** 3) }, designOnly: true,
+  };
 }));
 export const localModels = createLocalModels(DATA_DIR);
 export const VARIANTS = [...BUILT_IN_VARIANTS, ...localModels.list()];
-export function refreshLocalCatalog() { VARIANTS.splice(BUILT_IN_VARIANTS.length, VARIANTS.length, ...localModels.list()); }
+export function refreshLocalCatalog() {
+  VARIANTS.splice(BUILT_IN_VARIANTS.length, VARIANTS.length - BUILT_IN_VARIANTS.length, ...localModels.list());
+}
 
 export function variant(id) {
   return VARIANTS.find((v) => v.id === id) ?? null;
@@ -39,12 +44,13 @@ export function variant(id) {
 
 /** Direct download URL for a variant's weights. */
 export function downloadUrl(v) {
-  if (v.designOnly || v.local) return undefined;
+  if (!v || v.designOnly || v.local || !v.source?.repo || !v.source?.file) return undefined;
   return `https://huggingface.co/${v.source.repo}/resolve/main/${encodeURIComponent(v.source.file)}?download=true`;
 }
 
 /** Local path a variant's weights live at. */
 export function modelFile(v) {
+  if (!v?.id || !v?.source?.file) return '';
   return `${v.id}/${v.source.file}`;
 }
 
@@ -54,9 +60,12 @@ export function modelFile(v) {
  * lever Strata offers in Engine tuning.
  */
 export function footprint(v, contextTokens) {
-  const kvGb = (v.kvKbPerToken * contextTokens) / 1024 / 1024;
-  const overheadGb = v.experts > 0 ? 2.5 : 1.2;
-  return { weightsGb: v.diskGb, kvGb, overheadGb, totalGb: v.diskGb + kvGb + overheadGb };
+  const safeCtx = Number.isFinite(contextTokens) && contextTokens > 0 ? contextTokens : 0;
+  const kvKb = Number.isFinite(v?.kvKbPerToken) && v.kvKbPerToken > 0 ? v.kvKbPerToken : 0;
+  const weightsGb = Number.isFinite(v?.diskGb) && v.diskGb >= 0 ? v.diskGb : 0;
+  const kvGb = (kvKb * safeCtx) / (1024 * 1024);
+  const overheadGb = (v?.experts ?? 0) > 0 ? 2.5 : 1.2;
+  return { weightsGb, kvGb, overheadGb, totalGb: weightsGb + kvGb + overheadGb };
 }
 
 /** Expert parameters: grouped, searchable, none hidden. */
@@ -69,7 +78,8 @@ export function footprint(v, contextTokens) {
  * of noise that teaches people to ignore warnings.
  */
 export function expertParams(cores = null) {
-  const threads = cores ? Math.max(4, cores - 2) : 8;
+  const safeCores = Number.isFinite(cores) && cores > 0 ? Math.floor(cores) : null;
+  const threads = safeCores ? Math.max(4, safeCores - 2) : 8;
   return [
     // Context & memory
     { id: 'gpu.layers', group: 'Context & memory', label: 'GPU / layer split', effect: 'Which GPUs hold the model', type: 'select', options: ['Automatic', 'All layers', 'Half', 'Quarter', 'CPU only'], value: 'Automatic', recommended: 'Automatic' },
@@ -84,7 +94,7 @@ export function expertParams(cores = null) {
     { id: 'perf.draft', group: 'Performance', label: 'Draft / speculation', effect: 'Output acceleration', type: 'select', options: ['On', 'Off', 'Aggressive'], value: 'On', recommended: 'On' },
     { id: 'perf.draftDepth', group: 'Performance', label: 'Draft depth', effect: 'Tokens guessed per step', type: 'number', value: 4, recommended: 4 },
     { id: 'perf.batch', group: 'Performance', label: 'Batch size', effect: 'Prompt reading throughput', type: 'number', value: 2048, recommended: 2048 },
-    { id: 'perf.threads', group: 'Performance', label: 'CPU threads', effect: `Threads used off the GPU${cores ? ` — ${cores} cores detected` : ''}`, type: 'number', value: threads, recommended: threads },
+    { id: 'perf.threads', group: 'Performance', label: 'CPU threads', effect: `Threads used off the GPU${safeCores ? ` — ${safeCores} cores detected` : ''}`, type: 'number', value: threads, recommended: threads },
     { id: 'perf.mlock', group: 'Performance', label: 'Keep engine warm', effect: 'Avoids reload between turns', type: 'toggle', value: true, recommended: true },
     { id: 'perf.flashAttn', group: 'Performance', label: 'Flash attention', effect: 'Faster attention, less memory', type: 'toggle', value: true, recommended: true },
 
@@ -116,4 +126,4 @@ export function expertParams(cores = null) {
   ];
 }
 
-export const CONTEXT_TOKENS = { recommended: 131072, ...Object.fromEntries(Array.from({length:1024}, (_, i) => [`${i+1}k`, (i+1)*1024])) };
+export const CONTEXT_TOKENS = { recommended: 131072, ...Object.fromEntries(Array.from({ length: 1024 }, (_, i) => [`${i + 1}k`, (i + 1) * 1024])) };

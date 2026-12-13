@@ -2,6 +2,7 @@
 // (from PR #21 by code-martin; KV-streaming integration and the deterministic group maximum added on merge).
 // PR #19 Lane 02: hardened scale clamping against zero/subnormal/NaN/Inf, Wave32 coalesced loads &
 // ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
+// Wave 23: RDNA3/RDNA4 (gfx11/gfx12) in-register Wave32 DPP (permlanex16 + row_xmask + readfirstlane).
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -19,9 +20,84 @@ namespace {
 // ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#define STRATA_KVQ4_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#define STRATA_KVQ4_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kv_q4.cu requires Wave32 (gfx1101)");
+#endif
+
+#if defined(__HIP_DEVICE_COMPILE__)
+#define STRATA_KVQ4_DPP_W32 1
+#else
+#define STRATA_KVQ4_DPP_W32 0
+#endif
+
+template <int O>
+__device__ __forceinline__ float kvq4_shfl_xor_f32(float v) {
+#if STRATA_KVQ4_DPP_W32
+    const int x = __float_as_int(v);
+    if constexpr (O == 16) {
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    } else {
+        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
+    }
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O, 32);
+#endif
+}
+
+__device__ __forceinline__ unsigned int kvq4_shfl_down16_u32(unsigned int v) {
+#if STRATA_KVQ4_DPP_W32
+    const int x = (int) v;
+    // Exchanges lanes [0..15] <-> [16..31] with identity intra-row mapping; for lane < 16 this yields lane + 16.
+    return (unsigned int) __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+#else
+    return __shfl_down_sync(kWarpFullMask, v, 16, 32);
+#endif
+}
+
+__device__ __forceinline__ float kvq4_bcast_lane0_f32(float v) {
+#if STRATA_KVQ4_DPP_W32
+    return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(v)));
+#else
+    return __shfl_sync(kWarpFullMask, v, 0, 32);
+#endif
+}
+
+template <int H, int EL_W>
+__device__ __forceinline__ void kvq4_fwht_lane_stage(float (&reg)[EL_W], int lane) {
+    const bool lo = (lane & H) == 0;
+#pragma unroll
+    for (int j = 0; j < EL_W; ++j) {
+        const float val = reg[j];
+        const float val2 = kvq4_shfl_xor_f32<H>(val);
+        reg[j] = lo ? (val + val2) : (val2 - val);
+    }
+}
+
+template <int O>
+__device__ __forceinline__ void kvq4_absmax_step(float& amax, float& mval) {
+    const float a = kvq4_shfl_xor_f32<O>(amax);
+    const float v = kvq4_shfl_xor_f32<O>(mval);
+    if (a > amax || (a == amax && v > mval)) {
+        amax = a;
+        mval = v;
+    }
+}
+
+__device__ __forceinline__ float kvq4_warp_sum_f32(float v) {
+    v += kvq4_shfl_xor_f32<16>(v);
+    v += kvq4_shfl_xor_f32<8>(v);
+    v += kvq4_shfl_xor_f32<4>(v);
+    v += kvq4_shfl_xor_f32<2>(v);
+    v += kvq4_shfl_xor_f32<1>(v);
+    return v;
+}
 
 // FP16 representable finite bounds for Q4_0 block scale `d`:
 // - kQ4Fp16MinSubnormal = 2^-24 (smallest positive fp16 subnormal); anything below flushes to 0
@@ -52,7 +128,7 @@ __device__ __forceinline__ float clamp_q4_scale(float d) {
 
 // Fast Walsh-Hadamard Transform for N = 256: one Wave32 per row, 8 values per lane in registers.
 // Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
-__global__ void __launch_bounds__(128)
+__global__ void STRATA_KVQ4_LB(128, 4)
 fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
     constexpr int warp_size = 32;
     constexpr int N = 256;
@@ -71,16 +147,13 @@ fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n
 #pragma unroll
     for (int i = 0; i < el_w; ++i) reg[i] = __ldg(row_src + i * warp_size + lane) * scale;
 
-    // the low 5 index bits live across lanes
-#pragma unroll
-    for (int h = 1; h < warp_size; h *= 2) {
-#pragma unroll
-        for (int j = 0; j < el_w; ++j) {
-            const float val = reg[j];
-            const float val2 = __shfl_xor_sync(kWarpFullMask, val, h, warp_size);
-            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
-        }
-    }
+    // the low 5 index bits live across lanes (DPP row_xmask 1,2,4,8 + permlanex16 on gfx11/gfx12)
+    kvq4_fwht_lane_stage<1>(reg, lane);
+    kvq4_fwht_lane_stage<2>(reg, lane);
+    kvq4_fwht_lane_stage<4>(reg, lane);
+    kvq4_fwht_lane_stage<8>(reg, lane);
+    kvq4_fwht_lane_stage<16>(reg, lane);
+
     // the high 3 bits across each lane's registers
 #pragma unroll
     for (int h = warp_size; h < N; h *= 2) {
@@ -108,17 +181,16 @@ fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n
 __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
     const float xf = sanitize_finite(x);
     float amax = fabsf(xf), mval = xf;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float a = __shfl_xor_sync(kWarpFullMask, amax, o);
-        const float v = __shfl_xor_sync(kWarpFullMask, mval, o);
-        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
-    }
-    const float d = clamp_q4_scale(mval / -8.0f);
+    kvq4_absmax_step<16>(amax, mval);
+    kvq4_absmax_step<8>(amax, mval);
+    kvq4_absmax_step<4>(amax, mval);
+    kvq4_absmax_step<2>(amax, mval);
+    kvq4_absmax_step<1>(amax, mval);
+    const float d = clamp_q4_scale(mval * -0.125f);
     const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
     const int q = __float2int_rz(xf * id + 8.5f);
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    const uint8_t qhi = (uint8_t) __shfl_down_sync(kWarpFullMask, (unsigned int) qc, 16);
+    const uint8_t qhi = (uint8_t) kvq4_shfl_down16_u32((unsigned int) qc);
     byte = (uint8_t) (qc | (qhi << 4));
     (void) lane;
     return f16_from_f32(d);
@@ -137,9 +209,7 @@ bool kv_v_tq4_enabled() {
 // with norm-preserving scale (x . x_hat == ||x||_2^2) stored as fp16(eff_scale * kLutOne) in block_q4_0.
 __device__ __forceinline__ uint16_t q4_tq4_group(float x, int lane, uint8_t& byte) {
     const float xf = sanitize_finite(x);
-    float s2 = xf * xf;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s2 += __shfl_xor_sync(kWarpFullMask, s2, o);
+    const float s2 = kvq4_warp_sum_f32(xf * xf);
 
     uint8_t qc = 8u;
     float stored_scale = 0.0f;
@@ -148,9 +218,7 @@ __device__ __forceinline__ uint16_t q4_tq4_group(float x, int lane, uint8_t& byt
         const float y = xf * (octave_gfx1101::kLutMult4 / rms);
         qc = octave_gfx1101::quantize_lut4_code(y);
         const float q_val = (float) octave_gfx1101::lut4_val(qc);
-        float dot_num = xf * q_val;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) dot_num += __shfl_xor_sync(kWarpFullMask, dot_num, o);
+        const float dot_num = kvq4_warp_sum_f32(xf * q_val);
         if (dot_num > 0.0f && isfinite(dot_num)) {
             const float raw_scale = (s2 / dot_num) * octave_gfx1101::kLutOne;
             constexpr float kTq4ScaleFp16MaxFinite = 33264.0f;  // 126 * (33264 / 64) == 65488.5 <= 65504 (max finite fp16 on dequant)
@@ -159,7 +227,7 @@ __device__ __forceinline__ uint16_t q4_tq4_group(float x, int lane, uint8_t& byt
             }
         }
     }
-    const uint8_t qhi = (uint8_t) __shfl_down_sync(kWarpFullMask, (unsigned int) qc, 16);
+    const uint8_t qhi = (uint8_t) kvq4_shfl_down16_u32((unsigned int) qc);
     byte = (uint8_t) (qc | (qhi << 4));
     (void) lane;
     return f16_from_f32(stored_scale);
@@ -172,7 +240,7 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
 }
 
 // One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
-__global__ void __launch_bounds__(32)
+__global__ void STRATA_KVQ4_LB(32, 8)
 kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                     int step_stride, int planes,
@@ -188,15 +256,16 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
     const float x = __ldg(src + step_off + h * head_dim + b * QK4_0 + t);
     uint8_t byte;
     const uint16_t d = use_tq4 ? q4_tq4_group(x, t, byte) : q4_group(x, t, byte);
-    const long long page = (long long) __ldg(table + (pos / page_size));
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    const long long pg_idx = (page_size == 4) ? (pos >> 2) : (pos / page_size);
+    const long long pg_off = (page_size == 4) ? (pos & 3)  : (pos % page_size);
+    const long long page = (long long) __ldg(table + pg_idx);
+    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, t, d, byte);
     if (host.k_q4 != nullptr)
-        q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
-                 d, byte);
+        q4_store(is_v ? host.v_q4 : host.k_q4, (pg_idx * kv_heads + h) * page_size + pg_off, b, t, d, byte);
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
-__global__ void __launch_bounds__(32)
+__global__ void STRATA_KVQ4_LB(32, 8)
 kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                           const int32_t* __restrict__ table, int64_t pos0,
                           const float* __restrict__ K, const float* __restrict__ V,
@@ -211,16 +280,18 @@ kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4
     const float x = __ldg(src + t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th);
     uint8_t byte;
     const uint16_t d = use_tq4 ? q4_tq4_group(x, th, byte) : q4_group(x, th, byte);
-    const long long page = (long long) __ldg(table + (pos / page_size));
-    const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
+    const long long pg_idx = (page_size == 4) ? (pos >> 2) : (pos / page_size);
+    const long long pg_off = (page_size == 4) ? (pos & 3)  : (pos % page_size);
+    const long long page = (long long) __ldg(table + pg_idx);
+    const long long row_id = (pg_idx * kv_heads + h) * page_size + pg_off;
+    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, th, d, byte);
     if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths).
-// Wave32-coalesced: 1 warp per 32-value block, broadcast block scales via shuffle, guard invalid pages/scales.
-__global__ void __launch_bounds__(128)
+// Wave32-coalesced: 1 warp per 32-value block, broadcast block scales via readfirstlane/shuffle, guard invalid pages/scales.
+__global__ void STRATA_KVQ4_LB(128, 4)
 kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
@@ -241,35 +312,40 @@ kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict_
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
 
     const int cell = __ldg(ids + id);
-    const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
+    const int c_pg = (page_size == 4) ? (cell >> 2) : (cell / page_size);
+    const int c_off = (page_size == 4) ? (cell & 3) : (cell % page_size);
+    const long long page = (cell >= 0) ? (long long) __ldg(table + c_pg) : -1LL;
     if (page < 0) {
         k_scratch[dst_offset] = 0u;
         v_scratch[dst_offset] = 0u;
         return;
     }
-    const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    const long long row = (page * kv_heads + h) * page_size + c_off;
 
-    const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
     const block_q4_0* v_blk = reinterpret_cast<const block_q4_0*>(v_q4 + row * bytes_per_head) + b;
-    // Load scale once on lane 0 and broadcast across Wave32.
-    float kd = 0.0f, vd = 0.0f;
-    if (t == 0) {
-        kd = sanitize_finite(f32_from_f16(__ldg(&k_blk->d)));
-        vd = sanitize_finite(f32_from_f16(__ldg(&v_blk->d)));
-    }
-    kd = __shfl_sync(kWarpFullMask, kd, 0);
-    vd = __shfl_sync(kWarpFullMask, vd, 0);
-
     const int j = t & 15;
-    const uint8_t k_byte = __ldg(&k_blk->qs[j]);
-    const uint8_t v_byte = __ldg(&v_blk->qs[j]);
     if (use_tq4_v) {
+        float vd = 0.0f;
+        if (t == 0) vd = sanitize_finite(f32_from_f16(__ldg(&v_blk->d)));
+        vd = kvq4_bcast_lane0_f32(vd);
+        const uint8_t v_byte = __ldg(&v_blk->qs[j]);
         const uint8_t vc = (t < 16) ? (v_byte & 0x0Fu) : (v_byte >> 4);
         const float vv = (float) octave_gfx1101::lut4_val(vc) * (vd * (1.0f / octave_gfx1101::kLutOne));
         const uint16_t vf16 = f16_from_f32(vv);
         k_scratch[dst_offset] = vf16;
         v_scratch[dst_offset] = vf16;
     } else {
+        const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
+        // Load scale once on lane 0 and broadcast across Wave32 (v_readfirstlane_b32 on gfx11/gfx12).
+        float kd = 0.0f, vd = 0.0f;
+        if (t == 0) {
+            kd = sanitize_finite(f32_from_f16(__ldg(&k_blk->d)));
+            vd = sanitize_finite(f32_from_f16(__ldg(&v_blk->d)));
+        }
+        kd = kvq4_bcast_lane0_f32(kd);
+        vd = kvq4_bcast_lane0_f32(vd);
+        const uint8_t k_byte = __ldg(&k_blk->qs[j]);
+        const uint8_t v_byte = __ldg(&v_blk->qs[j]);
         const int kq = (t < 16) ? ((k_byte & 0x0F) - 8) : ((k_byte >> 4) - 8);
         const int vq = (t < 16) ? ((v_byte & 0x0F) - 8) : ((v_byte >> 4) - 8);
         k_scratch[dst_offset] = f16_from_f32((float) kq * kd);

@@ -134,24 +134,24 @@ run_stage_1() {
 }
 
 run_stage_2() {
-  local build_script="${REPO_ROOT}/tools/BUILD-ROCM-LINUX.sh"
+  local build_script="${REPO_ROOT}/tools/BUILD-STRATA-LINUX-ROCM102.sh"
   printf '\n=== Stage 2: Clean Linux ROCm 10.2 Build Check ===\n'
   log_info "Invariant: engine/src/q4lite/*.cu is strictly read-only and never modified."
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     if [[ -f "${build_script}" ]]; then
-      log_dry "bash \"${build_script}\""
+      log_dry "bash \"${build_script}\" --execute"
     else
-      log_dry "cmake -S \"${REPO_ROOT}\" -B \"${REPO_ROOT}/build-rocm10.2\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_ROCM=ON -DGPU_TARGETS=gfx1101 && cmake --build \"${REPO_ROOT}/build-rocm10.2\" -j \"\$(nproc)\""
+      log_dry "cmake -S \"${REPO_ROOT}/engine\" -B \"${REPO_ROOT}/build-rocm102-gfx1101\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1101 && cmake --build \"${REPO_ROOT}/build-rocm102-gfx1101\" -j \"\$(nproc)\""
     fi
     STAGE_STATUS_2="PLANNED (dry-run)"
     return 0
   fi
   mkdir -p "${OUT_DIR}/stage2"
   if [[ -f "${build_script}" ]]; then
-    bash "${build_script}" | tee "${OUT_DIR}/stage2/build_rocm_linux.log"
+    bash "${build_script}" --execute | tee "${OUT_DIR}/stage2/build_rocm_linux.log"
   else
-    cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/build-rocm10.2" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_ROCM=ON -DGPU_TARGETS=gfx1101
-    cmake --build "${REPO_ROOT}/build-rocm10.2" -j "$(nproc)"
+    cmake -S "${REPO_ROOT}/engine" -B "${REPO_ROOT}/build-rocm102-gfx1101" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1101
+    cmake --build "${REPO_ROOT}/build-rocm102-gfx1101" -j "$(nproc)"
   fi
   STAGE_STATUS_2="PASSED"
 }

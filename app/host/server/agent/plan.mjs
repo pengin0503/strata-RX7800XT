@@ -12,16 +12,23 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { splitReadRule, stepBrief } from './plan-brief.mjs';
 
 export const MAX_STEPS = 12;
+const MAX_STORED_PLANS = 500;
 const MAX_TEXT = 140;
 const MAX_DETAIL = 220;
 
 const clean = s => String(s ?? '').replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim();
-const clip = (s, n) => (s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s);
+const clip = (s, n) => {
+  const str = String(s ?? '');
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const limit = Math.floor(n);
+  if (str.length <= limit) return str;
+  return limit === 1 ? str.slice(0, 1) : str.slice(0, limit - 1).trimEnd() + '…';
+};
 const withReadRule = (text, rule) => (text && rule ? text + ' ' + rule : text);
 
 /** "Write the file — one file, inline styles" into { text, detail }. */
@@ -118,10 +125,12 @@ export const isViewStep = text => /\b(open|view|launch|preview|look at|check|con
 
 /** The goal the Harness runs for step `index` (0-based): one step, with the aim and the steps around it named. */
 export function stepObjective(plan, index, brief = false) {
+  if (!plan || !Array.isArray(plan.steps) || !Number.isInteger(index) || index < 0 || index >= plan.steps.length) return '';
   const n = plan.steps.length; const s = plan.steps[index];
+  if (!s || typeof s !== 'object') return '';
   const view = isViewStep(s.text) ? 'This step is about seeing the result. To show a local image, SVG, HTML page or PDF, use the present tool (a browser cannot open file:// addresses). Never wait for a program to close. If a person is at this computer and you start a browser, start it so the command returns at once (Windows: Start-Process; macOS: open; Linux: xdg-open) and say only that you started it, not that the page rendered. If there is no screen, check the page without a visible window: use the headless browser tool if you have one, otherwise read the file and its script for mistakes, and say in one plain sentence what you could and could not check. Then finish the step.' : '';
   if (brief) return [...stepBrief(plan, index), view].filter(Boolean).join('\n');
-  const done = plan.steps.slice(0, index).map((x, i) => `${i + 1}. ${x.text}${x.summary ? ' (' + String(x.summary).slice(0, 100) + ')' : ''}`).join('; ');
+  const done = plan.steps.slice(0, index).map((x, i) => `${i + 1}. ${x?.text ?? ''}${x?.summary ? ' (' + String(x.summary).slice(0, 100) + ')' : ''}`).join('; ');
   return [
     `Overall aim: ${plan.title}.`,
     `You are on step ${index + 1} of ${n}: ${s.text}${s.detail ? ` (${s.detail})` : ''}.`,
@@ -141,10 +150,11 @@ export function stepLine(index, total, text, state) {
 
 /** The short summary of a step from the words it closed with: the first sentence, plain. */
 export function firstSentence(text, max = 140) {
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : 140;
   const s = clean(String(text ?? '').replace(/^#+\s.*$/gm, '').replace(/^[-*]\s+/gm, ''));
   if (!s) return null;
   const m = /^(.{12,}?[.!?])(?:\s|$)/.exec(s);
-  return clip(m ? m[1] : s, max);
+  return clip(m ? m[1] : s, limit);
 }
 
 /**
@@ -153,7 +163,7 @@ export function firstSentence(text, max = 140) {
  */
 export function stepSummary(cards, closing) {
   const done = [];
-  for (const c of cards ?? []) {
+  for (const c of Array.isArray(cards) ? cards : []) {
     const verb = /^(Wrote|Changed|Created|Edited|Deleted|Removed|Moved|Renamed)\b/.exec(String(c?.verb ?? ''))?.[1];
     const target = String(c?.target ?? '').split(/[\\/]/).filter(Boolean).at(-1);
     if (!verb || !target) continue;
@@ -167,18 +177,21 @@ export function stepSummary(cards, closing) {
 
 /** The words a person sees for the plan, as one message the model can carry out (the plain Approve path). */
 export function planAsPrompt(plan) {
-  return ['Carry out this plan, step by step, and tell me briefly when each step is done.', '', plan.title ? `Plan: ${plan.title}` : '', ...plan.steps.map((s, i) => `${i + 1}. ${s.text}${s.detail ? ` (${s.detail})` : ''}`)].filter((l, i) => l !== '' || i === 1).join('\n');
+  if (!plan || typeof plan !== 'object' || !Array.isArray(plan.steps)) return '';
+  return ['Carry out this plan, step by step, and tell me briefly when each step is done.', '', plan.title ? `Plan: ${plan.title}` : '', ...plan.steps.filter(Boolean).map((s, i) => `${i + 1}. ${s.text ?? ''}${s.detail ? ` (${s.detail})` : ''}`)].filter((l, i) => l !== '' || i === 1).join('\n');
 }
 
 /** A step list from the person's edit: texts only, validated and capped. Throws a plain sentence for an unusable list. */
 export function editedSteps(input, previous = [], readProof = false) {
   if (!Array.isArray(input)) throw Object.assign(new Error('A plan needs a list of steps.'), { code: 'plan-steps' });
+  const prevList = Array.isArray(previous) ? previous : [];
   const steps = input.map((x, k) => {
-    const title = splitReadRule(typeof x === 'string' ? x : x?.text, readProof);
-    const details = splitReadRule(typeof x === 'string' ? '' : x?.detail, readProof);
+    const isObj = x !== null && typeof x === 'object';
+    const title = splitReadRule(typeof x === 'string' ? x : isObj ? x.text : '', readProof);
+    const details = splitReadRule(typeof x === 'string' ? '' : isObj ? x.detail : '', readProof);
     const text = withReadRule(clip(clean(title.body), MAX_TEXT), title.rule);
     const detail = withReadRule(clip(clean(details.body), MAX_DETAIL), details.rule) || details.rule;
-    const kept = previous.find(p => p.id === x?.id);
+    const kept = isObj && x.id != null ? prevList.find(p => p?.id === x.id) : null;
     return text ? { id: kept?.id ?? `s${k + 1}`, text, detail, state: 'pending', summary: null } : null;
   }).filter(Boolean).slice(0, MAX_STEPS);
   if (!steps.length) throw Object.assign(new Error('A plan needs at least one step.'), { code: 'plan-steps' });
@@ -190,31 +203,55 @@ export function editedSteps(input, previous = [], readProof = false) {
 /** The latest plan of each chat, kept in memory and in one small file so a restart does not lose a proposal. */
 export class PlanStore {
   constructor(file = null) {
-    this.file = file; this.plans = new Map();
-    if (file && existsSync(file)) {
-      try { for (const p of JSON.parse(readFileSync(file, 'utf8'))) if (p?.chatId) this.plans.set(p.chatId, p); } catch { /* a damaged file starts empty */ }
+    this.file = typeof file === 'string' && file && !file.includes('\0') ? file : null;
+    this.plans = new Map();
+    if (this.file && existsSync(this.file)) {
+      try {
+        const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
+        if (Array.isArray(parsed)) {
+          for (const p of parsed) {
+            if (p && typeof p === 'object' && !Array.isArray(p) && typeof p.chatId === 'string' && p.chatId && Array.isArray(p.steps)) {
+              this.#setBounded(p.chatId, p);
+            }
+          }
+        }
+      } catch { /* a damaged file starts empty */ }
+    }
+  }
+  #setBounded(chatId, plan) {
+    this.plans.delete(chatId);
+    this.plans.set(chatId, plan);
+    while (this.plans.size > MAX_STORED_PLANS) {
+      const oldest = this.plans.keys().next();
+      if (oldest.done) break;
+      this.plans.delete(oldest.value);
     }
   }
   #save() {
     if (!this.file) return;
+    const tmp = `${this.file}.${randomUUID()}.tmp`;
     try {
       mkdirSync(dirname(this.file), { recursive: true });
-      const tmp = this.file + '.tmp';
       writeFileSync(tmp, JSON.stringify([...this.plans.values()]));
       renameSync(tmp, this.file);
-    } catch { /* the plan still lives in memory */ }
+    } catch {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      /* the plan still lives in memory */
+    }
   }
   get(chatId) { return this.plans.get(chatId) ?? null; }
-  create(chatId, { title, steps, request = '', source = 'plan', state = 'proposed', caution = null }) {
+  create(chatId, opts = {}) {
+    const { title = 'Plan', steps = [], request = '', source = 'plan', state = 'proposed', caution = null } = opts ?? {};
     const now = new Date().toISOString();
-    const plan = { id: randomUUID(), chatId, title, request, source, state, steps, createdAt: now, updatedAt: now, goalStarted: false, ...(caution ? { caution } : {}) };
-    this.plans.set(chatId, plan); this.#save();
+    const plan = { id: randomUUID(), chatId, title, request, source, state, steps: Array.isArray(steps) ? steps : [], createdAt: now, updatedAt: now, goalStarted: false, ...(caution ? { caution } : {}) };
+    this.#setBounded(chatId, plan); this.#save();
     return plan;
   }
   update(chatId, fn) {
     const plan = this.plans.get(chatId);
     if (!plan) return null;
-    fn(plan); plan.updatedAt = new Date().toISOString();
+    if (typeof fn === 'function') fn(plan);
+    plan.updatedAt = new Date().toISOString();
     this.#save();
     return plan;
   }

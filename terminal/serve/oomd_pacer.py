@@ -23,6 +23,7 @@ log line per pause. Everything is read-only except the two signals; any problem 
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import signal
@@ -54,7 +55,7 @@ def manager_cgroup(cgroup_text: str | None = None) -> str | None:
     """The cgroup path of `user@UID.service` this process runs below ('/user.slice/user-1000.slice/user@1000.service'), or None: not below it
     (a login session, a container, no systemd, no cgroup v2)."""
     try:
-        text = Path("/proc/self/cgroup").read_text(encoding="utf-8") if cgroup_text is None else cgroup_text
+        text = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace") if cgroup_text is None else cgroup_text
     except OSError:
         return None
     for line in text.splitlines():
@@ -75,6 +76,8 @@ def kill_limit_percent(show_text: str) -> float | None:
         raw = float(values.get("ManagedOOMMemoryPressureLimit", "0").strip() or 0)
     except ValueError:
         return None
+    if not math.isfinite(raw):
+        return None
     return 60.0 if raw <= 0 else round(raw / OOMD_FULL_SCALE * 100.0, 1)
 
 
@@ -89,7 +92,13 @@ def _run(args: list[str]) -> str | None:
 def avg10(text: str) -> float | None:
     """'some avg10=12.34 ...' (the first line of a memory.pressure file) as a number."""
     m = re.match(r"\s*some\s+avg10=([0-9.]+)", text)
-    return float(m.group(1)) if m else None
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
 
 
 def applicable(environ=None) -> tuple[Path, float] | None:
@@ -102,7 +111,7 @@ def applicable(environ=None) -> tuple[Path, float] | None:
         return None
     pressure = CGROUP_ROOT / cg.lstrip("/") / "memory.pressure"
     try:
-        if avg10(pressure.read_text(encoding="utf-8")) is None:
+        if avg10(pressure.read_text(encoding="utf-8", errors="replace")) is None:
             return None
     except OSError:
         return None
@@ -130,6 +139,7 @@ ROOM_MAX_FILES = 200000
 
 def size_words(nbytes: int) -> str:
     """An amount of memory for the person: whole GB from 1 GB up, whole MB below (0.25 to 0.99 GB was shown as "0 GB" or "1 GB")."""
+    nbytes = max(0, nbytes)
     return f"{nbytes / 1e9:.0f} GB" if nbytes >= 1e9 else f"{nbytes / 1e6:.0f} MB"
 _DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", None)
 
@@ -168,10 +178,16 @@ def _native_shards(args) -> list[Path]:
     """Existing GGUF shard(s) referenced by `--native` (including split siblings), in split order, deduplicated by file identity."""
     items = [str(a) for a in args]
     out: list[Path] = []
-    for i, a in enumerate(items[:-1]):
-        if a != "--native" or not os.path.isabs(items[i + 1]):
+    for i, a in enumerate(items):
+        if a == "--native" and i + 1 < len(items):
+            target = items[i + 1]
+        elif a.startswith("--native="):
+            target = a.split("=", 1)[1]
+        else:
             continue
-        for shard in _gguf_split_siblings(Path(items[i + 1])):
+        if not os.path.isabs(target):
+            continue
+        for shard in _gguf_split_siblings(Path(target)):
             if not any(_same_file(shard, seen) for seen in out):
                 out.append(shard)
     return out
@@ -306,8 +322,12 @@ def ple_table_file(args) -> Path | None:
     for i, a in enumerate(items):
         if a == "--ple-io" and i + 1 < len(items):
             io = items[i + 1]
+        elif a.startswith("--ple-io="):
+            io = a.split("=", 1)[1]
         elif a == "--ple-gguf" and i + 1 < len(items):
             explicit = items[i + 1]
+        elif a.startswith("--ple-gguf="):
+            explicit = a.split("=", 1)[1]
     if io == "direct":
         return None
     if explicit is not None:
@@ -326,8 +346,11 @@ def _same_file(a: Path, b: Path) -> bool:
 
 
 def _drop_cache(path: Path) -> bool:
+    if _DONTNEED is None or not hasattr(os, "posix_fadvise"):
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, flags)
     except OSError:
         return False
     try:
@@ -341,7 +364,7 @@ def _drop_cache(path: Path) -> bool:
 
 def _stat_value(cgroup_dir: Path, key: str) -> int | None:
     try:
-        for line in (cgroup_dir / "memory.stat").read_text(encoding="utf-8").splitlines():
+        for line in (cgroup_dir / "memory.stat").read_text(encoding="utf-8", errors="replace").splitlines():
             name, _, value = line.partition(" ")
             if name == key:
                 return int(value)
@@ -357,24 +380,22 @@ def in_container(environ=None) -> bool:
     return sys.platform.startswith("linux") and (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv") or bool(environ.get("container")))
 
 
-def _meminfo_cached() -> int | None:
+def _meminfo_bytes(prefix: str) -> int | None:
     try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("Cached:"):
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(prefix):
                 return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def _meminfo_cached() -> int | None:
+    return _meminfo_bytes("Cached:")
 
 
 def _mem_free() -> int | None:
-    try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemFree:"):
-                return int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
+    return _meminfo_bytes("MemFree:")
 
 
 def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cache_of=None, free_of=None, sizes=None) -> int:
@@ -541,7 +562,7 @@ class Pacer:
                 self.sleep(POLL_S)
         finally:
             self._cont()
-            self.paused_s += self.now() - start
+            self.paused_s += max(0.0, self.now() - start)
 
     def _cont(self) -> None:
         if self.stopped:
@@ -583,7 +604,7 @@ def start(proc, loading: threading.Event, say=None, args=None) -> threading.Thre
 
         def read() -> float | None:
             try:
-                return avg10(pressure.read_text(encoding="utf-8"))
+                return avg10(pressure.read_text(encoding="utf-8", errors="replace"))
             except OSError:
                 return None
         targets = trim_files(args or []) if os.environ.get("STRATA_OOMD_TRIM") != "0" else []

@@ -25,7 +25,7 @@ import json
 import os
 import struct
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import zstandard as zstd
@@ -62,7 +62,8 @@ class StrataSectionEntry:
     reserved: int = 0
 
     def pack(self) -> bytes:
-        assert len(self.sha256) == 32
+        if len(self.sha256) != 32:
+            raise ValueError(f"Section sha256 must be 32 bytes, got {len(self.sha256)}")
         return struct.pack(
             SECTION_ENTRY_FMT,
             self.file_offset,
@@ -128,8 +129,10 @@ def build_header_frame(
 ) -> bytes:
     """The 4 KiB header frame. layout_16k writes the 16 KiB layout's header (table at 0x20, tile_layout_id at 0x10); the sections
     are then the caller's to place on 16 KiB boundaries."""
-    assert len(sections) == NUM_SECTIONS
-    assert len(engram_shard_sha256) == 32
+    if len(sections) != NUM_SECTIONS:
+        raise ValueError(f"Expected {NUM_SECTIONS} sections, got {len(sections)}")
+    if len(engram_shard_sha256) != 32:
+        raise ValueError(f"engram_shard_sha256 must be 32 bytes, got {len(engram_shard_sha256)}")
     frame = bytearray(PAGE_SIZE)
     frame[0:8] = MAGIC
     struct.pack_into("<IHH", frame, 8, flags, profile, NUM_SECTIONS)
@@ -139,12 +142,13 @@ def build_header_frame(
     for sec in sections:
         frame[pos : pos + SECTION_ENTRY_SIZE] = sec.pack()
         pos += SECTION_ENTRY_SIZE
-    assert pos == (0x1A0 if layout_16k else 0x190)
     frame[pos : pos + 32] = engram_shard_sha256
     return bytes(frame)
 
 
 def _probe_table(frame: bytes, base: int, page: int, file_size: int):
+    if len(frame) < base + NUM_SECTIONS * SECTION_ENTRY_SIZE:
+        return [], False
     secs = [StrataSectionEntry.unpack(frame[base + i * SECTION_ENTRY_SIZE : base + (i + 1) * SECTION_ENTRY_SIZE]) for i in range(NUM_SECTIONS)]
     live = sorted((s.file_offset, s.file_offset + s.byte_length, i) for i, s in enumerate(secs) if s.byte_length)
     ids = all(s.section_id == i for i, s in enumerate(secs))
@@ -166,11 +170,13 @@ def detect_layout(frame: bytes, file_size: int = 0) -> int:
 
 
 def parse_header_frame(frame: bytes, file_size: int = 0) -> Tuple[int, int, List[StrataSectionEntry], bytes]:
-    assert len(frame) >= PAGE_SIZE
+    if len(frame) < PAGE_SIZE:
+        raise ValueError(f"Truncated .strata header frame: expected >= {PAGE_SIZE} bytes, got {len(frame)}")
     if frame[0:8] != MAGIC:
         raise ValueError(f"Bad .strata magic: {frame[0:8]!r}")
     flags, profile, num_sec = struct.unpack_from("<IHH", frame, 8)
-    assert num_sec == NUM_SECTIONS, f"Unexpected num_sections={num_sec}"
+    if num_sec != NUM_SECTIONS:
+        raise ValueError(f"Unexpected num_sections={num_sec} (expected {NUM_SECTIONS})")
     sections = []
     pos = detect_layout(frame, file_size)
     for _ in range(NUM_SECTIONS):
@@ -186,11 +192,13 @@ def pack_selfcheck_section(code_pairs: List[Tuple[str, str]], seed: int = 202611
 
     rng = np.random.default_rng(seed)
     records = []
+    seen_codes: set[str] = set()
     blob = bytearray()
     for gu_name, dn_name in code_pairs:
-        for code_name in sorted(set([gu_name, dn_name])):
-            if any(r["code"] == code_name for r in records):
+        for code_name in sorted({gu_name, dn_name}):
+            if code_name in seen_codes:
                 continue
+            seen_codes.add(code_name)
             w = (rng.standard_normal(1536) * 0.05).astype(np.float32)
             x = rng.standard_normal(1536).astype(np.float32)
             x_h = fwht64_np(x)
@@ -218,7 +226,7 @@ def pack_selfcheck_section(code_pairs: List[Tuple[str, str]], seed: int = 202611
                     "dot_q8_1_hadamard": dot_qh,
                 }
             )
-    header_json = json.dumps({"version": 1, "seed": seed, "records": records}).encode("utf-8")
+    header_json = json.dumps({"version": 1, "seed": seed, "records": records}, allow_nan=False).encode("utf-8")
     out = struct.pack("<I", len(header_json)) + header_json + bytes(blob)
     return out
 
@@ -227,13 +235,32 @@ class StrataWriter:
     """Streaming writer for .strata v1.0 files (supports 100+ GB files with constant RAM)."""
 
     def __init__(self, path: str, profile: int = PROFILE_TIERED, engram_shard_sha256: bytes = b"\x00" * 32):
+        if len(engram_shard_sha256) != 32:
+            raise ValueError(f"engram_shard_sha256 must be 32 bytes, got {len(engram_shard_sha256)}")
         self.path = path
         self.profile = profile
         self.engram_shard_sha256 = engram_shard_sha256
         self.f = open(path, "wb")
-        # Reserve 4 KiB header frame at offset 0
-        self.f.write(b"\x00" * PAGE_SIZE)
+        try:
+            # Reserve 4 KiB header frame at offset 0
+            self.f.write(b"\x00" * PAGE_SIZE)
+        except BaseException:
+            self.f.close()
+            raise
         self.sections: Dict[int, StrataSectionEntry] = {}
+
+    def __enter__(self) -> "StrataWriter":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is None and not self.f.closed:
+            self.finalize()
+        else:
+            self.close()
+
+    def close(self) -> None:
+        if not self.f.closed:
+            self.f.close()
 
     def _pad_4k(self) -> int:
         pos = self.f.tell()
@@ -244,6 +271,8 @@ class StrataWriter:
         return pos
 
     def write_section_bytes(self, section_id: int, data: bytes, flags: int = 0) -> StrataSectionEntry:
+        if not (0 <= section_id < NUM_SECTIONS):
+            raise ValueError(f"Invalid section_id={section_id}; expected 0..{NUM_SECTIONS - 1}")
         offset = self._pad_4k()
         h = hashlib.sha256(data).digest()
         self.f.write(data)
@@ -252,6 +281,8 @@ class StrataWriter:
         return entry
 
     def begin_streaming_section(self, section_id: int, flags: int = 0) -> "_StreamingSection":
+        if not (0 <= section_id < NUM_SECTIONS):
+            raise ValueError(f"Invalid section_id={section_id}; expected 0..{NUM_SECTIONS - 1}")
         offset = self._pad_4k()
         return _StreamingSection(self, section_id, offset, flags)
 
@@ -262,18 +293,24 @@ class StrataWriter:
         return self.write_section_bytes(0, comp)
 
     def finalize(self) -> None:
-        self._pad_4k()
-        sec_list = []
-        for sid in range(NUM_SECTIONS):
-            if sid in self.sections:
-                sec_list.append(self.sections[sid])
-            else:
-                sec_list.append(StrataSectionEntry(0, 0, hashlib.sha256(b"").digest(), sid, 0))
-        frame = build_header_frame(self.profile, sec_list, self.engram_shard_sha256)
-        self.f.seek(0)
-        self.f.write(frame)
-        self.f.flush()
-        self.f.close()
+        if self.f.closed:
+            raise ValueError("StrataWriter is already finalized/closed")
+        try:
+            self._pad_4k()
+            sec_list = []
+            empty_sha = hashlib.sha256(b"").digest()
+            for sid in range(NUM_SECTIONS):
+                if sid in self.sections:
+                    sec_list.append(self.sections[sid])
+                else:
+                    sec_list.append(StrataSectionEntry(0, 0, empty_sha, sid, 0))
+            frame = build_header_frame(self.profile, sec_list, self.engram_shard_sha256)
+            self.f.seek(0)
+            self.f.write(frame)
+            self.f.flush()
+            os.fsync(self.f.fileno())
+        finally:
+            self.f.close()
 
 
 class _StreamingSection:
@@ -287,9 +324,10 @@ class _StreamingSection:
 
     def write(self, data: bytes | memoryview) -> int:
         rel_off = self.length
+        nbytes = data.nbytes if isinstance(data, memoryview) else len(data)
         self.writer.f.write(data)
         self.hasher.update(data)
-        self.length += len(data)
+        self.length += nbytes
         return rel_off
 
     def pad_4k(self) -> int:
@@ -308,12 +346,16 @@ class _StreamingSection:
 def verify_strata_file(path: str, verify_hashes: bool = True) -> Dict[str, Any]:
     """Verify a .strata v1.0 file's header (4 KiB or 16 KiB layout), 4 KiB section alignment (a 16 KiB-aligned section passes too), SHA-256 digests, and manifest."""
     with open(path, "rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
         frame = f.read(PAGE_SIZE)
-        flags, profile, sections, engram_sha = parse_header_frame(frame, os.path.getsize(path))
+        flags, profile, sections, engram_sha = parse_header_frame(frame, file_size)
         for sec in sections:
             if sec.byte_length == 0:
                 continue
-            assert sec.file_offset % PAGE_SIZE == 0, f"Section {sec.section_id} not 4K aligned: {sec.file_offset}"
+            if sec.file_offset % PAGE_SIZE != 0:
+                raise ValueError(f"Section {sec.section_id} not 4K aligned: {sec.file_offset}")
+            if sec.file_offset < PAGE_SIZE or sec.file_offset + sec.byte_length > file_size:
+                raise EOFError(f"Section {sec.section_id} out of file bounds ({sec.file_offset}+{sec.byte_length} > {file_size})")
             if verify_hashes:
                 f.seek(sec.file_offset)
                 h = hashlib.sha256()
@@ -327,8 +369,12 @@ def verify_strata_file(path: str, verify_hashes: bool = True) -> Dict[str, Any]:
                 if h.digest() != sec.sha256:
                     raise ValueError(f"SHA-256 mismatch in section {sec.section_id}")
         s0 = sections[0]
+        if s0.byte_length == 0:
+            raise ValueError("Missing Section 0 manifest (byte_length == 0)")
         f.seek(s0.file_offset)
         manifest_comp = f.read(s0.byte_length)
+        if len(manifest_comp) != s0.byte_length:
+            raise EOFError(f"Truncated Section 0 manifest: expected {s0.byte_length} bytes, got {len(manifest_comp)}")
         dctx = zstd.ZstdDecompressor()
         manifest = json.loads(dctx.decompress(manifest_comp).decode("utf-8"))
     return {

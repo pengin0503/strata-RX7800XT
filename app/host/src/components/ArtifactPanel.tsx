@@ -13,7 +13,7 @@ import { previewVersion } from '../lib/preview-merge';
 const PdfPreview = lazy(() => import('./PdfPreview'));
 
 function countLines(value: string): number {
-    if (!value) return 0;
+    if (typeof value !== 'string' || !value) return 0;
     const trimmed = value.endsWith('\n') ? value.slice(0, -1) : value;
     return trimmed ? trimmed.split('\n').length : 1;
 }
@@ -48,7 +48,8 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
     onCloseTab: (id: string) => void;
     inline: boolean;
 }) {
-    const current = items.find(a => a.id === selected);
+    const safeItems = items ?? [];
+    const current = safeItems.find(a => a?.id === selected);
     // What the text loading depends on: the file's identity and its content version, not the object (the chat hands over new objects often).
     const version = useMemo(() => current ? previewVersion(current) : '', [current]);
     const [text, setText] = useState('');
@@ -67,6 +68,7 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
     }, [current?.id]);
 
     useEffect(() => {
+        let alive = true;
         setError('');
         setLoading(false);
         if (!current) {
@@ -87,11 +89,14 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
             fetch(localUrl, { signal: abort.signal, credentials: 'omit' })
                 .then(r => (r.ok ? r.text() : ''))
                 .then(content => {
-                    if (!abort.signal.aborted && content.length <= 500000)
+                    if (alive && !abort.signal.aborted && content.length <= 500000)
                         setText(content);
                 })
                 .catch(() => { });
-            return () => abort.abort();
+            return () => {
+                alive = false;
+                abort.abort();
+            };
         }
         if (!['markdown', 'code', 'table'].includes(current.kind)) {
             setText('');
@@ -115,16 +120,19 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
         }).then(content => {
             if (content.length > 500000)
                 throw new Error('This text file is too large to preview.');
-            if (!abort.signal.aborted)
+            if (alive && !abort.signal.aborted)
                 setText(content);
         }).catch(e => {
-            if (!abort.signal.aborted)
-                setError(e.message);
+            if (alive && !abort.signal.aborted)
+                setError(e instanceof Error ? e.message : String(e ?? 'Could not load file.'));
         }).finally(() => {
-            if (!abort.signal.aborted)
+            if (alive && !abort.signal.aborted)
                 setLoading(false);
         });
-        return () => abort.abort();
+        return () => {
+            alive = false;
+            abort.abort();
+        };
     }, [current?.id, version, revision]);
 
     // A closed panel leaves with a short slide instead of vanishing (a bare shell; the page itself is already gone).
@@ -134,7 +142,9 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
         if (current) { hadCurrent.current = true; setLeaving(false); return; }
         if (!hadCurrent.current || !inline) return;
         hadCurrent.current = false;
-        if (matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.dataset.motion === 'reduced') return;
+        const reducedMotion = (typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+            || (typeof document !== 'undefined' && document.documentElement.dataset.motion === 'reduced');
+        if (reducedMotion) return;
         setLeaving(true);
         // The leaving shell takes the 460 ms step of the motion scale (liquid.css); it is removed just after.
         const timer = setTimeout(() => setLeaving(false), 520);
@@ -178,7 +188,7 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
     const copyTitle = current.kind === 'markdown' ? 'Copy markdown' : current.kind === 'table' ? 'Copy table data' : 'Copy code';
 
     const content = <aside className="artifact-panel" aria-label={tr("{0} preview", [current.kind])}>
-        {tr(!inline ? <ArtifactTabs onCloseTab={onCloseTab} items={items} selected={selected} onSelect={onSelect}/> : null)}
+        {tr(!inline ? <ArtifactTabs onCloseTab={onCloseTab} items={safeItems} selected={selected} onSelect={onSelect}/> : null)}
         <div className="artifact-subbar" role="toolbar" aria-label={tr("Preview file actions")}>
             <div className="artifact-subbar__meta">
                 <span className="artifact-kind-badge">{tr(kindBadge)}</span>
@@ -206,7 +216,7 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
                 ) : null)}
             </div>
         </div>
-        <div key={current.id} id="artifact-content" role="tabpanel" aria-labelledby={`artifact-tab-${items.findIndex(a => a.id === selected)}`} className="artifact-content">
+        <div key={current.id} id="artifact-content" role="tabpanel" aria-labelledby={`artifact-tab-${safeItems.findIndex(a => a?.id === selected)}`} className="artifact-content">
             {tr(current.kind === 'website' ? (
                 mode === 'source' && htmlSource ? (
                     <div className="st-code st-code--panel"><SyntaxCode text={htmlSource} language="html" lineNumbers wrap={wrap}/></div>
@@ -250,15 +260,15 @@ export function ArtifactTabs({ items, selected, onSelect, onCloseTab, extraTabs 
     onCloseTab: (id: string) => void;
     extraTabs?: ExtraPreviewTab[];
 }) {
-    const tabs = [...items.map(a => ({ id: a.id, title: artifactFilename(a), icon: artifactIcon(a), controls: 'artifact-content' })), ...extraTabs];
+    const tabs = [...(items ?? []).map(a => ({ id: a.id, title: artifactFilename(a), icon: artifactIcon(a), controls: 'artifact-content' })), ...(extraTabs ?? [])];
     const ref = useRef<HTMLDivElement>(null), focusAfterClose = useRef(false);
     const [edges, setEdges] = useState({ overflow: false, left: false, right: false });
     const tabIds = tabs.map(t => t.id).join('|');
     const revealSelected = useCallback(() => {
         const strip = ref.current, tab = strip?.querySelector<HTMLButtonElement>('[aria-selected="true"]');
-        if (!strip || !tab)
+        if (!strip || !tab || !tab.parentElement)
             return;
-        const r = tab.parentElement!.getBoundingClientRect(), box = strip.getBoundingClientRect();
+        const r = tab.parentElement.getBoundingClientRect(), box = strip.getBoundingClientRect();
         if (r.left < box.left)
             strip.scrollLeft -= box.left - r.left + 4;
         else if (r.right > box.right)
@@ -276,6 +286,10 @@ export function ArtifactTabs({ items, selected, onSelect, onCloseTab, extraTabs 
         const strip = ref.current;
         if (!strip)
             return;
+        if (typeof ResizeObserver === 'undefined') {
+            measure();
+            return;
+        }
         const observer = new ResizeObserver(() => { measure(); revealSelected(); });
         observer.observe(strip);
         for (const tab of strip.children)
@@ -294,18 +308,27 @@ export function ArtifactTabs({ items, selected, onSelect, onCloseTab, extraTabs 
     }, [selected, tabIds, edges.overflow, measure, revealSelected]);
     function scroll(direction: number) {
         const strip = ref.current;
-        if (strip)
-            strip.scrollBy({ left: direction * Math.max(120, strip.clientWidth * .8), behavior: scrollBehavior() });
+        if (!strip)
+            return;
+        const width = Number.isFinite(strip.clientWidth) ? strip.clientWidth : 0;
+        const delta = direction * Math.max(120, width * .8);
+        if (typeof strip.scrollBy === 'function')
+            strip.scrollBy({ left: delta, behavior: scrollBehavior() });
+        else
+            strip.scrollLeft += delta;
     }
     function close(id: string) { focusAfterClose.current = true; onCloseTab(id); }
     return <div className="artifact-tab-strip">{tr(edges.overflow ? <button type="button" className="st-btn st-btn--icon artifact-scroll artifact-scroll--left" aria-label={tr("Scroll preview tabs left")} title={tr("Scroll preview tabs left")} disabled={!edges.left} onClick={() => scroll(-1)}><Icon name="chevron" size={16}/></button> : null)}<div ref={ref} className="artifact-tabs" role="tablist" aria-label={tr("Open previews")} onScroll={measure}>{tr(tabs.map((a, i) => <div className="artifact-tab" role="presentation" data-selected={a.id === selected || undefined} key={a.id}>
     <button className="artifact-tab__select" role="tab" title={a.title} aria-selected={a.id === selected} aria-controls={a.controls} id={`artifact-tab-${i}`} tabIndex={a.id === selected ? 0 : -1} onClick={() => onSelect(a.id)} onKeyDown={e => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process')
+                    return;
                 if (e.key === 'Delete') {
                     e.preventDefault();
                     close(a.id);
                     return;
                 }
                 if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+                    if (!tabs.length) return;
                     e.preventDefault();
                     const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
                     onSelect(tabs[next].id);

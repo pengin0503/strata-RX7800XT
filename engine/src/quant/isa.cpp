@@ -111,8 +111,9 @@ Caps probe() noexcept {
         const unsigned ecx = r[2];
         c.avx2 = c.avx && fma && f16c && bit_set(ebx, 5);
         c.bmi2 = bit_set(ebx, 8);
-        // Zen 5 / AVX-512 tier requires AVX2+FMA+F16C, OS ZMM state, and F, DQ, BW, VL.
-        c.avx512 = c.avx2 && zmm &&
+        // Zen 5 / AVX-512 tier TUs are compiled with -mbmi2 -mavx512f/dq/bw/vl/vnni -mavx2 -mfma -mf16c:
+        // require AVX2+FMA+F16C, BMI2, OS ZMM state, and F, DQ, BW, VL.
+        c.avx512 = c.avx2 && c.bmi2 && zmm &&
                    bit_set(ebx, 16) && bit_set(ebx, 17) && bit_set(ebx, 30) && bit_set(ebx, 31);
         c.avx512_vnni = c.avx512 && bit_set(ecx, 11);
         if (max_subleaf7 >= 1) {
@@ -152,20 +153,26 @@ const Caps& caps() noexcept {
 }
 
 Isa best_isa() noexcept {
-    const Caps& c = caps();
-    if (c.avx512 && c.avx512_vnni) return Isa::Avx512;
-    if (c.avx2) return Isa::Avx2;
-    if (c.avx) return Isa::Avx1;
-    if (c.neon && c.dotprod) return Isa::Neon;   // the tier is ggml-cpu's dotprod flavour (the i8mm two-row code is not in it)
-    return Isa::Scalar;
+    static const Isa best = []() noexcept {
+        const Caps& c = caps();
+        if (c.avx512 && c.avx512_vnni) return Isa::Avx512;
+        if (c.avx2) return Isa::Avx2;
+        if (c.avx) return Isa::Avx1;
+        if (c.neon && c.dotprod) return Isa::Neon;   // the tier is ggml-cpu's dotprod flavour (the i8mm two-row code is not in it)
+        return Isa::Scalar;
+    }();
+    return best;
 }
 
 Arith default_arith() noexcept {
-    const Caps& c = caps();
-    if (c.neon) return c.dotprod ? Arith::Neon : Arith::Generic;
-    if (c.avx2) return Arith::Avx2;
-    if (c.avx) return Arith::Avx;
-    return Arith::Generic;
+    static const Arith def = []() noexcept {
+        const Caps& c = caps();
+        if (c.neon) return c.dotprod ? Arith::Neon : Arith::Generic;
+        if (c.avx2) return Arith::Avx2;
+        if (c.avx) return Arith::Avx;
+        return Arith::Generic;
+    }();
+    return def;
 }
 
 bool isa_ok(Isa i) noexcept {

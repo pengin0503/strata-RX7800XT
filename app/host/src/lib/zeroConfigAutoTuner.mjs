@@ -1,25 +1,30 @@
 // Zero-latency 5-pillar Zero-Config Auto-Tuner & agy-style circular context ring math
 // Designed for Strata's Tauri native desktop app (app/desktop/src-tauri + app/host/src).
 
+import { DESKTOP_OS_CAPS_MIB } from "./mixServeDesktopBridge.mjs";
+
 export const DEFAULT_INITIAL_CTX = 32768;
 
 export const OS_PROFILES = Object.freeze({
   windows_11_wddm: Object.freeze({
     id: "windows_11_wddm",
     label: "Windows 11 (WDDM)",
-    vramBudgetMib: 14848,
-    maxCtxTokens: 196608,
+    vramBudgetMib: DESKTOP_OS_CAPS_MIB.windows_11_wddm,
+    safeCeilingMib: 14336,
+    maxCtxTokens: 131072,
   }),
   ubuntu_2404_display: Object.freeze({
     id: "ubuntu_2404_display",
     label: "Ubuntu 24.04 (Display)",
-    vramBudgetMib: 15360,
-    maxCtxTokens: 262144,
+    vramBudgetMib: DESKTOP_OS_CAPS_MIB.ubuntu_2404_display,
+    safeCeilingMib: 14848,
+    maxCtxTokens: 196608,
   }),
   ubuntu_2404_headless: Object.freeze({
     id: "ubuntu_2404_headless",
     label: "Ubuntu 24.04 (Headless iGPU)",
-    vramBudgetMib: 15872,
+    vramBudgetMib: DESKTOP_OS_CAPS_MIB.ubuntu_2404_headless,
+    safeCeilingMib: 15360,
     maxCtxTokens: 262144,
   }),
 });
@@ -29,11 +34,12 @@ export const CONTEXT_TIERS = Object.freeze([
   32768,
   65536,
   98304,
+  131072,
   196608,
   262144,
 ]);
 
-export const INTENT_PRESETS = Object.freeze({
+const INTENT_PRESETS = Object.freeze({
   code: Object.freeze({
     id: "code",
     label: "Code",
@@ -75,16 +81,23 @@ const ANALYSIS_REGEX =
 const CREATIVE_REGEX =
   /(story|poem|novel|lyrics|brainstorm|roleplay|imagine|rewrite creatively|小説|物語|詩|歌詞|ブレスト|アイデア出し|創作|キャラクター)/i;
 
+function isNumericInput(value) {
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "string") return value.trim() !== "" && Number.isFinite(Number(value));
+  return false;
+}
+
 function finiteNumber(value, fallback) {
-  const num = Number(value);
-  return Number.isFinite(num) ? num : fallback;
+  return isNumericInput(value) ? Number(value) : fallback;
 }
 
 function resolveProfileFailSafe(osProfile) {
   if (osProfile === undefined || osProfile === null) {
     return OS_PROFILES.ubuntu_2404_headless;
   }
-  return OS_PROFILES[osProfile] ?? OS_PROFILES.windows_11_wddm;
+  return Object.prototype.hasOwnProperty.call(OS_PROFILES, osProfile)
+    ? OS_PROFILES[osProfile]
+    : OS_PROFILES.windows_11_wddm;
 }
 
 /**
@@ -166,7 +179,7 @@ export function resolveAdaptiveDraftN({
 } = {}) {
   const clampedObs = Math.min(1, Math.max(0, finiteNumber(observedAcceptanceRate, 0.65)));
   const safeAlpha = Math.min(1, Math.max(0.05, finiteNumber(alpha, 0.3)));
-  const hasPrev = previousEwma !== null && previousEwma !== undefined && Number.isFinite(Number(previousEwma));
+  const hasPrev = isNumericInput(previousEwma);
   const ewma = !hasPrev
     ? clampedObs
     : safeAlpha * clampedObs + (1 - safeAlpha) * Math.min(1, Math.max(0, Number(previousEwma)));
@@ -242,25 +255,15 @@ export function applyManualAutoTuneOverrides(autoTune, overrides = null) {
     return { ...autoTune, isOverridden: false };
   }
 
-  const profileId =
-    overrides.osProfile && OS_PROFILES[overrides.osProfile]
-      ? overrides.osProfile
-      : autoTune.osProfile;
+  const hasProfile = Boolean(
+    overrides.osProfile && Object.prototype.hasOwnProperty.call(OS_PROFILES, overrides.osProfile)
+  );
+  const profileId = hasProfile ? overrides.osProfile : autoTune.osProfile;
   const profile = resolveProfileFailSafe(profileId);
 
-  const hasTemp =
-    overrides.temperature !== undefined &&
-    overrides.temperature !== null &&
-    Number.isFinite(Number(overrides.temperature));
-  const hasCtx =
-    overrides.nCtx !== undefined &&
-    overrides.nCtx !== null &&
-    Number.isFinite(Number(overrides.nCtx));
-  const hasDraft =
-    overrides.draftN !== undefined &&
-    overrides.draftN !== null &&
-    Number.isFinite(Number(overrides.draftN));
-  const hasProfile = Boolean(overrides.osProfile && OS_PROFILES[overrides.osProfile]);
+  const hasTemp = isNumericInput(overrides.temperature);
+  const hasCtx = isNumericInput(overrides.nCtx);
+  const hasDraft = isNumericInput(overrides.draftN);
 
   const temperature = hasTemp
     ? Number(Math.min(2, Math.max(0, Number(overrides.temperature))).toFixed(2))

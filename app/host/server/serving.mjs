@@ -56,7 +56,7 @@ export function state() {
       waiting: active.filter((r) => r.state === 'queued').length,
       completed: requests.filter((r) => r.state === 'done').length,
       failed: requests.filter((r) => r.state === 'error').length,
-      tokensOut: requests.reduce((sum, r) => sum + (r.tokensOut || 0), 0),
+      tokensOut: requests.reduce((sum, r) => sum + (Number.isFinite(r.tokensOut) && r.tokensOut > 0 ? r.tokensOut : 0), 0),
     },
     requests: [...requests].reverse(),
     pauseServing: !!s.serving?.pauseServing,
@@ -71,6 +71,7 @@ function emit() {
 }
 
 export function patch(body) {
+  if (!body || typeof body !== 'object') return state();
   const s = getStore();
   const serving = { ...(s.serving ?? {}) };
   if (typeof body.otherDevices === 'boolean' && body.otherDevices !== !isLocal()) throw new Error('Change the host listen address and restart to update network access.');
@@ -96,6 +97,7 @@ export function patch(body) {
 export function authorized(req) {
   const key = getStore().serving?.apiKey;
   if (!key) return true;
+  if (!req || typeof req !== 'object') return false;
   const header = req.headers?.authorization;
   const bearer = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : '';
   const alt = req.headers?.['x-api-key'];
@@ -113,9 +115,11 @@ export function authorized(req) {
  */
 export const MCP_TOOL_MODELS_MAX = 64;
 const LOOPBACK = /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3})$/;
+const LOOPBACK_NAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
+
 export function foreignOrigin(origin) {
   if (origin === undefined) return false;
-  try { return !['localhost', '127.0.0.1', '[::1]'].includes(new URL(String(origin)).hostname); } catch { return true; }   // "null", "", garbage
+  try { return !LOOPBACK_NAMES.has(new URL(String(origin)).hostname); } catch { return true; }   // "null", "", garbage
 }
 export function mcpToolsRefusal(req, via, model) {
   if (via !== 'app') return 'listener';
@@ -136,7 +140,6 @@ export const mcpToolsAllowed = (req, via, model) => mcpToolsRefusal(req, via, mo
  * serving.trustedOrigins, and an origin of another scheme (a browser extension: no web site can send one). "null", an empty Origin and
  * one that cannot be read count as another site. With a key set the key is the check.
  */
-const LOOPBACK_NAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
 export function trustedOrigin(value) {
   try { const u = new URL(String(value ?? '').trim()); return /^https?:$/.test(u.protocol) && u.host ? `${u.protocol}//${u.host}` : null; } catch { return null; }
 }
@@ -153,27 +156,30 @@ export function v1OriginRefused(req, via = 'app') {
   return !(Array.isArray(trusted) && trusted.includes(`${url.protocol}//${url.host}`));
 }
 
-export function open({ client, endpoint, tokensIn = null, model, instanceId, gpuIds, cancel }) {
+export function open({ client, endpoint, tokensIn = null, model, instanceId, gpuIds, cancel } = {}) {
   const entry = {
     id: uid('req'),
     at: nowIso(),
     client,
     endpoint,
     state: 'queued',
-    tokensIn,
+    tokensIn: typeof tokensIn === 'number' && Number.isFinite(tokensIn) && tokensIn >= 0 ? tokensIn : null,
     tokensOut: null,
     durationMs: 0,
     model: model ?? 'local',
-    instanceId, gpuIds,
+    instanceId,
+    gpuIds: Array.isArray(gpuIds) ? [...gpuIds] : gpuIds,
     cancellable: typeof cancel === 'function',
     cancelRequested: false,
     usageSource: 'unavailable',
   };
   if (entry.cancellable) cancellations.set(entry.id, cancel);
   requests.push(entry);
-  if (requests.length > MAX_REQUESTS) {
-    const oldestCompleted = requests.findIndex(r => !['generating', 'queued'].includes(r.state));
-    if (oldestCompleted >= 0) requests.splice(oldestCompleted, 1);
+  while (requests.length > MAX_REQUESTS) {
+    const oldestCompleted = requests.findIndex(r => r.state !== 'generating' && r.state !== 'queued');
+    if (oldestCompleted < 0) break;
+    const [removed] = requests.splice(oldestCompleted, 1);
+    if (removed) cancellations.delete(removed.id);
   }
   emit();
   return entry;
@@ -181,18 +187,18 @@ export function open({ client, endpoint, tokensIn = null, model, instanceId, gpu
 
 export function mark(id, patchObj) {
   const entry = requests.find((r) => r.id === id);
-  if (!entry) return;
+  if (!entry || !patchObj || typeof patchObj !== 'object') return entry;
   Object.assign(entry, patchObj);
   emit();
   return entry;
 }
 
-export function finish(id, { tokensOut, durationMs, error }) {
+export function finish(id, { tokensOut, durationMs, error } = {}) {
   const entry = requests.find((r) => r.id === id);
   if (!entry) return;
   entry.state = error ? 'error' : 'done';
-  entry.tokensOut = tokensOut ?? entry.tokensOut;
-  entry.durationMs = durationMs ?? entry.durationMs;
+  if (typeof tokensOut === 'number' && Number.isFinite(tokensOut) && tokensOut >= 0) entry.tokensOut = tokensOut;
+  if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0) entry.durationMs = durationMs;
   if (error) entry.error = error;
   entry.cancellable = false;
   cancellations.delete(id);
@@ -202,18 +208,24 @@ export function finish(id, { tokensOut, durationMs, error }) {
 export function cancel(id) {
   const entry = requests.find((r) => r.id === id);
   if (!entry) throw new Error('This request is no longer retained.');
-  if (!['generating', 'queued'].includes(entry.state)) return state();
+  if (entry.state !== 'generating' && entry.state !== 'queued') return state();
   const abort = cancellations.get(id);
   if (!abort) throw new Error('This request cannot be cancelled by this host.');
-  if (!entry.cancelRequested) { entry.cancelRequested = true; abort(); }
+  if (!entry.cancelRequested) {
+    entry.cancelRequested = true;
+    try {
+      const result = abort();
+      if (result && typeof result.catch === 'function') result.catch(() => { /* already ended */ });
+    } catch { /* already ended */ }
+  }
   emit();
   return state();
 }
 
 export function rateSample() {
-  const done = requests.filter((r) => r.state === 'done' && r.tokensOut > 0);
-  if (!done.length) return 0;
-  const tps = done.filter((r) => r.tps > 0).map((r) => r.tps);     // answer speeds (decode time), not tokens over the whole request
+  const tps = requests
+    .filter((r) => r.state === 'done' && Number.isFinite(r.tokensOut) && r.tokensOut > 0 && Number.isFinite(r.tps) && r.tps > 0)
+    .map((r) => r.tps); // answer speeds (decode time), not tokens over the whole request
   if (!tps.length) return 0;
   return round(tps.reduce((a, b) => a + b, 0) / tps.length, 1);
 }

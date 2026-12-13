@@ -6,7 +6,20 @@
 
 #include <cuda_runtime.h>
 #ifndef STRATA_HIP_LDS_BARRIER
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_HIP_LDS_BARRIER() asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
+#define STRATA_HIP_LDS_BARRIER()                                        \
+    do {                                                                \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
+        __builtin_amdgcn_s_barrier();                                   \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+#else
 #define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
 #endif
 
 #include <cstddef>
@@ -30,29 +43,26 @@ constexpr int kGdnLdsStride = S + 1;  // +1 float padding (129 dwords, gcd(129, 
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 constexpr float kGdnSubnormalFloor = 1.17549435e-38f;  // FLT_MIN
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
-static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gdn RDNA3/RDNA4 path requires Wave32");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gdn requires Wave32 on RX 7800 XT (gfx1101)");
 #endif
 
-#if defined(__gfx1101__)
+#if defined(__gfx1101__) || defined(__HIP_PLATFORM_AMD__)
 #define STRATA_GDN_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
 #define STRATA_GDN_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
 // Bit-exact Wave32 butterfly reduction (XOR 16 -> 8 -> 4 -> 2 -> 1):
-// Uses native RDNA3/RDNA4 DPP + permlanex16 (zero LDS traffic) on gfx11*/gfx12*,
-// falling back to __shfl_xor_sync on CUDA and other HIP targets.
+// Uses native RDNA3 DPP + permlanex16 (zero LDS traffic) on gfx1101,
+// falling back to __shfl_xor_sync on CUDA (sm_86 / NVIDIA).
 __device__ __forceinline__ float gdn_wave32_sum(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_GDN_DPP(val, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), ctrl, 0xf, 0xf, false))
-    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
-    v += STRATA_GDN_DPP(v, 0x168);
-    v += STRATA_GDN_DPP(v, 0x164);
-    v += STRATA_GDN_DPP(v, 0x162);
-    v += STRATA_GDN_DPP(v, 0x161);
-#undef STRATA_GDN_DPP
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
 #else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -70,7 +80,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* 
                                                                const float* __restrict__ z,
                                                                const float* __restrict__ gamma, float eps,
                                                                float* __restrict__ y, int h_k, int h_v) {
-    __shared__ float sk[S], sq[S];
+    alignas(16) __shared__ float sk[S], sq[S];
     __shared__ float red_kv[RG][kGdnLdsStride];
     __shared__ float red_o[RG][kGdnLdsStride];
     __shared__ float wsum[S * RG / 32];
@@ -81,7 +91,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* 
     const int rg = threadIdx.y;           // 0..3
     const int tid = rg * S + col;
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
-    if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
+    if (tid < (S >> 2)) {
+        reinterpret_cast<float4*>(sk)[tid] = __ldg(reinterpret_cast<const float4*>(k + (size_t) qh * S) + tid);
+        reinterpret_cast<float4*>(sq)[tid] = __ldg(reinterpret_cast<const float4*>(q + (size_t) qh * S) + tid);
+    }
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
@@ -111,9 +124,11 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* 
         oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
         sq_part = oc * oc;
     }
-    // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127.
-    sq_part = gdn_wave32_sum(sq_part);
-    if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127 (4 uniform Wave32s).
+    if (tid < S) {
+        sq_part = gdn_wave32_sum(sq_part);
+        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    }
     STRATA_HIP_LDS_BARRIER();
     if (rg == 0) {
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
@@ -132,7 +147,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_conv_l2_kernel(float* __restr
     static_assert(sizeof(part) <= kGfx1101MaxLdsBytes, "gdn_conv_l2_kernel LDS exceeds gfx1101 64 KB/CU");
     const int c = blockIdx.x * S + threadIdx.x;
     const float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2], x = qkv[c];
-    const float4 wv = reinterpret_cast<const float4*>(w)[c];
+    const float4 wv = __ldg(reinterpret_cast<const float4*>(w) + c);
     float sum = v0 * wv.x + v1 * wv.y + v2 * wv.z + x * wv.w;
     hist[c * 3] = v1;
     hist[c * 3 + 1] = v2;
@@ -161,8 +176,8 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(256, 2) gdn_ab_kernel(const float* __re
     float acc = 0.0f;
     for (int j = lane; j < n / 8; j += 32) {
         const uint4 wv = __ldg(w4 + j);
-        const float4 xa = *reinterpret_cast<const float4*>(x + j * 8);
-        const float4 xb = *reinterpret_cast<const float4*>(x + j * 8 + 4);
+        const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+        const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
         acc = fmaf(__uint_as_float(wv.x << 16), xa.x, acc); acc = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, acc);
         acc = fmaf(__uint_as_float(wv.y << 16), xa.z, acc); acc = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, acc);
         acc = fmaf(__uint_as_float(wv.z << 16), xb.x, acc); acc = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, acc);
@@ -192,8 +207,8 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(32, 4) gdn_ab_smallblk_kernel(const flo
     float acc = 0.0f;
     for (int j = lane; j < n / 8; j += 32) {
         const uint4 wv = __ldg(w4 + j);
-        const float4 xa = *reinterpret_cast<const float4*>(x + j * 8);
-        const float4 xb = *reinterpret_cast<const float4*>(x + j * 8 + 4);
+        const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+        const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
         acc = fmaf(__uint_as_float(wv.x << 16), xa.x, acc); acc = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, acc);
         acc = fmaf(__uint_as_float(wv.y << 16), xa.z, acc); acc = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, acc);
         acc = fmaf(__uint_as_float(wv.z << 16), xb.x, acc); acc = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, acc);
@@ -250,7 +265,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitCols * RG, 2) gdn_step_split2_ker
     float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ y, int h_k, int h_v) {
-    __shared__ float sk[S], sq[S];
+    alignas(16) __shared__ float sk[S], sq[S];
     __shared__ float red_kv[RG][kSplitLdsStride];
     __shared__ float red_o[RG][kSplitLdsStride];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) <= kGfx1101MaxLdsBytes,
@@ -261,7 +276,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitCols * RG, 2) gdn_step_split2_ker
     const int rg = threadIdx.y;               // 0..3
     const int tid = rg * kSplitCols + lc;
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
-    if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
+    if (tid < (S >> 2)) {
+        reinterpret_cast<float4*>(sk)[tid] = __ldg(reinterpret_cast<const float4*>(k + (size_t) qh * S) + tid);
+        reinterpret_cast<float4*>(sq)[tid] = __ldg(reinterpret_cast<const float4*>(q + (size_t) qh * S) + tid);
+    }
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
@@ -325,7 +343,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec2Cols * RG, 2) gdn_step_norm_vec2_k
     const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
     const float* __restrict__ z, const float* __restrict__ gamma, float eps,
     float* __restrict__ y, int h_k, int h_v) {
-    __shared__ float sk[S], sq[S];
+    alignas(16) __shared__ float sk[S], sq[S];
     __shared__ float red_kv[2][kVec2PlaneStride];
     __shared__ float red_o[2][kVec2PlaneStride];
     __shared__ float wsum[S / 32];
@@ -336,7 +354,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec2Cols * RG, 2) gdn_step_norm_vec2_k
     const int rg = threadIdx.y;           // 0..3
     const int tid = rg * kVec2Cols + col2;
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
-    if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
+    if (tid < (S >> 2)) {
+        reinterpret_cast<float4*>(sk)[tid] = __ldg(reinterpret_cast<const float4*>(k + (size_t) qh * S) + tid);
+        reinterpret_cast<float4*>(sq)[tid] = __ldg(reinterpret_cast<const float4*>(q + (size_t) qh * S) + tid);
+    }
     float s0[RPG], s1[RPG];
     uint2* base2 = reinterpret_cast<uint2*>(state + ((size_t) (rg * RPG) * h_v + head) * S) + col2;
     const size_t row_stride2 = (size_t) h_v * kVec2Cols;
@@ -390,9 +411,11 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec2Cols * RG, 2) gdn_step_norm_vec2_k
              rsqrtf((float) S);
         sq_part = oc * oc;
     }
-    // RMS over the head's 128 outputs: threads 0..127 (4 Wave32s) match gdn_step_norm_kernel bit-for-bit.
-    sq_part = gdn_wave32_sum(sq_part);
-    if ((tid & 31) == 0 && tid < S) wsum[tid >> 5] = sq_part;
+    // RMS over the head's 128 outputs: threads 0..127 (4 uniform Wave32s) match gdn_step_norm_kernel bit-for-bit.
+    if (tid < S) {
+        sq_part = gdn_wave32_sum(sq_part);
+        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    }
     STRATA_HIP_LDS_BARRIER();
     if (tid < S) {
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
@@ -414,7 +437,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec2Cols * RG, 2) gdn_step_split2
     float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ y, int h_k, int h_v) {
-    __shared__ float sk[S], sq[S];
+    alignas(16) __shared__ float sk[S], sq[S];
     __shared__ float red_kv[2][RG][kSplitVec2LdsStride];
     __shared__ float red_o[2][RG][kSplitVec2LdsStride];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) <= kGfx1101MaxLdsBytes,
@@ -425,8 +448,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec2Cols * RG, 2) gdn_step_split2
     const int rg = threadIdx.y;                         // 0..3
     const int tid = rg * kSplitVec2Cols + lc2;          // 0..127 == S
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
-    sk[tid] = k[qh * S + tid];
-    sq[tid] = q[qh * S + tid];
+    if (tid < (S >> 2)) {
+        reinterpret_cast<float4*>(sk)[tid] = __ldg(reinterpret_cast<const float4*>(k + (size_t) qh * S) + tid);
+        reinterpret_cast<float4*>(sq)[tid] = __ldg(reinterpret_cast<const float4*>(q + (size_t) qh * S) + tid);
+    }
     float s0[RPG], s1[RPG];
     uint2* base2 = reinterpret_cast<uint2*>(state + ((size_t) (rg * RPG) * h_v + head) * S) + col2;
     const size_t row_stride2 = (size_t) h_v * kVec2Cols;
@@ -478,6 +503,16 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec2Cols * RG, 2) gdn_step_split2
 }
 
 namespace {
+bool gdn_step_split_enabled() {
+    static const bool v = env_eq1("STRATA_GDN_STEP_SPLIT");
+    return v;
+}
+
+bool gdn_state_vec2_enabled() {
+    static const bool v = env_eq1("STRATA_GDN_STATE_VEC2");
+    return v;
+}
+
 template <bool SILU>
 void step_norm(float* state, const float* q, const float* k, const float* v, const float* gate, const float* beta,
                const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream) {
@@ -485,8 +520,8 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
-    static const bool step_split = env_eq1("STRATA_GDN_STEP_SPLIT");
-    static const bool state_vec2 = env_eq1("STRATA_GDN_STATE_VEC2");
+    const bool step_split = gdn_step_split_enabled();
+    const bool state_vec2 = gdn_state_vec2_enabled();
     const bool use_vec2 = state_vec2 &&
                           (((reinterpret_cast<std::uintptr_t>(state) | reinterpret_cast<std::uintptr_t>(v) |
                              reinterpret_cast<std::uintptr_t>(y)) & 7u) == 0u);
@@ -561,7 +596,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_ker
     constexpr int kLdsStride = COLS + 1;  // odd stride (33, 65, or 129 dwords): gcd(kLdsStride, 32) == 1, 0 LDS bank conflicts
     static_assert((S % COLS) == 0, "COLS must divide S");
     static_assert((kLdsStride & 1) == 1, "kLdsStride must be odd for Wave32 bank-conflict-free LDS");
-    __shared__ float sk[S], sq[S];
+    alignas(16) __shared__ float sk[S], sq[S];
     __shared__ float red_kv[RG][kLdsStride];
     __shared__ float red_o[RG][kLdsStride];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) <= kGfx1101MaxLdsBytes,
@@ -586,10 +621,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_ker
     const float inv_sqrt_s = rsqrtf((float) S);
 
     for (int t = 0; t < n_tok; ++t) {
-        if (tid < S) {
-            const size_t qk_off = (size_t) t * qk_tok_stride + (size_t) qh * S + tid;
-            sk[tid] = k[qk_off];
-            sq[tid] = q[qk_off];
+        if (tid < (S >> 2)) {
+            const size_t qk_base = (size_t) t * qk_tok_stride + (size_t) qh * S;
+            reinterpret_cast<float4*>(sk)[tid] = __ldg(reinterpret_cast<const float4*>(k + qk_base) + tid);
+            reinterpret_cast<float4*>(sq)[tid] = __ldg(reinterpret_cast<const float4*>(q + qk_base) + tid);
         }
         STRATA_HIP_LDS_BARRIER();
 

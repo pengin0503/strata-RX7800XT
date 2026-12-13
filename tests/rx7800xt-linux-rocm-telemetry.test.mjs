@@ -452,3 +452,42 @@ test('Pure helpers: computePowerEfficiency, parseAmdSmiJson, and readProcMeminfo
   assert.equal(missingMem.swapUsedMiB, null);
   assert.ok(missingMem.anomalies.includes('missing_proc_meminfo'));
 });
+
+test('CLI failure cooldown prevents repeated amd-smi/rocm-smi/nvidia-smi spawns during polling window', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'strata-rx7800xt-cooldown-'));
+  try {
+    const sysRoot = path.join(root, 'sys');
+    const procMeminfoPath = path.join(root, 'meminfo');
+    await writeFile(procMeminfoPath, 'MemTotal:       32768000 kB\nMemAvailable:   24000000 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n');
+
+    let currentMs = Date.parse('2026-12-12T10:00:00.000Z');
+    const calls = [];
+    const reader = createLinuxRocmTelemetryReader({
+      sysRoot,
+      procMeminfoPath,
+      now: () => new Date(currentMs),
+      smiFailureCooldownMs: 30_000,
+      execCommand: async (cmd) => {
+        calls.push(cmd);
+        throw new Error(`${cmd} ENOENT`);
+      },
+    });
+
+    const snap1 = await reader.readSnapshot({ includeSecondaryNvidia: true });
+    assert.deepEqual(calls, ['amd-smi', 'rocm-smi', 'nvidia-smi']);
+    assert.ok(snap1.tprs.anomalies.includes('amd_smi_exec_failed'));
+
+    // Poll again 4 seconds later -> all 3 CLIs must be skipped due to cooldown
+    currentMs += 4_000;
+    const snap2 = await reader.readSnapshot({ includeSecondaryNvidia: true });
+    assert.deepEqual(calls, ['amd-smi', 'rocm-smi', 'nvidia-smi']);
+    assert.ok(snap2.tprs.anomalies.includes('amd_smi_cooldown'));
+
+    // Advance past 30s cooldown -> CLIs are retried once
+    currentMs += 31_000;
+    await reader.readSnapshot({ includeSecondaryNvidia: true });
+    assert.deepEqual(calls, ['amd-smi', 'rocm-smi', 'nvidia-smi', 'amd-smi', 'rocm-smi', 'nvidia-smi']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

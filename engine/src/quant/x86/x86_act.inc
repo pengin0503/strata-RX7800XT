@@ -4,12 +4,17 @@
 void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
-    const int nb = k / QK8_0;
+    const int64_t nb = k / QK8_0;
 
     block_q8_0* STRATA_RESTRICT y = (block_q8_0*) vy;
 
 #if defined(__AVX2__) || defined(__AVX__)
-    for (int i = 0; i < nb; i++) {
+    const __m256 signBit = _mm256_set1_ps( -0.0f );
+#if defined(__AVX2__)
+    const __m256i perm = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
+#endif
+    for (int64_t i = 0; i < nb; i++) {
+        if (i + 4 < nb) _mm_prefetch((const char*) (x + 128), _MM_HINT_T0);
         // Load elements into 4 AVX vectors
         __m256 v0 = _mm256_loadu_ps( x );
         __m256 v1 = _mm256_loadu_ps( x + 8 );
@@ -17,12 +22,10 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         __m256 v3 = _mm256_loadu_ps( x + 24 );
         x += 32;
 
-        // Compute max(abs(e)) for the block
-        const __m256 signBit = _mm256_set1_ps( -0.0f );
-        __m256 maxAbs = _mm256_andnot_ps( signBit, v0 );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v1 ) );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v2 ) );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v3 ) );
+        // Compute max(abs(e)) for the block using balanced 2-deep tree
+        const __m256 m01 = _mm256_max_ps( _mm256_andnot_ps( signBit, v0 ), _mm256_andnot_ps( signBit, v1 ) );
+        const __m256 m23 = _mm256_max_ps( _mm256_andnot_ps( signBit, v2 ), _mm256_andnot_ps( signBit, v3 ) );
+        const __m256 maxAbs = _mm256_max_ps( m01, m23 );
 
         __m128 max4 = _mm_max_ps( _mm256_extractf128_ps( maxAbs, 1 ), _mm256_castps256_ps128( maxAbs ) );
         max4 = _mm_max_ps( max4, _mm_movehl_ps( max4, max4 ) );
@@ -63,7 +66,6 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         // We got our precious signed bytes, but the order is now wrong
         // These AVX2 pack instructions process 16-byte pieces independently
         // The following instruction is fixing the order
-        const __m256i perm = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
         i0 = _mm256_permutevar8x32_epi32( i0, perm );
 
         _mm256_storeu_si256((__m256i *)y[i].qs, i0);
@@ -101,11 +103,16 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
 
 void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(k % QK8_1 == 0);
-    const int nb = k / QK8_1;
+    const int64_t nb = k / QK8_1;
 
     block_q8_1* STRATA_RESTRICT y = (block_q8_1*) vy;
 #if defined(__AVX2__) || defined(__AVX__)
-    for (int i = 0; i < nb; i++) {
+    const __m256 signBit = _mm256_set1_ps( -0.0f );
+#if defined(__AVX2__)
+    const __m256i perm = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
+#endif
+    for (int64_t i = 0; i < nb; i++) {
+        if (i + 4 < nb) _mm_prefetch((const char*) (x + 128), _MM_HINT_T0);
         // Load elements into 4 AVX vectors
         __m256 v0 = _mm256_loadu_ps( x );
         __m256 v1 = _mm256_loadu_ps( x + 8 );
@@ -113,12 +120,10 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         __m256 v3 = _mm256_loadu_ps( x + 24 );
         x += 32;
 
-        // Compute max(abs(e)) for the block
-        const __m256 signBit = _mm256_set1_ps( -0.0f );
-        __m256 maxAbs = _mm256_andnot_ps( signBit, v0 );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v1 ) );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v2 ) );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v3 ) );
+        // Compute max(abs(e)) for the block using balanced 2-deep tree
+        const __m256 m01 = _mm256_max_ps( _mm256_andnot_ps( signBit, v0 ), _mm256_andnot_ps( signBit, v1 ) );
+        const __m256 m23 = _mm256_max_ps( _mm256_andnot_ps( signBit, v2 ), _mm256_andnot_ps( signBit, v3 ) );
+        const __m256 maxAbs = _mm256_max_ps( m01, m23 );
 
         __m128 max4 = _mm_max_ps( _mm256_extractf128_ps( maxAbs, 1 ), _mm256_castps256_ps128( maxAbs ) );
         max4 = _mm_max_ps( max4, _mm_movehl_ps( max4, max4 ) );
@@ -162,7 +167,6 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         // We got our precious signed bytes, but the order is now wrong
         // These AVX2 pack instructions process 16-byte pieces independently
         // The following instruction is fixing the order
-        const __m256i perm = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
         i0 = _mm256_permutevar8x32_epi32( i0, perm );
 
         _mm256_storeu_si256((__m256i *)y[i].qs, i0);

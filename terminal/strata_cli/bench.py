@@ -125,9 +125,10 @@ def _utc_now() -> str:
 
 
 def _percentile(values: list[float], fraction: float) -> float | None:
-    if not values:
+    finite = [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)]
+    if not finite:
         return None
-    ordered = sorted(values)
+    ordered = sorted(finite)
     return round(ordered[max(0, math.ceil(len(ordered) * fraction) - 1)], 4)
 
 
@@ -256,9 +257,9 @@ def _request(root: str, credential: str | None, prompt: str, max_tokens: int,
                     received += len(line)
                     if len(line) > MAX_EVENT_BYTES or received > MAX_RESPONSE_BYTES:
                         raise ValueError("stream exceeded the benchmark size limit")
-                    if not line.startswith(b"data: "):
+                    if not line.startswith(b"data:"):
                         continue
-                    data = line[6:].strip()
+                    data = line[5:].strip()
                     if data == b"[DONE]":
                         done = True
                         break
@@ -317,7 +318,7 @@ def _cancellable_request(root: str, credential: str | None, prompt: str, timeout
     request = urllib.request.Request(root + "/v1/chat/completions",
                                      data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
     started = time.monotonic_ns()
-    result.update({"label": "cancel_target", "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+    result.update({"label": "cancel_target", "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
                    "prompt_characters": len(prompt), "max_tokens": 512, "status": None,
                    "client_closed": False, "first_content_seen": False, "error_code": None})
     try:
@@ -341,12 +342,15 @@ def _cancellable_request(root: str, credential: str | None, prompt: str, timeout
                         if len(line) > MAX_EVENT_BYTES:
                             result["error_code"] = "stream_too_large"
                             return
-                        if line.startswith(b"data: "):
-                            data = line[6:].strip()
+                        if line.startswith(b"data:"):
+                            data = line[5:].strip()
                             if data == b"[DONE]":
                                 result["error_code"] = "ended_before_cancel"
                                 return
                             event = json.loads(data)
+                            if not isinstance(event, dict):
+                                result["error_code"] = "invalid_stream_event"
+                                return
                             first_ns, _, error = _event_result(event, None, None)
                             if error:
                                 result["error_code"] = error
@@ -396,7 +400,7 @@ def _cancel_phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str,
         row = _sample(snapshot)
         for key in ("active", "queued", "waiting", "occupied_slots", "groups"):
             value = row.get(key)
-            if type(value) in (int, float):
+            if type(value) in (int, float) and math.isfinite(value):
                 peaks[key] = max(peaks.get(key, value), value)
         if len(samples) < 120:
             samples.append(row)
@@ -441,6 +445,7 @@ def _cancel_phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str,
     companion_ok = True
     worker = None
     companions = None
+    futures = []
     companions_needed = slots if kind == "cancel_queued" else 1 if kind == "cancel_prefill" else 0
     prompt_read_seen = False
     try:
@@ -566,7 +571,7 @@ def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
         last_sample = sample
         for key in ("active", "queued", "waiting", "occupied_slots", "groups", "admission_rejected"):
             value = sample.get(key)
-            if type(value) in (int, float):
+            if type(value) in (int, float) and math.isfinite(value):
                 peaks[key] = max(peaks.get(key, value), value)
         if len(samples) < sample_cap:
             samples.append(sample)
@@ -591,7 +596,7 @@ def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
     start = time.monotonic()
     requests = []
     try:
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
             futures = []
             start_gate = threading.Event() if kind == "overload" else None
             try:
@@ -619,7 +624,8 @@ def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
     if launches:
         for row in requests:
             # The monotonic clock has meaning only inside this run; expose phase-relative offsets.
-            row["launch_offset_s"] = round((row.pop("_launch_ns") / 1e9) - start, 4)
+            if "_launch_ns" in row:
+                row["launch_offset_s"] = round((row.pop("_launch_ns") / 1e9) - start, 4)
     launch_spread = round((max(launches) - min(launches)) / 1e9, 4) if launches else None
     latencies = [r["latency_s"] for r in requests if r["ok"]]
     ttfts = [r["ttft_s"] for r in requests if r["ok"] and r["ttft_s"] is not None]
@@ -658,7 +664,7 @@ def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
                         "p95_ttft_s": _percentile(ttfts, 0.95),
                         "output_tokens": output_tokens,
                         "output_tok_s": round(output_tokens / elapsed, 3)
-                        if output_tokens is not None and elapsed > 0 else None,
+                        if output_tokens is not None and math.isfinite(elapsed) and elapsed > 0 and math.isfinite(output_tokens / elapsed) else None,
                         "peak_active": peaks.get("active"), "peak_queued": peaks.get("queued"),
                         "peak_waiting": peaks.get("waiting"),
                         "peak_occupied_slots": peaks.get("occupied_slots"), "peak_groups": peaks.get("groups"),
@@ -668,7 +674,12 @@ def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
 def _write_new(path: Path, data: bytes) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        try:
+            stream = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -997,10 +1008,10 @@ def _metric(value: object) -> float | None:
 
 def _change(baseline: object, candidate: object) -> dict:
     old, new = _metric(baseline), _metric(candidate)
+    pct = 100 * (new / old - 1) if old is not None and new is not None and old > 0 else None
     return {"baseline": old, "candidate": new,
             "delta": round(new - old, 4) if old is not None and new is not None else None,
-            "delta_percent": round(100 * (new / old - 1), 2)
-            if old is not None and new is not None and old > 0 else None}
+            "delta_percent": round(pct, 2) if pct is not None and math.isfinite(pct) else None}
 
 
 def compare(baseline: dict, candidate: dict) -> dict:
@@ -1068,8 +1079,10 @@ def compare(baseline: dict, candidate: dict) -> dict:
     for key in ("p95_ttft_s", "p95_latency_s", "output_tok_s"):
         old_values = [phase["metrics"][key]["baseline"] for phase in primary]
         new_values = [phase["metrics"][key]["candidate"] for phase in primary]
-        medians[key] = _change(statistics.median(old_values) if all(x is not None for x in old_values) else None,
-                               statistics.median(new_values) if all(x is not None for x in new_values) else None)
+        old_ok = bool(old_values) and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in old_values)
+        new_ok = bool(new_values) and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in new_values)
+        medians[key] = _change(statistics.median(old_values) if old_ok else None,
+                               statistics.median(new_values) if new_ok else None)
     return {"schema_version": 1, "kind": "strata.serving.benchmark_comparison",
             "suite": baseline["suite"], "model_id": baseline["model_id"],
             "baseline": {"run_id": baseline["run_id"], "condition": baseline.get("condition"),
@@ -1127,7 +1140,7 @@ def format_summary(value: dict) -> str:
              f"Instance {value['instance_id']}  Model {value['model_id']}",
              f"Config match {value.get('profile_running_match', 'unverified')}"]
     for phase in value["phases"]:
-        if phase["kind"] in ("cancel_active", "cancel_queued"):
+        if phase["kind"] in ("cancel_active", "cancel_queued", "cancel_prefill"):
             lines.append(f"{phase['kind']}: {'passed' if phase['passed'] else 'failed'}  "
                          f"companions {shown(phase.get('companion_successful'))}")
         else:
@@ -1142,7 +1155,7 @@ def format_summary(value: dict) -> str:
                          f"unexpected failures {shown(phase.get('failed'))}  "
                          f"rejected delta {shown(phase.get('admission_rejected_delta'))}  "
                          f"timeout delta {shown(phase.get('queue_timeouts_delta'))}")
-        if phase["kind"] in ("cancel_active", "cancel_queued"):
+        if phase["kind"] in ("cancel_active", "cancel_queued", "cancel_prefill"):
             lines.append(f"  target seen {shown(phase.get('target_state_seen'))}  "
                          f"client closed {shown(phase.get('client_closed'))}  "
                          f"disconnect delta {shown(phase.get('client_disconnect_delta'))}  "

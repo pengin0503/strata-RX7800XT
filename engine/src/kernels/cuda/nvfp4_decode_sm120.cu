@@ -363,6 +363,9 @@ __global__ void __launch_bounds__(128) nvfp4_down_tc_sm120_kernel(
 }
 
 bool device_ok() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return false;
+#else
     static std::mutex mu;
     static int cached[32] = {};
     int dev = 0;
@@ -381,6 +384,7 @@ bool device_ok() {
         }
     }
     return cached[dev] == 1;
+#endif
 }
 
 int g_override = -1;
@@ -390,13 +394,14 @@ int g_override = -1;
 void nvfp4_decode_sm120_set_override(int mode) noexcept { g_override = mode; }
 
 bool nvfp4_decode_sm120_available() noexcept {
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_NVFP4_DEC_SM120");
-        if (v == nullptr || v[0] == '\0') return false;   // opt-in: iq_kernels.cu row_dot_20_sub8 + native_down_lds_kernel (use_sub8) is 3-6x faster at DFlash2 E/G=1..4
-        return v[0] != '0';
-    }();
+#if defined(__HIP_PLATFORM_AMD__)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_NVFP4_DEC_SM120");
+    const bool env_on = (v != nullptr && v[0] != '\0' && v[0] != '0');
     const bool on = (g_override >= 0) ? (g_override != 0) : env_on;
     return on && device_ok();
+#endif
 }
 
 bool nvfp4_decode_sm120_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr,

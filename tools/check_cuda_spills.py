@@ -400,9 +400,14 @@ def vendored(key):
 
 
 def find_tools(cuobjdump_hint):
-    """cuobjdump from --cuobjdump or PATH; the demangler beside it (cu++filt), on PATH, or binutils' c++filt."""
+    """cuobjdump from --cuobjdump, PATH, or standard Ubuntu /usr/local/cuda/bin; demangler beside it or on PATH."""
     exe = ".exe" if os.name == "nt" else ""
     cuobjdump = cuobjdump_hint if cuobjdump_hint and os.access(cuobjdump_hint, os.X_OK) else shutil.which("cuobjdump")
+    if cuobjdump is None and os.name != "nt":
+        for std_cand in ("/usr/local/cuda/bin/cuobjdump", "/usr/bin/cuobjdump"):
+            if os.path.isfile(std_cand) and os.access(std_cand, os.X_OK):
+                cuobjdump = std_cand
+                break
     if cuobjdump is None:
         return None, None
     for cand in (os.path.join(os.path.dirname(cuobjdump), "cu++filt" + exe), shutil.which("cu++filt"),
@@ -412,10 +417,21 @@ def find_tools(cuobjdump_hint):
     return cuobjdump, None
 
 
-def resource_usage(cuobjdump, path):
+def resource_usage(cuobjdump, path, timeout=120):
     """[(object, sm, mangled, {REG: n, STACK: n, SHARED: n, LOCAL: n, ...})] for every entry function of every SASS
     image in an archive, an object, a shared library or an executable."""
-    run = subprocess.run([cuobjdump, "--dump-resource-usage", path], capture_output=True, text=True)
+    try:
+        run = subprocess.run(
+            [cuobjdump, "--dump-resource-usage", path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print("check_cuda_spills: cuobjdump failed on %s: %s" % (path, e))
+        return None
     if run.returncode != 0:
         print("check_cuda_spills: cuobjdump failed on %s:\n%s" % (path, (run.stderr or run.stdout).strip()[:2000]))
         return None
@@ -442,7 +458,7 @@ def resource_usage(cuobjdump, path):
             continue
         if func is not None and s.startswith("REG:"):
             cols = {k: int(v) for k, v in re.findall(r"([A-Z]+(?:\[\d+\])?):(\d+)", s)}
-            rows.append((obj, sm, func, cols))
+            rows.append((obj, sm or "unknown", func, cols))
             func = None
     return rows
 
@@ -456,7 +472,19 @@ def demangle(demangler, names):
         return None
     if not names:
         return {}
-    run = subprocess.run([demangler], input="\n".join(names) + "\n", capture_output=True, text=True)
+    try:
+        run = subprocess.run(
+            [demangler],
+            input="\n".join(names) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print("check_cuda_spills: %s failed: %s" % (demangler, e))
+        return None
     out = run.stdout.splitlines()
     if run.returncode != 0:
         print("check_cuda_spills: %s exited %d:\n%s" % (demangler, run.returncode,
@@ -607,7 +635,14 @@ def check(path, rows, names, baseline=None, seen=None, verbose=False):
 def toolkit_line(cuobjdump):
     """The last line of `cuobjdump --version` (the toolkit release), for the baseline's "measured_with"."""
     try:
-        run = subprocess.run([cuobjdump, "--version"], capture_output=True, text=True, timeout=30)
+        run = subprocess.run(
+            [cuobjdump, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
         lines = [l.strip() for l in run.stdout.splitlines() if l.strip()]
         return lines[-1] if lines else "unknown"
     except (OSError, subprocess.SubprocessError):
@@ -615,6 +650,13 @@ def toolkit_line(cuobjdump):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     ap = argparse.ArgumentParser()
     ap.add_argument("library", nargs="+", help="a static library, object, shared library or executable with SASS")
     ap.add_argument("--list", action="store_true", help="print every kernel on every sm_ as CSV, judge nothing")

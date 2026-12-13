@@ -1,0 +1,205 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-10",
+  "purpose": "Machine-readable execution DAG for agy (Neon) on Ubuntu 24.04.5 LTS + ROCm 10.2 + RX 7800 XT (gfx1101).",
+  "nodes": [
+    {
+      "id": "N0_MERGE_PR25",
+      "phase": "prep",
+      "requires_real_hw": false,
+      "depends_on": [],
+      "parallel_group": "G0",
+      "summary": "Merge PR #25 (feat/phase-c-stage4-hardware-free, CI green) into rx7800xt-opt.",
+      "target_files": [
+        "app/host/src/lib/mixServeDesktopBridge.mjs",
+        "app/host/src/components/rx7800xt/Rx7800XtMixDesktopBar.tsx",
+        "app/host/src/components/rx7800xt/Rx7800XtThinkingPanel.tsx",
+        "app/host/src/components/rx7800xt/Rx7800XtContextRing.tsx"
+      ],
+      "verify": ["python3 tools/ci_hardware_free_all.py"],
+      "pass_gate": "all_hardware_free_tests_pass"
+    },
+    {
+      "id": "N1_FIX_SERVER_IMPORT_RANDOM",
+      "phase": "hotfix",
+      "requires_real_hw": false,
+      "depends_on": ["N0_MERGE_PR25"],
+      "parallel_group": "G1",
+      "summary": "Add missing import random in terminal/serve/server.py (fixes HTTP 500 when temperature > 0 and seed is None).",
+      "target_files": ["terminal/serve/server.py"],
+      "verify": ["pytest -q terminal/serve/test_internal_error_500.py"],
+      "pass_gate": "zero_http_500_on_temp_gt_0_seed_none"
+    },
+    {
+      "id": "N2_DESKTOP_FINAL_3_HOOKUPS",
+      "phase": "desktop",
+      "requires_real_hw": false,
+      "depends_on": ["N0_MERGE_PR25"],
+      "parallel_group": "G1",
+      "summary": "Wire last-loaded model persistence/reload in NativeModels.tsx + ChatModelPicker.tsx, mount Rx7800XtThinkingPanel in ReasoningBlock.tsx, and provide Ubuntu .desktop launcher.",
+      "target_files": [
+        "app/host/src/components/NativeModels.tsx",
+        "app/host/src/components/ChatModelPicker.tsx",
+        "app/host/src/components/ReasoningBlock.tsx",
+        "app/host/src/lib/store.ts"
+      ],
+      "verify": [
+        "node --test tests/rx7800xt-*.test.mjs",
+        "python3 tools/ci_hardware_free_all.py"
+      ],
+      "pass_gate": "desktop_tests_green_and_reload_persisted"
+    },
+    {
+      "id": "N3_SERVE_MIX_ADAPTER_WIRING",
+      "phase": "serve",
+      "requires_real_hw": false,
+      "depends_on": ["N1_FIX_SERVER_IMPORT_RANDOM"],
+      "parallel_group": "G2",
+      "summary": "Connect mix_serve_adapter.py into terminal/serve/server_parts/engines.py and http_api.py; enforce strict prefix-extension check for RESUME n.",
+      "target_files": [
+        "terminal/serve/server_parts/engines.py",
+        "terminal/serve/server_parts/http_api.py",
+        "terminal/serve/server.py"
+      ],
+      "verify": [
+        "pytest -q tests/test_mix_serve_adapter.py tests/test_mix_serve_desktop_parity.py"
+      ],
+      "pass_gate": "adapter_and_resume_guard_tests_pass"
+    },
+    {
+      "id": "N4_UBUNTU_COLDSTART_BASELINE",
+      "phase": "real_hw_bringup",
+      "requires_real_hw": true,
+      "depends_on": ["N0_MERGE_PR25"],
+      "parallel_group": "G2",
+      "summary": "Run ROCm 10.2 env doctor, 0-SSD sysctl check, and lock Ubuntu baseline (Code/JA decode + 16K prefill + peak VRAM + 0-SSD).",
+      "target_files": [
+        "tools/ROCM-ENV-DOCTOR-LINUX.sh",
+        "tools/ZERO-SPILL-AUDIT-LINUX.sh",
+        "tools/BENCH-XESTRATA-MIX-S-AB.sh"
+      ],
+      "verify": [
+        "bash tools/ROCM-ENV-DOCTOR-LINUX.sh",
+        "bash tools/ZERO-SPILL-AUDIT-LINUX.sh",
+        "bash tools/BENCH-XESTRATA-MIX-S-AB.sh"
+      ],
+      "pass_gate": "pswpin_delta==0 && pswpout_delta==0 && peak_vram<=safe_ceiling"
+    },
+    {
+      "id": "N5_TRACK1_PREFILL_WMMA_LDS",
+      "phase": "phase_c_prefill",
+      "requires_real_hw": true,
+      "depends_on": ["N4_UBUNTU_COLDSTART_BASELINE"],
+      "parallel_group": "G3",
+      "summary": "Implement dynamic prefill chunk cap + on-the-fly LDS dequant (BK+8=40 halfs bank-conflict-free) + 64x32 RDNA3 WMMA prefill GEMM.",
+      "target_files": [
+        "engine/src/prefill/prefill.cpp",
+        "engine/src/prefill/wmma_gemm.cu",
+        "engine/src/prefill/gemm.cu",
+        "engine/src/prefill/prefill_env_config.hpp"
+      ],
+      "verify": [
+        "bash tools/BENCH-XESTRATA-MIX-S-AB.sh",
+        "python3 tools/agy_kld_regression_guard.py",
+        "bash tools/LINUX-LONGCTX-NEEDLE-BENCH.sh"
+      ],
+      "pass_gate": "prefill_16k>=3000_tok_s && delta_kld<=0.005 && needle==3/3 && zero_ssd",
+      "rollback_trigger": "delta_kld>0.005 || peak_vram>safe_ceiling || prefill_regression"
+    },
+    {
+      "id": "N6_TRACK3_GDN_FUSION_CHUNKED",
+      "phase": "phase_c_gdn",
+      "requires_real_hw": true,
+      "depends_on": ["N4_UBUNTU_COLDSTART_BASELINE"],
+      "parallel_group": "G3",
+      "summary": "Reduce GDN launches (53->39) and evaluate chunked BF16 / channels-major GDN on gfx1101.",
+      "target_files": [
+        "engine/src/prefill/gdn_chunk.cu",
+        "engine/src/prefill/gdn_tc.cuh",
+        "engine/src/prefill/gdn_wmma12.inc"
+      ],
+      "verify": [
+        "bash tools/BENCH-XESTRATA-MIX-S-AB.sh",
+        "python3 tools/agy_kld_regression_guard.py"
+      ],
+      "pass_gate": "gdn_launch_count<=39 && delta_kld<=0.005 && net_tok_s_gain>0"
+    },
+    {
+      "id": "N7_TRACK4_MOE_MMQ_DEDUP",
+      "phase": "phase_c_moe",
+      "requires_real_hw": true,
+      "depends_on": ["N4_UBUNTU_COLDSTART_BASELINE"],
+      "parallel_group": "G3",
+      "summary": "Optimize MoE MMQ/tiling and T=1..8 expert dedup for 60 CU / 64 MiB MALL locality.",
+      "target_files": [
+        "engine/src/prefill/moe_fused.cu",
+        "engine/src/prefill/moe_fused_iq.cu",
+        "engine/src/prefill/mmq_resident_sort.hpp",
+        "engine/src/core/expert_source.cpp"
+      ],
+      "verify": [
+        "bash tools/BENCH-XESTRATA-MIX-S-AB.sh",
+        "python3 tools/agy_kld_regression_guard.py"
+      ],
+      "pass_gate": "moe_stage_latency_down && delta_kld<=0.005 && zero_ssd"
+    },
+    {
+      "id": "N8_TRACK5_60CU_AUTOTUNER",
+      "phase": "phase_c_decode",
+      "requires_real_hw": true,
+      "depends_on": ["N5_TRACK1_PREFILL_WMMA_LDS", "N7_TRACK4_MOE_MMQ_DEDUP"],
+      "parallel_group": "G4",
+      "summary": "Per-shape 60-CU grid/tile autotuner eliminating experts.gate_up 1.07 WG/CU tail effect.",
+      "target_files": [
+        "engine/src/core/arch_defaults.cpp",
+        "engine/src/prefill/hipblaslt_tuning.hpp",
+        "engine/src/prefill/rocblas_tuning.hpp"
+      ],
+      "verify": [
+        "bash tools/TUNE-HIPBLASLT-SAFE-LINUX.sh",
+        "bash tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh"
+      ],
+      "pass_gate": "wg_per_cu_tail_eliminated && sustained_10m_stable && zero_ssd"
+    },
+    {
+      "id": "N9_TRACK6_COMPOSITE_DRAFTER_AND_THINK_GUARD",
+      "phase": "phase_c_spec",
+      "requires_real_hw": true,
+      "depends_on": ["N8_TRACK5_60CU_AUTOTUNER"],
+      "parallel_group": "G5",
+      "summary": "Tune MTP + Auto-SAM/suffix-v3 + DFlash2 cost model, enforce temperature>0 rejection sampling, and verify <think> loop guard.",
+      "target_files": [
+        "engine/src/core/mtp.cpp",
+        "engine/src/core/dflash2.cpp",
+        "engine/src/core/verify.cpp",
+        "engine/src/spec/draft_policy.cpp",
+        "engine/src/spec/suffix_drafter.cpp",
+        "terminal/serve/thinking_budget_v2.py"
+      ],
+      "verify": [
+        "python3 tools/rocm_verify_window_profiler.py",
+        "python3 tools/think_budget_sweep.py"
+      ],
+      "pass_gate": "net_decode_gain_ja_and_code && exact_rejection_sampling && zero_think_loops"
+    },
+    {
+      "id": "N10_TRACK7_256K_QSA_AND_HIPGRAPH_GATE",
+      "phase": "phase_c_longctx",
+      "requires_real_hw": true,
+      "depends_on": ["N9_TRACK6_COMPOSITE_DRAFTER_AND_THINK_GUARD"],
+      "parallel_group": "G6",
+      "summary": "Validate 192K/256K k8v4 (7.68 MiB/1K) + dynamic prefill chunk + QSA + Ubuntu STRATA_HIP_GRAPH A/B gate.",
+      "target_files": [
+        "engine/src/prefill/prefill.cpp",
+        "engine/src/prefill/qsa_nr_parity.cu",
+        "tools/ROCM-HIPGRAPH-AB-LINUX.sh"
+      ],
+      "verify": [
+        "bash tools/LINUX-LONGCTX-NEEDLE-BENCH.sh",
+        "bash tools/ROCM-HIPGRAPH-AB-LINUX.sh",
+        "bash tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh"
+      ],
+      "pass_gate": "needle==3/3_at_192k_256k && peak_vram<=safe_ceiling && zero_ssd"
+    }
+  ]
+}

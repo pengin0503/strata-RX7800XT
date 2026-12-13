@@ -1,4 +1,5 @@
 #!/bin/sh
+set -eu
 # Benchmark this Strata install the way it is used and write a report you can share (docs/COMMUNITY_BENCHMARKS.md).
 # It starts the model with your settings (or uses the one already running), takes about 10 minutes and changes nothing.
 # Options: --clients 4 (several requests at once), --long (a 32K prompt), --compare <older results folder>.

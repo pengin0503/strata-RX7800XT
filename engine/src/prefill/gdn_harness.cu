@@ -160,7 +160,14 @@ struct RunOut {
 RunOut run_path(Dev& d, const Args& a, const std::vector<int64_t>& calls, int path, bool timed, bool download) {
     RunOut r;
     r.path = path;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream create");
+    ck(cudaMemcpyAsync(d.state, d.state0, (kStateFloats + (size_t) C * 3) * 4, cudaMemcpyDeviceToDevice, st), "reset state");
+#else
+    cudaStream_t st = nullptr;
     ck(cudaMemcpy(d.state, d.state0, (kStateFloats + (size_t) C * 3) * 4, cudaMemcpyDeviceToDevice), "reset state");
+#endif
     float* conv_hist = d.state + kStateFloats;
     sp::GdnProbe probe;
     probe.any_sms = a.any_sms;
@@ -175,20 +182,20 @@ RunOut run_path(Dev& d, const Args& a, const std::vector<int64_t>& calls, int pa
     int64_t t0 = 0;
     size_t ci = 0;
     for (int64_t T : calls) {
-        if (timed) ck(cudaEventRecord(ev[ci * 4]), "ev");
-        sp::gdn_gates(d.ab + t0 * 2 * HV, d.dt, d.ssm_a, d.gate, d.beta, T, nullptr);
-        if (timed) ck(cudaEventRecord(ev[ci * 4 + 1]), "ev");
-        sp::gdn_conv(conv_hist, d.qkv + t0 * C, d.conv_w, d.h, T, EPS, nullptr);
-        if (timed) ck(cudaEventRecord(ev[ci * 4 + 2]), "ev");
+        if (timed) ck(cudaEventRecord(ev[ci * 4], st), "ev");
+        sp::gdn_gates(d.ab + t0 * 2 * HV, d.dt, d.ssm_a, d.gate, d.beta, T, st);
+        if (timed) ck(cudaEventRecord(ev[ci * 4 + 1], st), "ev");
+        sp::gdn_conv(conv_hist, d.qkv + t0 * C, d.conv_w, d.h, T, EPS, st);
+        if (timed) ck(cudaEventRecord(ev[ci * 4 + 2], st), "ev");
         probe.force = path;
-        sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, nullptr, d.ld16);
+        sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, st, d.ld16);
         if (probe.selected == sp::kGdnNone && a.fallback_incumbent && path != a.incumbent) {
             probe.force = a.incumbent;
-            sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, nullptr, d.ld16);
-            if (probe.selected == sp::kGdnNone) probe.force = sp::kGdnPipe, sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, nullptr, d.ld16);
+            sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, st, d.ld16);
+            if (probe.selected == sp::kGdnNone) probe.force = sp::kGdnPipe, sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, st, d.ld16);
             ++r.fallback_calls;
         }
-        if (timed) ck(cudaEventRecord(ev[ci * 4 + 3]), "ev");
+        if (timed) ck(cudaEventRecord(ev[ci * 4 + 3], st), "ev");
         if (probe.selected == sp::kGdnNone) {
             r.eligible = false;
             r.reason = std::string("call of ") + std::to_string((long long) T) + " tokens: " + probe.reason;
@@ -203,7 +210,12 @@ RunOut run_path(Dev& d, const Args& a, const std::vector<int64_t>& calls, int pa
         t0 += T;
         ++ci;
     }
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    ck(cudaStreamSynchronize(st), "run_path stream sync");
+    ck(cudaStreamDestroy(st), "stream destroy");
+#else
     ck(cudaDeviceSynchronize(), "run_path sync");
+#endif
     sp::gdn_probe_install(nullptr);
     if (timed && r.eligible)
         for (size_t i = 0; i < ci; ++i) {
@@ -293,6 +305,10 @@ void json_line(const Args& a, const char* kind, const char* fixture, int64_t T, 
 int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cudaDeviceProp& pr) {
     const int64_t T = spec.T;
     const std::vector<int64_t> calls = plan_calls(T, a);
+    if (calls.empty()) {
+        std::fprintf(stderr, "empty call plan for T=%lld\n", (long long) T);
+        return 1;
+    }
     int64_t cmax = 0;
     for (auto c : calls) cmax = std::max(cmax, c);
     Fixture f = make_fixture(spec);
@@ -337,6 +353,8 @@ int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cu
                 }
             }
     }
+    const bool have_ref = a.parity && a.ref;
+    const Cmp ir = have_ref ? vs_ref(inc, ref, T) : Cmp{};
     std::printf("%-8s %-6s %-9s %9s %9s %9s %9s  %-34s %s\n", "path", "elig", "bitwise", "ref_y", "ref_state", "inc_y", "inc_state", "ms gates/conv/rec (mean)", "ran");
     for (int p : order) {
         RunOut& r = runs[p];
@@ -347,7 +365,6 @@ int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cu
             continue;
         }
         Cmp cr{}, ci{};
-        const bool have_ref = a.parity && a.ref;
         if (have_ref) cr = vs_ref(r, ref, T);
         ci = vs_incumbent(r, inc, T);
         const bool exact = r.y16 == inc.y16 && std::memcmp(r.state.data(), inc.state.data(), (kStateFloats + C * 3) * 4) == 0;
@@ -357,7 +374,6 @@ int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cu
         // verdict: finite, history exact, and not worse than max(floor, 3 x the incumbent's own error vs the oracle)
         const char* verdict = "PASS";
         if (have_ref) {
-            const Cmp ir = vs_ref(inc, ref, T);
             const double ys = std::max(2e-3, 3 * ir.y_nmax), ss = std::max(1e-4, 3 * ir.s_nmax);
             if (cr.nonfinite || !hist_ok) verdict = "FAIL-nonfinite-or-history";
             else if (cr.y_nmax > ys) verdict = "FAIL-output-vs-oracle";
@@ -393,7 +409,11 @@ int main(int argc, char** argv) {
         std::string k = argv[i];
         auto val = [&]() -> const char* { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", k.c_str()); std::exit(2); } return argv[++i]; };
         if (k == "--T") { a.Ts = parse_list(val()); }
-        else if (k == "--chunk") a.chunk = parse_list(val())[0];
+        else if (k == "--chunk") {
+            auto v = parse_list(val());
+            if (v.empty() || v[0] <= 0) { std::fprintf(stderr, "bad --chunk (must be > 0)\n"); return 2; }
+            a.chunk = v[0];
+        }
         else if (k == "--cuts") a.cuts = parse_list(val());
         else if (k == "--paths") {
             paths_given = true;
@@ -412,15 +432,25 @@ int main(int argc, char** argv) {
         else if (k == "--no-parity") a.parity = false;
         else if (k == "--bench") a.bench = true;
         else if (k == "--no-ref") a.ref = false;
-        else if (k == "--ref-heads") { a.ref_heads.clear(); for (auto x : parse_list(val())) a.ref_heads.push_back((int) x); }
+        else if (k == "--ref-heads") {
+            a.ref_heads.clear();
+            for (auto x : parse_list(val())) {
+                if (x < 0 || x >= HV) { std::fprintf(stderr, "bad --ref-heads %lld (must be in [0, %d))\n", (long long) x, HV); return 2; }
+                a.ref_heads.push_back((int) x);
+            }
+        }
         else if (k == "--reps") a.reps = std::atoi(val());
         else if (k == "--warmup") a.warmup = std::atoi(val());
         else if (k == "--any-sms") a.any_sms = true;
         else if (k == "--gsb") a.gsb = std::atoi(val());
         else if (k == "--tiles") a.tiles = std::atoi(val());
         else if (k == "--fallback-incumbent") a.fallback_incumbent = true;
-        else if (k == "--ld16") a.ld16 = parse_list(val())[0];
-        else if (k == "--state") a.fx.state = argv[++i];
+        else if (k == "--ld16") {
+            auto v = parse_list(val());
+            if (v.empty() || v[0] < 0) { std::fprintf(stderr, "bad --ld16\n"); return 2; }
+            a.ld16 = v[0];
+        }
+        else if (k == "--state") a.fx.state = val();
         else if (k == "--v-scale") a.fx.v_scale = (float) std::atof(val());
         else if (k == "--gate-scale") a.fx.gate_scale = (float) std::atof(val());
         else if (k == "--coherent-keys") a.fx.coherent_keys = true;
@@ -436,6 +466,13 @@ int main(int argc, char** argv) {
         }
     }
     if (a.Ts.empty()) a.Ts = {a.T};
+    for (int64_t t : a.Ts) {
+        if (t <= 0) { std::fprintf(stderr, "bad --T (must be > 0)\n"); return 2; }
+    }
+    for (int64_t c : a.cuts) {
+        if (c <= 0) { std::fprintf(stderr, "bad --cuts (values must be > 0)\n"); return 2; }
+    }
+    if (a.reps <= 0 || a.warmup < 0) { std::fprintf(stderr, "bad --reps / --warmup\n"); return 2; }
     if (!paths_given) a.paths = {sp::kGdnAuto, sp::kGdnKeyHead, sp::kGdnPipe, sp::kGdnChunked, sp::kGdnTc, sp::kGdnTcSplit};
     if (a.incumbent < 0) { std::fprintf(stderr, "bad --incumbent\n"); return 2; }
     int dev = 0;
@@ -447,7 +484,7 @@ int main(int argc, char** argv) {
     cudaRuntimeGetVersion(&rt);
     std::printf("gdn_harness sha=%s device=%s sms=%d cc=%d.%d driver=%d runtime=%d smem_optin=%zu\n", GDN_HARNESS_SHA, pr.name,
                 pr.multiProcessorCount, pr.major, pr.minor, drv, rt, (size_t) pr.sharedMemPerBlockOptin);
-    for (const char* e : {"STRATA_GDN_CHUNKED", "STRATA_GDN_TC", "STRATA_GDN_KEYHEAD", "STRATA_GDN_PIPELINE", "STRATA_GDN_REC_WARP",
+    for (const char* e : {"STRATA_GDN_CHUNK", "STRATA_GDN_CHUNKED", "STRATA_GDN_TC", "STRATA_GDN_KEYHEAD", "STRATA_GDN_PIPELINE", "STRATA_GDN_REC_WARP",
                           "STRATA_GDN_CONVL2", "STRATA_GDN_CONV_SERIAL", "STRATA_GDN_REC_HEADS", "STRATA_PF_PAD"})
         if (const char* v = std::getenv(e)) std::printf("env %s=%s\n", e, v);
     int fails = 0;

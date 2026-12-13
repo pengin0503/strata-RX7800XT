@@ -24,6 +24,10 @@ def _load_server_intel():
     return mod
 
 
+_SERVER_INTEL_PATH = REPO / "engine" / "sycl" / "serve" / "server_intel.py"
+
+
+@unittest.skipUnless(_SERVER_INTEL_PATH.exists(), "engine/sycl/serve/server_intel.py not present in this fork")
 class TestIntelServeSamplingKeys(unittest.TestCase):
     def setUp(self):
         self._orig_pump = S.StrataEngine.__dict__["_pump"]

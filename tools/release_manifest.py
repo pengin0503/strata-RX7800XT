@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import doc_pages  # noqa: E402
@@ -54,6 +55,34 @@ LINES = [
     ("tools/packaging/ENGINE-COMPONENT.md", r'"name": "strata-engine", "version": "' + V + '"', ["engine_version"]),
     ("tools/packaging/ENGINE-COMPONENT.md", r"package_engine.py --src <build folder> --backend cuda --version " + V, ["engine_version"]),
 ]
+
+
+def _atomic_write_text(path, text):
+    parent = os.path.dirname(path) or "."
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=parent,
+            prefix="." + os.path.basename(path) + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(text)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def load():
@@ -112,14 +141,14 @@ def write(manifest):
             if page == rel_path:
                 new = rewrite(new, regex, keys, manifest)
         if new != text:
-            with open(os.path.join(ROOT, rel_path), "w", encoding="utf-8", newline="") as f:
-                f.write(new)
+            _atomic_write_text(os.path.join(ROOT, rel_path), new)
             changed.append(rel_path)
     return changed
 
 
 def _vkey(version):
-    return tuple(int(p) for p in str(version).split("."))
+    parts = re.findall(r"\d+", str(version))
+    return tuple(int(p) for p in parts) if parts else (0,)
 
 
 def check(manifest):
@@ -144,7 +173,7 @@ def check(manifest):
             carried = bool(manifest.get("engines_from")) \
                 and _vkey(manifest["control_version"]) > _vkey(want) \
                 and any(a.startswith("strata-engine-%s-" % want) for a in manifest["assets"])
-            if found != manifest["control_version"] or not (found == want or found.startswith(want + ".") or carried):
+            if found is None or found != manifest["control_version"] or not (found == want or found.startswith(want + ".") or carried):
                 problems.append("%s says %s, docs/data/release.json %s is %s (control_version %s)" % (where, found, key, want, manifest["control_version"]))
         elif found != want:
             problems.append("%s says %s, docs/data/release.json %s is %s" % (where, found, key, want))
@@ -166,6 +195,8 @@ def check(manifest):
         text = read(page)
         matches = list(re.finditer(regex, text, re.M))
         if not matches:
+            if page == "AGENTS.md" and "No GitHub Releases or tags" in text:
+                continue
             problems.append("%s: the version-line rule /%s/ matches nothing (line reworded? update LINES in tools/release_manifest.py)" % (page, regex[:50]))
         for m in matches:
             line = text.count("\n", 0, m.start()) + 1
@@ -176,6 +207,8 @@ def check(manifest):
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--check", action="store_true")

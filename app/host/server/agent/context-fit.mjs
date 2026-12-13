@@ -14,7 +14,10 @@ export const REPLY_FLOOR = 4096;
 /** A message shorter than this many characters cannot matter to a window of 8K or more, so it is not even counted. */
 export const COUNT_ABOVE_CHARS = 3000;
 
-export const replyRoom = window => Math.max(512, Math.min(REPLY_FLOOR, Math.floor(window / 8)));
+export const replyRoom = window => {
+  const w = Number.isFinite(window) && window > 0 ? Math.floor(window) : 0;
+  return Math.max(512, Math.min(REPLY_FLOOR, Math.floor(w / 8)));
+};
 
 /**
  * @param {{window:number, pressure?:number, base?:number, messageTokens:number, threshold?:number}} input
@@ -23,15 +26,18 @@ export const replyRoom = window => Math.max(512, Math.min(REPLY_FLOOR, Math.floo
  *   be sent on top of a chat already near the threshold (2026-10-22: 54K of 64K held by the time it was looked at): summarise first.
  * @returns {{action:'send'|'summarize'|'too-large', room:number, needs:number}}
  */
-export function decideFit({ window, pressure = 0, base: given = BASE_TOKENS, messageTokens, threshold = 0 }) {
+export function decideFit({ window, pressure = 0, base: given = BASE_TOKENS, messageTokens, threshold = 0 } = {}) {
+  if (!Number.isFinite(window) || !(window > 0) || !Number.isFinite(messageTokens) || !(messageTokens >= 0)) return { action: 'send', room: Infinity, needs: 0 };
+  const p = Number.isFinite(pressure) && pressure > 0 ? pressure : 0;
+  const g = Number.isFinite(given) && given >= 0 ? given : BASE_TOKENS;
+  const t = Number.isFinite(threshold) && threshold > 0 ? threshold : 0;
   const reply = replyRoom(window);
-  const base = Math.min(given, Math.floor(window * 0.6));   // on a small window the first prompt cannot be what the window is made of
+  const base = Math.min(g, Math.floor(window * 0.6));   // on a small window the first prompt cannot be what the window is made of
   // A chat holds at least what an empty one does (the system prompt and the tools), so a new chat is not counted as empty.
-  const needs = Math.max(pressure, base) + messageTokens + reply;
-  if (!(window > 0) || !(messageTokens >= 0)) return { action: 'send', room: Infinity, needs: 0 };
+  const needs = Math.max(p, base) + messageTokens + reply;
   if (needs <= window) {
-    const worthIt = pressure > base + window * 0.1;   // older messages worth summarising: more than a tenth of the window beyond the first prompt
-    if (threshold > 0 && worthIt && pressure + messageTokens > threshold) return { action: 'summarize', room: window - needs, needs, why: 'threshold' };
+    const worthIt = p > base + window * 0.1;   // older messages worth summarising: more than a tenth of the window beyond the first prompt
+    if (t > 0 && worthIt && p + messageTokens > t) return { action: 'summarize', room: window - needs, needs, why: 'threshold' };
     return { action: 'send', room: window - needs, needs };
   }
   // Not as it stands. Does the message fit in an otherwise empty chat (only the system prompt and the tools before it)?
@@ -43,19 +49,27 @@ export function decideFit({ window, pressure = 0, base: given = BASE_TOKENS, mes
  * The model server's count of a text (its tokenizer and chat template), through its Anthropic-style count endpoint.
  * Returns the number, or null when it cannot be had (an old engine, a server that is busy, a timeout): then nothing is blocked.
  */
-export async function countTokens({ baseUrl, key = '', model = '', text, fetchImpl = fetch, timeoutMs = 8000 }) {
+export async function countTokens({ baseUrl, key = '', model = '', text, fetchImpl = fetch, timeoutMs = 8000 } = {}) {
+  const root = String(baseUrl ?? '').replace(/\/v1\/?$/, '').replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(root)) return null;
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 8000;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  timer.unref?.();
   try {
-    const root = String(baseUrl ?? '').replace(/\/v1\/?$/, '').replace(/\/$/, '');
     const res = await fetchImpl(`${root}/v1/messages/count_tokens`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}`, 'x-api-key': key } : {}) },
-      body: JSON.stringify({ model, messages: [{ role: 'user', content: String(text) }] }),
-      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: String(text ?? '') }] }),
+      signal: ac.signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
     const n = Number((await res.json())?.input_tokens);
     return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
-  } catch { return null; }
+  } catch { return null; } finally { clearTimeout(timer); }
 }
 
 /** The plain sentences (also in the interface catalog in all nine languages). `{0}` slots are filled by the page. */
@@ -74,10 +88,10 @@ export const FIT_TEXT = Object.freeze({
   compactFailed: 'The older messages could not be summarized right now. Try again in a moment, or start a new chat.',
   compactBusy: 'This chat is still working. Stop it or wait for it to finish, then try again.',
 });
-export const fill = (template, values = []) => String(template).replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? ''));
+export const fill = (template, values = []) => String(template).replace(/\{(\d+)\}/g, (_, i) => String(values?.[Number(i)] ?? ''));
 
 /** A number with thousands separators, the way the page writes it. */
-export const grouped = n => Math.round(n).toLocaleString('en-US');
+export const grouped = n => (Number.isFinite(n) ? Math.round(n) : 0).toLocaleString('en-US');
 
 /**
  * The two ways to send a message that is too large.
@@ -86,14 +100,17 @@ export const grouped = n => Math.round(n).toLocaleString('en-US');
  * @param {{text:string, mode:'file'|'preview', tokens:number, window:number, pressure?:number, base?:number, path?:string}} input
  * @returns {{message:string, kept:number}}
  */
-export function oversizedReplacement({ text, mode, tokens, window, pressure = 0, base = BASE_TOKENS, path = '' }) {
-  const t = String(text);
-  const charsPerToken = tokens > 0 ? Math.max(0.8, t.length / tokens) : 3;
+export function oversizedReplacement({ text, mode, tokens, window, pressure = 0, base = BASE_TOKENS, path = '' } = {}) {
+  const t = String(text ?? '');
+  const charsPerToken = Number.isFinite(tokens) && tokens > 0 ? Math.max(0.8, t.length / tokens) : 3;
   if (mode === 'file') {
     const start = t.slice(0, 1200).trimEnd();
     return { kept: start.length, message: `My message was too long to send in the chat, so I saved it as a file: ${path}\n\nIt starts like this:\n\n${start}\n\n[the rest is in the file]\n\nPlease read the file in parts (it is long) and then do what my message asks.` };
   }
-  const room = Math.max(1000, Math.floor((window - Math.max(pressure, base) - replyRoom(window)) * 0.7));
+  const w = Number.isFinite(window) && window > 0 ? window : 32768;
+  const p = Number.isFinite(pressure) && pressure > 0 ? pressure : 0;
+  const b = Number.isFinite(base) && base >= 0 ? base : BASE_TOKENS;
+  const room = Math.max(1000, Math.floor((w - Math.max(p, b) - replyRoom(w)) * 0.7));
   const keep = Math.max(500, Math.floor(room * charsPerToken * 0.9));
   const head = Math.ceil(keep * 0.7), tail = keep - head;
   const left = Math.max(0, t.length - head - tail);

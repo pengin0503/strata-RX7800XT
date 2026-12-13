@@ -40,10 +40,19 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_qsa RDNA3/RDNA4 path requir
 #endif
 
 __device__ __forceinline__ float warp_sum(float value) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x168, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x164, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x162, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x161, 0xF, 0xF, false));
+    return value;
+#else
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
         value += __shfl_xor_sync(kWarpFullMask, value, offset, 32);
     return value;
+#endif
 }
 
 template <int BlockSize, bool Grouped>
@@ -64,11 +73,13 @@ __global__ void norm_kernel(const float* input, const float* __restrict__ gamma,
     __shared__ float sums[32];
     static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes, "native_qsa norm_kernel LDS exceeds gfx1101 64 KB/CU");
     partial = warp_sum(partial);
-    const int lane = tid & 31;
-    if (lane == 0) sums[tid >> 5] = partial;
-    // All reads of input precede this barrier, allowing exact in-place use.
-    __syncthreads();
-    partial = warp_sum(lane < (BlockSize / 32) ? sums[lane] : 0.0f);
+    if constexpr (BlockSize > 32) {
+        const int lane = tid & 31;
+        if (lane == 0) sums[tid >> 5] = partial;
+        // All reads of input precede this barrier, allowing exact in-place use.
+        __syncthreads();
+        partial = warp_sum(lane < (BlockSize / 32) ? sums[lane] : 0.0f);
+    }
     const float denom = (isfinite(partial) && partial >= 0.0f) ? (partial / n_cols + epsilon) : epsilon;
     const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
     for (std::size_t col = std::size_t(tid); col < cols; col += BlockSize)

@@ -1,5 +1,6 @@
-// Single-Flight WDDM VRAM Mutual-Exclusion Supervisor (Default OFF)
-// Hardware target: Windows 11 + RX 7800 XT (16 GB VRAM / 15,408 MiB WDDM budget / 14,848 MiB Safe HIP Cap) + 32 GB DDR5
+// Single-Flight WDDM / ROCm+CUDA VRAM Mutual-Exclusion Supervisor (Default OFF)
+// Hardware target: Windows 11 / Ubuntu 24.04.5 LTS + RX 7800 XT (16 GB VRAM / 15,408 MiB WDDM budget / 14,848 MiB Safe HIP Cap)
+//                  + optional secondary NVIDIA RTX 3060 (12 GB VRAM / 11,264 MiB Safe CUDA Cap) + 32 GB DDR5
 // Invariants:
 //   - Gated behind STRATA_WDDM_VRAM_SUPERVISOR=1 (default OFF -> zero overhead, zero child helpers)
 //   - Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) prevents orphaned GPU workers on host crash
@@ -7,13 +8,17 @@
 //   - Qwen4-only PLaMo 3 Translate 2B sidecar auto-stop whenever switching to Gemma 4 / non-Qwen4
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 
 const MIB = 1024 * 1024;
+const SUBPROCESS_TIMEOUT_MS = 5000;
+const SUBPROCESS_MAX_BUFFER = 4 * 1024 * 1024;
 
 export const RX7800XT_TOTAL_VRAM_MIB = 16384;
 export const RX7800XT_WDDM_BUDGET_MIB = 15408;
 export const RX7800XT_SAFE_HIP_CAP_MIB = 14848;
+export const RTX3060_TOTAL_VRAM_MIB = 12288;
+export const RTX3060_SAFE_CUDA_CAP_MIB = 11264;
 
 export const JOB_BRIDGE_CS = `
 using System;
@@ -68,12 +73,25 @@ public static class StrataJobBridge {
 }`;
 
 function sanitizeNonNegative(value, fallback = 0) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean' || typeof value === 'symbol') {
+    return fallback;
+  }
   const num = Number(value);
   return Number.isFinite(num) && num >= 0 ? num : fallback;
 }
 
+function parseStrictNonNegative(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean' || typeof value === 'symbol') {
+    return null;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
 function roundTwoDecimals(value) {
-  return Math.round(value * 100) / 100;
+  if (!Number.isFinite(value)) return 0;
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 export function computeVramHeadroom({
@@ -81,15 +99,17 @@ export function computeVramHeadroom({
   sharedMiB = 0,
   safeCapMiB = RX7800XT_SAFE_HIP_CAP_MIB,
   wddmBudgetMiB = RX7800XT_WDDM_BUDGET_MIB,
+  secondaryDedicatedMiB = null,
+  secondarySafeCapMiB = RTX3060_SAFE_CUDA_CAP_MIB,
 } = {}) {
   const cap = sanitizeNonNegative(safeCapMiB, RX7800XT_SAFE_HIP_CAP_MIB) || RX7800XT_SAFE_HIP_CAP_MIB;
   const budget = sanitizeNonNegative(wddmBudgetMiB, RX7800XT_WDDM_BUDGET_MIB) || RX7800XT_WDDM_BUDGET_MIB;
   const dedicated = roundTwoDecimals(sanitizeNonNegative(dedicatedMiB, 0));
   const shared = roundTwoDecimals(sanitizeNonNegative(sharedMiB, 0));
   const headroomMiB = roundTwoDecimals(Math.max(0, cap - dedicated));
-  const utilizationPct = roundTwoDecimals(Math.min(100, (dedicated / cap) * 100));
+  const utilizationPct = cap > 0 ? roundTwoDecimals(Math.min(100, (dedicated / cap) * 100)) : 0;
 
-  return {
+  const result = {
     safeCapMiB: cap,
     wddmBudgetMiB: budget,
     dedicatedMiB: dedicated,
@@ -98,6 +118,20 @@ export function computeVramHeadroom({
     utilizationPct,
     withinSafeCap: dedicated <= cap,
   };
+
+  if (secondaryDedicatedMiB !== null && secondaryDedicatedMiB !== undefined) {
+    const secCap = sanitizeNonNegative(secondarySafeCapMiB, RTX3060_SAFE_CUDA_CAP_MIB) || RTX3060_SAFE_CUDA_CAP_MIB;
+    const secDed = roundTwoDecimals(sanitizeNonNegative(secondaryDedicatedMiB, 0));
+    result.secondary = {
+      safeCapMiB: secCap,
+      dedicatedMiB: secDed,
+      headroomMiB: roundTwoDecimals(Math.max(0, secCap - secDed)),
+      utilizationPct: secCap > 0 ? roundTwoDecimals(Math.min(100, (secDed / secCap) * 100)) : 0,
+      withinSafeCap: secDed <= secCap,
+    };
+  }
+
+  return result;
 }
 
 export function isQwen4Target({ model, config, arch } = {}) {
@@ -110,6 +144,61 @@ export function isGemma4Target({ model, config, arch } = {}) {
   return /gemma[-_ ]?4/i.test(hay);
 }
 
+function sampleLinuxDrmPrimaryVram() {
+  try {
+    const cards = readdirSync('/sys/class/drm').filter((n) => /^card\d+$/.test(n));
+    let best = null;
+    for (const card of cards) {
+      const dev = `/sys/class/drm/${card}/device`;
+      try {
+        const vendor = readFileSync(`${dev}/vendor`, 'utf8').trim().toLowerCase();
+        if (vendor !== '0x1002') continue;
+        const devId = readFileSync(`${dev}/device`, 'utf8').trim().toLowerCase();
+        const totalBytes = Number(readFileSync(`${dev}/mem_info_vram_total`, 'utf8').trim());
+        const usedBytes = Number(readFileSync(`${dev}/mem_info_vram_used`, 'utf8').trim());
+        if (!Number.isFinite(totalBytes) || totalBytes <= 4 * 1024 * MIB) continue; // skip iGPU (<= 4 GiB)
+        if (!Number.isFinite(usedBytes) || usedBytes < 0) continue;
+        const candidate = {
+          luid: `${card}:${devId}`,
+          dedicatedMiB: usedBytes / MIB,
+          sharedMiB: 0,
+          totalMiB: totalBytes / MIB,
+          isRx7800Xt: devId === '0x747e',
+        };
+        if (!best || (candidate.isRx7800Xt && !best.isRx7800Xt) || candidate.totalMiB > best.totalMiB) {
+          best = candidate;
+        }
+      } catch { /* card lacks sysfs vram counters */ }
+    }
+    if (best) return { luid: best.luid, dedicatedMiB: best.dedicatedMiB, sharedMiB: 0 };
+  } catch { /* /sys/class/drm unavailable */ }
+  return null;
+}
+
+function sampleSecondaryNvidiaVram(spawnSyncFn) {
+  try {
+    const res = spawnSyncFn(
+      'nvidia-smi',
+      ['--query-gpu=name,memory.used,memory.total', '--format=csv,noheader,nounits'],
+      { encoding: 'utf8', windowsHide: true, timeout: SUBPROCESS_TIMEOUT_MS, maxBuffer: SUBPROCESS_MAX_BUFFER },
+    );
+    if (res?.error || (typeof res?.status === 'number' && res.status !== 0)) return null;
+    const firstLine = String(res?.stdout ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+    if (!firstLine) return null;
+    const [name, usedStr, totalStr] = firstLine.split(',').map((s) => s.trim());
+    const usedMiB = parseStrictNonNegative(usedStr);
+    const totalMiB = parseStrictNonNegative(totalStr);
+    if (usedMiB === null) return null;
+    return {
+      name: name || 'NVIDIA GPU',
+      dedicatedMiB: usedMiB,
+      totalMiB: totalMiB ?? RTX3060_TOTAL_VRAM_MIB,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function createWddmVramSupervisor({
   env = process.env,
   platform = process.platform,
@@ -120,16 +209,18 @@ export function createWddmVramSupervisor({
   sleepFn = ms => new Promise(r => setTimeout(r, ms)),
   nowFn = () => Date.now(),
 } = {}) {
-  const enabled = env.STRATA_WDDM_VRAM_SUPERVISOR === '1';
-  const safeCapMiB = sanitizeNonNegative(env.STRATA_WDDM_SAFE_HIP_CAP_MIB ?? RX7800XT_SAFE_HIP_CAP_MIB, RX7800XT_SAFE_HIP_CAP_MIB) || RX7800XT_SAFE_HIP_CAP_MIB;
-  const dedicatedMaxMiB = sanitizeNonNegative(env.STRATA_WDDM_DEDICATED_MAX_MIB ?? 512, 512);
-  const sharedMaxMiB = sanitizeNonNegative(env.STRATA_WDDM_SHARED_MAX_MIB ?? 128, 128);
-  const requiredSamples = Math.max(1, Math.floor(sanitizeNonNegative(env.STRATA_WDDM_QUIESCE_SAMPLES ?? 2, 2)));
-  const intervalMs = Math.max(10, Math.floor(sanitizeNonNegative(env.STRATA_WDDM_QUIESCE_INTERVAL_MS ?? 500, 500)));
-  const timeoutMs = Math.max(100, Math.floor(sanitizeNonNegative(env.STRATA_WDDM_QUIESCE_TIMEOUT_MS ?? 15000, 15000)));
-  const adapterMatch = String(env.STRATA_WDDM_ADAPTER_MATCH ?? 'RX 7800 XT');
-  const plamoStopUrl = env.STRATA_PLAMO3_STOP_URL ? String(env.STRATA_PLAMO3_STOP_URL) : '';
-  const plamoPidFile = env.STRATA_PLAMO3_PID_FILE ? String(env.STRATA_PLAMO3_PID_FILE) : '';
+  const safeEnv = env && typeof env === 'object' ? env : {};
+  const enabled = safeEnv.STRATA_WDDM_VRAM_SUPERVISOR === '1';
+  const safeCapMiB = sanitizeNonNegative(safeEnv.STRATA_WDDM_SAFE_HIP_CAP_MIB ?? RX7800XT_SAFE_HIP_CAP_MIB, RX7800XT_SAFE_HIP_CAP_MIB) || RX7800XT_SAFE_HIP_CAP_MIB;
+  const secondarySafeCapMiB = sanitizeNonNegative(safeEnv.STRATA_SECONDARY_CUDA_CAP_MIB ?? RTX3060_SAFE_CUDA_CAP_MIB, RTX3060_SAFE_CUDA_CAP_MIB) || RTX3060_SAFE_CUDA_CAP_MIB;
+  const dedicatedMaxMiB = sanitizeNonNegative(safeEnv.STRATA_WDDM_DEDICATED_MAX_MIB ?? 512, 512);
+  const sharedMaxMiB = sanitizeNonNegative(safeEnv.STRATA_WDDM_SHARED_MAX_MIB ?? 128, 128);
+  const requiredSamples = Math.max(1, Math.floor(sanitizeNonNegative(safeEnv.STRATA_WDDM_QUIESCE_SAMPLES ?? 2, 2)));
+  const intervalMs = Math.max(10, Math.floor(sanitizeNonNegative(safeEnv.STRATA_WDDM_QUIESCE_INTERVAL_MS ?? 500, 500)));
+  const timeoutMs = Math.max(100, Math.floor(sanitizeNonNegative(safeEnv.STRATA_WDDM_QUIESCE_TIMEOUT_MS ?? 15000, 15000)));
+  const adapterMatch = String(safeEnv.STRATA_WDDM_ADAPTER_MATCH ?? 'RX 7800 XT');
+  const plamoStopUrl = safeEnv.STRATA_PLAMO3_STOP_URL ? String(safeEnv.STRATA_PLAMO3_STOP_URL) : '';
+  const plamoPidFile = safeEnv.STRATA_PLAMO3_PID_FILE ? String(safeEnv.STRATA_PLAMO3_PID_FILE) : '';
 
   if (!enabled) {
     return {
@@ -166,6 +257,15 @@ export function createWddmVramSupervisor({
   const attachedSlots = new Map();
   let jobBridge = null;
 
+  function safeNow() {
+    try {
+      const ts = Number(nowFn());
+      return Number.isFinite(ts) ? ts : Date.now();
+    } catch {
+      return Date.now();
+    }
+  }
+
   function ensureJobBridge() {
     if (platform !== 'win32') return null;
     if (jobBridge && !jobBridge.killed && jobBridge.exitCode == null) return jobBridge;
@@ -182,10 +282,18 @@ export function createWddmVramSupervisor({
       '[StrataJobBridge]::TerminateAll()',
     ].join('\n');
     try {
-      jobBridge = spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      const proc = spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
         stdio: ['pipe', 'ignore', 'ignore'],
         windowsHide: true,
       });
+      proc?.on?.('error', (err) => {
+        lastError = err instanceof Error ? err.message : String(err);
+        if (jobBridge === proc) jobBridge = null;
+      });
+      proc?.on?.('exit', () => {
+        if (jobBridge === proc) jobBridge = null;
+      });
+      jobBridge = proc;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
       jobBridge = null;
@@ -230,46 +338,84 @@ export function createWddmVramSupervisor({
         jobBridge.stdin.write(`TERMINATE ${slot}\n`);
       } catch {}
     }
-    if (platform === 'win32' && Number.isInteger(pid) && pid > 0) {
-      try { spawnSyncFn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
+    if (Number.isInteger(pid) && pid > 0) {
+      if (platform === 'win32') {
+        try {
+          spawnSyncFn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: SUBPROCESS_TIMEOUT_MS,
+          });
+        } catch {}
+        return true;
+      }
+      if (pid !== process.pid) {
+        try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+      }
       return true;
     }
-    return Boolean(pid);
+    return false;
   }
 
   async function stopPlamo3(reason, meta = {}) {
     let stopped = false;
     if (plamoStopUrl && fetcher) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 2000);
+      t.unref?.();
       try {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 2000);
         await fetcher(plamoStopUrl, { method: 'POST', signal: ctrl.signal });
-        clearTimeout(t);
         stopped = true;
-      } catch {}
+      } catch {} finally {
+        clearTimeout(t);
+      }
     }
     if (await terminateSlot('plamo3')) stopped = true;
     if (plamoPidFile && existsSync(plamoPidFile)) {
       try {
         const pid = Number(readFileSync(plamoPidFile, 'utf8').trim());
-        if (platform === 'win32' && Number.isInteger(pid) && pid > 0) {
-          spawnSyncFn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-          stopped = true;
+        if (Number.isInteger(pid) && pid > 0) {
+          if (platform === 'win32') {
+            spawnSyncFn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+              timeout: SUBPROCESS_TIMEOUT_MS,
+            });
+            stopped = true;
+          } else if (pid !== process.pid) {
+            try { process.kill(pid, 'SIGTERM'); stopped = true; } catch {}
+          }
         }
         unlinkSync(plamoPidFile);
       } catch {}
     }
-    lastPlamoStop = { stopped, reason, meta, at: nowFn() };
+    lastPlamoStop = { stopped, reason, meta, at: safeNow() };
     return lastPlamoStop;
   }
 
   async function defaultSampleVram() {
+    if (platform === 'linux') {
+      const amdSample = sampleLinuxDrmPrimaryVram();
+      const secondary = sampleSecondaryNvidiaVram(spawnSyncFn);
+      if (amdSample) {
+        return {
+          ...amdSample,
+          ...(secondary ? { secondaryDedicatedMiB: secondary.dedicatedMiB, secondaryName: secondary.name } : {}),
+        };
+      }
+      if (secondary) {
+        return { luid: secondary.name, dedicatedMiB: secondary.dedicatedMiB, sharedMiB: 0 };
+      }
+      return { luid: 'linux-no-gpu-counter', dedicatedMiB: 0, sharedMiB: 0 };
+    }
     if (platform !== 'win32') return { luid: 'non-win32', dedicatedMiB: 0, sharedMiB: 0 };
     try {
       const ps = `$m = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Select-Object Name,DedicatedUsage,SharedUsage | ConvertTo-Json -Compress; Write-Output $m`;
       const res = spawnSyncFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
         encoding: 'utf8',
         windowsHide: true,
+        timeout: SUBPROCESS_TIMEOUT_MS,
+        maxBuffer: SUBPROCESS_MAX_BUFFER,
       });
       if (res?.error || (typeof res?.status === 'number' && res.status !== 0)) {
         const msg = res?.error?.message ?? `powershell_exit_${res?.status ?? 'unknown'}`;
@@ -277,8 +423,8 @@ export function createWddmVramSupervisor({
         return { luid: 'unavailable', dedicatedMiB: 0, sharedMiB: 0, error: msg };
       }
       const raw = JSON.parse((res?.stdout || '[]').trim() || '[]');
-      const list = Array.isArray(raw) ? raw : [raw];
-      const picked = list.find(r => String(r?.Name ?? '').includes(adapterMatch)) ?? list[0] ?? {};
+      const list = (Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? [raw] : []).filter((r) => r && typeof r === 'object');
+      const picked = list.find(r => String(r.Name ?? '').includes(adapterMatch)) ?? list[0] ?? {};
       return {
         luid: String(picked.Name ?? 'unknown'),
         dedicatedMiB: sanitizeNonNegative(picked.DedicatedUsage ?? 0) / MIB,
@@ -297,11 +443,12 @@ export function createWddmVramSupervisor({
       dedicatedMiB: src.dedicatedMiB ?? 0,
       sharedMiB: src.sharedMiB ?? 0,
       safeCapMiB,
+      ...(src.secondaryDedicatedMiB !== undefined ? { secondaryDedicatedMiB: src.secondaryDedicatedMiB, secondarySafeCapMiB } : {}),
     });
   }
 
   async function waitForVramQuiescence({ reason = 'pre-load', targetModel = '' } = {}) {
-    const start = nowFn();
+    const start = safeNow();
     const sampler = sampleVramFn ?? defaultSampleVram;
     let streak = 0;
     let last = { luid: 'unknown', dedicatedMiB: Infinity, sharedMiB: Infinity };
@@ -309,10 +456,13 @@ export function createWddmVramSupervisor({
     while (true) {
       try {
         const sampled = await sampler({ adapterMatch, reason, targetModel });
+        const parsedDedicated = parseStrictNonNegative(sampled?.dedicatedMiB);
+        const parsedShared = parseStrictNonNegative(sampled?.sharedMiB);
         last = {
           luid: String(sampled?.luid ?? 'unknown'),
-          dedicatedMiB: Number.isFinite(Number(sampled?.dedicatedMiB)) ? Number(sampled.dedicatedMiB) : Infinity,
-          sharedMiB: Number.isFinite(Number(sampled?.sharedMiB)) ? Number(sampled.sharedMiB) : Infinity,
+          dedicatedMiB: parsedDedicated !== null ? parsedDedicated : Infinity,
+          sharedMiB: parsedShared !== null ? parsedShared : Infinity,
+          ...(sampled?.secondaryDedicatedMiB !== undefined ? { secondaryDedicatedMiB: parseStrictNonNegative(sampled.secondaryDedicatedMiB) ?? 0 } : {}),
           ...(sampled?.error ? { error: sampled.error } : {}),
         };
         lastSample = last;
@@ -335,6 +485,7 @@ export function createWddmVramSupervisor({
               dedicatedMiB: last.dedicatedMiB,
               sharedMiB: last.sharedMiB,
               safeCapMiB,
+              ...(last.secondaryDedicatedMiB !== undefined ? { secondaryDedicatedMiB: last.secondaryDedicatedMiB, secondarySafeCapMiB } : {}),
             }),
           };
           return lastQuiescence;
@@ -342,7 +493,7 @@ export function createWddmVramSupervisor({
       } else {
         streak = 0;
       }
-      if (nowFn() - start >= timeoutMs) {
+      if (safeNow() - start >= timeoutMs) {
         const dedicatedStr = Number.isFinite(last.dedicatedMiB) ? last.dedicatedMiB.toFixed(1) : 'NaN';
         const sharedStr = Number.isFinite(last.sharedMiB) ? last.sharedMiB.toFixed(1) : 'NaN';
         throw new Error(

@@ -32,6 +32,11 @@
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <climits>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include "pool_affinity_linux.hpp"
 #endif
 
@@ -76,9 +81,7 @@ uint64_t umwait_cycles() {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
-}  // namespace
 
-namespace {
 alignas(64) std::atomic<int> g_host_core{(int) HostCore::First};
 
 bool zen5_adaptive_spin_on() noexcept {
@@ -113,738 +116,30 @@ const WinAddrSync& win_addr_sync() {
     }();
     return fn;
 }
+#elif defined(__linux__)
+inline void linux_futex_wait(std::atomic<uint32_t>* addr, uint32_t expected) noexcept {
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) && alignof(std::atomic<uint32_t>) >= 4,
+                  "Linux SYS_futex requires a 4-byte aligned 32-bit atomic word");
+    ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+}
+inline void linux_futex_wake(std::atomic<uint32_t>* addr, int count) noexcept {
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) && alignof(std::atomic<uint32_t>) >= 4,
+                  "Linux SYS_futex requires a 4-byte aligned 32-bit atomic word");
+    ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
+}
 #endif
 bool zen5_l2_tile_blocking_on() noexcept {
     static const bool on = strata::kernels::zen5_l2_tile_blocking_enabled();
     return on;
 }
 
-struct Zen5WorkerSpinState {
-    std::atomic<uint64_t> wakes{0};
-    std::atomic<uint64_t> sleeps{0};
-};
-constexpr int kMaxZen5SpinSlots = 64;
-alignas(64) strata::kernels::CacheLinePadded<Zen5WorkerSpinState> g_zen5_worker_spin[kMaxZen5SpinSlots];
 }  // namespace
 
 void set_host_core(HostCore where) { g_host_core.store((int) where); }
 HostCore host_core_setting() { return (HostCore) g_host_core.load(); }
 
-namespace {
-std::vector<int> g_pool_cores;   // --pool-cores: set once at start-up, before the pool exists
-}  // namespace
-void set_pool_cores(const std::vector<int>& cpus) { g_pool_cores = cpus; }
-const std::vector<int>& pool_cores_setting() { return g_pool_cores; }
 
-std::vector<LogicalCpuInfo> logical_cpu_layout() {
-    std::vector<LogicalCpuInfo> out;
-#if defined(_WIN32)
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) return out;
-    std::vector<char> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
-        return out;
-    // a `start /affinity` or a job limit on a PC with one processor group: only those processors are the process's
-    DWORD_PTR proc_mask = 0, sys_mask = 0;
-    const bool limited = GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask);
-    long core = 0;
-    for (const char* p = buf.data(); p < buf.data() + len; p += ((const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p)->Size) {
-        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-        if (e->Relationship != RelationProcessorCore) continue;
-        for (WORD group = 0; group < e->Processor.GroupCount; ++group) {
-            const GROUP_AFFINITY& g = e->Processor.GroupMask[group];
-            for (int bit = 0; bit < 64; ++bit)
-                if ((g.Mask & (KAFFINITY(1) << bit)) && (!limited || (proc_mask & (DWORD_PTR(1) << bit))))
-                    out.push_back({(int) (g.Group * 64 + bit), core});
-        }
-        ++core;
-    }
-#elif defined(__linux__)
-    std::vector<unsigned long> mask;
-    std::vector<int> allowed;
-    if (detail::get_thread_affinity(mask, &allowed) != 0) return out;
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-    for (int cpu : allowed) {
-        const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
-        out.push_back({cpu, pkg >= 0 && core >= 0 ? pkg * 1000000 + core : -1});
-    }
-#else
-    for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) out.push_back({(int) i, -1});
-#endif
-    return out;
-}
-
-static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affinity);
-
-// The fields the default worker count needs (pool_plan.hpp): the logical processors the process may use, the CPU
-// package of the host core and of every worker core, whether the OS told physical cores from SMT siblings, the
-// container CPU quota.  On a multi-socket CPU (not hybrid) the host package comes first in `worker_cores`.
-#if defined(_WIN32)
-// #6523: map a Windows encoded logical CPU (group * 64 + bit) to its NUMA node across ALL processor groups.
-static int cpu_numa_node_win(int cpu) {
-    if (cpu < 0) return -1;
-    static const std::vector<int> map = [] {
-        std::vector<int> m;
-        DWORD len = 0;
-        GetLogicalProcessorInformationEx(RelationNumaNode, nullptr, &len);
-        if (len == 0) return m;
-        std::vector<char> buf(len);
-        if (!GetLogicalProcessorInformationEx(RelationNumaNode,
-                                              reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
-                                              &len))
-            return m;
-        for (DWORD off = 0; off < len;) {
-            const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
-            if (e->Size == 0 || off + e->Size > len) break;
-            if (e->Relationship == RelationNumaNode) {
-                const int node = (int) e->NumaNode.NodeNumber;
-                const GROUP_AFFINITY& g = e->NumaNode.GroupMask;
-                const int base = (int) g.Group * 64;
-                if (g.Mask != 0 && base + 64 > (int) m.size()) m.resize((size_t) (base + 64), -1);
-                for (int bit = 0; bit < 64; ++bit)
-                    if (g.Mask & (KAFFINITY(1) << bit)) m[(size_t) (base + bit)] = node;
-            }
-            off += e->Size;
-        }
-        return m;
-    }();
-    return cpu < (int) map.size() ? map[(size_t) cpu] : -1;
-}
-#endif
-
-static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
-    topo.cpu_quota = container_cpu_quota();
-    topo.worker_package.assign(topo.worker_cores.size(), -1);
-#if defined(_WIN32)
-    topo.logical = (int) GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    // #6523: populate NUMA node / package per physical core across all processor groups so multi-socket servers
-    // (>64 logical CPUs) plan workers across both sockets instead of collapsing into a single group.
-    bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
-    if (topo.host_core >= 0) {
-        topo.host_package = cpu_numa_node_win(topo.host_core);
-        if (topo.host_package < 0) known = false;
-    }
-    for (size_t i = 0; i < topo.worker_cores.size(); ++i) {
-        topo.worker_package[i] = cpu_numa_node_win(topo.worker_cores[i]);
-        if (topo.worker_package[i] < 0) known = false;
-    }
-    if (known && skip_first && !topo.is_hybrid && topo.host_core >= 0 && topo.host_package >= 0) {
-        std::vector<size_t> order(topo.worker_cores.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-        std::stable_partition(order.begin(), order.end(),
-                              [&](size_t i) { return topo.worker_package[i] == topo.host_package; });
-        std::vector<int> cores, pkgs;
-        for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
-        topo.worker_cores = std::move(cores);
-        topo.worker_package = std::move(pkgs);
-    }
-    return;
-#elif defined(__APPLE__)
-    (void) skip_first;
-    topo.logical = (int) std::thread::hardware_concurrency();
-    return;   // no SMT on Apple silicon and no sysfs: the cores are the processors
-#else
-    std::vector<unsigned long> mask;
-    std::vector<int> allowed;
-    topo.logical = detail::get_thread_affinity(mask, &allowed) == 0 ? (int) allowed.size()
-                                                                     : (int) std::thread::hardware_concurrency();
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-    bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
-    auto pkg_of = [&](int cpu) {
-        const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
-        if (pkg < 0 || core < 0) known = false;
-        return (int) pkg;
-    };
-    if (topo.host_core >= 0) topo.host_package = pkg_of(topo.host_core);
-    for (size_t i = 0; i < topo.worker_cores.size(); ++i) topo.worker_package[i] = pkg_of(topo.worker_cores[i]);
-    topo.layout_known = known;
-    if (!known) return;
-    if (skip_first && !topo.is_hybrid && topo.host_core >= 0 && topo.host_package >= 0) {
-        // the host socket first (stable inside each socket): the default workers are the local ones
-        std::vector<size_t> order(topo.worker_cores.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-        std::stable_partition(order.begin(), order.end(),
-                              [&](size_t i) { return topo.worker_package[i] == topo.host_package; });
-        std::vector<int> cores, pkgs;
-        for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
-        topo.worker_cores = std::move(cores);
-        topo.worker_package = std::move(pkgs);
-    }
-#endif
-}
-
-CpuTopology detect_cpu_topology(bool skip_first, PoolAffinity affinity) {
-    CpuTopology topo = detect_cpu_topology_impl(skip_first, affinity);
-    // --host-core last: the host takes the last core, the workers the others (the first included)
-    if (skip_first && host_core_setting() == HostCore::Last && !topo.is_hybrid && topo.host_core >= 0 &&
-        !topo.worker_cores.empty()) {
-        const int last = topo.worker_cores.back();
-        topo.worker_cores.pop_back();
-        topo.worker_cores.insert(topo.worker_cores.begin(), topo.host_core);
-        topo.host_core = last;
-    }
-    // --host-core sibling: the host on its core's other hardware thread; the first logical processor stays to the
-    // interrupts and to nothing else (a worker on it would share the host's core)
-    if (skip_first && host_core_setting() == HostCore::Sibling && topo.host_sibling >= 0) {
-        topo.worker_cores.erase(std::remove(topo.worker_cores.begin(), topo.worker_cores.end(), topo.host_sibling),
-                                topo.worker_cores.end());
-        topo.host_core = topo.host_sibling;
-    }
-    fill_plan_fields(topo, skip_first);
-    return topo;
-}
-
-double container_cpu_quota() {
-#if defined(__linux__)
-    // the smallest cgroup CPU quota from this process's group up to the mount's root (cgroup v2 cpu.max, v1 cfs quota); see cgroup_cpu.hpp
-    std::string self;
-    if (std::FILE* f = std::fopen("/proc/self/cgroup", "r")) {
-        char buf[512];
-        size_t n;
-        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) self.append(buf, n);
-        std::fclose(f);
-    }
-    return cgroup_cpu_quota_at("/sys/fs/cgroup", self);
-#else
-    return 0.0;
-#endif
-}
-
-PoolPlanInput pool_plan_input(const CpuTopology& topo) {
-    PoolPlanInput in;
-    in.logical = topo.logical > 0 ? topo.logical : (int) std::thread::hardware_concurrency();
-    in.cpu_quota = topo.cpu_quota;
-    if (topo.is_hybrid) { in.p_cores = topo.p_cores; in.e_cores = topo.e_cores; }
-    if (!topo.layout_known) return in;   // cores_per_package stays empty
-    // the cores per package, the host package first; the host core counts in its package
-    std::vector<std::pair<int, int>> counts;   // (package, cores)
-    auto add = [&](int pkg) {
-        for (auto& c : counts)
-            if (c.first == pkg) { ++c.second; return; }
-        counts.emplace_back(pkg, 1);
-    };
-    if (topo.host_core >= 0) add(topo.host_package);
-    for (size_t i = 0; i < topo.worker_cores.size(); ++i)
-        add(i < topo.worker_package.size() ? topo.worker_package[i] : -1);
-    if (topo.host_core >= 0) {   // (the host package first even when it has no worker core listed)
-        auto it = std::find_if(counts.begin(), counts.end(), [&](const auto& c) { return c.first == topo.host_package; });
-        if (it != counts.begin()) std::iter_swap(counts.begin(), it);
-    }
-    for (const auto& c : counts) in.cores_per_package.push_back(c.second);
-    return in;
-}
-
-int planned_host_core(PoolAffinity affinity) { return detect_cpu_topology(true, affinity).host_core; }
-
-static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affinity) {
-    CpuTopology topo;
-#if defined(_WIN32)
-    // Ask the OS rather than assuming a layout.  `hardware_concurrency()` returns LOGICAL processors, and on
-    // every SMT machine half of them are siblings - pinning one worker to each of the first N would put two
-    // workers on each physical core and halve the bandwidth the expert kernel is bound by.
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) {
-        // Preserve group identity even when detailed core topology is unavailable.
-        const WORD groups = GetActiveProcessorGroupCount();
-        for (WORD group = 0; group < groups; ++group) {
-            const DWORD count = GetActiveProcessorCount(group);
-            if (count == 0 || count == (DWORD) -1 || count > 64) continue;
-            for (DWORD i = 0; i < count; ++i) topo.worker_cores.push_back((int) group * 64 + (int) i);
-        }
-        if (skip_first && !topo.worker_cores.empty()) {
-            topo.host_core = topo.worker_cores.front();
-            topo.worker_cores.erase(topo.worker_cores.begin());
-        }
-        // The OS did not say which logical processors share a core, and every one is listed as a core above: the default
-        // worker count must not count them as cores (30 workers on a 16c/32t PC would sit two to a core).  With the layout
-        // unknown the plan takes half the logical processors (pool_plan.hpp), as on Linux without sysfs.
-        topo.layout_known = false;
-        return topo;
-    }
-    std::vector<char> buf(len);
-    if (GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                         (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
-        const char* p = buf.data();
-        const char* end = p + len;
-        struct CoreDesc {
-            uint8_t efficiency = 0;
-            bool has_smt = false;
-            std::vector<int> lps;
-        };
-        std::vector<CoreDesc> descs;
-        while (p < end) {
-            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-            if (e->Relationship == RelationProcessorCore) {
-                CoreDesc cd;
-                cd.efficiency = e->Processor.EfficiencyClass;
-                cd.has_smt = (e->Processor.Flags & LTP_PC_SMT) != 0;
-                for (WORD group = 0; group < e->Processor.GroupCount; ++group) {
-                    const GROUP_AFFINITY& g = e->Processor.GroupMask[group];
-                    for (int bit = 0; bit < 64; ++bit) {
-                        if (g.Mask & (KAFFINITY(1) << bit)) {
-                            cd.lps.push_back((int) (g.Group * 64 + bit));
-                        }
-                    }
-                }
-                if (!cd.lps.empty()) {
-                    descs.push_back(std::move(cd));
-                }
-            }
-            p += e->Size;
-        }
-
-        uint8_t min_eff = 255, max_eff = 0;
-        for (const auto& c : descs) {
-            min_eff = (std::min)(min_eff, c.efficiency);
-            max_eff = (std::max)(max_eff, c.efficiency);
-        }
-
-        topo.is_hybrid = (max_eff > min_eff);
-        if (topo.is_hybrid) {
-            for (const auto& c : descs) {
-                if (c.efficiency == max_eff) {
-                    topo.p_cores++;
-                    topo.p_threads += (int) c.lps.size();
-                } else {
-                    topo.e_cores++;
-                }
-            }
-        } else {
-            topo.p_cores = (int) descs.size();
-            for (const auto& c : descs) topo.p_threads += (int) c.lps.size();
-        }
-
-        if (affinity == PoolAffinity::All || !topo.is_hybrid) {
-            // #642 (from Hardin22's fork): on a hybrid CPU the P-cores first (the host takes the first of them), so a
-            // pool smaller than the core count (setup's --pool-workers for a hybrid CPU) runs on the P-cores and the
-            // first E-cores rather than on whatever the OS numbered first.  All cores alike: the order is unchanged.
-            if (topo.is_hybrid)
-                std::stable_sort(descs.begin(), descs.end(),
-                                 [](const CoreDesc& x, const CoreDesc& y) { return x.efficiency > y.efficiency; });
-            for (const auto& c : descs) topo.worker_cores.push_back(c.lps[0]);
-            if (skip_first && !topo.worker_cores.empty()) {
-                topo.host_core = topo.worker_cores.front();
-                topo.worker_cores.erase(topo.worker_cores.begin());
-                if (descs.front().lps.size() > 1) topo.host_sibling = descs.front().lps[1];
-            }
-            return topo;
-        }
-
-        // Hybrid CPU with Auto or PCores affinity:
-        // Prioritize Performance cores:
-        // 1. Primary logical processor of each P-core (avoids SMT resource contention)
-        // 2. SMT sibling logical processors of P-cores
-        // 3. E-cores (only as overflow in Auto mode)
-        std::vector<int> p_primaries;
-        std::vector<int> p_siblings;
-        std::vector<int> e_cores;
-
-        for (const auto& c : descs) {
-            if (c.efficiency == max_eff) {
-                p_primaries.push_back(c.lps[0]);
-                for (size_t s = 1; s < c.lps.size(); ++s) {
-                    p_siblings.push_back(c.lps[s]);
-                }
-            } else {
-                for (int lp : c.lps) e_cores.push_back(lp);
-            }
-        }
-
-        if (skip_first && !p_primaries.empty()) {
-            topo.host_core = p_primaries.front();
-            p_primaries.erase(p_primaries.begin());
-            for (const auto& c : descs)
-                if (c.lps[0] == topo.host_core) {
-                    if (c.lps.size() > 1) topo.host_sibling = c.lps[1];
-                    break;
-                }
-        }
-
-        for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-        for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
-        if (affinity != PoolAffinity::PCores) {
-            for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
-        }
-        return topo;
-    }
-#else
-    // The logical CPUs this process may run on, ONE PER PHYSICAL CORE (issue #40): SMT siblings share a core's
-    // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
-    // explains.  sysfs names each CPU's (package, core); the first allowed CPU of each pair is kept, so a taskset
-    // that leaves out the first sibling still gets its core.  Without sysfs every allowed CPU counts, as before.
-    auto topo_read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-    auto cap_read = [](int cpu) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-
-    // #798: a cpulist ("0-7,16") of one of the hybrid PMU's CPU sets: /sys/devices/cpu_core/cpus and cpu_atom/cpus
-    auto cpulist_read = [](const char* path, std::vector<int>& out) -> bool {
-        std::FILE* f = std::fopen(path, "r");
-        if (!f) return false;
-        char text[1024] = {0};
-        const size_t n = std::fread(text, 1, sizeof text - 1, f);
-        std::fclose(f);
-        text[n] = '\0';
-        for (const char* p = text; *p;) {
-            char* end = nullptr;
-            const long lo = std::strtol(p, &end, 10);
-            if (end == p) break;
-            long hi = lo;
-            if (*end == '-') {
-                p = end + 1;
-                hi = std::strtol(p, &end, 10);
-            }
-            for (long c = lo; c <= hi && c < 4096; ++c) out.push_back((int) c);
-            p = end;
-            while (*p == ',' || *p == ' ' || *p == '\n')  ++p;
-        }
-        return !out.empty();
-    };
-
-    std::vector<int> allowed;
-    std::vector<unsigned long> allowed_mask;
-    if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) {
-        for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) allowed.push_back((int) i);
-    }
-
-    struct CoreLinux {
-        int cpu = -1;
-        long pkg = -1;
-        long core = -1;
-        long cap = -1;
-        bool is_sibling = false;
-    };
-    std::vector<CoreLinux> all_cpus;
-    std::vector<std::pair<long, long>> seen_phys;
-    long max_cap = 0, min_cap = 1000000;
-
-    for (int cpu : allowed) {
-        CoreLinux cl;
-        cl.cpu = cpu;
-        cl.pkg = topo_read(cpu, "physical_package_id");
-        cl.core = topo_read(cpu, "core_id");
-        cl.cap = cap_read(cpu);
-        if (cl.cap > 0) {
-            max_cap = (std::max)(max_cap, cl.cap);
-            min_cap = (std::min)(min_cap, cl.cap);
-        }
-        if (cl.pkg >= 0 && cl.core >= 0) {
-            const std::pair<long, long> key{cl.pkg, cl.core};
-            if (std::find(seen_phys.begin(), seen_phys.end(), key) != seen_phys.end()) {
-                cl.is_sibling = true;
-            } else {
-                seen_phys.push_back(key);
-            }
-        }
-        all_cpus.push_back(cl);
-    }
-
-    // #798: which CPUs are E-cores.  Intel's hybrid PMU lists them (cpu_atom/cpus beside cpu_core/cpus); without it a
-    // CPU is an E-core when its capacity is under 90% of the largest.  Turbo Boost Max 3.0 gives the "favored"
-    // P-cores a slightly higher capacity (1024 against 1012 on a Core Ultra 7 270K Plus): "capacity == the maximum"
-    // counted 2 of its 8 P-cores and started 1 pool worker.
-    // #3262: Meteor Lake and Arrow Lake-H list their LP-E cores (SoC tile, no L3, ~2.5 GHz) in a third set,
-    // /sys/devices/cpu_lowpower/cpus, that is in neither of the other two; they are E-cores too (and sort last).
-    std::vector<int> pmu_core, pmu_atom, pmu_lowpower;
-    const bool pmu = cpulist_read("/sys/devices/cpu_core/cpus", pmu_core) &&
-                     cpulist_read("/sys/devices/cpu_atom/cpus", pmu_atom);
-    cpulist_read("/sys/devices/cpu_lowpower/cpus", pmu_lowpower);
-    auto is_e = [&](const CoreLinux& cl) {
-        return hybrid_cpu_is_efficiency(cl.cpu, cl.cap, max_cap, pmu, pmu_core, pmu_atom, pmu_lowpower);
-    };
-    bool any_e = false, any_p = false;
-    for (const auto& cl : all_cpus) (is_e(cl) ? any_e : any_p) = true;
-    topo.is_hybrid = any_e && any_p;
-    if (topo.is_hybrid) {
-        for (const auto& cl : all_cpus) {
-            if (!is_e(cl)) {
-                if (!cl.is_sibling) topo.p_cores++;
-                topo.p_threads++;
-            } else {
-                if (!cl.is_sibling) topo.e_cores++;
-            }
-        }
-    } else {
-        topo.p_cores = (int) seen_phys.size();
-        topo.p_threads = (int) all_cpus.size();
-    }
-
-    // the host core's SMT sibling, an allowed CPU of the same (package, core) (--host-core sibling)
-    auto sibling_of = [&](int cpu) {
-        for (const auto& h : all_cpus)
-            if (h.cpu == cpu && h.pkg >= 0 && h.core >= 0)
-                for (const auto& cl : all_cpus)
-                    if (cl.cpu != cpu && cl.pkg == h.pkg && cl.core == h.core) return cl.cpu;
-        return -1;
-    };
-
-    if (affinity == PoolAffinity::All || !topo.is_hybrid) {
-        if (topo.is_hybrid)   // #642: the P-cores first (see the Windows branch)
-            std::stable_sort(all_cpus.begin(), all_cpus.end(),
-                             [&](const CoreLinux& x, const CoreLinux& y) {
-                                 return is_e(x) != is_e(y) ? !is_e(x) : x.cap > y.cap;
-                             });
-        for (const auto& cl : all_cpus) {
-            if (!cl.is_sibling) topo.worker_cores.push_back(cl.cpu);
-        }
-        if (skip_first && !topo.worker_cores.empty()) {
-            topo.host_core = topo.worker_cores.front();
-            topo.worker_cores.erase(topo.worker_cores.begin());
-            topo.host_sibling = sibling_of(topo.host_core);
-        }
-        return topo;
-    }
-
-    // Hybrid CPU on Linux:
-    std::vector<int> p_primaries;
-    std::vector<int> p_siblings;
-    std::vector<int> e_cores;
-
-    for (const auto& cl : all_cpus) {
-        if (!is_e(cl)) {
-            if (!cl.is_sibling) p_primaries.push_back(cl.cpu);
-            else p_siblings.push_back(cl.cpu);
-        } else {
-            e_cores.push_back(cl.cpu);
-        }
-    }
-
-    if (skip_first && !p_primaries.empty()) {
-        topo.host_core = p_primaries.front();
-        p_primaries.erase(p_primaries.begin());
-        topo.host_sibling = sibling_of(topo.host_core);
-    }
-
-    for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-    for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
-    if (affinity != PoolAffinity::PCores) {
-        for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
-    }
-    return topo;
-#endif
-    return topo;
-}
-
-std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
-    return detect_cpu_topology(skip_first, affinity).worker_cores;
-}
-
-namespace {
-
-bool pin_this_thread(int core, [[maybe_unused]] int worker = -1) {
-    if (core < 0) return false;
-#if defined(_WIN32)
-    return detail::set_thread_group_affinity(core, worker);
-#else
-    const int error = detail::pin_thread_to_cpu(core);
-    if (error != 0)
-        std::fprintf(stderr, "strata cpu pool: affinity for worker %d (CPU %d) failed: %d; previous affinity kept\n",
-                     worker, core, error);
-    return error == 0;
-#endif
-}
-
-#if defined(__linux__)
-// Where the NUMA topology is read from: /sys. STRATA_TEST_SYSFS_ROOT=<dir> reads <dir>/devices/system/{node,cpu} instead,
-// so a test can give the pool a made-up two-node machine (pool_tasks_test); nobody sets it for real.
-std::string sysfs_root() {
-    const char* e = std::getenv("STRATA_TEST_SYSFS_ROOT");
-    return e != nullptr && *e != '\0' ? std::string(e) : std::string("/sys");
-}
-
-// The NUMA node of a logical CPU (sysfs), or -1.
-int cpu_numa_node(int cpu) {
-    if (cpu < 0) return -1;
-    const std::string root = sysfs_root();
-    char path[512];
-    for (int node = 0; node < 64; ++node) {
-        std::snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/node%d", root.c_str(), cpu, node);
-        if (access(path, F_OK) == 0) return node;
-    }
-    return -1;
-}
-#endif
-
-// The NUMA nodes with CPUs this machine has (0.2.2: the split is tried by itself from 2 on).  Linux: the sysfs node folder
-// (numa_pool.hpp); Windows: GetNumaHighestNodeNumber; any other system, or a sandbox that hides the folder: 1.
-int numa_node_count() {
-#if defined(__linux__)
-    return (std::max)(1, numa_cpu_node_count_at(sysfs_root() + "/devices/system/node"));
-#elif defined(_WIN32)
-    ULONG highest = 0;
-    return GetNumaHighestNodeNumber(&highest) ? (int) highest + 1 : 1;
-#else
-    return 1;
-#endif
-}
-
-// The real-node split for threads on `thread_core` (numa_pool.hpp).  On Linux it runs whenever >=2 nodes exist;
-// on Windows (#6523/#6554) it runs across processor groups when STRATA_NUMA_ARENA=1 or explicit STRATA_NUMA_SPLIT=1.
-NumaSplitDecision decide_real_numa_split([[maybe_unused]] const std::vector<int>& thread_core, [[maybe_unused]] int n_workers,
-                                         [[maybe_unused]] bool pinned) {
-#if defined(__linux__)
-    // the expert source's own reading of it (expert_source.cpp): exactly "1"
-    const char* rotate = std::getenv("STRATA_EXCHANGE_ROTATE");
-    return decide_numa_split(thread_core, n_workers, pinned, rotate != nullptr && std::strcmp(rotate, "1") == 0, cpu_numa_node);
-#elif defined(_WIN32)
-    const char* arena = std::getenv("STRATA_NUMA_ARENA");
-    const char* split = std::getenv("STRATA_NUMA_SPLIT");
-    const bool win_numa_opt = (arena != nullptr && arena[0] == '1') || (split != nullptr && std::strcmp(split, "1") == 0);
-    if (!win_numa_opt) {
-        NumaSplitDecision d;
-        d.why = "on Windows, set STRATA_NUMA_ARENA=1 (or STRATA_NUMA_SPLIT=1) to enable multi-node pool split";
-        return d;
-    }
-    const char* rotate = std::getenv("STRATA_EXCHANGE_ROTATE");
-    return decide_numa_split(thread_core, n_workers, pinned, rotate != nullptr && std::strcmp(rotate, "1") == 0, cpu_numa_node_win);
-#else
-    NumaSplitDecision d;
-    d.why = "the split needs Linux or Windows";
-    return d;
-#endif
-}
-
-}  // namespace
-
-ThreadAffinity pin_current_thread(int core) {
-    if (core < 0) return {};
-#if defined(_WIN32)
-    ThreadAffinity previous;
-    ULONG target = 0;
-    if (!detail::get_thread_cpu_sets(previous.cpu_sets) || !detail::cpu_set_for_core(core, target) ||
-        !SetThreadSelectedCpuSets(GetCurrentThread(), &target, 1)) {
-        std::fprintf(stderr, "strata cpu pool: host CPU Set selection for processor %d failed: %lu; previous placement kept\n",
-                     core, (unsigned long) GetLastError());
-        return {};
-    }
-    previous.valid = true;
-    return previous;
-#else
-    ThreadAffinity previous;
-    int error = detail::get_thread_affinity(previous.mask);
-    if (error == 0) error = detail::pin_thread_to_cpu(core);
-    if (error != 0) {
-        std::fprintf(stderr, "strata cpu pool: host affinity for CPU %d failed: %d; previous affinity kept\n", core, error);
-        return {};
-    }
-    previous.valid = true;
-    return previous;
-#endif
-}
-
-void restore_thread_affinity(const ThreadAffinity& previous) {
-    if (!previous.valid) return;
-#if defined(_WIN32)
-    // Clearing an originally empty selection restores process-default/all-group eligibility without
-    // turning the caller's implicit Windows 11 affinity into an explicit single-group hard mask.
-    if (!SetThreadSelectedCpuSets(GetCurrentThread(), previous.cpu_sets.empty() ? nullptr : previous.cpu_sets.data(),
-                                 (ULONG) previous.cpu_sets.size()))
-        std::fprintf(stderr, "strata cpu pool: host CPU Set restoration failed: %lu\n",
-                     (unsigned long) GetLastError());
-#else
-    const int error = detail::set_thread_affinity(previous.mask);
-    if (error != 0)
-        std::fprintf(stderr, "strata cpu pool: host affinity restoration failed: %d\n", error);
-#endif
-}
-
-namespace {
-alignas(64) std::atomic<const ExpertPool*> g_diag_pool{nullptr};
-void diag_active_pool(std::FILE* f) {
-    if (const ExpertPool* p = g_diag_pool.load()) p->diag(f);
-}
-int64_t now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-int64_t now_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-// STRATA_DIAG_POOL=1: time the parts of run_split_multi_native (measuring build only)
-bool diag_pool_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_DIAG_POOL"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-// CBA: one plain global, written by the constructor and destructor of the pool that owns it; fine while pools are
-// built and destroyed on one thread (generate's measure pools, then the main one), an atomic owner if that changes.
-NumaSplitPlan g_numa_plan;
-const ExpertPool* g_numa_owner = nullptr;
-}  // namespace
-
-const NumaSplitPlan& active_numa_split() { return g_numa_plan; }
-
-void ExpertPool::diag(std::FILE* f) const {
-    const uint64_t h = head_.load();
-    uint32_t batch = (uint32_t) (h >> 32), claimed = (uint32_t) h & 0xffffu, total = (uint32_t) (h >> 16) & 0xffffu,
-             done = done_.load();
-    // CBA: this summed-slices branch is never run by a test (it needs a diag call mid-phase), it is a trivial sum, a mid-phase
-    // diag test if it ever misreports
-    if (numa_n_ > 0 && mode_ >= 5) {   // a split native batch never writes head_/done_: the slices' sums instead
-        claimed = total = done = 0;
-        for (int k = 0; k < numa_n_; ++k) {
-            const uint64_t sh = nsync_[(size_t) k].head.load();
-            batch = (uint32_t) (sh >> 32);   // every slice head carries the batch's epoch
-            claimed += (uint32_t) sh & 0xffffu;
-            total += (uint32_t) (sh >> 16) & 0xffffu;
-            done += nsync_[(size_t) k].done.load();
-        }
-    }
-    std::fprintf(f, "  expert pool: epoch %u, batch epoch %u: %u of %u jobs claimed, %u done; %u of %d workers parked, "
-                    "%u sleeping; mode %d\n", epoch_.load(), batch, claimed, total, done, parked_count(), n_,
-                 sleepers_.load(), mode_);
-    if (numa_n_ > 0) std::fprintf(f, "  expert pool NUMA slices:%s\n", numa_counters().c_str());
-    std::fprintf(f, "  expert pool threads:");
-    for (int i = 0; i < n_; ++i) {
-        const int32_t s = wstate_[(size_t) i].state.load();
-        if (s == kParked) std::fprintf(f, " w%d=parked", i);
-        else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
-        else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
-        else std::fprintf(f, " w%d=job%d", i, s);
-    }
-    const int32_t hs = hstate_.load();
-    const char* hn = hs == kIdle ? "idle" : hs == kWaitParked ? "waiting for the workers to park"
-                   : hs == kWaitDone ? "waiting for the jobs to finish" : "running a job";
-    std::fprintf(f, "; host %s", hn);
-    if (hs >= 0) std::fprintf(f, " %d", hs);
-    std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
-}
+#include "pool_topology.inl"
 
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
@@ -950,20 +245,20 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     {
         const char* limit = nullptr;
         n_ = pick_workers(env_known, &limit);
-    if (zen5_phys_cap_on()) {
-        const int phys = topo_.p_cores > 0
-                             ? topo_.p_cores
-                             : (int) topo_.worker_cores.size() + (topo_.host_core >= 0 ? 1 : 0);
-        const int max_threads = (std::min)(8, (std::max)(1, phys));
-        const int max_workers = (std::max)(1, max_threads - (host_works_ ? 1 : 0));
-        if (n_ > max_workers) {
-            std::fprintf(stderr,
-                         "strata cpu pool: STRATA_ZEN5_PHYS_CAP=1: capped workers %d -> %d (total %d threads <= %d physical cores)\n",
-                         n_, max_workers, max_workers + (host_works_ ? 1 : 0), max_threads);
-            n_ = max_workers;
-            limit = "STRATA_ZEN5_PHYS_CAP=1 (<=8 physical-core threads)";
+        if (zen5_phys_cap_on()) {
+            const int phys = topo_.p_cores > 0
+                                 ? topo_.p_cores
+                                 : (int) topo_.worker_cores.size() + (topo_.host_core >= 0 ? 1 : 0);
+            const int max_threads = (std::min)(8, (std::max)(1, phys));
+            const int max_workers = (std::max)(1, max_threads - (host_works_ ? 1 : 0));
+            if (n_ > max_workers) {
+                std::fprintf(stderr,
+                             "strata cpu pool: STRATA_ZEN5_PHYS_CAP=1: capped workers %d -> %d (total %d threads <= %d physical cores)\n",
+                             n_, max_workers, max_workers + (host_works_ ? 1 : 0), max_threads);
+                n_ = max_workers;
+                limit = "STRATA_ZEN5_PHYS_CAP=1 (<=8 physical-core threads)";
+            }
         }
-    }
         if (limit != nullptr) plan_limit_ = limit;
     }
     plan_cores_ = wplan.cores;
@@ -979,6 +274,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     const bool fp_opt = zen5_fast_pool_on();
 #if defined(_WIN32)
     fast_wake_ = fp_opt && win_addr_sync().wait != nullptr && win_addr_sync().wake_all != nullptr;
+#elif defined(__linux__)
+    fast_wake_ = fp_opt;
 #endif
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
@@ -1108,10 +405,13 @@ ExpertPool::~ExpertPool() {
         g_numa_plan = NumaSplitPlan{};
         g_numa_owner = nullptr;
     }
-    stop_.store(true, std::memory_order_release);
-    // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
+    pf_abort_.store(true, std::memory_order_release);
+    stop_.store(true, std::memory_order_seq_cst);
+    // Bump the epoch so a PARKED/SLEEPING worker notices the stop flag rather than sleeping through it.
     publish();
-    for (auto& t : threads_) t.join();
+    for (auto& t : threads_) {
+        if (t.joinable()) t.join();
+    }
 }
 
 void ExpertPool::publish() {
@@ -1127,6 +427,14 @@ void ExpertPool::publish() {
             win_addr_sync().wake_all(&epoch_);
             return;
         }
+#elif defined(__linux__)
+        if (fast_wake_) {
+            const int wake_n = stop_.load(std::memory_order_acquire)
+                                   ? INT_MAX
+                                   : (per_worker_ ? n_ : (std::max)(1, (std::min)(njobs_, n_)));
+            linux_futex_wake(&epoch_, wake_n);
+            return;
+        }
 #endif
         std::lock_guard<std::mutex> lk(sleep_mu_);
         sleep_cv_.notify_all();
@@ -1135,6 +443,17 @@ void ExpertPool::publish() {
 
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
+    [[maybe_unused]] const uint64_t um = umwait_cycles();
+    const bool adaptive_spin = zen5_adaptive_spin_on();
+    const bool dg = diag_pool_on();
+#if defined(_WIN32)
+    constexpr bool kIsWin = true;
+#else
+    constexpr bool kIsWin = false;
+#endif
+    const strata::kernels::Zen5SpinConfig spin_cfg =
+        strata::kernels::plan_zen5_adaptive_spin(n_ + (host_works_ ? 1 : 0), kIsWin);
+    const auto yield_after = std::chrono::microseconds(spin_cfg.yield_after_us);
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction.  Counting only
     // on the RETURN from a drain leaves `parked_` at 0 until each worker has finished one batch, and the first
     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
@@ -1156,21 +475,12 @@ void ExpertPool::worker(int id) {
         bool have_parked_at = false;
         std::chrono::steady_clock::time_point parked_at{};
         uint32_t spins = 0;
-        [[maybe_unused]] const uint64_t um = umwait_cycles();
-        const bool adaptive_spin = zen5_adaptive_spin_on();
-#if defined(_WIN32)
-        constexpr bool kIsWin = true;
-#else
-        constexpr bool kIsWin = false;
-#endif
-        const strata::kernels::Zen5SpinConfig spin_cfg =
-            strata::kernels::plan_zen5_adaptive_spin(n_ + (host_works_ ? 1 : 0), kIsWin);
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
         const uint64_t um_esc = umwait_escalate();
         const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
 #endif
         while (epoch_.load(std::memory_order_acquire) == seen) {
-            if (stop_.load(std::memory_order_relaxed)) return;
+            if (stop_.load(std::memory_order_acquire)) return;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
             if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
                 _umonitor((void*) &epoch_);
@@ -1194,21 +504,31 @@ void ExpertPool::worker(int id) {
             const auto elapsed = now_t - parked_at;
             if (elapsed < spin_before_sleep_) {
 #if defined(_WIN32)
-                if (adaptive_spin &&
-                    elapsed >= std::chrono::microseconds(spin_cfg.yield_after_us)) {
+                if (adaptive_spin && elapsed >= yield_after) {
                     SwitchToThread();
+                }
+#elif defined(__linux__)
+                if (adaptive_spin && elapsed >= yield_after) {
+                    ::sched_yield();
                 }
 #endif
                 continue;
             }
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
             if (fast_wake_) {
                 wstate_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
-                if (adaptive_spin) g_zen5_worker_spin[id & (kMaxZen5SpinSlots - 1)].value.sleeps.fetch_add(1, std::memory_order_relaxed);
                 sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                // First epoch check uses seq_cst to pair with publish()'s epoch_++ -> sleepers_ Dekker order;
+                // subsequent spurious-wakeup retries only need acquire.
                 if (epoch_.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_acquire)) {
-                    uint32_t expected = seen;
-                    win_addr_sync().wait(&epoch_, &expected, sizeof(expected), INFINITE);
+                    do {
+#if defined(_WIN32)
+                        uint32_t expected = seen;
+                        win_addr_sync().wait(&epoch_, &expected, sizeof(expected), INFINITE);
+#else
+                        linux_futex_wait(&epoch_, seen);
+#endif
+                    } while (epoch_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_acquire));
                 }
                 sleepers_.fetch_sub(1, std::memory_order_relaxed);
                 wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
@@ -1217,23 +537,17 @@ void ExpertPool::worker(int id) {
 #endif
             std::unique_lock<std::mutex> lk(sleep_mu_);
             wstate_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
-            if (adaptive_spin) {
-                g_zen5_worker_spin[id & (kMaxZen5SpinSlots - 1)].value.sleeps.fetch_add(1, std::memory_order_relaxed);
-            }
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
             sleep_cv_.wait(lk, [&] {
-                return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
+                return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_acquire);
             });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
             wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
         }
-        if (adaptive_spin) {
-            g_zen5_worker_spin[id & (kMaxZen5SpinSlots - 1)].value.wakes.fetch_add(1, std::memory_order_relaxed);
-        }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        if (diag_pool_on() && mode_ >= 5)
+        if (dg && mode_ >= 5)
             dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         if (fast_park_) wstate_[(size_t) id].parked.store(0, std::memory_order_release);
         else parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
@@ -1257,10 +571,12 @@ int ExpertPool::claim(uint32_t epoch) {
         if (i >= n) return -1;                                       // exhausted
         if (head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return (int) i;
+        strata_cpu_pause();
     }
 }
 
 int ExpertPool::claim_slice(uint32_t epoch, int slice) {
+    if (slice < 0 || slice >= numa_n_ || !nsync_) return -1;
     NodeSync& ns = nsync_[(size_t) slice];
     uint64_t h = ns.head.load(std::memory_order_acquire);
     for (;;) {
@@ -1269,6 +585,7 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
         if (i >= n) return -1;                                       // the slice is exhausted
         if (ns.head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return ns.base + (int) i;                                // the description is stable from here
+        strata_cpu_pause();
     }
 }
 
@@ -1300,11 +617,12 @@ std::string ExpertPool::numa_counters() const {
 }
 
 int ExpertPool::numa_plan_phase(int per, int nb) {
+    if (numa_n_ <= 0 || per <= 0 || nb <= 0 || !nsync_) return 0;
     int base = 0;
     for (int k = 0; k < numa_n_; ++k) {
         NodeSync& ns = nsync_[(size_t) k];
-        ns.row0 = per * k / numa_n_;
-        ns.h = per * (k + 1) / numa_n_ - ns.row0;
+        ns.row0 = (int) ((int64_t) per * k / numa_n_);
+        ns.h = (int) ((int64_t) per * (k + 1) / numa_n_) - ns.row0;
         ns.rows = (int64_t) nb * ns.h;
         // about three tasks per thread of the slice's node; an explicit --pool-tasks is shared between the slices
         const int64_t want = tasks_ == 0 ? 3 * (int64_t) slice_threads_[(size_t) k] : (int64_t) (std::max)(1, tasks_ / 2);
@@ -1343,7 +661,7 @@ uint32_t ExpertPool::begin_batch(int n) {
 
 void ExpertPool::wait_parked(const char* what) {
     hstate_.store(kWaitParked, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+    if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     if (pf_inflight_)   // a prefetch still reading stops at its next check; the batch below must not wait for it
         pf_abort_.store(true, std::memory_order_release);
     struct PfEnd {
@@ -1355,7 +673,25 @@ void ExpertPool::wait_parked(const char* what) {
     uint32_t spins = 0;
     std::chrono::steady_clock::time_point t0{};
     const bool adaptive_spin = zen5_adaptive_spin_on();
-    while (parked_count() != (uint32_t) n_) {
+    int first_busy = 0;
+    for (;;) {
+        if (fast_park_) {
+            if (first_busy < n_ && wstate_[(size_t) first_busy].parked.load(std::memory_order_acquire) == 0) {
+                // Spin on this straggler's cache line without touching already-parked workers' lines.
+            } else {
+                int next_busy = -1;
+                for (int i = 0; i < n_; ++i) {
+                    if (wstate_[(size_t) i].parked.load(std::memory_order_acquire) == 0) {
+                        next_busy = i;
+                        break;
+                    }
+                }
+                if (next_busy < 0) break;
+                first_busy = next_busy;
+            }
+        } else if (parked_count() == (uint32_t) n_) {
+            break;
+        }
         strata_cpu_pause();
         if (adaptive_spin && spins >= 256u) {
             strata_cpu_pause();
@@ -1377,10 +713,12 @@ void ExpertPool::wait_parked(const char* what) {
 }
 
 void ExpertPool::wait_done(int n) {
+    if (n <= 0) return;
     hstate_.store(kWaitDone, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+    if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0, seen = 0;
     std::chrono::steady_clock::time_point t0{};
+    const bool adaptive_spin = zen5_adaptive_spin_on();
     for (;;) {
         uint32_t d = 0;
         if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
@@ -1389,7 +727,7 @@ void ExpertPool::wait_done(int n) {
             d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
         strata_cpu_pause();
-        if (zen5_adaptive_spin_on() && spins >= 256u) {
+        if (adaptive_spin && spins >= 256u) {
             strata_cpu_pause();
             strata_cpu_pause();
             strata_cpu_pause();
@@ -1408,538 +746,7 @@ void ExpertPool::wait_done(int n) {
     }
 }
 
-void ExpertPool::native_rows(int e, int r0, int r1) {
-    // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
-    SplitBufMulti& sb = split_multi_[(size_t) e];
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
-    if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
-        // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
-        alignas(64) thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
-        float* gp[MAXT];
-        float* up[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
-        const int nbk = (int) (nfmt->n_embd / 64);
-        q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
-        q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
-        for (int t = 0; t < mjobs_[e].nt; ++t)
-            for (int r = r0; r < r1; ++r)
-                sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
-    } else if (mode_ == 5) {
-        float* ff[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-        if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        else
-            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-    } else if (q2_native_kernels(nfmt->d_type)) {
-        // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
-        const ActQ* a2[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-        q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
-                    mjobs_[e].nt, mjobs_[e].out, r0, r1);
-    } else {
-        const void* hq[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
-        if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-        else
-            native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-    }
-}
-
-void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
-        if (id < 0 || id >= n_) return;
-        wstate_[(size_t) id].state.store(id, std::memory_order_relaxed);
-        if (mode_ == 9) prefetch_task(id);
-        else {
-            const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
-            const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
-            const int nb = (int) (mrows_ / per);
-            if (r1 > r0)
-                for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
-        }
-        done_.fetch_add(1, std::memory_order_release);
-        return;
-    }
-    const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
-    for (;;) {
-        // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
-        // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
-        int ci = numa_n_ > 0 ? claim_slice(epoch, s) : -1;
-        const bool sliced = ci >= 0;
-        if (!sliced) ci = claim(epoch);
-        if (ci < 0) break;
-        const uint32_t i = (uint32_t) ci;
-        const bool dg_task = diag_pool_on() && mode_ >= 5;
-        const int64_t dg_t0 = dg_task ? now_ns() : 0;
-        if (id >= 0) wstate_[(size_t) id].state.store(ci, std::memory_order_relaxed);
-        else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 0) {
-            const ExpertJob& j = jobs_[i];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
-        } else if (mode_ == 1) {
-            const int e = (int) i / parts_a_, part = (int) i % parts_a_;
-            const int r0 = FF * part / parts_a_, r1 = FF * (part + 1) / parts_a_;
-            s2_expert_gu_rows(jobs_[e].blob, *jobs_[e].act, split_[(size_t) e].ff, r0, r1);
-        } else if (mode_ == 2) {
-            const int e = (int) i / parts_b_, part = (int) i % parts_b_;
-            const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
-            s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
-        } else if (mode_ == 8) {
-            range_fn_(range_ctx_, (int) i);
-        } else if (mode_ == 7) {
-            dep_task((int) i);   // BW-G: the one-batch layer call (STRATA_POOL_DEP)
-        } else if (mode_ >= 5) {
-            // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
-            // FF / H, or another family's smaller expert)
-            // Task j of T over R rows of `h` per expert from matrix row `row0`: the whole phase (R = mrows_, h = per,
-            // row0 = 0) or, under the NUMA split, this thread's slice (slice-local row g -> expert g / h, matrix row
-            // row0 + g % h)
-            const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
-            int64_t R = mrows_, T = mtasks_, j = i;
-            int h = per, row0 = 0;
-            if (sliced) {
-                const NodeSync& ns = nsync_[(size_t) s];
-                R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
-            }
-            const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
-            for (int64_t g = g0; g < g1;) {
-                const int e = (int) (g / h), l0 = (int) (g % h);
-                const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
-                const int r0 = row0 + l0, r1 = row0 + l1;
-                native_rows(e, r0, r1);
-                g += l1 - l0;
-            }
-        } else {
-            // plan v0.3 P6: an equal range of the phase's rows across ALL its experts (a range may span two)
-            const int per = mode_ == 3 ? FF : H;
-            const int64_t g0 = mrows_ * (int64_t) i / mtasks_, g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
-            for (int64_t r = g0; r < g1;) {
-                const int e = (int) (r / per), r0 = (int) (r % per);
-                const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
-                SplitBufMulti& sb = split_multi_[(size_t) e];
-                if (mode_ == 3) {
-                    float* ff[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-                    s2_expert_gu_rows_multi(mjobs_[e].blob, mjobs_[e].act, mjobs_[e].nt, ff, r0, r1);
-                } else {
-                    const ActQ* a2[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-                    s2_expert_down_rows_multi(mjobs_[e].blob, a2, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-                }
-                r += r1 - r0;
-            }
-        }
-        if (dg_task) {
-            DiagW& w = dg_w_[(size_t) (id >= 0 ? id : n_)];
-            w.busy.fetch_add(now_ns() - dg_t0, std::memory_order_relaxed);
-            w.tasks.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (sliced) {
-            NodeSync& ns = nsync_[(size_t) s];
-            const uint32_t t = (uint32_t) ns.tasks;
-            // the slice's last task stamps its drain time; read by the host once this thread has parked again
-            if (ns.done.fetch_add(1, std::memory_order_release) + 1 == t)
-                ns.drained_ns.store(now_ns(), std::memory_order_relaxed);
-        } else {
-            done_.fetch_add(1, std::memory_order_release);
-        }
-    }
-}
-
-// BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
-void ExpertPool::dep_task(int i) {
-    const NativeFmt& f = *nfmt_;
-    const int ngu = dep_nb_ * dep_k_gu_;
-    if (i < ngu) {
-        const int e = i / dep_k_gu_, p = i % dep_k_gu_;
-        const int h = (int) f.n_ff;
-        const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
-        SplitBufMulti& sb = split_multi_[(size_t) e];
-        const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
-        float* ff[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-        if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        else
-            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
-        return;
-    }
-    const int j = i - ngu;
-    const int e = j / dep_k_dn_, p = j % dep_k_dn_;
-    DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
-    int expect = 0;
-    SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
-        d.quant.store(2, std::memory_order_release);
-    } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
-    }
-    const int h = (int) f.n_embd;
-    const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
-    const void* hq[MAXT];
-    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
-    if (narithmetic_ == NativeArithmetic::WindowInvariant)
-        native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-    else
-        native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-}
-
-void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
-    if (n_tasks <= 0 || fn == nullptr) return;
-    if (n_ <= 0 || n_tasks == 1) {
-        for (int i = 0; i < n_tasks; ++i) fn(ctx, i);
-        return;
-    }
-    range_fn_ = fn;
-    range_ctx_ = ctx;
-    run_phase(8, n_tasks);
-}
-
-void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
-    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7);
-    const int64_t dg_a = dg ? now_ns() : 0;
-    wait_parked("before a phase");
-    const int64_t dg_b = dg ? now_ns() : 0;
-    mode_ = mode;
-    njobs_ = n_tasks;
-    per_worker_ = per_worker;
-    if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
-    const uint32_t e = begin_batch(n_tasks);
-    if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
-    wait_done(n_tasks);
-    const int64_t dg_c = dg ? now_ns() : 0;
-    wait_parked("after a phase");
-    if (dg) {
-        const int64_t dg_d = now_ns();
-        dg_wp_before_ns_ += dg_b - dg_a;
-        dg_phase_ns_ += dg_c - dg_pub_ns_.load(std::memory_order_relaxed);
-        dg_wp_after_ns_ += dg_d - dg_c;
-        ++dg_phases_;
-    }
-    // Each slice's stamp is stored after its last `done` increment, so `wait_done` can return before it lands; the
-    // thread that stored it has parked again since (it left the park to claim), and that re-park is what the wait
-    // above acquired.  So the stamps are read here, not in `wait_done`.
-    if (numa_phase())
-        for (int k = 0; k < numa_n_; ++k) {
-            const int64_t t = nsync_[(size_t) k].drained_ns.load(std::memory_order_acquire);
-            if (t != 0) slice_ms_[k] += (double) (t - pub_ns_) / 1e6;
-        }
-    hstate_.store(kIdle, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-}
-
-void ExpertPool::run_split(ExpertJob* jobs, int n) {
-    if (n <= 0) return;
-    if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled()) { run(jobs, n); return; }
-    const auto t0 = std::chrono::steady_clock::now();
-    jobs_ = jobs;
-    const int threads = n_ + (host_works_ ? 1 : 0);
-    // about three tasks per thread in each phase, so the tail is short
-    parts_a_ = (std::max)(1, (3 * threads + n - 1) / n);
-    parts_b_ = parts_a_;
-    run_phase(1, n * parts_a_);
-    for (int e = 0; e < n; ++e) act_quant_q8_1(split_[(size_t) e].ff, FF, split_[(size_t) e].a2);
-    run_phase(2, n * parts_b_);
-    mode_ = 0;
-    ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-
-int ExpertPool::phase_tasks(int64_t rows) const {
-    return tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : (int) (std::min)(rows, (int64_t) tasks_);
-}
-
-void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
-    if (n <= 0) return;
-    if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
-        // one token at a time through the single-token path (the oracle contract has no multi kernel)
-        std::vector<ExpertJob> single;
-        for (int e = 0; e < n; ++e)
-            for (int t = 0; t < jobs[e].nt; ++t) {
-                ExpertJob j;
-                j.blob = jobs[e].blob;
-                j.act = jobs[e].act[t];
-                j.out = jobs[e].out[t];
-                single.push_back(j);
-            }
-        for (size_t i = 0; i < single.size(); i += kMaxSplit)
-            run_split(single.data() + i, (int) (std::min)((size_t) kMaxSplit, single.size() - i));
-        return;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    mjobs_ = jobs;
-    mrows_ = (int64_t) n * FF;
-    mtasks_ = phase_tasks(mrows_);
-    run_phase(3, mtasks_);
-    const auto t1 = std::chrono::steady_clock::now();
-    for (int e = 0; e < n; ++e)
-        for (int t = 0; t < jobs[e].nt; ++t)
-            act_quant_q8_1(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
-    const auto t2 = std::chrono::steady_clock::now();
-    mrows_ = (int64_t) n * H;
-    mtasks_ = phase_tasks(mrows_);
-    run_phase(4, mtasks_);
-    const auto t3 = std::chrono::steady_clock::now();
-    ms_multi_gu += std::chrono::duration<double, std::milli>(t1 - t0).count();
-    ms_multi_q += std::chrono::duration<double, std::milli>(t2 - t1).count();
-    ms_multi_down += std::chrono::duration<double, std::milli>(t3 - t2).count();
-    multi_bytes += (int64_t) n * (int64_t) BLOB;
-    mode_ = 0;
-    ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-
-void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
-    if (n <= 0) return;
-    const auto t0 = std::chrono::steady_clock::now();
-    // more distinct experts than buffers: run them in batches
-    for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
-        const int nb = (std::min)(kMaxSplitMulti, n - b0);
-        mjobs_ = jobs + b0;
-        nfmt_ = &f;
-        narithmetic_ = arithmetic;
-        if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
-            // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
-            const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
-            dep_nb_ = nb;
-            dep_k_gu_ = (std::max)(1, (std::min)((int) f.n_ff, (per_phase + nb - 1) / nb));
-            dep_k_dn_ = (std::max)(1, (std::min)((int) f.n_embd, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
-            for (int e = 0; e < nb; ++e) {
-                dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
-                dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
-            }
-            const auto a = std::chrono::steady_clock::now();
-            run_phase(7, nb * (dep_k_gu_ + dep_k_dn_));
-            const auto b = std::chrono::steady_clock::now();
-            ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
-            if (diag_pool_on()) ++dg_batches_;
-            continue;
-        }
-        mrows_ = (int64_t) nb * f.n_ff;
-        mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
-        const auto a = std::chrono::steady_clock::now();
-        run_phase(5, mtasks_, static_slices_);
-        const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e)
-            for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
-        const auto c = std::chrono::steady_clock::now();
-        mrows_ = (int64_t) nb * f.n_embd;
-        mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);
-        run_phase(6, mtasks_, static_slices_);
-        const auto d = std::chrono::steady_clock::now();
-        ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_multi_q += std::chrono::duration<double, std::milli>(c - b).count();
-        ms_multi_down += std::chrono::duration<double, std::milli>(d - c).count();
-        if (diag_pool_on()) {
-            ++dg_batches_;
-            dg_quant_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(c - b).count();
-        }
-    }
-    multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
-    const auto t_end = std::chrono::steady_clock::now();
-    ms_drain_ += std::chrono::duration<double, std::milli>(t_end - t0).count();
-    if (diag_pool_on()) {
-        ++dg_calls_;
-        dg_experts_ += n;
-        for (int e = 0; e < n; ++e) dg_entries_ += jobs[e].nt;
-        dg_run_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t0).count();
-        if (dg_calls_ % 2000 == 0) diag_pool_print("running");
-    }
-}
-
-void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
-    if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
-    wait_parked("before a prefetch");
-    pfq_ = q;
-    pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
-    pf_res_.assign(res_row, res_row + q.n_expert);
-    pf_logits_.resize((size_t) q.nt * (size_t) q.n_expert);
-    pf_arrive_.store(0, std::memory_order_relaxed);
-    mode_ = 9;
-    njobs_ = n_;
-    per_worker_ = true;
-    pf_inflight_ = true;
-    (void) begin_batch(n_);   // not waited for: the next batch of any kind stops it (wait_parked)
-}
-
-void ExpertPool::prefetch_task(int j) {
-    const L3Prefetch& q = pfq_;
-    const int W = n_;
-    auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
-    // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
-    const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
-    if (ne > 0) {
-        thread_local std::vector<float> tmp;
-        tmp.resize((size_t) ne * (size_t) q.nt);
-        for (int t0 = 0; t0 < q.nt; t0 += 8) {
-            const int nt = (std::min)(8, q.nt - t0);
-            const uint16_t* rw = q.router + (size_t) e0 * (size_t) q.n_embd;
-            const float* rx = pf_x_.data() + (size_t) t0 * (size_t) q.n_embd;
-#if defined(STRATA_NATIVE_EXPERTS)
-            if (cpu_avx2_ok()) {
-                bf16_rows_dot_multi(rw, ne, q.n_embd, rx, nt, tmp.data());
-            } else {
-                for (int t = 0; t < nt; ++t) {
-                    const float* xt = rx + (size_t) t * (size_t) q.n_embd;
-                    float* ot = tmp.data() + (size_t) t * (size_t) ne;
-                    for (int r = 0; r < ne; ++r) {
-                        const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
-                        float s = 0.0f;
-                        for (int k = 0; k < q.n_embd; ++k) {
-                            const uint32_t u = (uint32_t) wr[k] << 16;
-                            float wv;
-                            std::memcpy(&wv, &u, sizeof(wv));
-                            s += wv * xt[k];
-                        }
-                        ot[r] = s;
-                    }
-                }
-            }
-#else
-            for (int t = 0; t < nt; ++t) {
-                const float* xt = rx + (size_t) t * (size_t) q.n_embd;
-                float* ot = tmp.data() + (size_t) t * (size_t) ne;
-                for (int r = 0; r < ne; ++r) {
-                    const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
-                    float s = 0.0f;
-                    for (int k = 0; k < q.n_embd; ++k) {
-                        const uint32_t u = (uint32_t) wr[k] << 16;
-                        float wv;
-                        std::memcpy(&wv, &u, sizeof(wv));
-                        s += wv * xt[k];
-                    }
-                    ot[r] = s;
-                }
-            }
-#endif
-            for (int t = 0; t < nt; ++t)
-                std::memcpy(pf_logits_.data() + (size_t) (t0 + t) * (size_t) q.n_expert + (size_t) e0,
-                            tmp.data() + (size_t) t * (size_t) ne, (size_t) ne * sizeof(float));
-        }
-    }
-    // 2. every worker's logits are in
-    pf_arrive_.fetch_add(1, std::memory_order_acq_rel);
-    while (pf_arrive_.load(std::memory_order_acquire) < W) {
-        if (stop()) return;
-        strata_cpu_pause();
-    }
-    // 3. the same picks on every worker: votes (k - rank) of the tokens' top k, experts not in VRAM, the best `top`
-    thread_local std::vector<int32_t> order;
-    thread_local std::vector<int32_t> votes;
-    order.resize((size_t) q.n_expert);
-    votes.assign((size_t) q.n_expert, 0);
-    const int k = (std::min)(q.k, q.n_expert);
-    for (int t = 0; t < q.nt; ++t) {
-        const float* lt = pf_logits_.data() + (size_t) t * (size_t) q.n_expert;
-        for (int e = 0; e < q.n_expert; ++e) order[(size_t) e] = e;
-        std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int32_t a, int32_t b) {
-            return lt[(size_t) a] > lt[(size_t) b] || (lt[(size_t) a] == lt[(size_t) b] && a < b);
-        });
-        for (int r = 0; r < k; ++r)
-            if (pf_res_[(size_t) order[(size_t) r]] < 0) votes[(size_t) order[(size_t) r]] += k - r;
-    }
-    int picks[16];
-    int np = 0;
-    const int top = (std::min)(q.top, 16);
-    for (int p = 0; p < top; ++p) {
-        int best = -1;
-        for (int e = 0; e < q.n_expert; ++e)
-            if (votes[(size_t) e] > 0 && (best < 0 || votes[(size_t) e] > votes[(size_t) best])) best = e;
-        if (best < 0) break;
-        picks[np++] = best;
-        votes[(size_t) best] = 0;
-    }
-    // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
-    // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker
-    const NativeFmt& f = q.fmt;
-    const int64_t g0 = f.n_ff * j / W, g1 = f.n_ff * (j + 1) / W;
-    const int64_t d0 = f.n_embd * j / W, d1 = f.n_embd * (j + 1) / W;
-    uint64_t acc = 0;
-    const bool l2_pf = zen5_l2_tile_blocking_on();
-    auto touch = [&](const uint8_t* a, size_t n) -> bool {
-        for (size_t i = 0; i < n; i += 64) {
-            if (l2_pf && i + 512 < n) strata::kernels::prefetch_t1(a + i + 512);
-            acc += *(const volatile uint8_t*) (a + i);
-            if ((i & 4095) == 0 && stop()) return false;
-        }
-        return true;
-    };
-    for (int p = 0; p < np; ++p) {
-        const uint8_t* b = q.blob(picks[p]);
-        if (b == nullptr) continue;
-        if (!touch(b + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
-        if (!touch(b + f.up_off + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
-        if (!touch(b + f.down_off + (size_t) d0 * f.d_row, (size_t) (d1 - d0) * f.d_row)) break;
-    }
-    pf_sink_.fetch_add(acc & 1, std::memory_order_relaxed);
-}
-
-void ExpertPool::run(ExpertJob* jobs, int n) {
-    if (n <= 0) return;
-    if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
-        for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
-        return;
-    }
-    // Wait for every worker to be parked BEFORE touching the batch, so the publish below is the only thing
-    // that can move a worker into the drain loop.
-    //
-    // THE THREE PHASES ARE TIMED SEPARATELY.  They were one number, which cannot distinguish a pool that is
-    // slow at the WORK from one that is slow at the SYNCHRONISATION - and those need opposite fixes.
-    const auto t_a = std::chrono::steady_clock::now();
-    wait_parked("before a batch");
-    per_worker_ = false;
-    const auto t_b = std::chrono::steady_clock::now();
-    jobs_ = jobs;
-    njobs_ = n;
-    mode_ = 0;
-    const uint32_t e = begin_batch(n);   // done, then head (release), then the epoch: the batch is described first
-
-    // ---- **THE HOST DRAINS TOO (R2.2), INSTEAD OF SPINNING ON `done_`.**
-    //
-    // The loop below used to be `while (done_ != n) strata_cpu_pause();`.  The host is pinned to core 0 - the core
-    // `physical_cores(true)` deliberately keeps the five workers off - so for the whole drain that core was
-    // idle while five cores did six cores' worth of work.  Measured before the change: 33.7 GB/s against
-    // 5/6 x 44.14 = 36.8 for five workers and 44.14 for six.
-    //
-    // The host claims through the SAME `head_` counter, so this is not a second scheduler and nothing about
-    // the ordering changes: `head_` is a single `fetch_add`, every job is the same size, and a thread that
-    // arrives late simply claims nothing.  `done_` is still the completion signal and the host still waits for
-    // it - what changed is only that the host arrives at that wait having done a share of the work.
-    //
-    // The host's `done_.fetch_add` is a release for the same reason a worker's is: `j.out` is read by the
-    // device after `run()` returns, so the write must be published, not merely performed.
-    if (host_works_) {
-        for (;;) {
-            const int ci = claim(e);
-            if (ci < 0) break;
-            hstate_.store(ci, std::memory_order_relaxed);
-            hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-            const ExpertJob& j = jobs_[ci];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, host_scratch_);
-            done_.fetch_add(1, std::memory_order_release);
-        }
-    }
-
-    wait_done(n);
-    // And park again, so the next `run` starts from a known state.  See the header for why `done` alone is
-    // not enough.
-    const auto t_c = std::chrono::steady_clock::now();
-    wait_parked("after a batch");
-    hstate_.store(kIdle, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-    const auto t_d = std::chrono::steady_clock::now();
-
-    ms_wait_park_ += std::chrono::duration<double, std::milli>(t_b - t_a).count();
-    ms_drain_ += std::chrono::duration<double, std::milli>(t_c - t_b).count();
-    ms_repark_ += std::chrono::duration<double, std::milli>(t_d - t_c).count();
-}
+#include "pool_dispatch.inl"
 
 }  // namespace strata::kernels::cpu
 

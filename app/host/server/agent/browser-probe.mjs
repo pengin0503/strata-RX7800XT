@@ -8,8 +8,13 @@ import { spawnSync } from 'node:child_process';
 
 /** @returns {Array<{name: string, path: string}>} candidate programs for a platform, best first */
 export function browserCandidates(platform = process.platform, env = process.env) {
+  const e = env && typeof env === 'object' ? env : {};
   if (platform === 'win32') {
-    const roots = [env.PROGRAMFILES, env['PROGRAMFILES(X86)'], env.LOCALAPPDATA].filter(Boolean);
+    const roots = [...new Set([
+      e.PROGRAMFILES || e.ProgramFiles,
+      e['PROGRAMFILES(X86)'] || e['ProgramFiles(x86)'],
+      e.LOCALAPPDATA || e.LocalAppData,
+    ].filter(Boolean))];
     const at = rel => roots.map(r => join(r, rel));
     return [
       ...at('Google\\Chrome\\Application\\chrome.exe').map(path => ({ name: 'Google Chrome', path })),
@@ -40,20 +45,35 @@ export function clearBrowserCache() {
 
 /** @returns {{found: boolean, name: string|null, path: string|null}} */
 export function findBrowser({ platform = process.platform, env = process.env, exists = existsSync, whichImpl = spawnSync, cache = exists === existsSync, now = Date.now } = {}) {
+  const e = env && typeof env === 'object' ? env : {};
   const cacheKey = cache
-    ? `${platform}|${env?.STRATA_BROWSER_PATH ?? ''}|${env?.PROGRAMFILES ?? ''}|${env?.['PROGRAMFILES(X86)'] ?? ''}|${env?.LOCALAPPDATA ?? ''}|${env?.PATH ?? ''}`
+    ? `${platform}|${e.STRATA_BROWSER_PATH ?? ''}|${e.PROGRAMFILES ?? e.ProgramFiles ?? ''}|${e['PROGRAMFILES(X86)'] ?? e['ProgramFiles(x86)'] ?? ''}|${e.LOCALAPPDATA ?? e.LocalAppData ?? ''}|${e.PATH ?? ''}`
     : null;
   if (cacheKey) {
     const cached = browserCache.get(cacheKey);
     if (cached && now() - cached.at < BROWSER_CACHE_TTL_MS) return { ...cached.value };
   }
-  const hit = browserCandidates(platform, env).find(c => exists(c.path));
+  const safeExists = p => { try { return Boolean(exists(p)); } catch { return false; } };
+  const hit = browserCandidates(platform, e).find(c => safeExists(c.path));
   let result = hit ? { found: true, name: hit.name, path: hit.path } : null;
-  if (!result && platform === 'linux') {
+  if (!result && platform === 'linux' && typeof whichImpl === 'function') {
     for (const [name, bin] of [['Google Chrome', 'google-chrome'], ['Microsoft Edge', 'microsoft-edge'], ['Chromium', 'chromium']]) {
-      const r = whichImpl('which', [bin], { encoding: 'utf8' });
-      if (r.status === 0 && r.stdout.trim()) {
-        result = { found: true, name, path: r.stdout.trim() };
+      let r;
+      try {
+        r = whichImpl('which', [bin], {
+          encoding: 'utf8',
+          timeout: 5000,
+          killSignal: 'SIGKILL',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          maxBuffer: 64 * 1024,
+          windowsHide: true,
+        });
+      } catch {
+        continue;
+      }
+      const out = typeof r?.stdout === 'string' ? r.stdout.split(/\r?\n/)[0].trim() : '';
+      if (!r?.error && r?.status === 0 && out) {
+        result = { found: true, name, path: out };
         break;
       }
     }
@@ -71,12 +91,13 @@ export function findBrowser({ platform = process.platform, env = process.env, ex
  * checkout of the Harness keeps it under node_modules/.pnpm. Returns the file to run with Node, or null.
  */
 export function findPlaywrightMcp(harnessDir, { exists = existsSync, list = readdirSync } = {}) {
-  if (!harnessDir) return null;
+  if (typeof harnessDir !== 'string' || !harnessDir) return null;
   const direct = join(harnessDir, 'node_modules', '@playwright', 'mcp', 'cli.js');
   if (exists(direct)) return direct;
   try {
     const store = join(harnessDir, 'node_modules', '.pnpm');
-    const hit = list(store).filter(n => /^@playwright\+mcp@/.test(n)).sort().at(-1);
+    const entries = list(store);
+    const hit = Array.isArray(entries) ? entries.filter(n => /^@playwright\+mcp@/.test(n)).sort().at(-1) : null;
     const nested = hit ? join(store, hit, 'node_modules', '@playwright', 'mcp', 'cli.js') : null;
     return nested && exists(nested) ? nested : null;
   } catch { return null; }

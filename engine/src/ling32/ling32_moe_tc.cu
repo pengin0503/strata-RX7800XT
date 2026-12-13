@@ -1,5 +1,5 @@
 // src/ling32/ling32_moe_tc.cu - routed experts for batches of tokens (prefill chunks, verify batches): the (token, expert) pairs are grouped by expert so that
-// each expert slab is read once per batch, and the S_K weights are decoded to fp16 tiles for the tensor cores (wmma 16x16x16, fp32 accumulate).
+// each expert slab is read once per batch, and the S_K weights are decoded to fp16 tiles for the tensor cores (CUDA PTX mma/wmma 16x16x16 & RDNA3 WMMA 16x16x16, fp32 accumulate).
 // The per-pair kernels in ling32_layers.cu stay the path for single-token decode.  A null slab address (an expert the store does not hold) writes nothing.
 #include "ling32_dev.cuh"
 
@@ -10,16 +10,20 @@
 
 #include <algorithm>
 #include <atomic>
-#include <map>
-#include <mutex>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 
 namespace strata::ling32::gpu {
 
 namespace {
 
 using namespace dev;
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ling32_moe_tc requires Wave32 (gfx1101)");
+#endif
 
 constexpr int kTn = 16;      // tokens per tile (one wmma n-fragment)
 constexpr int kTm = 64;      // weight rows per block (4 warps x 16)
@@ -45,35 +49,87 @@ static int tn_for(int P, int n_exp) {
 #endif
 }
 
-// grouping of the P = tokens * top_k pairs by expert; tiles of up to kTn pairs of one expert
-__global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__ idx, int P, int n_exp, int* __restrict__ perm, int* __restrict__ exp_start, int* __restrict__ exp_cnt,
-                                                         int* __restrict__ tile_e, int* __restrict__ tile_j, int* __restrict__ ntiles, int tn) {
-    __shared__ int cnt[1024], start[1024], tstart[1024], fill[1024];
-    const int t = threadIdx.x;
-    if (t < n_exp) { cnt[t] = 0; fill[t] = 0; }
+// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101): waits on lgkmcnt(0) without draining in-flight vmcnt.
+__device__ __forceinline__ void l32_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
     __syncthreads();
+#endif
+}
+
+// Pure Wave32 DPP inclusive prefix scan on RX 7800 XT (row_shr:1/2/4/8 + readlane 15 carry); warp-shuffle scan on CUDA.
+__device__ __forceinline__ int l32_wave32_scan_inc_i32(int v, int lane) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __builtin_amdgcn_mov_dpp(v, 0x111, 0xF, 0xF, true);   // row_shr:1
+    v += __builtin_amdgcn_mov_dpp(v, 0x112, 0xF, 0xF, true);   // row_shr:2
+    v += __builtin_amdgcn_mov_dpp(v, 0x114, 0xF, 0xF, true);   // row_shr:4
+    v += __builtin_amdgcn_mov_dpp(v, 0x118, 0xF, 0xF, true);   // row_shr:8
+    const int lo_sum = __builtin_amdgcn_readlane(v, 15);
+    if (lane >= 16) v += lo_sum;
+    return v;
+#else
+#pragma unroll
+    for (int off = 1; off <= 16; off <<= 1) {
+        const int n = __shfl_up_sync(0xFFFFFFFFu, v, off);
+        if (lane >= off) v += n;
+    }
+    return v;
+#endif
+}
+
+// Grouping of the P = tokens * top_k pairs by expert; tiles of up to tn pairs of one expert.
+// RX 7800 XT Wave32 DPP parallel prefix scan across all 1024 experts (replaces 1024-step serial thread-0 scan).
+__global__ void __launch_bounds__(1024, 1) moe_route_kernel(const int* __restrict__ idx, int P, int n_exp, int* __restrict__ perm, int* __restrict__ exp_start, int* __restrict__ exp_cnt,
+                                                            int* __restrict__ tile_e, int* __restrict__ tile_j, int* __restrict__ ntiles, int tn) {
+    __shared__ int cnt[1024], start[1024], fill[1024];
+    __shared__ int w_cnt[32], w_tile[32];
+    const int t = threadIdx.x;
+    const int lane = t & 31;
+    const int wave = t >> 5;
+    if (t < n_exp) { cnt[t] = 0; fill[t] = 0; }
+    l32_lds_barrier();
     for (int p = t; p < P; p += blockDim.x) {
         const int e = idx[p];
         if (e >= 0 && e < n_exp) atomicAdd(&cnt[e], 1);
     }
-    __syncthreads();
-    if (t == 0) {
-        int a = 0, b = 0;
-        for (int e = 0; e < n_exp; ++e) {
-            start[e] = a;
-            tstart[e] = b;
-            a += cnt[e];
-            b += (cnt[e] + tn - 1) / tn;
-        }
-        ntiles[0] = b;
+    l32_lds_barrier();
+    const int c = t < n_exp ? cnt[t] : 0;
+    const int nt_e = (c + tn - 1) / tn;
+    const int inc_c = l32_wave32_scan_inc_i32(c, lane);
+    const int inc_t = l32_wave32_scan_inc_i32(nt_e, lane);
+    if (lane == 31) {
+        w_cnt[wave] = inc_c;
+        w_tile[wave] = inc_t;
     }
-    __syncthreads();
+    l32_lds_barrier();
+    if (wave == 0) {
+        const int wc = w_cnt[lane];
+        const int wt = w_tile[lane];
+        const int sc = l32_wave32_scan_inc_i32(wc, lane);
+        const int st = l32_wave32_scan_inc_i32(wt, lane);
+        w_cnt[lane] = sc - wc;
+        w_tile[lane] = st - wt;
+        if (lane == 31) ntiles[0] = st;
+    }
+    l32_lds_barrier();
     if (t < n_exp) {
-        exp_start[t] = start[t];
-        exp_cnt[t] = cnt[t];
-        const int nt = (cnt[t] + tn - 1) / tn;
-        for (int j = 0; j < nt; ++j) { tile_e[tstart[t] + j] = t; tile_j[tstart[t] + j] = j; }
+        const int s0 = w_cnt[wave] + inc_c - c;
+        const int ts0 = w_tile[wave] + inc_t - nt_e;
+        start[t] = s0;
+        exp_start[t] = s0;
+        exp_cnt[t] = c;
+        for (int j = 0; j < nt_e; ++j) {
+            tile_e[ts0 + j] = t;
+            tile_j[ts0 + j] = j;
+        }
     }
+    l32_lds_barrier();
     for (int p = t; p < P; p += blockDim.x) {
         const int e = idx[p];
         if (e >= 0 && e < n_exp) perm[start[e] + atomicAdd(&fill[e], 1)] = p;

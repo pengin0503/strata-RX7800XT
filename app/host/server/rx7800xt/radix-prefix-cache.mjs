@@ -2,614 +2,62 @@
  * SGLang RadixAttention-inspired CPU-only Prefix Cache & Immutable Prompt Normalizer
  * for AMD Radeon RX 7800 XT (gfx1101) — 0 MiB VRAM, Node.js ESM standard APIs only.
  *
- * Capabilities:
- *  1. Token / chunk-level CPU RadixTree with Longest Common Prefix (LCP) search,
- *     automatic edge splitting, partial-page tail matching, reference counting,
- *     LRU leaf eviction, and 2-hit promotion filter for `.strata-snap` cross-session snapshots.
- *  2. Complete elimination of cache-busting factors:
- *     - Canonical sorting of system prompt & tool definitions (recursive JSON key sort).
- *     - Automatic deferral of volatile metadata (timestamps, `<environment_details>`, etc.)
- *       to a trailing suffix outside the immutable prefix.
- *     - Deterministic Write-Once tool output compaction (byte-identical on re-evaluation).
- *     - `preserve_thinking: true` enforcement & mid-session `reasoning_effort` mutation blocking.
+ * Modularized facade re-exporting canonicalization, tool compaction, and session prefix
+ * guard primitives from `./radix-prefix-canonical.mjs`.
  */
 
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  VRAM_USAGE_MIB,
+  DEFAULT_CHUNK_SIZE,
+  DEFAULT_MAX_CACHED_TOKENS,
+  DEFAULT_SNAP_MIN_TOKENS,
+  DEFAULT_SNAP_MAX_INDEX_ENTRIES,
+  DEFAULT_SNAP_MAX_DISK_BYTES,
+  DEFAULT_COMPACTOR_MAX_ENTRIES,
+  DEFAULT_MAX_SESSIONS,
+  DEFAULT_MAX_VIOLATIONS_PER_SESSION,
+  DEFAULT_MAX_PARTIAL_TAILS_PER_NODE,
+  parsePositiveInt,
+  parseNonNegativeInt,
+  sha256Hex,
+  normalizeLineEndings,
+  resolveEnvFingerprintString,
+  canonicalizeValue,
+  canonicalJsonStringify,
+  canonicalizeTools,
+  extractAndDeferVolatileMetadata,
+  canonicalizeSystemPrompt,
+  deterministicTokenize,
+  toRadixUnits,
+  compactToolOutputDeterministic,
+  WriteOnceToolCompactor,
+  SessionPrefixGuard,
+} from './radix-prefix-canonical.mjs';
 
-export const VRAM_USAGE_MIB = 0;
-export const DEFAULT_CHUNK_SIZE = 1;
-export const DEFAULT_MAX_CACHED_TOKENS = 262_144; // 256K context target
-export const DEFAULT_SNAP_MIN_TOKENS = 32_768;
-export const DEFAULT_SNAP_MAX_INDEX_ENTRIES = 256;
-export const DEFAULT_SNAP_MAX_DISK_BYTES = 8 * 1024 ** 3; // 8 GiB strict LRU quota
-export const DEFAULT_COMPACTOR_MAX_ENTRIES = 2048;
-export const DEFAULT_MAX_SESSIONS = 1024;
-export const DEFAULT_MAX_VIOLATIONS_PER_SESSION = 64;
-export const DEFAULT_MAX_PARTIAL_TAILS_PER_NODE = 32;
-
-function parsePositiveInt(value, fallback) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 1) return fallback;
-  return Math.floor(n);
-}
-
-function parseNonNegativeInt(value, fallback = 0) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return fallback;
-  return Math.floor(n);
-}
-
-const DEFAULT_VOLATILE_BLOCK_PATTERNS = Object.freeze([
-  /<environment_details\b[^>]*>[\s\S]*?<\/environment_details>\n?/gi,
-  /<current_time\b[^>]*>[\s\S]*?<\/current_time>\n?/gi,
-  /<system_clock\b[^>]*>[\s\S]*?<\/system_clock>\n?/gi,
-  /<volatile_metadata\b[^>]*>[\s\S]*?<\/volatile_metadata>\n?/gi,
-  /^#{1,6}\s*(?:Current\s+Time|Current\s+Date|Timestamp|現在時刻|現在日時)[^\n]*(?:\n(?![#\n])[^\n]*)*\n?/gim,
-  /^(?:Current\s+Time|Current\s+Date|Timestamp|Request\s*ID|Trace\s*ID|Session\s+Time|Uptime|現在時刻|現在日時)\s*[:：]\s*[^\n]+\n?/gim,
-]);
-
-const DIAGNOSTIC_LINE_RE =
-  /(?:error|exception|traceback|assertionerror|failed|fail\b|fatal|panic|segfault|exit\s+code\s+[1-9]|\b[a-zA-Z0-9_./-]+\.(?:mjs|js|ts|tsx|py|cpp|hpp|c|h|rs|java|cs):\d+)/i;
-
-function sha256Hex(input) {
-  return createHash('sha256').update(input, 'utf8').digest('hex');
-}
-
-function normalizeLineEndings(text) {
-  return String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-}
-
-function resolveEnvFingerprintString(envFingerprint) {
-  if (!envFingerprint) return 'default';
-  if (typeof envFingerprint === 'string') return envFingerprint.trim() || 'default';
-  if (typeof envFingerprint === 'object' && typeof envFingerprint.fingerprint === 'string') {
-    return envFingerprint.fingerprint.trim() || 'default';
-  }
-  return sha256Hex(canonicalJsonStringify(envFingerprint));
-}
-
-/**
- * Recursively sorts object keys lexicographically and serializes to canonical JSON.
- * Handles arrays deterministically; optionally sorts JSON-Schema `required` string arrays.
- */
-export function canonicalizeValue(
-  value,
-  { sortSchemaRequired = true, parentKey = '', _seen = null } = {},
-) {
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : null;
-  }
-  if (typeof value !== 'object') return value;
-  if (value instanceof Date) {
-    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
-  }
-
-  const seen = _seen ?? new WeakSet();
-  if (seen.has(value)) return '[Circular]';
-  seen.add(value);
-
-  try {
-    if (Array.isArray(value)) {
-      const mapped = value.map((item) =>
-        canonicalizeValue(item, { sortSchemaRequired, _seen: seen }),
-      );
-      if (
-        sortSchemaRequired &&
-        parentKey === 'required' &&
-        mapped.every((item) => typeof item === 'string')
-      ) {
-        return [...mapped].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      }
-      return mapped;
-    }
-
-    const sorted = {};
-    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const key of keys) {
-      const v = value[key];
-      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
-      sorted[key] = canonicalizeValue(v, { sortSchemaRequired, parentKey: key, _seen: seen });
-    }
-    return sorted;
-  } finally {
-    seen.delete(value);
-  }
-}
-
-export function canonicalJsonStringify(value, options = {}) {
-  return JSON.stringify(canonicalizeValue(value, options));
-}
-
-function extractToolName(tool) {
-  if (!tool || typeof tool !== 'object') return '';
-  if (typeof tool.function?.name === 'string') return tool.function.name;
-  if (typeof tool.name === 'string') return tool.name;
-  return '';
-}
-
-/**
- * Canonically sorts tool definitions by tool name (tie-breaking by canonical JSON)
- * and recursively sorts all schema keys inside each tool definition.
- */
-export function canonicalizeTools(tools = []) {
-  if (!Array.isArray(tools) || tools.length === 0) {
-    return {
-      tools: [],
-      canonicalJson: '[]',
-      hash: sha256Hex('[]'),
-    };
-  }
-
-  const normalized = tools.map((tool) => {
-    const canonicalObj = canonicalizeValue(tool, { sortSchemaRequired: true });
-    const serialized = JSON.stringify(canonicalObj);
-    return {
-      name: extractToolName(canonicalObj),
-      canonicalObj,
-      serialized,
-    };
-  });
-
-  normalized.sort((a, b) => {
-    if (a.name < b.name) return -1;
-    if (a.name > b.name) return 1;
-    if (a.serialized < b.serialized) return -1;
-    if (a.serialized > b.serialized) return 1;
-    return 0;
-  });
-
-  const sortedTools = normalized.map((item) => item.canonicalObj);
-  const canonicalJson = JSON.stringify(sortedTools);
-  return {
-    tools: sortedTools,
-    canonicalJson,
-    hash: sha256Hex(canonicalJson),
-  };
-}
-
-/**
- * Extracts volatile metadata blocks (current time, `<environment_details>`, trace IDs, etc.)
- * from text and returns a clean immutable body plus the extracted items to defer to a trailing suffix.
- */
-export function extractAndDeferVolatileMetadata(text, { extraPatterns = [] } = {}) {
-  const normalized = normalizeLineEndings(text);
-  const extracted = [];
-  let stable = normalized;
-
-  const applyPattern = (re) => {
-    re.lastIndex = 0;
-    stable = stable.replace(re, (match) => {
-      const trimmed = match.trim();
-      if (trimmed.length > 0) extracted.push(trimmed);
-      return '';
-    });
-  };
-
-  for (let i = 0; i < DEFAULT_VOLATILE_BLOCK_PATTERNS.length; i++) {
-    applyPattern(DEFAULT_VOLATILE_BLOCK_PATTERNS[i]);
-  }
-
-  if (Array.isArray(extraPatterns) && extraPatterns.length > 0) {
-    for (const pattern of extraPatterns) {
-      if (!(pattern instanceof RegExp)) continue;
-      const re = pattern.flags.includes('g')
-        ? pattern
-        : new RegExp(pattern.source, `${pattern.flags}g`);
-      applyPattern(re);
-    }
-  }
-
-  // Collapse excess blank lines left behind by stripped volatile blocks deterministically.
-  stable = stable.replace(/\n{3,}/g, '\n\n').trim();
-
-  const deferredSuffix =
-    extracted.length > 0
-      ? `<deferred_volatile_suffix>\n${extracted.join('\n')}\n</deferred_volatile_suffix>`
-      : '';
-
-  return {
-    stableText: stable,
-    deferredSuffix,
-    extractedItems: extracted,
-    volatileCount: extracted.length,
-  };
-}
-
-/**
- * Canonically normalizes a system prompt by stripping volatile metadata (for trailing suffix
- * deferral) and normalizing line endings and whitespace.
- */
-export function canonicalizeSystemPrompt(systemPrompt, options = {}) {
-  const { stableText, deferredSuffix, extractedItems, volatileCount } =
-    extractAndDeferVolatileMetadata(systemPrompt, options);
-  return {
-    stableSystemPrompt: stableText,
-    deferredSuffix,
-    extractedItems,
-    volatileCount,
-    hash: sha256Hex(stableText),
-  };
-}
-
-/**
- * Deterministic token estimator / tokenizer for CPU-only prefix indexing when caller
- * supplies raw text instead of pre-tokenized token IDs.
- * Uses deterministic word/punctuation/CJK segmentation hashed to 32-bit unsigned token IDs.
- */
-export function deterministicTokenize(text) {
-  const normalized = normalizeLineEndings(text);
-  if (!normalized) return [];
-  const rawUnits =
-    normalized.match(/[\u3040-\u30ff\u3400-\u9fff]|[A-Za-z0-9_]+|[^\sA-Za-z0-9_\u3040-\u30ff\u3400-\u9fff]+|\s+/g) ?? [];
-  const tokens = new Array(rawUnits.length);
-  for (let i = 0; i < rawUnits.length; i++) {
-    const str = rawUnits[i];
-    let h = 0x811c9dc5;
-    for (let j = 0; j < str.length; j++) {
-      h ^= str.charCodeAt(j);
-      h = Math.imul(h, 0x01000193) >>> 0;
-    }
-    tokens[i] = h;
-  }
-  return tokens;
-}
-
-/**
- * Converts a token sequence into full-chunk descriptors plus any partial trailing tokens
- * (`tailTokens.length < chunkSize`). When `chunkSize === 1`, every token is a unit and `tailTokens` is empty.
- */
-export function toRadixUnits(tokens, chunkSize = DEFAULT_CHUNK_SIZE) {
-  if (!Array.isArray(tokens) || tokens.length === 0) {
-    return { units: [], tailTokens: [] };
-  }
-  const size = parsePositiveInt(chunkSize, DEFAULT_CHUNK_SIZE);
-  if (size === 1) {
-    return {
-      units: tokens.map((tok) => ({ key: tok, tokenCount: 1 })),
-      tailTokens: [],
-    };
-  }
-
-  const alignedLen = Math.floor(tokens.length / size) * size;
-  const units = [];
-  for (let i = 0; i < alignedLen; i += size) {
-    const slice = tokens.slice(i, i + size);
-    const hash = createHash('sha256')
-      .update(slice.join(','), 'utf8')
-      .digest('hex')
-      .slice(0, 16);
-    units.push({
-      key: `c${size}:${hash}`,
-      tokenCount: size,
-    });
-  }
-  const tailTokens = alignedLen < tokens.length ? tokens.slice(alignedLen) : [];
-  return { units, tailTokens };
-}
-
-/**
- * Pure deterministic tool output compactor.
- * Preserves head lines, critical diagnostic/error lines, and tail lines within budget,
- * guaranteeing byte-identical output for identical inputs across re-evaluations.
- */
-export function compactToolOutputDeterministic(
-  rawOutput,
-  {
-    maxChars = 2048,
-    headLines = 12,
-    tailLines = 12,
-    maxDiagnosticLines = 24,
-    spoolPath = null,
-  } = {},
-) {
-  const normalized = normalizeLineEndings(rawOutput);
-  const budget = Math.max(128, parsePositiveInt(maxChars, 2048));
-  const safeHeadLines = parseNonNegativeInt(headLines, 12);
-  const safeTailLines = parseNonNegativeInt(tailLines, 12);
-  const safeMaxDiag = parseNonNegativeInt(maxDiagnosticLines, 24);
-  if (normalized.length <= budget) {
-    const byteLen = Buffer.byteLength(normalized, 'utf8');
-    return {
-      text: normalized,
-      truncated: false,
-      originalBytes: byteLen,
-      compactedBytes: byteLen,
-      sha256: sha256Hex(normalized),
-    };
-  }
-
-  const lines = normalized.split('\n');
-  const pickedIndices = new Set();
-
-  const headCount = Math.min(safeHeadLines, lines.length);
-  for (let i = 0; i < headCount; i++) pickedIndices.add(i);
-
-  let diagCount = 0;
-  const tailStart = Math.max(headCount, lines.length - safeTailLines);
-  for (let i = headCount; i < tailStart; i++) {
-    if (diagCount >= safeMaxDiag) break;
-    if (DIAGNOSTIC_LINE_RE.test(lines[i])) {
-      pickedIndices.add(i);
-      diagCount++;
-    }
-  }
-  for (let i = tailStart; i < lines.length; i++) pickedIndices.add(i);
-
-  const sortedIndices = Array.from(pickedIndices).sort((a, b) => a - b);
-  const outParts = [];
-  let prevIdx = -1;
-  for (const idx of sortedIndices) {
-    if (prevIdx !== -1 && idx > prevIdx + 1) {
-      outParts.push(`... [${idx - prevIdx - 1} lines omitted] ...`);
-    }
-    outParts.push(lines[idx]);
-    prevIdx = idx;
-  }
-
-  const footer = spoolPath
-    ? `\n[compacted: ${lines.length} lines, sha256=${sha256Hex(normalized).slice(0, 12)}, spool=${spoolPath}]`
-    : `\n[compacted: ${lines.length} lines, sha256=${sha256Hex(normalized).slice(0, 12)}]`;
-
-  let body = outParts.join('\n');
-  const maxBodyLen = Math.max(64, budget - footer.length);
-  if (body.length > maxBodyLen) {
-    const keepHead = Math.floor(maxBodyLen * 0.6);
-    const keepTail = Math.max(0, maxBodyLen - keepHead - 24);
-    body = `${body.slice(0, keepHead)}\n...[truncated]...\n${body.slice(body.length - keepTail)}`;
-  }
-
-  const compacted = `${body}${footer}`;
-  return {
-    text: compacted,
-    truncated: true,
-    originalBytes: Buffer.byteLength(normalized, 'utf8'),
-    compactedBytes: Buffer.byteLength(compacted, 'utf8'),
-    sha256: sha256Hex(compacted),
-  };
-}
-
-/**
- * Write-Once Tool Output Compactor.
- * Once a tool output is compacted for a given key (e.g. toolCallId), the compacted bytes
- * are frozen forever so re-evaluation in the same or later turns is 100% byte-identical.
- */
-export class WriteOnceToolCompactor {
-  constructor(defaultOptions = {}) {
-    const { maxEntries = DEFAULT_COMPACTOR_MAX_ENTRIES, ...rest } = defaultOptions || {};
-    this._defaultOptions = { ...rest };
-    this._maxEntries = parsePositiveInt(maxEntries, DEFAULT_COMPACTOR_MAX_ENTRIES);
-    this._store = new Map();
-    this._hits = 0;
-    this._writes = 0;
-    this._evictions = 0;
-    this._bytesSaved = 0;
-  }
-
-  compact(key, rawOutput, options = {}) {
-    const storeKey = String(key ?? '');
-    if (!storeKey) {
-      throw new Error('WriteOnceToolCompactor.compact requires a non-empty key');
-    }
-
-    const existing = this._store.get(storeKey);
-    if (existing) {
-      this._store.delete(storeKey);
-      this._store.set(storeKey, existing);
-      this._hits++;
-      return {
-        ...existing,
-        fromWriteOnceCache: true,
-      };
-    }
-
-    const mergedOpts = { ...this._defaultOptions, ...options };
-    const result = compactToolOutputDeterministic(rawOutput, mergedOpts);
-    const frozenBuffer = Buffer.from(result.text, 'utf8');
-    const record = Object.freeze({
-      key: storeKey,
-      text: result.text,
-      buffer: frozenBuffer,
-      sha256: result.sha256,
-      truncated: result.truncated,
-      originalBytes: result.originalBytes,
-      compactedBytes: result.compactedBytes,
-    });
-
-    while (this._store.size >= this._maxEntries) {
-      const oldestKey = this._store.keys().next().value;
-      if (oldestKey === undefined) break;
-      this._store.delete(oldestKey);
-      this._evictions++;
-    }
-
-    this._store.set(storeKey, record);
-    this._writes++;
-    this._bytesSaved += Math.max(0, record.originalBytes - record.compactedBytes);
-
-    return {
-      ...record,
-      fromWriteOnceCache: false,
-    };
-  }
-
-  get(key) {
-    const storeKey = String(key ?? '');
-    const existing = this._store.get(storeKey);
-    if (!existing) return null;
-    this._store.delete(storeKey);
-    this._store.set(storeKey, existing);
-    return existing;
-  }
-
-  has(key) {
-    return this._store.has(String(key ?? ''));
-  }
-
-  verifyByteIdentical(key, candidateText) {
-    const existing = this.get(key);
-    if (!existing) return false;
-    const candidateBuf = Buffer.from(String(candidateText ?? ''), 'utf8');
-    return Buffer.compare(existing.buffer, candidateBuf) === 0;
-  }
-
-  stats() {
-    return {
-      entries: this._store.size,
-      maxEntries: this._maxEntries,
-      writes: this._writes,
-      writeOnceHits: this._hits,
-      evictions: this._evictions,
-      bytesSaved: this._bytesSaved,
-    };
-  }
-}
-
-/**
- * Enforces `preserve_thinking: true` and blocks mid-session `reasoning_effort` mutations
- * (preventing Qwen4 Jinja template `"Reasoning effort is set to <level>"` prefix invalidation).
- */
-export class SessionPrefixGuard {
-  constructor({
-    throwOnViolation = false,
-    defaultReasoningEffort = 'high',
-    maxSessions = DEFAULT_MAX_SESSIONS,
-    maxViolationsPerSession = DEFAULT_MAX_VIOLATIONS_PER_SESSION,
-  } = {}) {
-    this._throwOnViolation = Boolean(throwOnViolation);
-    this._defaultReasoningEffort = String(defaultReasoningEffort).trim().toLowerCase() || 'high';
-    this._maxSessions = parsePositiveInt(maxSessions, DEFAULT_MAX_SESSIONS);
-    this._maxViolationsPerSession = parsePositiveInt(
-      maxViolationsPerSession,
-      DEFAULT_MAX_VIOLATIONS_PER_SESSION,
-    );
-    this._sessions = new Map();
-    this._preserveThinkingEnforcedCount = 0;
-    this._blockedReasoningEffortChanges = 0;
-  }
-
-  enforce(sessionId, payload = {}) {
-    const sid = String(sessionId ?? 'default').trim() || 'default';
-    let session = this._sessions.get(sid);
-    if (session) {
-      this._sessions.delete(sid);
-      this._sessions.set(sid, session);
-    } else {
-      while (this._sessions.size >= this._maxSessions) {
-        const oldestSid = this._sessions.keys().next().value;
-        if (oldestSid === undefined) break;
-        this._sessions.delete(oldestSid);
-      }
-      session = {
-        sessionId: sid,
-        lockedReasoningEffort: null,
-        turns: 0,
-        violations: [],
-      };
-      this._sessions.set(sid, session);
-    }
-
-    const violations = [];
-    const out = { ...payload };
-
-    // 1. Enforce preserve_thinking = true unconditionally
-    const topPreserve = out.preserve_thinking;
-    const kwPreserve = out.chat_template_kwargs?.preserve_thinking;
-    if (topPreserve === false || kwPreserve === false) {
-      this._preserveThinkingEnforcedCount++;
-      violations.push({
-        code: 'PRESERVE_THINKING_FORCED_TRUE',
-        action: 'ENFORCED',
-        requested: false,
-        enforced: true,
-      });
-    }
-    out.preserve_thinking = true;
-    if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object') {
-      out.chat_template_kwargs = {
-        ...out.chat_template_kwargs,
-        preserve_thinking: true,
-      };
-    } else {
-      out.chat_template_kwargs = { preserve_thinking: true };
-    }
-
-    // 2. Lock reasoning_effort on first turn and block mid-session changes
-    const hasRequestedEffort =
-      out.reasoning_effort !== undefined &&
-      out.reasoning_effort !== null &&
-      String(out.reasoning_effort).trim() !== '';
-    const requestedEffort = hasRequestedEffort
-      ? String(out.reasoning_effort).trim().toLowerCase()
-      : null;
-
-    let reasoningEffortBlocked = false;
-    if (session.lockedReasoningEffort === null) {
-      session.lockedReasoningEffort = requestedEffort ?? this._defaultReasoningEffort;
-      out.reasoning_effort = session.lockedReasoningEffort;
-    } else if (requestedEffort !== null && requestedEffort !== session.lockedReasoningEffort) {
-      reasoningEffortBlocked = true;
-      this._blockedReasoningEffortChanges++;
-      const violation = {
-        code: 'REASONING_EFFORT_MID_SESSION_CHANGE_BLOCKED',
-        action: 'BLOCK',
-        locked: session.lockedReasoningEffort,
-        requested: requestedEffort,
-      };
-      violations.push(violation);
-      if (session.violations.length >= this._maxViolationsPerSession) {
-        session.violations.shift();
-      }
-      session.violations.push(violation);
-      out.reasoning_effort = session.lockedReasoningEffort;
-
-      if (this._throwOnViolation) {
-        const err = new Error(
-          `Mid-session reasoning_effort change blocked for session "${sid}": locked="${session.lockedReasoningEffort}", requested="${requestedEffort}"`,
-        );
-        err.code = violation.code;
-        throw err;
-      }
-    } else {
-      out.reasoning_effort = session.lockedReasoningEffort;
-    }
-
-    session.turns++;
-    return {
-      payload: out,
-      sessionId: sid,
-      lockedReasoningEffort: session.lockedReasoningEffort,
-      preserveThinking: true,
-      blocked: reasoningEffortBlocked,
-      violations,
-    };
-  }
-
-  getSessionState(sessionId) {
-    const session = this._sessions.get(String(sessionId ?? 'default').trim() || 'default');
-    if (!session) return null;
-    return {
-      sessionId: session.sessionId,
-      lockedReasoningEffort: session.lockedReasoningEffort,
-      turns: session.turns,
-      violations: [...session.violations],
-    };
-  }
-
-  resetSession(sessionId) {
-    return this._sessions.delete(String(sessionId ?? 'default').trim() || 'default');
-  }
-
-  stats() {
-    return {
-      activeSessions: this._sessions.size,
-      preserveThinkingEnforcedCount: this._preserveThinkingEnforcedCount,
-      blockedReasoningEffortChanges: this._blockedReasoningEffortChanges,
-    };
-  }
-}
+export {
+  VRAM_USAGE_MIB,
+  DEFAULT_CHUNK_SIZE,
+  DEFAULT_MAX_CACHED_TOKENS,
+  DEFAULT_SNAP_MIN_TOKENS,
+  DEFAULT_SNAP_MAX_INDEX_ENTRIES,
+  DEFAULT_SNAP_MAX_DISK_BYTES,
+  DEFAULT_COMPACTOR_MAX_ENTRIES,
+  DEFAULT_MAX_SESSIONS,
+  DEFAULT_MAX_VIOLATIONS_PER_SESSION,
+  DEFAULT_MAX_PARTIAL_TAILS_PER_NODE,
+  canonicalizeValue,
+  canonicalJsonStringify,
+  canonicalizeTools,
+  extractAndDeferVolatileMetadata,
+  canonicalizeSystemPrompt,
+  deterministicTokenize,
+  toRadixUnits,
+  compactToolOutputDeterministic,
+  WriteOnceToolCompactor,
+  SessionPrefixGuard,
+};
 
 /**
  * Node in the CPU RadixTree.
@@ -620,8 +68,12 @@ export class RadixNode {
   constructor({ id, parent = null, units = [], meta = null, lastAccessTick = 0 } = {}) {
     this.id = id;
     this.parent = parent;
-    this.units = units; // Array<{ key: number|string, tokenCount: number }>
-    this.tokenCount = units.reduce((acc, u) => acc + u.tokenCount, 0);
+    const safeUnits = Array.isArray(units) ? units : [];
+    this.units = safeUnits; // Array<{ key: number|string, tokenCount: number }>
+    this.tokenCount = safeUnits.reduce(
+      (acc, u) => acc + (Number.isFinite(u?.tokenCount) && u.tokenCount > 0 ? u.tokenCount : 0),
+      0
+    );
     this.children = new Map(); // first unit key -> RadixNode
     this.partialTails = []; // Array<Array<number|string>> for sub-chunk tails (< chunkSize)
     this.partialTailTokens = 0; // max cached tail token accounting on this node
@@ -971,8 +423,8 @@ export class RadixTree {
     if (!targetNode) {
       targetNode = current;
       if (meta !== null) targetNode.meta = meta;
-      if (pin) this.pin(targetNode);
     }
+    if (pin && targetNode !== this.root) this.pin(targetNode);
 
     const tailAdded = this._recordPartialTail(targetNode, tailTokens);
     const totalInserted = insertedFullTokens + tailAdded;
@@ -1072,7 +524,7 @@ export class RadixTree {
     }
     if (victim === null) return null;
     const parent = victim.parent;
-    if (parent) {
+    if (parent && victim.units.length > 0) {
       parent.children.delete(victim.units[0].key);
     }
     victim.parent = null;
@@ -1182,13 +634,14 @@ export class StrataSnapPromotionFilter {
     return sha256Hex(`${fp}::${String(prefixHash ?? '')}`);
   }
 
-  recordPrefix({
-    envFingerprint,
-    prefixHash,
-    tokenCount,
-    estimatedSnapBytes = 0,
-    sessionId = null,
-  }) {
+  recordPrefix(options = {}) {
+    const {
+      envFingerprint,
+      prefixHash,
+      tokenCount,
+      estimatedSnapBytes = 0,
+      sessionId = null,
+    } = options && typeof options === 'object' ? options : {};
     const fp = resolveEnvFingerprintString(envFingerprint);
     const tokens = parseNonNegativeInt(tokenCount, 0);
     if (tokens < this.minTokens) {
@@ -1394,17 +847,34 @@ export class StrataSnapPromotionFilter {
         this._tick = copy.lastAccessTick;
       }
     }
+    if (this._diskUsedBytes > this.maxDiskBytes) {
+      this.enforceDiskQuota(0);
+    }
   }
 
   saveIndexToFile(filePath) {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(filePath, `${canonicalJsonStringify(this.exportIndex())}\n`, 'utf8');
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, `${canonicalJsonStringify(this.exportIndex())}\n`, 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore cleanup errors */ }
+      throw err;
+    }
   }
 
   loadIndexFromFile(filePath) {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    this.importIndex(JSON.parse(raw));
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      this.importIndex(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+      return true;
+    } catch {
+      this.importIndex({});
+      return false;
+    }
   }
 
   stats() {
@@ -1432,33 +902,32 @@ export class StrataSnapPromotionFilter {
  *  - Compacts tool role outputs deterministically via WriteOnceToolCompactor.
  *  - Enforces `preserve_thinking: true` and blocks mid-session `reasoning_effort` changes.
  */
-export function normalizePromptRequest(
-  request = {},
-  {
+export function normalizePromptRequest(request = {}, options = {}) {
+  const safeRequest = request && typeof request === 'object' ? request : {};
+  const {
     sessionId = 'default',
     compactor = null,
     sessionGuard = null,
     extraVolatilePatterns = [],
     toolCompactionOptions = {},
-  } = {},
-) {
+  } = options && typeof options === 'object' ? options : {};
   const activeCompactor = compactor ?? new WriteOnceToolCompactor(toolCompactionOptions);
   const activeGuard = sessionGuard ?? new SessionPrefixGuard();
 
   const guardResult = activeGuard.enforce(sessionId, {
-    preserve_thinking: request.preserve_thinking,
-    reasoning_effort: request.reasoning_effort,
-    chat_template_kwargs: request.chat_template_kwargs,
+    preserve_thinking: safeRequest.preserve_thinking,
+    reasoning_effort: safeRequest.reasoning_effort,
+    chat_template_kwargs: safeRequest.chat_template_kwargs,
   });
 
-  const sysResult = canonicalizeSystemPrompt(request.systemPrompt ?? '', {
+  const sysResult = canonicalizeSystemPrompt(safeRequest.systemPrompt ?? '', {
     extraPatterns: extraVolatilePatterns,
   });
-  const toolsResult = canonicalizeTools(request.tools ?? []);
+  const toolsResult = canonicalizeTools(safeRequest.tools ?? []);
 
   const deferredItems = [...sysResult.extractedItems];
   const normalizedMessages = [];
-  const rawMessages = Array.isArray(request.messages) ? request.messages : [];
+  const rawMessages = Array.isArray(safeRequest.messages) ? safeRequest.messages : [];
 
   for (let i = 0; i < rawMessages.length; i++) {
     const msg = rawMessages[i];
@@ -1539,7 +1008,7 @@ export function normalizePromptRequest(
     toolsHash: toolsResult.hash,
     guard: guardResult,
     requestPayload: {
-      ...request,
+      ...safeRequest,
       systemPrompt: sysResult.stableSystemPrompt,
       tools: toolsResult.tools,
       messages: normalizedMessages,
@@ -1620,13 +1089,14 @@ export class RadixPrefixCache {
    * Normalizes a request, runs LCP lookup on the CPU RadixTree, inserts new tail tokens,
    * evaluates the 2-hit `.strata-snap` filter, and records hit-rate & cache-bust metrics.
    */
-  prepareRequest(sessionId, request = {}, {
-    prefixTokens = null,
-    lock = false,
-    pin = false,
-    estimatedSnapBytes = 0,
-    recordSnap = true,
-  } = {}) {
+  prepareRequest(sessionId, request = {}, opts = {}) {
+    const {
+      prefixTokens = null,
+      lock = false,
+      pin = false,
+      estimatedSnapBytes = 0,
+      recordSnap = true,
+    } = opts && typeof opts === 'object' ? opts : {};
     const sid = String(sessionId ?? 'default').trim() || 'default';
     const normalized = normalizePromptRequest(request, {
       sessionId: sid,

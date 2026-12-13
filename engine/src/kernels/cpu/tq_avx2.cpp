@@ -21,6 +21,12 @@
 namespace strata::kernels::cpu::tq_detail {
 namespace {
 
+// Exact pairwise float sum ((v[0] + v[1]) + (v[2] + v[3])) matching tq_rows_scalar bit-for-bit without stack spill.
+static inline float hsum_tq4(__m128 v) {
+    const __m128 p = _mm_hadd_ps(v, v);
+    return _mm_cvtss_f32(_mm_add_ss(p, _mm_movehdup_ps(p)));
+}
+
 // four state-table rows (8 bytes each) into one YMM: a load and three broadcast loads blended in.  Broadcast loads
 // and VPBLENDD avoid the shuffle port that VPINSRQ / VINSERTI128 need (the two measure the same on Zen 5).
 inline __m256i rows4(const long long* tab, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
@@ -38,9 +44,11 @@ void rows_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n, con
     const long long* tab = (const long long*) table;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* x = w + (size_t) r * row_bytes;
+        if (r + 1 < r1) _mm_prefetch((const char*) (x + row_bytes), _MM_HINT_T0);
         __m128 acc[kTqMaxTokens];
         for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
         for (int i = 0; i < nb; ++i) {
+            if (i + 8 < nb) _mm_prefetch((const char*) (x + (size_t) (i + 8) * bsz), _MM_HINT_T0);
             const uint8_t* blk = x + (size_t) i * bsz;
             const uint8_t* qs = blk + 2;
             const uint64_t wr = tq_wrap<KB>(qs);
@@ -65,14 +73,12 @@ void rows_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n, con
                 // per 128-bit lane [p0, p1, p2, p3] partial sums, then the two lanes added: S[0..3], exact
                 const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
                 const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
-                const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a[t]->d + 4 * i));
+                const __m128 sc = _mm_mul_ps(dx, _mm_load_ps(a[t]->d + 4 * i));
                 acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s), sc, acc[t]);
             }
         }
         for (int t = 0; t < nt; ++t) {
-            alignas(16) float v[4];
-            _mm_store_ps(v, acc[t]);
-            out[t][r] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 8192.0f);
+            out[t][r] = hsum_tq4(acc[t]) * (1.0f / 8192.0f);
         }
     }
 }
@@ -102,14 +108,18 @@ void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a
     const int16_t* tab = tq_state_table();
     for (int r = r0; r < r1; ++r) {
         const uint8_t* x = w + (size_t) r * row_bytes;
+        if (r + 1 < r1) _mm_prefetch((const char*) (x + row_bytes), _MM_HINT_T0);
         __m128 acc[kTqMaxTokens];
         for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
         for (int i = 0; i < nb; ++i) {
+            if (i + 6 < nb) _mm_prefetch((const char*) (x + (size_t) (i + 6) * bsz), _MM_HINT_T0);
             const uint8_t* blk = x + (size_t) i * bsz;
             uint32_t st[64];
             tq_states_tqp<KB>(blk + 2, st);
             __m256i wv[8];   // wv[2g], wv[2g+1]: the weights of the 32-value group g
+#if defined(__GNUC__)
 #pragma GCC unroll 4
+#endif
             for (int g = 0; g < 4; ++g) {
                 const uint32_t* s = st + 16 * g;
                 wv[2 * g] = pairs8(tab, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
@@ -119,7 +129,9 @@ void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a
             for (int t = 0; t < nt; ++t) {
                 const __m256i* q = (const __m256i*) (a[t]->q + 128 * i);
                 int32_t sum[4];
+#if defined(__GNUC__)
 #pragma GCC unroll 4
+#endif
                 for (int g = 0; g < 4; ++g) {
                     const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * g], _mm256_load_si256(q + 2 * g)),
                                                        _mm256_madd_epi16(wv[2 * g + 1], _mm256_load_si256(q + 2 * g + 1)));
@@ -128,15 +140,13 @@ void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a
                     s = _mm_hadd_epi32(s, s);
                     sum[g] = _mm_cvtsi128_si32(s);
                 }
-                const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a[t]->d + 4 * i));
+                const __m128 sc = _mm_mul_ps(dx, _mm_load_ps(a[t]->d + 4 * i));
                 const __m128i s4 = _mm_set_epi32(sum[3], sum[2], sum[1], sum[0]);
                 acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), sc, acc[t]);
             }
         }
         for (int t = 0; t < nt; ++t) {
-            alignas(16) float v[4];
-            _mm_store_ps(v, acc[t]);
-            out[t][r] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 8192.0f);
+            out[t][r] = hsum_tq4(acc[t]) * (1.0f / 8192.0f);
         }
     }
 }
@@ -152,9 +162,11 @@ void rows_tqp_fast_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* con
     const int* tab32 = (const int*) tq_state_table();
     for (int r = r0; r < r1; ++r) {
         const uint8_t* x = w + (size_t) r * row_bytes;
+        if (r + 1 < r1) _mm_prefetch((const char*) (x + row_bytes), _MM_HINT_T0);
         __m128 acc[kTqMaxTokens];
         for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
         for (int i = 0; i < nb; ++i) {
+            if (i + 6 < nb) _mm_prefetch((const char*) (x + (size_t) (i + 6) * bsz), _MM_HINT_T0);
             const uint8_t* blk = x + (size_t) i * bsz;
             uint32_t st[64];
             tq_states_tqp_fast<KB>(blk + 2, st);
@@ -174,14 +186,12 @@ void rows_tqp_fast_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* con
                 // one hadd tree for the four group sums (as rows_t): lane k = group k, exact int32
                 const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
                 const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
-                const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a[t]->d + 4 * i));
+                const __m128 sc = _mm_mul_ps(dx, _mm_load_ps(a[t]->d + 4 * i));
                 acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), sc, acc[t]);
             }
         }
         for (int t = 0; t < nt; ++t) {
-            alignas(16) float v[4];
-            _mm_store_ps(v, acc[t]);
-            out[t][r] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 8192.0f);
+            out[t][r] = hsum_tq4(acc[t]) * (1.0f / 8192.0f);
         }
     }
 }

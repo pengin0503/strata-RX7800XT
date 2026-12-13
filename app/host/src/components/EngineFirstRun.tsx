@@ -60,22 +60,28 @@ export function useEngineNeeded(): boolean | null {
     const [needed, setNeeded] = useState<boolean | null>(null);
     useEffect(() => {
         let live = true;
-        const ask = () => api.get<ControlStatusEngine>('/api/control/status').then(s => {
-            if (!live) return;
-            setNeeded(engineNeededFromStatus(s));
-        }, () => { if (live) setNeeded(false); });
+        let controller: AbortController | null = null;
+        const ask = () => {
+            controller?.abort();
+            const next = new AbortController();
+            controller = next;
+            return api.get<ControlStatusEngine>('/api/control/status', next.signal).then(s => {
+                if (!live || next.signal.aborted) return;
+                setNeeded(engineNeededFromStatus(s));
+            }, () => { if (live && !next.signal.aborted) setNeeded(false); });
+        };
         void ask();
         const timer = setInterval(() => void ask(), 3000);
-        return () => { live = false; clearInterval(timer); };
+        return () => { live = false; controller?.abort(); clearInterval(timer); };
     }, []);
     return needed;
 }
 
 function gpuLine(info: FirstRunInfo) {
     // the card with the most memory of its own: a processor's graphics listed first is not the card the engine is for (#6015)
-    const first = firstRunCard(info.gpus);
+    const first = firstRunCard(info.gpus ?? []);
     if (!first) return '';
-    const vram = first.vramGb ? `, ${Math.round(first.vramGb)} GB` : '';
+    const vram = typeof first.vramGb === 'number' && Number.isFinite(first.vramGb) && first.vramGb > 0 ? `, ${Math.round(first.vramGb)} GB` : '';
     const driver = info.driver ? `, driver ${info.driver}` : '';
     return `${first.name}${vram}${driver}`;
 }
@@ -91,25 +97,52 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
     const [finished, setFinished] = useState(false);
     const file = useRef<HTMLInputElement>(null);
     const started = useRef(false);
+    const lookAbortRef = useRef<AbortController | null>(null);
+    const uploadAbortRef = useRef<AbortController | null>(null);
 
+    const mounted = useRef(true);
+    useEffect(() => {
+        mounted.current = true;
+        return () => {
+            mounted.current = false;
+            lookAbortRef.current?.abort();
+            uploadAbortRef.current?.abort();
+        };
+    }, []);
     const look = useCallback(() => {
+        lookAbortRef.current?.abort();
+        const controller = new AbortController();
+        lookAbortRef.current = controller;
         setInfo(null);
         setProblem('');
-        api.get<FirstRunInfo>('/api/engine/first-run').then(setInfo, e => setInfo({ status: 'error', gpus: [], message: e instanceof Error ? e.message : String(e) }));
+        api.get<FirstRunInfo>('/api/engine/first-run', controller.signal).then(v => {
+            if (controller.signal.aborted) return;
+            if (mounted.current) setInfo(v);
+        }, e => {
+            if (controller.signal.aborted) return;
+            if (mounted.current) setInfo({ status: 'error', gpus: [], message: e instanceof Error ? e.message : String(e) });
+        });
     }, []);
     useEffect(() => { look(); }, [look]);
 
     // follow the download / install job
     useEffect(() => {
+        let alive = true;
+        let pollController: AbortController | null = null;
         const timer = setInterval(() => {
             if (!started.current) return;
-            api.get<{ job: NativeJob | null }>('/api/engine/job').then(r => {
-                setJob(r.job);
-                if (r.job?.state === 'done') setFinished(true);
-                if (r.job && r.job.state !== 'running') started.current = false;
+            pollController?.abort();
+            const next = new AbortController();
+            pollController = next;
+            api.get<{ job: NativeJob | null }>('/api/engine/job', next.signal).then(r => {
+                if (!alive) return;
+                if (next.signal.aborted) return;
+                setJob(r?.job ?? null);
+                if (r?.job?.state === 'done') setFinished(true);
+                if (r?.job && r.job.state !== 'running') started.current = false;
             }, () => { });
         }, 700);
-        return () => clearInterval(timer);
+        return () => { alive = false; pollController?.abort(); clearInterval(timer); };
     }, []);
 
     async function start() {
@@ -117,33 +150,39 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
         setProblem('');
         try {
             started.current = true;
-            setJob(await api.post<NativeJob>('/api/native/operations', { kind: 'update-engine', args: { firstRun: true, ...(info?.control ? { withControl: true } : {}) } }));
+            const created = await api.post<NativeJob>('/api/native/operations', { kind: 'update-engine', args: { firstRun: true, ...(info?.control ? { withControl: true } : {}) } });
+            if (!mounted.current) return;
+            setJob(created);
         }
         catch (e) {
             started.current = false;
-            setProblem(e instanceof Error ? e.message : String(e));
+            if (mounted.current) setProblem(e instanceof Error ? e.message : String(e));
         }
         finally {
-            setBusy(false);
+            if (mounted.current) setBusy(false);
         }
     }
     async function chosen(files: FileList | null) {
         const picked = files?.[0];
         if (!picked) return;
+        uploadAbortRef.current?.abort();
+        const controller = new AbortController();
+        uploadAbortRef.current = controller;
         setBusy(true);
         setProblem('');
         try {
-            const response = await fetch('/api/engine/from-file', { method: 'POST', headers: { 'x-file-name': picked.name }, body: picked });
+            const response = await fetch('/api/engine/from-file', { method: 'POST', headers: { 'x-file-name': picked.name }, body: picked, signal: controller.signal });
             const body = await response.json().catch(() => ({}));
+            if (!mounted.current || controller.signal.aborted) return;
             if (!response.ok) throw new Error(body?.error ?? `The file could not be used (${response.status}).`);
             started.current = true;
             setJob(body as NativeJob);
         }
         catch (e) {
-            setProblem(e instanceof Error ? e.message : String(e));
+            if (mounted.current && !controller.signal.aborted) setProblem(e instanceof Error ? e.message : String(e));
         }
         finally {
-            setBusy(false);
+            if (mounted.current) setBusy(false);
             if (file.current) file.current.value = '';
         }
     }
@@ -156,19 +195,22 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
             await connectOnly({ completeSetupStep, openSetup, setSettingsSection, openSettings: () => navigate('chat', undefined, { settings: '1' }) });
         }
         catch (e) {
-            setProblem(e instanceof Error ? e.message : String(e));
+            if (mounted.current) setProblem(e instanceof Error ? e.message : String(e));
         }
         finally {
-            setBusy(false);
+            if (mounted.current) setBusy(false);
         }
     }
     const running = job?.state === 'running';
     const failed = !!job && (job.state === 'error' || job.state === 'cancelled');
-    const percent = Number(job?.result?.install?.download?.percent ?? 0);
-    const bytes = info?.offer?.bytes ?? 0;
-    const doneMb = Math.round(mb(bytes) * percent / 100);
-    const eta = useDownloadEta(running && bytes ? { done_gb: bytes * percent / 100 / 1e9, remaining_gb: bytes * (100 - percent) / 100 / 1e9 } : undefined, job?.id);
-    const cards = (info?.gpus ?? []).filter(g => (g.vramGb ?? 0) >= 1).length;
+    const rawPercent = Number(job?.result?.install?.download?.percent ?? 0);
+    const percent = Number.isFinite(rawPercent) ? Math.max(0, Math.min(100, rawPercent)) : 0;
+    const rawBytes = info?.offer?.bytes ?? 0;
+    const bytes = typeof rawBytes === 'number' && Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : 0;
+    const totalMb = bytes > 0 ? mb(bytes) : 0;
+    const doneMb = bytes > 0 ? Math.min(totalMb, Math.max(0, Math.round(totalMb * percent / 100))) : 0;
+    const eta = useDownloadEta(running && bytes > 0 ? { done_gb: bytes * percent / 100 / 1e9, remaining_gb: bytes * (100 - percent) / 100 / 1e9 } : undefined, job?.id);
+    const cards = (info?.gpus ?? []).filter(g => typeof g?.vramGb === 'number' && Number.isFinite(g.vramGb) && g.vramGb >= 1).length;
     const hidden = <input ref={file} type="file" accept=".gz,.tgz,.xz,.zip" hidden onChange={e => void chosen(e.target.files)}/>;
     const pick = (label: string) => <button type="button" className="onboard-continue-anyway" disabled={busy || running} onClick={() => file.current?.click()}>{tr(label)}</button>;
 
@@ -179,7 +221,7 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
     }
     else if (running) {
         body = <><div className="onboard-welcome-copy"><h1 tabIndex={-1} data-initial-focus>{tr("Downloading the engine")}</h1>
-            <p>{bytes && job?.result?.install?.download ? `${doneMb} of ${mb(bytes)} MB${eta ? ' · ' + eta : ''}` : tr(job?.summary ?? 'Starting…')}</p></div>
+            <p>{bytes > 0 && job?.result?.install?.download ? `${doneMb} of ${totalMb} MB${eta ? ' · ' + eta : ''}` : tr(job?.summary ?? 'Starting…')}</p></div>
             <div className="onboard-error" style={{ maxWidth: 520, margin: '0 auto', width: '100%' }}><Bar value={percent} label="Downloading the engine"/><p className="small muted" style={{ textAlign: 'center' }}>{tr("You can close Strata; it continues where it stopped.")}</p></div></>;
     }
     else if (!info) {
@@ -192,8 +234,11 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
         let main, actions;
         const withoutEngine = <button type="button" className="onboard-continue-anyway" onClick={onDone}>{tr("Continue without an engine")}</button>;
         if (info.status === 'offer' && info.offer) {
-            main = <>{found}<p>{tr("To run models on it, Strata needs one download:")}<br/><strong>{tr("The engine for this card")}: {mb(info.offer.bytes + (info.control?.bytes ?? 0))} MB{info.control ? tr(WITH_CONTROL) : null}</strong></p>
-                {info.freeBytes !== undefined && info.freeBytes < info.offer.bytes * 2.5 ? <p className="small inline-error">{tr("The engine needs about {0} GB of free space on this drive and only {1} GB is free. Free some space, then continue.", [Math.ceil(info.offer.bytes * 2.5 / 1e9), (info.freeBytes / 1e9).toFixed(1)])}</p> : null}
+            const rawControlBytes = info.control?.bytes ?? 0;
+            const controlBytes = typeof rawControlBytes === 'number' && Number.isFinite(rawControlBytes) && rawControlBytes > 0 ? rawControlBytes : 0;
+            const hasFreeBytes = typeof info.freeBytes === 'number' && Number.isFinite(info.freeBytes) && info.freeBytes >= 0;
+            main = <>{found}<p>{tr("To run models on it, Strata needs one download:")}<br/><strong>{tr("The engine for this card")}: {mb(bytes + controlBytes)} MB{info.control ? tr(WITH_CONTROL) : null}</strong></p>
+                {hasFreeBytes && bytes > 0 && info.freeBytes! < bytes * 2.5 ? <p className="small inline-error">{tr("The engine needs about {0} GB of free space on this drive and only {1} GB is free. Free some space, then continue.", [Math.ceil(bytes * 2.5 / 1e9), (info.freeBytes! / 1e9).toFixed(1)])}</p> : null}
                 <p className="small muted">{tr("It comes from Strata’s own update server and is checked before it is used. Your models and chats are never touched by it.")}</p></>;
             actions = <><Btn variant="primary" disabled={busy} onClick={() => void start()}>{tr(failed ? 'Continue' : 'Download the engine')}</Btn>{pick("I already have the file…")}</>;
         }

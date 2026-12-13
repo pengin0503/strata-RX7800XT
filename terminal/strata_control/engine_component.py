@@ -40,11 +40,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -535,7 +537,18 @@ def save_backend(value, environ=None) -> Path | None:
     else:
         data.pop(SAVED_KEY, None)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    payload = json.dumps(data, indent=1)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -571,18 +584,27 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
     for backend, command in probes:
         if vendors_here and vendor_of[backend] not in vendors_here:
             continue                                  # the adapters list no card of this make: a tool that answers is a leftover
-        tool = nvidia_smi_path() if command[0] == "nvidia-smi" else shutil.which(command[0])
+        if command[0] == "nvidia-smi":
+            tool = nvidia_smi_path()
+        elif command[0] == "rocminfo":
+            tool = rocminfo_path()
+        else:
+            tool = shutil.which(command[0])
         if not tool:
             continue
-        try:
-            done = subprocess.run([tool, *command[1:]], capture_output=True, timeout=8, text=True, errors="replace",
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if done.returncode == 0 and (done.stdout or "").strip():
-            if backend == "hip" and "gfx" not in done.stdout:
-                continue
-            if backend == "sycl" and "level_zero" not in done.stdout.lower() and "gpu" not in done.stdout.lower():
+        rc, stdout_text = _run_probe([tool, *command[1:]], timeout=8)
+        if rc == 0 and stdout_text.strip():
+            if backend == "hip":
+                gfx_tokens = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,4}\b", stdout_text, re.I)))
+                if not gfx_tokens:
+                    continue
+                if os.name != "nt":
+                    discrete_gfx = [g for g in gfx_tokens if _gfx_base(g) not in HIP_IGPU_ARCHS]
+                    if not discrete_gfx:
+                        drm_makes = _drm_vendor_makes()
+                        if drm_makes - {"hip"}:
+                            continue
+            if backend == "sycl" and "level_zero" not in stdout_text.lower() and "gpu" not in stdout_text.lower():
                 continue
             return backend, command[0]
     found = _drm_vendor_backend() if os.name != "nt" else _windows_vendor_backend()
@@ -591,9 +613,9 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
     return None, "no GPU tool answered"
 
 
-def _first_make(makes) -> str:
+def _first_make(makes) -> str | None:
     """The make Strata uses when a PC has cards of several: NVIDIA, then AMD, then Intel (the order of every probe)."""
-    return next(m for m in ("cuda", "hip", "sycl") if m in makes)
+    return next((m for m in ("cuda", "hip", "sycl") if m in makes), None)
 
 
 def adapter_makes(adapters: list[dict] | None) -> set[str]:
@@ -621,15 +643,25 @@ def gpu_makes_present() -> set[str]:
 
 def _drm_vendor_makes(root: str = "/sys/class/drm") -> set[str]:
     vendors = set()
+    amd_discrete = False
+    amd_any = False
     try:
         for card in sorted(Path(root).glob("card[0-9]*")):
             if "-" not in card.name:
                 try:
-                    vendors.add((card / "device" / "vendor").read_text().strip().lower())
+                    vendor = (card / "device" / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
                 except OSError:
                     continue
+                if vendor == "0x1002":
+                    amd_any = True
+                    if _own_vram(card) is not False:
+                        amd_discrete = True
+                else:
+                    vendors.add(vendor)
     except OSError:
         return set()
+    if amd_discrete or (amd_any and not (vendors & {"0x10de", "0x8086"})):
+        vendors.add("0x1002")
     return {backend for vendor, backend in (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl")) if vendor in vendors}
 
 
@@ -658,7 +690,7 @@ INTEGRATED_MAX_VRAM_MIB = 2048
 def _own_vram(card: Path) -> bool | None:
     """Whether a display adapter has its own memory above `INTEGRATED_MAX_VRAM_MIB`; None when it reports no size. Read-only sysfs."""
     try:
-        total = int((card / "device" / "mem_info_vram_total").read_text().strip())
+        total = int((card / "device" / "mem_info_vram_total").read_text(encoding="utf-8", errors="replace").strip())
     except (OSError, ValueError):
         return None
     return total > INTEGRATED_MAX_VRAM_MIB * 1024 * 1024
@@ -678,7 +710,7 @@ def _drm_vendor_backend(root: str = "/sys/class/drm") -> str | None:
             if "-" in card.name:
                 continue
             try:
-                vendor = (card / "device" / "vendor").read_text().strip().lower()
+                vendor = (card / "device" / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
             except OSError:
                 continue
             cards.setdefault(vendor, []).append(_own_vram(card))
@@ -813,34 +845,36 @@ def _windows_display_adapters_registry() -> list[dict]:
         cls = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WIN_DISPLAY_CLASS)
     except (ImportError, OSError):
         return found
-    index = 0
-    while True:
-        try:
-            sub = winreg.EnumKey(cls, index)
-        except OSError:
-            break
-        index += 1
-        if not sub.isdigit():
-            continue
-        try:
-            key = winreg.OpenKey(cls, sub)
-        except OSError:
-            continue
-        values = {}
-        for name in ("DriverDesc", "MatchingDeviceId", "HardwareInformation.qwMemorySize"):
+    with cls:
+        index = 0
+        while True:
             try:
-                values[name] = winreg.QueryValueEx(key, name)[0]
+                sub = winreg.EnumKey(cls, index)
             except OSError:
-                pass
-        match = re.search(r"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", str(values.get("MatchingDeviceId") or ""), re.I)
-        if not match:
-            continue
-        memory = values.get("HardwareInformation.qwMemorySize")
-        if isinstance(memory, bytes):
-            memory = int.from_bytes(memory[:8], "little")
-        found.append({"vendor": match.group(1).lower(), "device": int(match.group(2), 16),
-                      "name": str(values.get("DriverDesc") or ""),
-                      "vram_gb": (int(memory) / 2 ** 30) if isinstance(memory, int) and memory > 0 else 0.0})
+                break
+            index += 1
+            if not sub.isdigit():
+                continue
+            try:
+                key = winreg.OpenKey(cls, sub)
+            except OSError:
+                continue
+            with key:
+                values = {}
+                for name in ("DriverDesc", "MatchingDeviceId", "HardwareInformation.qwMemorySize"):
+                    try:
+                        values[name] = winreg.QueryValueEx(key, name)[0]
+                    except OSError:
+                        pass
+            match = re.search(r"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", str(values.get("MatchingDeviceId") or ""), re.I)
+            if not match:
+                continue
+            memory = values.get("HardwareInformation.qwMemorySize")
+            if isinstance(memory, bytes):
+                memory = int.from_bytes(memory[:8], "little")
+            found.append({"vendor": match.group(1).lower(), "device": int(match.group(2), 16),
+                          "name": str(values.get("DriverDesc") or ""),
+                          "vram_gb": (int(memory) / 2 ** 30) if isinstance(memory, int) and memory > 0 else 0.0})
     return found
 
 
@@ -910,7 +944,7 @@ def hip_archs_present(kfd_root: str | None = None) -> list[str]:
         return []
     for node in nodes:
         try:
-            for line in (node / "properties").read_text(encoding="utf-8").splitlines():
+            for line in (node / "properties").read_text(encoding="utf-8", errors="replace").splitlines():
                 key, _, value = line.partition(" ")
                 if key == "gfx_target_version" and value.strip().isdigit() and int(value) > 0:
                     number = int(value)
@@ -931,26 +965,27 @@ def hip_archs_from_pci(drm_root: str = "/sys/class/drm", lspci: bool = True) -> 
             if "-" in card.name:                                            # card0-DP-1 and the like are connectors
                 continue
             try:
-                vendor = (card / "device" / "vendor").read_text().strip().lower()
-                device = (card / "device" / "device").read_text().strip().lower()
+                vendor = (card / "device" / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
+                device = (card / "device" / "device").read_text(encoding="utf-8", errors="replace").strip().lower()
             except OSError:
                 continue
             if vendor == "0x1002" and device.startswith("0x"):
-                ids.append(int(device, 16))
+                try:
+                    ids.append(int(device, 16))
+                except ValueError:
+                    continue
     except OSError:
         pass
     if not ids and lspci and os.name != "nt":
         tool = shutil.which("lspci")
         if tool:
-            try:
-                done = subprocess.run([tool, "-nn"], capture_output=True, text=True, errors="replace", timeout=10)
-                for line in (done.stdout or "").splitlines():
+            rc, out = _run_probe([tool, "-nn"], timeout=10)
+            if rc == 0 and out:
+                for line in out.splitlines():
                     if re.search(r"VGA|Display|3D", line):
                         found = re.search(r"\[1002:([0-9a-f]{4})\]", line, re.I)
                         if found:
                             ids.append(int(found.group(1), 16))
-            except (OSError, subprocess.SubprocessError):
-                pass
     discrete = sorted({WIN_AMD_DEVICE_ARCH[i] for i in ids if i in WIN_AMD_DEVICE_ARCH})
     if discrete:
         return discrete
@@ -986,6 +1021,132 @@ def _driver_store_smi(base: str | None = None) -> str | None:
     return found[0] if found else None
 
 
+def rocm_path(environ=None) -> str | None:
+    """Locate the ROCm installation root on Linux ($ROCM_PATH, /opt/rocm, /opt/rocm-10.2*, /opt/rocm-*)."""
+    if os.name == "nt":
+        return None
+    env = os.environ if environ is None else environ
+    candidates: list[Path] = []
+    env_rocm = (env.get("ROCM_PATH") or "").strip()
+    if env_rocm:
+        candidates.append(Path(env_rocm))
+    candidates.append(Path("/opt/rocm"))
+    try:
+        versioned = sorted(Path("/opt").glob("rocm-*"), key=lambda item: (_version_key(item.name), item.name), reverse=True)
+        candidates.extend(versioned)
+    except OSError:
+        pass
+    for cand in candidates:
+        try:
+            if cand.is_dir() and ((cand / "bin" / "rocminfo").is_file() or (cand / "lib").is_dir()):
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def rocminfo_path(environ=None) -> str | None:
+    """rocminfo on PATH, else under $ROCM_PATH/bin or /opt/rocm/bin (Ubuntu 24.04 + ROCm 10.2)."""
+    if os.name == "nt":
+        return None
+    env = os.environ if environ is None else environ
+    base = (env.get("ROCM_PATH") or "").strip()
+    if base:
+        cand = Path(base) / "bin" / "rocminfo"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    tool = shutil.which("rocminfo")
+    if tool:
+        return tool
+    root = rocm_path(env)
+    if root:
+        cand = Path(root) / "bin" / "rocminfo"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def rocm_smi_path(environ=None) -> str | None:
+    """rocm-smi on PATH, else under $ROCM_PATH/bin or /opt/rocm*/bin (Ubuntu 24.04 + ROCm 10.2)."""
+    if os.name == "nt":
+        return None
+    env = os.environ if environ is None else environ
+    base = (env.get("ROCM_PATH") or "").strip()
+    if base:
+        cand = Path(base) / "bin" / "rocm-smi"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    tool = shutil.which("rocm-smi")
+    if tool:
+        return tool
+    root = rocm_path(env)
+    if root:
+        cand = Path(root) / "bin" / "rocm-smi"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _run_probe(cmd: list[str], timeout: float = 8.0, max_bytes: int = 4 << 20) -> tuple[int, str]:
+    """Run a short-lived probe subprocess with bounded UTF-8 capture and process-group cleanup on timeout."""
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+    except OSError:
+        return -1, ""
+    try:
+        out_bytes, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            import signal
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return -1, ""
+    except (OSError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return -1, ""
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    if out_bytes is None:
+        return proc.returncode, ""
+    if len(out_bytes) > max_bytes:
+        out_bytes = out_bytes[:max_bytes]
+    return proc.returncode, out_bytes.decode("utf-8", errors="replace")
+
+
 def nvidia_smi_path() -> str | None:
     """nvidia-smi on PATH, else (Windows only) the one in the driver store of a GPU-PV guest; None when there is none."""
     tool = shutil.which("nvidia-smi")
@@ -998,12 +1159,8 @@ def _smi_query_now(field_name: str) -> list[str]:
     tool = nvidia_smi_path()
     if not tool:
         return []
-    try:
-        done = subprocess.run([tool, f"--query-gpu={field_name}", "--format=csv,noheader"], capture_output=True,
-                              timeout=8, text=True, errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return [line.strip() for line in (done.stdout or "").splitlines() if line.strip()] if done.returncode == 0 and done.stdout else []
+    rc, out = _run_probe([tool, f"--query-gpu={field_name}", "--format=csv,noheader"], timeout=8)
+    return [line.strip() for line in out.splitlines() if line.strip()] if rc == 0 and out else []
 
 
 def nvidia_driver_version() -> str | None:
@@ -1011,7 +1168,7 @@ def nvidia_driver_version() -> str | None:
     versions = _smi_query("driver_version")
     if not versions:                      # Linux without nvidia-smi (Fedora: it is in xorg-x11-drv-nvidia-cuda): the kernel module says
         try:
-            found = re.search(r"Kernel Module\s+(\d+(?:\.\d+)+)", Path("/proc/driver/nvidia/version").read_text())
+            found = re.search(r"Kernel Module\s+(\d+(?:\.\d+)+)", Path("/proc/driver/nvidia/version").read_text(encoding="utf-8", errors="replace"))
             versions = [found.group(1)] if found else []
         except OSError:
             versions = []
@@ -1146,7 +1303,7 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
     cards: list[dict] = []
     for node in nodes:
         try:
-            props = dict(line.split(None, 1) for line in (node / "properties").read_text(encoding="utf-8").splitlines() if len(line.split(None, 1)) == 2)
+            props = dict(line.split(None, 1) for line in (node / "properties").read_text(encoding="utf-8", errors="replace").splitlines() if len(line.split(None, 1)) == 2)
             version, simd = int(props.get("gfx_target_version", "0")), int(props.get("simd_count", "0"))
         except (OSError, ValueError):
             continue
@@ -1155,7 +1312,7 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
         vram = 0
         try:
             for bank in sorted((node / "mem_banks").iterdir()):
-                text = dict(line.split(None, 1) for line in (bank / "properties").read_text(encoding="utf-8").splitlines() if len(line.split(None, 1)) == 2)
+                text = dict(line.split(None, 1) for line in (bank / "properties").read_text(encoding="utf-8", errors="replace").splitlines() if len(line.split(None, 1)) == 2)
                 if str(text.get("heap_type", "")).strip() in ("1", "2"):
                     vram += int(str(text.get("size_in_bytes", "0")).strip() or 0)
         except (OSError, ValueError):
@@ -1178,7 +1335,19 @@ def hip_main_arch(cards: list[dict], environ=None) -> str:
             picked = [c for c in cards if int(c.get("index", -1)) == int(first)]
             if picked:
                 return _gfx_base(picked[0]["arch"])
-    best = min(cards, key=lambda c: (_gfx_base(c["arch"]) in HIP_IGPU_ARCHS, -round(float(c.get("vram_gb") or 0)), int(c.get("index", 0))))
+    def _card_key(c: dict) -> tuple[bool, int, int]:
+        try:
+            v = float(c.get("vram_gb") or 0.0)
+            v = v if math.isfinite(v) else 0.0
+        except (TypeError, ValueError):
+            v = 0.0
+        try:
+            idx = int(c.get("index")) if c.get("index") is not None else 0
+        except (TypeError, ValueError):
+            idx = 0
+        return (_gfx_base(c["arch"]) in HIP_IGPU_ARCHS, -round(v), idx)
+
+    best = min(cards, key=_card_key)
     return _gfx_base(best["arch"])
 
 
@@ -1229,8 +1398,9 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     hip_here = hip_archs_present() if wanted == "hip" else []
     if wanted == "hip" and not hip_here and os.name != "nt":
         hip_here = hip_archs_from_pci()
-    hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
-    hip_main = hip_main_arch(hip_cards_present()) if (wanted == "hip" and len(hip_here_base) > 1) else ""
+    hip_cards = hip_cards_present() if wanted == "hip" else []
+    hip_main = hip_main_arch(hip_cards) if wanted == "hip" else ""
+    hip_here_base = set(hip_counted(hip_here, main=hip_main))            # the discrete cards; the iGPU only when it is the only one or explicitly selected (#6650)
     have_runtime = runtime if runtime is not None else runtime_version()
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"

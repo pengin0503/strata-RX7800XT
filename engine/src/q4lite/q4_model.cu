@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace strata::q4lite {
 
@@ -23,10 +24,40 @@ struct LoaderImpl {
     std::string& err;
     bool dry = true;
     size_t cursor = 0;
-    uint8_t* stage = nullptr;
+    static constexpr size_t kHalfStage = kStage / 2;
+    uint8_t* stages[2] = { nullptr, nullptr };
+    cudaEvent_t ev[2] = { nullptr, nullptr };
+    bool ev_armed[2] = { false, false };
+    int buf = 0;
+    std::vector<float> f32_scratch;
+    std::vector<uint8_t> verify_back;
     uint64_t verify_fail = 0;
 
     LoaderImpl(GpuModel& mm, const Q4File& ff, const LoadOptions& o, std::string& e) : m(mm), f(ff), opt(o), err(e) {}
+
+    bool init_stage(void* raw_pinned) {
+        stages[0] = static_cast<uint8_t*>(raw_pinned);
+        stages[1] = stages[0] + kHalfStage;
+        cudaError_t e = cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaEventCreateWithFlags (stage 0)"); return false; }
+        e = cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
+        if (e != cudaSuccess) {
+            cudaEventDestroy(ev[0]);
+            ev[0] = nullptr;
+            err = cuda_err(e, "cudaEventCreateWithFlags (stage 1)");
+            return false;
+        }
+        ev_armed[0] = ev_armed[1] = false;
+        buf = 0;
+        return true;
+    }
+
+    void finish_stage() {
+        for (int b = 0; b < 2; ++b) {
+            if (ev_armed[b]) { cudaEventSynchronize(ev[b]); ev_armed[b] = false; }
+            if (ev[b]) { cudaEventDestroy(ev[b]); ev[b] = nullptr; }
+        }
+    }
 
     size_t slot(size_t bytes) { const size_t at = cursor; cursor += align_up(bytes); return at; }
     const uint8_t* dev(size_t at) const { return dry ? nullptr : m.arena_ + at; }
@@ -41,15 +72,27 @@ struct LoaderImpl {
     bool upload_raw(const TensorInfo& t, int section, size_t at) {
         if (dry) return true;
         const uint64_t base = f.section_offset(section) + t.off;
-        for (uint64_t done = 0; done < t.bytes; done += kStage) {
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, t.bytes - done));
-            if (!f.reader().read_at(base + done, stage, n, err)) return false;
-            cudaError_t e = cudaMemcpy(m.arena_ + at + done, stage, n, cudaMemcpyHostToDevice);
-            if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D"); return false; }
+        for (uint64_t done = 0; done < t.bytes; done += kHalfStage) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(kHalfStage, t.bytes - done));
+            if (ev_armed[buf]) {
+                cudaError_t se = cudaEventSynchronize(ev[buf]);
+                ev_armed[buf] = false;
+                if (se != cudaSuccess) { err = cuda_err(se, "cudaEventSynchronize (stage)"); return false; }
+            }
+            uint8_t* st = stages[buf];
+            if (!f.reader().read_at(base + done, st, n, err)) return false;
+            cudaError_t e = cudaMemcpyAsync(m.arena_ + at + done, st, n, cudaMemcpyHostToDevice, 0);
+            if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpyAsync H2D"); return false; }
             if (opt.verify_upload) {
-                std::vector<uint8_t> back(n);
-                cudaMemcpy(back.data(), m.arena_ + at + done, n, cudaMemcpyDeviceToHost);
-                if (std::memcmp(back.data(), stage, n) != 0) ++verify_fail;
+                verify_back.resize(n);
+                e = cudaMemcpy(verify_back.data(), m.arena_ + at + done, n, cudaMemcpyDeviceToHost);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy D2H (verify)"); return false; }
+                if (std::memcmp(verify_back.data(), st, n) != 0) ++verify_fail;
+            } else {
+                e = cudaEventRecord(ev[buf], 0);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaEventRecord (stage)"); return false; }
+                ev_armed[buf] = true;
+                buf ^= 1;
             }
         }
         return true;
@@ -76,6 +119,7 @@ struct LoaderImpl {
 
     // S_K matrix [rows, cols]
     bool mat(const std::string& name, int rows, int cols, DevMat& out) {
+        if (rows <= 0 || cols <= 0) { err = "tensor " + name + ": invalid dimensions"; return false; }
         const TensorInfo* t = find(name);
         if (!t || !shape_is(*t, {rows, cols})) return false;
         if (!ling32::fmt_is_sk(t->fmt)) { err = "tensor " + name + " is not an S_K matrix (" + t->fmt_str + ")"; return false; }
@@ -94,13 +138,13 @@ struct LoaderImpl {
 
     // float32 vector / matrix on the device (F32 as is; BF16 / F16 / S_K widened on the host).  shape (optional): checked when non-empty.
     bool f32(const std::string& name, int64_t numel, const float*& out) {
+        if (numel < 0) { err = "tensor " + name + ": negative numel"; return false; }
         const TensorInfo* t = find(name);
         if (!t) return false;
         if (t->numel() != numel) { err = "tensor " + name + " has " + std::to_string(t->numel()) + " elements, expected " + std::to_string(numel); return false; }
         const size_t at = slot(static_cast<size_t>(numel) * 4);
         if (!dry) {
-            std::vector<float> v;
-            if (!f.read_float(*t, 1, v, err) || !put_bytes(at, v.data(), v.size() * 4)) return false;
+            if (!f.read_float(*t, 1, f32_scratch, err) || !put_bytes(at, f32_scratch.data(), f32_scratch.size() * 4)) return false;
         }
         out = reinterpret_cast<const float*>(dev(at));
         m.trunk_bytes += static_cast<uint64_t>(numel) * 4;
@@ -186,11 +230,21 @@ struct LoaderImpl {
         const uint64_t total = f.section_bytes(4), base = f.section_offset(4);
         cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), static_cast<size_t>(total));
         if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (experts, " + std::to_string(total >> 20) + " MiB)"); return false; }
-        for (uint64_t done = 0; done < total; done += kStage) {
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, total - done));
-            if (!f.reader().read_at(base + done, stage, n, err)) return false;
-            e = cudaMemcpy(m.sec4_ + done, stage, n, cudaMemcpyHostToDevice);
-            if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); return false; }
+        for (uint64_t done = 0; done < total; done += kHalfStage) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(kHalfStage, total - done));
+            if (ev_armed[buf]) {
+                cudaError_t se = cudaEventSynchronize(ev[buf]);
+                ev_armed[buf] = false;
+                if (se != cudaSuccess) { err = cuda_err(se, "cudaEventSynchronize (experts)"); return false; }
+            }
+            uint8_t* st = stages[buf];
+            if (!f.reader().read_at(base + done, st, n, err)) return false;
+            e = cudaMemcpyAsync(m.sec4_ + done, st, n, cudaMemcpyHostToDevice, 0);
+            if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpyAsync H2D (experts)"); return false; }
+            e = cudaEventRecord(ev[buf], 0);
+            if (e != cudaSuccess) { err = cuda_err(e, "cudaEventRecord (experts)"); return false; }
+            ev_armed[buf] = true;
+            buf ^= 1;
         }
         m.d_sec4 = m.sec4_;
         m.expert_bytes = total;
@@ -213,29 +267,34 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     arena_size_ = align_up(L.cursor);
     trunk_bytes = 0;
     layers.clear();
-    size_t freeb = 0, totalb = 0;
-    freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
-    const uint64_t need = arena_size_ + (opt.load_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
+    const uint64_t freeb = q4_free_device_bytes(device_, nullptr);
+    const uint64_t exp_bytes = opt.load_experts ? f.section_bytes(4) : 0;
+    if (exp_bytes > std::numeric_limits<uint64_t>::max() - arena_size_ ||
+        opt.reserve_bytes > std::numeric_limits<uint64_t>::max() - (arena_size_ + exp_bytes)) {
+        err = "device memory requirement overflow";
+        return false;
+    }
+    const uint64_t need = arena_size_ + exp_bytes + opt.reserve_bytes;
     if (need > freeb) {
         err = "not enough device memory: need " + std::to_string(need >> 20) + " MiB (trunk " + std::to_string(arena_size_ >> 20) + " + experts " +
-              std::to_string((opt.load_experts ? f.section_bytes(4) : 0) >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
+              std::to_string(exp_bytes >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
         return false;
     }
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&arena_), arena_size_);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (trunk arena)"); return false; }
     void* st = nullptr;
     e = cudaMallocHost(&st, kStage);
-    if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
-    L.stage = static_cast<uint8_t*>(st);
+    if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); release(); return false; }
+    if (!L.init_stage(st)) { cudaFreeHost(st); release(); return false; }
     L.dry = false;
     L.cursor = 0;
-    if (!L.trunk()) { cudaFreeHost(st); return false; }
-    if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; cudaFreeHost(st); return false; }
+    if (!L.trunk()) { L.finish_stage(); cudaFreeHost(st); release(); return false; }
+    if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; L.finish_stage(); cudaFreeHost(st); release(); return false; }
 
     if (opt.load_experts) {
         std::string d_err;
-        if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; cudaFreeHost(st); return false; }
-        if (!L.experts()) { cudaFreeHost(st); return false; }
+        if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; L.finish_stage(); cudaFreeHost(st); release(); return false; }
+        if (!L.experts()) { L.finish_stage(); cudaFreeHost(st); release(); return false; }
         const size_t n = static_cast<size_t>(cfg.n_layers) * cfg.n_exp;
         experts.resize(n);
         std::vector<const uint8_t*> slabs(n);
@@ -258,19 +317,22 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         if (e == cudaSuccess) e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
         if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), n * sizeof(void*));
         if (e == cudaSuccess) e = cudaMemcpy(slab_tab_, slabs.data(), n * sizeof(void*), cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); cudaFreeHost(st); return false; }
+        if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); L.finish_stage(); cudaFreeHost(st); release(); return false; }
         d_slab_ptrs = slab_tab_;
     }
     for (const Layer& Ly : layers)   // the S8_K matrices that never had a packed copy (build_packed_s8 skips them): the file-form decode GEMV is no better than Ling's generic one there (Ultra GDN in-projections: 0.975), so S8F leaves them alone
         for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
+    L.finish_stage();
     cudaFreeHost(st);
-    cudaDeviceSynchronize();
+    e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { err = cuda_err(e, "cudaDeviceSynchronize (load)"); release(); return false; }
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     if (const char* np = std::getenv("STRATA_Q4_NO_PACKED")) if (np[0] == '1') return true;   // test switch: no packed copies (the file-form kernels run)
+    if (cudaSetDevice(device_) != cudaSuccess) { err = "cudaSetDevice failed (build_packed_s8)"; return false; }
     std::vector<DevMat*> mats;
     auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
     add(head);
@@ -284,10 +346,13 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
         add(L.ple.key); add(L.ple.value);
     }
     uint64_t need = 0;
-    for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
-    size_t freeb = 0, totalb = 0;
-    freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
-    if (need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
+    for (DevMat* m : mats) {
+        const uint64_t sz = static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+        if (sz > std::numeric_limits<uint64_t>::max() - need) return true;
+        need += sz;
+    }
+    const uint64_t freeb = q4_free_device_bytes(device_, nullptr);
+    if (keep_free > freeb || need > freeb - keep_free) return true;   // not enough room: the plain S8_K GEMV stays
     for (DevMat* m : mats) {
         const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
         void* buf = nullptr;
@@ -297,15 +362,21 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
         int8_t* q = static_cast<int8_t*>(buf);
         float* ep = reinterpret_cast<float*>(static_cast<uint8_t*>(buf) + qb);
         ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) { err = cuda_err(e, "repack_s8 launch"); return false; }
         m->qp = q;
         m->ep = ep;
         packed_bytes += qb + eb;
     }
-    cudaDeviceSynchronize();
+    cudaError_t se = cudaDeviceSynchronize();
+    if (se != cudaSuccess) { err = cuda_err(se, "cudaDeviceSynchronize (build_packed_s8)"); return false; }
     return true;
 }
 
 void GpuModel::release() {
+    for (const Layer& Ly : layers)
+        for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up})
+            if (dm->p) s8f_skip().erase(dm->p);
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;
@@ -326,6 +397,10 @@ void GpuModel::release() {
     h_embed = nullptr;
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
+    trunk_bytes = expert_bytes = 0;
+    arena_size_ = 0;
+    min_code = 8;
+    std::fill(std::begin(has_code), std::end(has_code), false);
     layers.clear();
     experts.clear();
 }

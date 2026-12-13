@@ -12,7 +12,7 @@ on:
       - terminal/tools/portable_monitor_smoke.py
       - terminal/tools/portable_monitor_pty_smoke.py
       - terminal/requirements-monitor.txt
-      - LICENSE
+      - LICENSES/MIT.txt
   pull_request:
     paths:
       - .github/workflows/terminal-portable-monitor.yml
@@ -24,7 +24,7 @@ on:
       - terminal/tools/portable_monitor_smoke.py
       - terminal/tools/portable_monitor_pty_smoke.py
       - terminal/requirements-monitor.txt
-      - LICENSE
+      - LICENSES/MIT.txt
   workflow_dispatch:
 
 permissions:

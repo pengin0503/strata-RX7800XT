@@ -19,6 +19,7 @@ and multiline code losslessly while reusing all downstream OpenAI / Anthropic / 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 
@@ -41,11 +42,8 @@ _HEADER_TAGS = (CONTENT_THINK, CONTENT_TEXT, CONTENT_TOOL_ERROR, CONTENT_TOOL_JS
 _IDLE_TAGS = (MSG_MODEL, CONTENT_THINK, CONTENT_TEXT, CONTENT_TOOL_ERROR, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, CONTENT_XML, END_MSG, END_SAMPLING, ENDOFTEXT)
 _THINK_TAGS = (END_MSG, CONTENT_TEXT, CONTENT_TOOL_ERROR, END_SAMPLING, ENDOFTEXT)
 _TEXT_TAGS = (END_MSG, END_SAMPLING, ENDOFTEXT)
-_TOOL_TAGS = (END_MSG, END_SAMPLING, ENDOFTEXT)
-_AFTER_END_TAGS = (MSG_MODEL, CONTENT_THINK, CONTENT_TEXT, CONTENT_TOOL_ERROR, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, CONTENT_XML, END_MSG, END_SAMPLING, ENDOFTEXT)
 _MAX_TAG = max(len(t) for t in _HEADER_TAGS)
 _MAX_HEADER_CHARS = 128
-_MAX_THINK_ACC = 65536
 
 
 def _safe_json_call(name: str, arguments) -> str:
@@ -127,24 +125,18 @@ class InklingDialect:
         self.buf = ""
         self.header_acc = ""
         self.tool_acc = ""
-        self._think_acc = ""
         self._end_ws = ""
-        self._emitted_visible = False
         self.calls = 0
         self._in_think = False
 
     def _tags_for(self):
-        if self.state == "idle":
+        if self.state in ("idle", "think_end", "text_end"):
             return _IDLE_TAGS
         if self.state == "think":
             return _THINK_TAGS
         if self.state == "header":
             return _HEADER_TAGS
-        if self.state == "text":
-            return _TEXT_TAGS
-        if self.state in ("think_end", "text_end"):
-            return _AFTER_END_TAGS
-        return _TOOL_TAGS
+        return _TEXT_TAGS
 
     def _split(self, tags):
         best, which = -1, None
@@ -227,10 +219,6 @@ class InklingDialect:
             self._in_think = False
         return "".join(parts)
 
-    def _append_think(self, chunk: str) -> None:
-        if chunk and len(self._think_acc) < _MAX_THINK_ACC:
-            self._think_acc += chunk[:_MAX_THINK_ACC - len(self._think_acc)]
-
     def _emit_typed(self, chunk: str, out: list[tuple[str, str]]) -> None:
         if not chunk:
             return
@@ -238,7 +226,7 @@ class InklingDialect:
             # The thinking goes out as it is written (the reasoning channel: reasoning_content, thinking blocks, reasoning items).
             out.append(("reasoning", chunk))
             return
-        elif self.state == "think_end":
+        if self.state == "think_end":
             # Lookahead after <|end_message|> in thinking (#6675): only another structural tag confirms end-of-thinking;
             # ordinary text means <|end_message|> was quoted inside thinking, so stay in think without leaking!
             if not chunk.strip():
@@ -248,33 +236,28 @@ class InklingDialect:
             self._end_ws = ""
             self.state = "think"
             return
-        elif self.state == "text_end":
+        if self.state == "text_end":
             # Lookahead after <|end_message|> in visible text (#6675): ordinary text means <|end_message|> was quoted
             # literally in the answer, so restore it verbatim and continue in text state!
             if not chunk.strip():
                 self._end_ws += chunk
                 return
             out.append(("content", END_MSG + self._end_ws + chunk))
-            self._emitted_visible = True
             self._end_ws = ""
             self.state = "text"
             return
-        elif self.state == "idle":
+        if self.state == "idle":
             out.append(("content", chunk))
             if chunk.strip():
-                self._emitted_visible = True
                 self.state = "text"
         elif self.state == "text":
             out.append(("content", chunk))
-            if chunk.strip():
-                self._emitted_visible = True
         elif self.state == "header":
             self.header_acc += chunk
             # A real Inkling tool-name header is short and single-line; if newlines or >128 chars arrive without a
             # `<|content_*|>` tag, the model omitted `<|content_text|>` and is writing plain text (#6620).
             if "\n" in self.header_acc or len(self.header_acc) > _MAX_HEADER_CHARS:
                 out.append(("content", self.header_acc))
-                self._emitted_visible = True
                 self.header_acc = ""
                 self.state = "text"
         elif self.state in ("tool_json", "tool_text"):
@@ -287,18 +270,13 @@ class InklingDialect:
                 if "<tool_call>" in rendered:
                     self.calls += 1
                 out.append(("content", rendered))
-                self._emitted_visible = True
             self.tool_acc = ""
             self.header_acc = ""
         elif self.state == "header":
             if self.header_acc:
                 out.append(("content", self.header_acc))
-                self._emitted_visible = True
             self.header_acc = ""
-        elif self.state in ("think", "think_end"):
-            self._think_acc = ""
-            self._end_ws = ""
-        elif self.state == "text_end":
+        elif self.state in ("think", "think_end", "text_end"):
             self._end_ws = ""
 
     def _handle_tag_typed(self, tag: str, out: list[tuple[str, str]]) -> None:
@@ -323,7 +301,6 @@ class InklingDialect:
             if self.state == "text_end":
                 # Adjacent quoted + real <|end_message|> in visible text (#6675): emit the first, hold the second
                 out.append(("content", END_MSG + self._end_ws))
-                self._emitted_visible = True
                 self._end_ws = ""
                 return
             self._close_channel_typed(out)
@@ -337,7 +314,6 @@ class InklingDialect:
         if tag == CONTENT_THINK:
             self._close_channel_typed(out)
             self.header_acc = ""
-            self._think_acc = ""
             self.state = "think"
             return
         if tag in (CONTENT_TEXT, CONTENT_TOOL_ERROR):
@@ -362,17 +338,14 @@ class InklingDialect:
     def _finish_typed(self, out: list[tuple[str, str]], reason: str | None = None) -> None:
         if self.state == "header" and self.header_acc:
             out.append(("content", self.header_acc))
-            self._emitted_visible = True
         elif self.state in ("tool_json", "tool_text") and (self.tool_acc.strip() or self.header_acc.strip()):
             rendered = _parse_tool_body(self.header_acc, self.tool_acc, self.state, truncated=True)
             if rendered:
                 if "<tool_call>" in rendered:
                     self.calls += 1
                 out.append(("content", rendered))
-                self._emitted_visible = True
         self.header_acc = ""
         self.tool_acc = ""
-        self._think_acc = ""
         self._end_ws = ""
         self.state = "idle"
 
@@ -422,11 +395,14 @@ def normalize_effort(value=None):
     if value is True:
         return normalize_effort(None)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if value <= 0:
+        f = float(value)
+        if not math.isfinite(f):
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, minimal, low, medium, high or max (or a number from 0 to 0.99)")
+        if f <= 0:
             return "none"
-        if value > 0.99:
+        if f > 0.99:
             return "max"
-        return float(value)
+        return f
     key = str(value).strip().lower()
     if key in EFFORT:
         return EFFORT[key]
@@ -491,12 +467,18 @@ def ckpt_position(ids: list[int], tail_role_token: int = -1) -> int:
 
 def tail_role_token_of(args) -> int:
     """The id after `--tail-role-token` in an engine's arguments, -1 when there is none."""
-    args = list(args or [])
-    if "--tail-role-token" in args:
-        try:
-            return int(args[args.index("--tail-role-token") + 1])
-        except (IndexError, ValueError):
-            return -1
+    items = [str(a) for a in (args or ())]
+    for i, a in enumerate(items):
+        if a == "--tail-role-token":
+            try:
+                return int(items[i + 1])
+            except (IndexError, ValueError):
+                return -1
+        if a.startswith("--tail-role-token="):
+            try:
+                return int(a.split("=", 1)[1])
+            except ValueError:
+                return -1
     return -1
 
 
@@ -564,7 +546,16 @@ def _mark_forced_thinking(messages: list[dict]) -> list[dict]:
     wrote it, from the structure of the messages, and `finish_prompt` empties the marker.  Left alone: the last message
     (a prefilled reply), a named assistant, an assistant turn with neither text nor tool calls, and everything when
     a message already contains the marker."""
-    if not messages or _EMPTY_THINK_MARK in json.dumps(messages, ensure_ascii=False, default=str):
+    def _has_mark(obj) -> bool:
+        if isinstance(obj, str):
+            return _EMPTY_THINK_MARK in obj
+        if isinstance(obj, dict):
+            return any(_has_mark(k) or _has_mark(v) for k, v in obj.items())
+        if isinstance(obj, (list, tuple)):
+            return any(_has_mark(x) for x in obj)
+        return _EMPTY_THINK_MARK in str(obj)
+
+    if not messages or _has_mark(messages):
         return messages
     last = len(messages) - 1
     out = []

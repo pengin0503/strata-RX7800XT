@@ -3,14 +3,15 @@ import { parseArguments } from './events.mjs';
 
 const marker = /\[verify-read\b/i;
 const suffix = /\s*\[verify-read ([^|\]\r\n]+) \| ([^\]\r\n]+)\]\s*$/iu;
+const SHELL_TOOLS = new Set(['pwsh', 'bash', 'run_code']);
 const clip = (text, size) => String(text ?? '').slice(0, size);
 const fileKey = (cwd, path) => {
   const full = resolve(cwd, path);
   return process.platform === 'win32' ? full.toLowerCase() : full;
 };
 const relativePath = value => {
-  const path = value.trim().replaceAll('\\', '/');
-  return path.length <= 120 && path.split('/').every(part => /^[\p{L}\p{N}_. -]+$/u.test(part) && part !== '.' && part !== '..') ? path : null;
+  const path = String(value ?? '').trim().replaceAll('\\', '/');
+  return path.length <= 120 && path.split('/').every(part => part.trim().length > 0 && /^[\p{L}\p{N}_. -]+$/u.test(part) && part !== '.' && part !== '..') ? path : null;
 };
 
 // Only an explicit file switch changes the check. Status requests and extra
@@ -22,7 +23,7 @@ const switchTo = new RegExp(String.raw`${directionStart}(?:switch to|wechsle zu)
 const reference = (match, index) => relativePath(match[index] ?? match[index + 1] ?? match[index + 2]?.replace(/\.$/u, '') ?? '');
 
 function changedTarget(text, cwd, current) {
-  if (!current?.path || !cwd) return null;
+  if (typeof text !== 'string' || !current?.path || !cwd) return null;
   const pair = replacement.exec(text);
   const from = pair && reference(pair, 4);
   const next = pair && from && fileKey(cwd, from) === fileKey(cwd, current.path) ? pair : switchTo.exec(text);
@@ -34,7 +35,7 @@ function changedTarget(text, cwd, current) {
 
 /** Opt-in steps may declare a literal line to verify through the Harness read tool. */
 export function readRequirement(text) {
-  if (!marker.test(text)) return null;
+  if (typeof text !== 'string' || !marker.test(text)) return null;
   const match = suffix.exec(text);
   if (!match || marker.test(text.slice(0, match.index))) return { invalid: true };
   const path = relativePath(match[1]);
@@ -58,6 +59,7 @@ export function splitReadRule(value, enabled) {
 }
 
 export function requirementOf(step) {
+  if (!step || typeof step !== 'object') return null;
   if (step.verification) return step.verification;
   const inTitle = readRequirement(step.text);
   const inDetail = readRequirement(step.detail);
@@ -73,7 +75,7 @@ export function stepBrief(plan, index) {
   return [
     'Overall aim: ' + clip(plan.title, 80),
     'Current step ' + (index + 1) + ' of ' + plan.steps.length + ': ' + clip(String(step.text ?? '').replace(suffix, ''), 140),
-    step.detail ? 'Step detail: ' + clip(step.detail.replace(suffix, ''), 220) : '',
+    step.detail ? 'Step detail: ' + clip(String(step.detail).replace(suffix, ''), 220) : '',
     index > 0 ? done.length + ' earlier steps completed. Keep their results.' : '',
     latest?.summary ? 'Latest completed result: ' + clip(latest.summary, 96) : '',
     plan.briefing ? 'Workspace instructions: ' + clip(plan.briefing, 600) : '',
@@ -89,34 +91,38 @@ export function stepBrief(plan, index) {
 export class StepEvidence {
   read = null;
   receipt = null;
+  #target = null;
 
   constructor(cwd, requirement) {
     this.cwd = cwd;
     this.requirement = requirement;
+    this.#target = cwd && requirement?.path ? fileKey(cwd, requirement.path) : null;
   }
 
   correct(text) {
     const requirement = readRequirement(text) ?? changedTarget(text, this.cwd, this.requirement);
     if (!requirement) return false;
     this.requirement = requirement;
+    this.#target = this.cwd && requirement?.path ? fileKey(this.cwd, requirement.path) : null;
     this.receipt = null;
     this.read = null;
     return true;
   }
 
   observe(event) {
+    if (!event || typeof event !== 'object') return;
     const { type, seq, time, data } = event;
-    if (!this.requirement?.path || !this.cwd || !data) return;
-    const target = fileKey(this.cwd, this.requirement.path);
+    const target = this.#target ?? (this.cwd && this.requirement?.path ? fileKey(this.cwd, this.requirement.path) : null);
+    if (!target || !data) return;
     if (type === 'tool/call') {
       // A later shell or code action may change the file without a file argument.
-      if (['pwsh', 'bash', 'run_code'].includes(data.name)) {
+      if (SHELL_TOOLS.has(data.name)) {
         this.receipt = null;
         this.read = null;
         return;
       }
-      const path = parseArguments(data.arguments).file_path;
-      if (typeof path !== 'string' || fileKey(this.cwd, path) !== target) return;
+      const path = parseArguments(data.arguments)?.file_path;
+      if (typeof path !== 'string' || !path.trim() || fileKey(this.cwd, path) !== target) return;
       if (data.name === 'read' && typeof data.callId === 'string' && Number.isSafeInteger(seq)) {
         // A newer inspection supersedes the previous observation of this file.
         this.receipt = null;
@@ -132,7 +138,7 @@ export class StepEvidence {
     const read = this.read;
     if (!read || callId !== read.id) return;
     this.read = null;
-    if (data.message.isError !== false || seq <= read.seq || typeof data.meta?.path !== 'string'
+    if (data.message.isError !== false || !Number.isSafeInteger(seq) || seq <= read.seq || typeof data.meta?.path !== 'string'
       || fileKey(this.cwd, data.meta.path) !== target || !Array.isArray(data.meta.lines)) return;
     const expected = this.requirement.line;
     const line = data.meta.lines.find(entry => typeof entry?.text === 'string' && (expected === undefined || entry.text === expected)

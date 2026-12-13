@@ -9,31 +9,34 @@
  * Every function takes the environment and platform as arguments so tests can exercise both without a second OS.
  */
 import { homedir } from 'node:os';
-import { posix } from 'node:path';
+import { posix, win32 } from 'node:path';
 
-const winPath = (...parts) => parts.join('\\');
+const envStr = (env, key) => (env && typeof env === 'object' && typeof env[key] === 'string' ? env[key].trim() : '');
+const winPath = (...parts) => win32.join(...parts);
 
 /** The folder under which Strata keeps per-user state (tuning jobs, Time-skip runs). */
 export function stateRoot(env = process.env, platform = process.platform, home = homedir()) {
+  const safeHome = typeof home === 'string' && home.trim() ? home.trim() : '.';
   if (platform === 'win32') {
-    const local = env.LOCALAPPDATA || winPath(env.USERPROFILE || home, 'AppData', 'Local');
+    const local = envStr(env, 'LOCALAPPDATA') || winPath(envStr(env, 'USERPROFILE') || safeHome, 'AppData', 'Local');
     return winPath(local, 'Strata');
   }
-  return posix.join(env.XDG_STATE_HOME || posix.join(env.HOME || '.', '.local', 'state'), 'strata');
+  const baseHome = envStr(env, 'HOME') || safeHome;
+  return posix.join(envStr(env, 'XDG_STATE_HOME') || posix.join(baseHome, '.local', 'state'), 'strata');
 }
 
 const under = (root, platform, name) => (platform === 'win32' ? winPath(root, name) : posix.join(root, name));
 
 export function tuningDir(env = process.env, platform = process.platform, home = homedir()) {
-  return env.STRATA_TUNE_DIR || under(stateRoot(env, platform, home), platform, 'tuning');
+  return envStr(env, 'STRATA_TUNE_DIR') || under(stateRoot(env, platform, home), platform, 'tuning');
 }
 
 export function timeSkipDir(env = process.env, platform = process.platform, home = homedir()) {
-  return env.STRATA_TIMESKIP_DIR || under(stateRoot(env, platform, home), platform, 'time-skip');
+  return envStr(env, 'STRATA_TIMESKIP_DIR') || under(stateRoot(env, platform, home), platform, 'time-skip');
 }
 
 function systemRoot(env) {
-  return env.SystemRoot || env.SYSTEMROOT || env.windir || 'C:\\Windows';
+  return envStr(env, 'SystemRoot') || envStr(env, 'SYSTEMROOT') || envStr(env, 'windir') || 'C:\\Windows';
 }
 
 /** The archive tool: Windows 10+ ships bsdtar as System32\tar.exe (it reads .zip and .tar.*); POSIX has /usr/bin/tar. */
@@ -43,6 +46,9 @@ export function tarBinary(env = process.env, platform = process.platform) {
 
 /** The command that prints where a program is on PATH. */
 export function whichCommand(binary, env = process.env, platform = process.platform) {
+  if (typeof binary !== 'string' || !binary.trim() || /[\0\r\n]/.test(binary)) {
+    throw new TypeError('Invalid binary name.');
+  }
   if (platform === 'win32') return { command: winPath(systemRoot(env), 'System32', 'where.exe'), args: [binary] };
   return { command: '/usr/bin/env', args: ['which', binary] };
 }

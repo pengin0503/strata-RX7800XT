@@ -1,10 +1,14 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
-// src/kernels/cuda/megakernel_gdn.cu - Per-layer persistent GDN dense chain for RDNA3/4 (STRATA_MEGAKERNEL=1).
-// Ported from MIT Strata-rdna3 (nicejunjie/Strata-rdna3) with CU-count-safe persistent grid sizing (12..96 CUs)
-// and WDDM-safe 150 ms wall_clock64() spin guards (rdna3_wddm_guard.hpp).
+// src/kernels/cuda/megakernel_gdn.cu - Per-layer persistent GDN dense chain for RX 7800 XT (gfx1101, STRATA_MEGAKERNEL=1).
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, 64 MiB Infinity Cache, ROCm 10.2 HIP) exclusive:
+//   - Dead CUDA and Wave64 (STRATA_HIP_GFX906) fallbacks stripped; pure Wave32 DPP + __builtin_amdgcn_sudot4.
+//   - LDS bank-conflict-free StepShared padding (red_kv[RG][S + 1], red_o[RG][S + 1], stride 129).
+//   - STRATA_HIP_LDS_BARRIER() for intra-block LDS barriers while preserving agent/global fences & WDDM spin guard.
+//   - 60-CU persistent grid fallback and __ldg read-only cache hints (Delta-KLD = 0).
 #include "strata/kernels/megakernel.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
@@ -14,6 +18,10 @@
 #include <cstdio>
 #include <cstdlib>
 
+#ifndef STRATA_HIP_LDS_BARRIER
+#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
+
 namespace strata::kernels {
 namespace {
 
@@ -22,12 +30,18 @@ namespace {
 #endif
 constexpr int TH = MK_TH;
 constexpr int S = 128;
+constexpr int S_PAD = S + 1;  // stride 129 -> gcd(129, 32) == 1, zero LDS bank conflicts
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
 constexpr int WARP = 32;
 constexpr int WARPS = 4;
 constexpr int Q8K = 32;
 constexpr int QUANT_THREADS = 256;
+constexpr int kGfx1101CUs = 60;
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "megakernel_gdn.cu gfx1101 path requires Wave32");
+#endif
 
 struct Q81Block {
     half2 ds;
@@ -41,13 +55,11 @@ static_assert(sizeof(Q81Block) == 36 && sizeof(Q80Block) == 34);
 
 __device__ __forceinline__ float warp_sum(float x) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-#define MK_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
-    x += MK_DPP(x, 0x161);
-    x += MK_DPP(x, 0x162);
-    x += MK_DPP(x, 0x164);
-    x += MK_DPP(x, 0x168);
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xf, 0xf, false));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xf, 0xf, false));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false));
     x += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
-#undef MK_DPP
     return x;
 #else
 #pragma unroll
@@ -55,15 +67,14 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 #endif
 }
+
 __device__ __forceinline__ float warp_max(float x) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-#define MK_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
-    x = fmaxf(x, MK_DPP(x, 0x161));
-    x = fmaxf(x, MK_DPP(x, 0x162));
-    x = fmaxf(x, MK_DPP(x, 0x164));
-    x = fmaxf(x, MK_DPP(x, 0x168));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xf, 0xf, false)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xf, 0xf, false)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false)));
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false)));
-#undef MK_DPP
     return x;
 #else
 #pragma unroll
@@ -71,17 +82,18 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 #endif
 }
+
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
     const auto* x = static_cast<const uint16_t*>(ptr);
-    int value = x[2 * i32] << 0;
-    value |= x[2 * i32 + 1] << 16;
+    int value = (int) __ldg(x + 2 * i32);
+    value |= ((int) __ldg(x + 2 * i32 + 1)) << 16;
     return value;
 }
 
 __device__ __forceinline__ void quant_body(const float* __restrict__ x, Q81Block* __restrict__ y, int n_in, int vb, int vtid) {
     const int i = vb * QUANT_THREADS + vtid;
     if (i >= n_in) return;
-    const float xi = x[i];
+    const float xi = __ldg(x + i);
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);
@@ -104,7 +116,7 @@ struct Q80Traits {
         W r;
 #pragma unroll
         for (int i = 0; i < 2; ++i) r.v[i] = load_int_b2(w->qs, iqs + i);
-        r.d0 = __half2float(w->d);
+        r.d0 = __half2float(__ldg(&w->d));
         return r;
     }
 };
@@ -146,16 +158,25 @@ __device__ __forceinline__ void gemv_q80_body(const Q80Block* __restrict__ w, co
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 const Q81Block* xb = x + std::size_t(j) * x_stride + kbx * F::KBY;
+                const int* xqs = reinterpret_cast<const int*>(xb->qs);
 #pragma unroll
-                for (int i = 0; i < 2; ++i) u[j][i] = reinterpret_cast<const int*>(xb->qs)[kqs + i];
-                d1[j] = __low2float(xb->ds);
+                for (int i = 0; i < 2; ++i) u[j][i] = __ldg(xqs + kqs + i);
+                d1[j] = __low2float(__ldg(&xb->ds));
             }
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 int sumi = 0;
 #pragma unroll
-                for (int i = 0; i < 2; ++i) sumi = STRATA_DP4A(wv.v[i], u[j][i], sumi);
-                tmp[j][g] += wv.d0 * d1[j] * float(sumi);
+                for (int i = 0; i < 2; ++i) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__))
+                    sumi = __builtin_amdgcn_sudot4(true, wv.v[i], true, u[j][i], sumi, false);
+#else
+                    sumi = STRATA_DP4A(wv.v[i], u[j][i], sumi);
+#endif
+                }
+                tmp[j][g] = fmaf(wv.d0 * d1[j], float(sumi), tmp[j][g]);
             }
         }
     }
@@ -178,15 +199,17 @@ __device__ __forceinline__ void conv_body(float* part, int bx, int by, const flo
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int src = t + j;
-        win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+        win[j] = src < 3 ? __ldg(hist + c * 3 + src) : __ldg(qkv + (size_t) (src - 3) * C + c);
     }
-    const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
-    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    const float v0 = win[0], v1 = win[1], v2 = win[2], x = __ldg(qkv + (size_t) t * C + c);
+    const float4 wv = __ldg(reinterpret_cast<const float4*>(w) + c);
+    const float sum = fmaf(v0, wv.x, fmaf(v1, wv.y, fmaf(v2, wv.z, x * wv.w)));
     float y = sum / (1.0f + __expf(-sum));
-    float sq = y * y;
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
-    if ((vtid & 31) == 0) part[vtid >> 5] = sq;
-    __syncthreads();
+    if (bx < qk_heads) {
+        const float sq = warp_sum(y * y);
+        if ((vtid & 31) == 0) part[vtid >> 5] = sq;
+    }
+    STRATA_HIP_LDS_BARRIER();
     if (bx < qk_heads) {
         const float ss = part[0] + part[1] + part[2] + part[3];
         y *= rsqrtf(ss + eps);
@@ -228,16 +251,14 @@ __device__ __forceinline__ void ab_body(int bx, const float* __restrict__ x, con
     }
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
-        float a = acc[t];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        const float a = warp_sum(acc[t]);
         if (lane != 0) continue;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
         } else {
-            const float v = a + dt[r];
+            const float v = a + __ldg(dt + r);
             const float sp = v > 20.0f ? v : log1pf(__expf(v));
-            gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+            gate[(size_t) t * h_v + r] = sp * __ldg(ssm_a + r);
         }
     }
 }
@@ -246,15 +267,13 @@ struct GdnQ81 {
     half2 ds;
     int8_t qs[32];
 };
+
 __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t idx, float xi) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
     xq[idx / 32].qs[idx % 32] = q;
@@ -264,10 +283,11 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
 struct StepShared {
     float sk[2][S];
     float sq[2][S];
-    float red_kv[RG][S];
-    float red_o[RG][S];
+    float red_kv[RG][S_PAD];
+    float red_o[RG][S_PAD];
     float wsum[S / 32];
 };
+static_assert(sizeof(StepShared) <= 65536u, "StepShared exceeds gfx1101 64 KiB LDS budget");
 
 __device__ __forceinline__ void step_body(StepShared& sh, int head, const float* __restrict__ state,
                                           const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
@@ -278,15 +298,15 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
     static_assert(RG % RGT == 0, "row groups must tile the block");
     const int col = tid % S;
     const int rg0 = tid / S;
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     const int value_dim = S * h_v;
     const int n = T;
     if (n > 0) {
-        if (rg0 == 0) sh.sk[0][col] = hbuf[qk + qh * S + col];
-        else if (rg0 == 1) sh.sq[0][col] = hbuf[qh * S + col];
+        if (rg0 == 0) sh.sk[0][col] = __ldg(hbuf + qk + qh * S + col);
+        else if (rg0 == 1) sh.sq[0][col] = __ldg(hbuf + qh * S + col);
     }
-    const float gam = (rg0 == 0) ? gamma[col] : 0.0f;
+    const float gam = (rg0 == 0) ? __ldg(gamma + col) : 0.0f;
     float s[RPT][RPG];
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
@@ -299,13 +319,13 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
     for (int t = 0; t < n; ++t) {
         const int cur = t & 1, nxt = (t + 1) & 1;
         const float* ht = hbuf + (size_t) t * C;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t + 1 < n) {
             const float* ht_next = ht + C;
-            if (rg0 == 0) sh.sk[nxt][col] = ht_next[qk + qh * S + col];
-            else if (rg0 == 1) sh.sq[nxt][col] = ht_next[qh * S + col];
+            if (rg0 == 0) sh.sk[nxt][col] = __ldg(ht_next + qk + qh * S + col);
+            else if (rg0 == 1) sh.sq[nxt][col] = __ldg(ht_next + qh * S + col);
         }
-        const float g = __expf(gate[(size_t) t * h_v + head]);
+        const float g = __expf(__ldg(gate + (size_t) t * h_v + head));
 #pragma unroll
         for (int j = 0; j < RPT; ++j) {
             const int rg = rg0 + j * RGT;
@@ -314,9 +334,9 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
             for (int r = 0; r < RPG; ++r) kv = fmaf(s[j][r], sh.sk[cur][rg * RPG + r], kv);
             sh.red_kv[rg][col] = kv;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const float kv_col = sh.red_kv[0][col] + sh.red_kv[1][col] + sh.red_kv[2][col] + sh.red_kv[3][col];
-        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        const float delta = (__ldg(ht + 2 * qk + head * S + col) - g * kv_col) * __ldg(beta + (size_t) t * h_v + head);
 #pragma unroll
         for (int j = 0; j < RPT; ++j) {
             const int rg = rg0 + j * RGT;
@@ -328,19 +348,18 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
             }
             sh.red_o[rg][col] = o;
         }
-        __syncthreads();
-        float oc = 0.0f, sq_part = 0.0f;
+        STRATA_HIP_LDS_BARRIER();
+        float oc = 0.0f;
         if (rg0 == 0) {
             oc = (sh.red_o[0][col] + sh.red_o[1][col] + sh.red_o[2][col] + sh.red_o[3][col]) * rsqrtf((float) S);
-            sq_part = oc * oc;
+            const float sq_part = warp_sum(oc * oc);
+            if ((col & 31) == 0) sh.wsum[col >> 5] = sq_part;
         }
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-        if (rg0 == 0 && (col & 31) == 0) sh.wsum[col >> 5] = sq_part;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (rg0 == 0) {
             const float ss = sh.wsum[0] + sh.wsum[1] + sh.wsum[2] + sh.wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
-            const float zz = z[(size_t) t * value_dim + head * S + col];
+            const float zz = __ldg(z + (size_t) t * value_dim + head * S + col);
             const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
             y[(size_t) t * value_dim + head * S + col] = yv;
             gdn_q8_1_store(xq, (size_t) t * value_dim + head * S + col, yv);
@@ -377,7 +396,6 @@ __device__ __forceinline__ void phase_wait(unsigned* done, unsigned items, unsig
         }
     }
     __syncthreads();
-    __threadfence();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 }
 
@@ -483,7 +501,7 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
         if (vb < (int) n_conv_vb)
             conv_body(conv_part[tid / S], vb % (C / S), vb / (C / S), a.hist, a.qkv, a.w_conv, a.h, C, 2 * HK, a.eps, tid % S);
         else
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
     });
     if (blockIdx.x == 0 && wave0()) atomicMax(a.counters + 5, 3u);
     if (a.phases <= 3) { mk_exit(a); return; }
@@ -517,13 +535,14 @@ void launch_m(const MkGdnArgs& a, cudaStream_t s) {
     if (g_grid_n == 0) {
         int cus = 0, per = 0;
         cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
+        const int eff_cus = cus > 0 ? cus : kGfx1101CUs;
         (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, mk_gdn_kernel<NCOLS, MAP>, TH, 0);
 #if defined(_WIN32)
         constexpr bool kWin = true;
 #else
         constexpr bool kWin = false;
 #endif
-        const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, 0, kWin);
+        const PersistentGridPlan plan = compute_safe_persistent_grid(eff_cus, per > 0 ? per : 1, 0, kWin);
         g_grid_n = plan.safe_blocks > 0 ? plan.safe_blocks : 8;
     }
     mk_gdn_kernel<NCOLS, MAP><<<a.grid > 0 ? a.grid : g_grid_n, TH, 0, s>>>(a);
@@ -537,49 +556,13 @@ void launch(const MkGdnArgs& a, cudaStream_t s) {
 
 #endif  // __HIP_PLATFORM_AMD__ && !STRATA_HIP_GFX906
 
-template <int NCOLS>
-__global__ void __launch_bounds__(256) q80_mapped_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y,
-                                                         int n_in, int n_out) {
-    gemv_q80_body<NCOLS, true>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, 0, &m);
-}
-
 }  // namespace
-
-void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    cudaStream_t s = (cudaStream_t) stream;
-    const unsigned g = (unsigned) ((n_out + 7) / 8);
-    const Q80Block* W = (const Q80Block*) w;
-    const Q81Block* X = (const Q81Block*) xq;
-    switch (ncols) {
-        case 1: q80_mapped_kernel<1><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 2: q80_mapped_kernel<2><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 3: q80_mapped_kernel<3><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 4: q80_mapped_kernel<4><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 5: q80_mapped_kernel<5><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 6: q80_mapped_kernel<6><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 7: q80_mapped_kernel<7><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 8: q80_mapped_kernel<8><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        default: std::fprintf(stderr, "q80_mmvq_mapped: %d columns\n", ncols); std::exit(1);
-    }
-}
 
 unsigned* mk_counters_alloc() {
     unsigned* p = nullptr;
     if (cudaMalloc((void**) &p, 64) != cudaSuccess) return nullptr;
     cudaMemset(p, 0, 64);
     return p;
-}
-
-int mk_gdn_grid(int n_tok) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const int d = (dev >= 0 && dev < 64) ? dev : 0;
-    return g_grid[d][0][n_tok < 1 ? 1 : (n_tok > 8 ? 8 : n_tok)];
-#else
-    (void) n_tok;
-    return 0;
-#endif
 }
 
 void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {

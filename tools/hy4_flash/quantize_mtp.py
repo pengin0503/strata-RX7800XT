@@ -8,14 +8,35 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
+import tempfile
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "terminal" / "tools"))
 from gguf_reader import GGUFFile
 from iq_pack import Model
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as f:
+            tmp_path = f.name
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 class Directory(GGUFFile):
@@ -55,6 +76,13 @@ def main():
     if args.threads < 1:
         ap.error('--threads must be positive')
     model = Model(args.gguf.absolute())
+    try:
+        _run_quantize_mtp(ap, args, model)
+    finally:
+        model.close()
+
+
+def _run_quantize_mtp(ap, args, model):
     metadata = model.files[0].metadata
     if args.dfly:
         if metadata.get('general.architecture') != 'hy_v4_next_dfly':
@@ -93,8 +121,19 @@ def main():
                     os.link(source, destination)
                     print('unchanged shard hardlink:', destination, flush=True)
                 except OSError:
-                    import shutil
-                    shutil.copyfile(source, destination)
+                    temporary = destination.with_suffix('.gguf.tmp')
+                    try:
+                        with source.open('rb') as src_f, temporary.open('xb') as dst_f:
+                            shutil.copyfileobj(src_f, dst_f, length=16 << 20)
+                            dst_f.flush()
+                            os.fsync(dst_f.fileno())
+                        os.replace(temporary, destination)
+                    except BaseException:
+                        try:
+                            temporary.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
                 for t in directory.tensors:
                     manifest['tensors'].append({'name': t.name, 'type': t.type_name, 'unchanged_shard': True,
                                                'bytes': t.expected_bytes()})
@@ -115,52 +154,67 @@ def main():
                     offset += size
                     offset += (-offset) % directory.alignment
                 temporary = destination.with_suffix('.gguf.tmp')
-                with temporary.open('xb') as out:
-                    out.write(header)
-                    for t in directory.tensors:
-                        inp.seek(directory.data_start+t.offset)
-                        remaining = t.expected_bytes()
-                        source_hash, result_hash = hashlib.sha256(), hashlib.sha256()
-                        while remaining:
-                            raw = inp.read(min(32 << 20, remaining))
-                            if not raw:
-                                raise EOFError(t.name)
-                            source_hash.update(raw)
+                try:
+                    with temporary.open('xb') as out:
+                        out.write(header)
+                        for t in directory.tensors:
+                            inp.seek(directory.data_start+t.offset)
+                            remaining = t.expected_bytes()
+                            source_hash, result_hash = hashlib.sha256(), hashlib.sha256()
+                            while remaining:
+                                raw = inp.read(min(32 << 20, remaining))
+                                if not raw:
+                                    raise EOFError(t.name)
+                                source_hash.update(raw)
+                                if t.name in targets:
+                                    if len(raw) % 64 != 0:
+                                        raise ValueError(f'unaligned BF16 chunk ({len(raw)} bytes) for {t.name}')
+                                    values = (np.frombuffer(raw, dtype='<u2').astype(np.uint32) << 16).view(np.float32)
+                                    if not np.isfinite(values).all():
+                                        raise ValueError(f'nonfinite {scope} weight: {t.name}')
+                                    result = np.empty(values.size//32*34, dtype=np.uint8)
+                                    blocks_per_job = max(1, (values.size//32 + args.threads-1)//args.threads)
+                                    jobs = []
+                                    for b in range(0, values.size//32, blocks_per_job):
+                                        n = min(blocks_per_job, values.size//32-b)
+                                        jobs.append(pool.submit(quantize, values.ctypes.data+b*32*4,
+                                                                result.ctypes.data+b*34, n*32))
+                                    try:
+                                        for job in jobs:
+                                            job.result()
+                                    except BaseException:
+                                        for job in jobs:
+                                            job.cancel()
+                                        raise
+                                    payload = result.tobytes()
+                                else:
+                                    payload = raw
+                                out.write(payload)
+                                result_hash.update(payload)
+                                remaining -= len(raw)
+                            out.write(b'\0' * ((-out.tell()) % directory.alignment))
+                            record = {'name': t.name, 'source_type': t.type_name,
+                                      'type': 'Q8_0' if t.name in targets else t.type_name,
+                                      'source_sha256': source_hash.hexdigest(), 'sha256': result_hash.hexdigest(),
+                                      'bytes': t.elements//32*34 if t.name in targets else t.expected_bytes()}
+                            if t.name not in targets and record['source_sha256'] != record['sha256']:
+                                raise RuntimeError(f'hash mismatch for preserved tensor: {t.name}')
+                            manifest['tensors'].append(record)
                             if t.name in targets:
-                                values = (np.frombuffer(raw, dtype='<u2').astype(np.uint32) << 16).view(np.float32)
-                                if not np.isfinite(values).all():
-                                    raise ValueError(f'nonfinite {scope} weight: {t.name}')
-                                result = np.empty(values.size//32*34, dtype=np.uint8)
-                                blocks_per_job = max(1, (values.size//32 + args.threads-1)//args.threads)
-                                jobs = []
-                                for b in range(0, values.size//32, blocks_per_job):
-                                    n = min(blocks_per_job, values.size//32-b)
-                                    jobs.append(pool.submit(quantize, values.ctypes.data+b*32*4,
-                                                            result.ctypes.data+b*34, n*32))
-                                for job in jobs:
-                                    job.result()
-                                payload = result.tobytes()
-                            else:
-                                payload = raw
-                            out.write(payload)
-                            result_hash.update(payload)
-                            remaining -= len(raw)
-                        out.write(b'\0' * ((-out.tell()) % directory.alignment))
-                        record = {'name': t.name, 'source_type': t.type_name,
-                                  'type': 'Q8_0' if t.name in targets else t.type_name,
-                                  'source_sha256': source_hash.hexdigest(), 'sha256': result_hash.hexdigest(),
-                                  'bytes': t.elements//32*34 if t.name in targets else t.expected_bytes()}
-                        if t.name not in targets:
-                            assert record['source_sha256'] == record['sha256']
-                        manifest['tensors'].append(record)
-                        if t.name in targets:
-                            print(t.name, 'BF16 -> Q8_0', record['bytes'], flush=True)
-                    out.flush()
-                    os.fsync(out.fileno())
-                temporary.rename(destination)
+                                print(t.name, 'BF16 -> Q8_0', record['bytes'], flush=True)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.replace(temporary, destination)
+                except BaseException:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
             print('wrote:', destination, destination.stat().st_size, flush=True)
-    Model(destinations[0])  # validate every declared payload and the split contract
-    (args.out_dir/f'{scope.lower()}-quantization.json').write_text(json.dumps(manifest, indent=2)+'\n')
+    validated = Model(destinations[0])  # validate every declared payload and the split contract
+    validated.close()
+    _atomic_write_text(args.out_dir/f'{scope.lower()}-quantization.json', json.dumps(manifest, indent=2)+'\n')
     print('complete:', len(targets), f'{scope} matrices quantized; other tensors preserved', flush=True)
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -82,6 +83,21 @@ def evaluate_candidate(
     max_lds: int = 65536,
     cv_penalty: float = 0.25,
 ) -> dict[str, Any]:
+    if (isinstance(baseline_us, bool) or not isinstance(baseline_us, (int, float))
+            or not math.isfinite(baseline_us) or baseline_us <= 0.0):
+        return {
+            "combined_score": 0.0,
+            "stage": "invalid_config",
+            "error": f"baseline_us must be finite and > 0, got {baseline_us!r}",
+        }
+    if (isinstance(cv_penalty, bool) or not isinstance(cv_penalty, (int, float))
+            or not math.isfinite(cv_penalty) or cv_penalty < 0.0):
+        return {
+            "combined_score": 0.0,
+            "stage": "invalid_config",
+            "error": f"cv_penalty must be finite and >= 0, got {cv_penalty!r}",
+        }
+
     src = candidate_hip.read_text(encoding="utf-8", errors="replace")
 
     for pat in FORBIDDEN_PATTERNS:
@@ -111,12 +127,29 @@ def evaluate_candidate(
             cmd.extend(["-c", "-o", str(work_dir / "candidate.o")])
 
         env = os.environ.copy()
-        env["HIP_VISIBLE_DEVICES"] = "0"
+        env.setdefault("HIP_VISIBLE_DEVICES", "0")
         env["GPU_MAX_HW_QUEUES"] = "1"
         env["PAL_ALWAYS_RESIDENT"] = "1"
         env["HIP_FORCE_DEV_KERNARG"] = "1"
 
-        proc = subprocess.run(cmd, cwd=work_dir, env=env, capture_output=True, text=True, timeout=180)
+        try:
+            proc = subprocess.run(
+                cmd, cwd=work_dir, env=env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "combined_score": 0.0,
+                "stage": "compile_timeout",
+                "error": "hipcc compilation timed out after 180s",
+            }
+        except OSError as exc:
+            return {
+                "combined_score": 0.0,
+                "stage": "compile",
+                "error": f"Failed to invoke {hipcc}: {exc}",
+            }
+
         if proc.returncode != 0:
             return {
                 "combined_score": 0.0,
@@ -152,7 +185,26 @@ def evaluate_candidate(
                 "map_elites": {"vgpr_bin": vgpr_bin(peak_vgpr), "lds_bin": lds_bin(peak_lds)},
             }
 
-        run_proc = subprocess.run([str(out_bin)], cwd=work_dir, env=env, capture_output=True, text=True, timeout=120)
+        try:
+            run_proc = subprocess.run(
+                [str(out_bin)], cwd=work_dir, env=env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "combined_score": 0.0,
+                "stage": "runtime_timeout",
+                "kernels": kernels,
+                "error": "Benchmark harness timed out after 120s",
+            }
+        except OSError as exc:
+            return {
+                "combined_score": 0.0,
+                "stage": "runtime_error",
+                "kernels": kernels,
+                "error": f"Failed to execute benchmark harness: {exc}",
+            }
+
         if run_proc.returncode != 0:
             return {
                 "combined_score": 0.0,
@@ -161,8 +213,24 @@ def evaluate_candidate(
                 "error": (run_proc.stderr or run_proc.stdout)[-2000:],
             }
 
-        metrics = json.loads(run_proc.stdout.strip().splitlines()[-1])
-        if not metrics.get("correct", False):
+        stdout_lines = [ln for ln in (run_proc.stdout or "").strip().splitlines() if ln.strip()]
+        if not stdout_lines:
+            return {
+                "combined_score": 0.0,
+                "stage": "metrics_parse",
+                "kernels": kernels,
+                "error": "Benchmark harness produced empty stdout",
+            }
+        try:
+            metrics = json.loads(stdout_lines[-1])
+        except (json.JSONDecodeError, TypeError) as exc:
+            return {
+                "combined_score": 0.0,
+                "stage": "metrics_parse",
+                "kernels": kernels,
+                "error": f"Invalid JSON metrics line: {exc}",
+            }
+        if not isinstance(metrics, dict) or metrics.get("correct") is not True:
             return {
                 "combined_score": 0.0,
                 "stage": "correctness",
@@ -170,8 +238,30 @@ def evaluate_candidate(
                 "kernels": kernels,
             }
 
-        median_us = float(metrics["median_us"])
-        cv = float(metrics.get("cv", 0.0))
+        try:
+            raw_median = metrics["median_us"]
+            raw_cv = metrics.get("cv", 0.0)
+            if isinstance(raw_median, bool) or isinstance(raw_cv, bool):
+                raise TypeError("boolean metric value is not allowed")
+            median_us = float(raw_median)
+            cv = float(raw_cv)
+        except (KeyError, TypeError, ValueError) as exc:
+            return {
+                "combined_score": 0.0,
+                "stage": "metrics_invalid",
+                "metrics": metrics,
+                "kernels": kernels,
+                "error": f"Missing or non-numeric timing metrics: {exc}",
+            }
+        if not (math.isfinite(median_us) and median_us > 0.0 and math.isfinite(cv) and cv >= 0.0):
+            return {
+                "combined_score": 0.0,
+                "stage": "metrics_invalid",
+                "metrics": metrics,
+                "kernels": kernels,
+                "error": f"Non-finite or invalid metrics: median_us={median_us}, cv={cv}",
+            }
+
         speedup = baseline_us / max(median_us, 1e-3)
         fitness = max(0.0, speedup - cv_penalty * cv)
 

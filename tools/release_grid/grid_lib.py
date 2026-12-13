@@ -5,8 +5,10 @@ driver (grid.py) and the tests (tools/test_release_grid.py) all import this file
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
+import math
 import os
 import statistics
 from pathlib import Path
@@ -108,17 +110,21 @@ def text_fingerprint(texts) -> str:
     return h.hexdigest()[:16]
 
 
+def _is_finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def spread(values) -> float:
     """(max - min) / median of a list of rates, 0 for fewer than two values."""
-    vals = [v for v in values if v is not None and v > 0]
+    vals = [v for v in values if _is_finite_num(v) and v > 0]
     if len(vals) < 2:
         return 0.0
     med = statistics.median(vals)
-    return (max(vals) - min(vals)) / med if med else 0.0
+    return (max(vals) - min(vals)) / med if med > 0 else 0.0
 
 
 def median(values):
-    vals = [v for v in values if v is not None]
+    vals = [v for v in values if _is_finite_num(v)]
     return statistics.median(vals) if vals else None
 
 
@@ -132,7 +138,7 @@ def compare_speed(prev: dict, cand: dict, tolerance: float = SPEED_TOLERANCE) ->
     for key in ("decode", "prefill"):
         p, c = (prev or {}).get(key) or [], (cand or {}).get(key) or []
         pm, cm = median(p), median(c)
-        if not pm or not cm:
+        if pm is None or cm is None or pm <= 0 or cm <= 0:
             out[key] = {"verdict": SKIP, "prev": pm, "cand": cm}
             continue
         sp = max(spread(p), spread(c))
@@ -161,7 +167,6 @@ def compare_fingerprint(prev, cand, declared=None) -> dict:
 
 def declared_for(declared: dict, cid: str):
     """declared_changes.json: {"<glob on the cell id>": "reason"}; the first match wins."""
-    import fnmatch
     for pat, why in (declared or {}).items():
         if fnmatch.fnmatch(cid, pat):
             return why
@@ -241,7 +246,6 @@ def add_reference(row: dict, targets, result: dict = None):
 
     Not a pass / fail rule yet: the row only carries the percentages, the table shows them. A target with `model_glob` applies to the matching models only.
     """
-    import fnmatch
     num = row.get("numbers") or {}
     out = []
     for t in targets:
@@ -249,15 +253,18 @@ def add_reference(row: dict, targets, result: dict = None):
         if pat and not fnmatch.fnmatch(row.get("model") or "", pat):
             continue
         d = {"target": t.get("label") or t.get("source") or "target"}
-        if num.get("decode_tps") and t.get("decode_tps"):
-            d["decode_pct"] = round(100.0 * num["decode_tps"] / t["decode_tps"], 1)
+        dec, t_dec = num.get("decode_tps"), t.get("decode_tps")
+        if _is_finite_num(dec) and _is_finite_num(t_dec) and dec > 0 and t_dec > 0:
+            d["decode_pct"] = round(100.0 * dec / t_dec, 1)
         pre = num.get("prefill_4k_tps") or num.get("prefill_tps")
-        if pre and t.get("prefill_tps") or (pre and t.get("prefill_4k_tps")):
-            d["prefill_pct"] = round(100.0 * pre / (t.get("prefill_tps") or t.get("prefill_4k_tps")), 1)
+        t_pre = t.get("prefill_tps") or t.get("prefill_4k_tps")
+        if _is_finite_num(pre) and _is_finite_num(t_pre) and pre > 0 and t_pre > 0:
+            d["prefill_pct"] = round(100.0 * pre / t_pre, 1)
         lv = usage_levels(result)
         c64 = (lv.get("64") or {}).get("burst_tps") or (lv.get("64") or {}).get("throughput_tps")
-        if c64 and t.get("c64_total_tps"):
-            d["c64_pct"] = round(100.0 * c64 / t["c64_total_tps"], 1)
+        t_c64 = t.get("c64_total_tps")
+        if _is_finite_num(c64) and _is_finite_num(t_c64) and c64 > 0 and t_c64 > 0:
+            d["c64_pct"] = round(100.0 * c64 / t_c64, 1)
         d["goal"] = ", ".join(k.replace("_tps", "").replace("_", " ") + " " + str(t[k]) for k in ("decode_tps", "prefill_tps", "prefill_4k_tps", "c64_total_tps") if t.get(k)) or "record only"
         out.append(d)
     if out:
@@ -265,8 +272,10 @@ def add_reference(row: dict, targets, result: dict = None):
 
 
 def summarize(results: dict, prev_results: dict = None, declared=None, expected_cells=None, references=None) -> dict:
-    """references: {box id: reference dict} (cells.json: the box's reference entry) for the boxes that have one; applies to the reference's own model."""
-    """Rows for every cell: judged results, plus a `missing` row for an expected cell that has no result file."""
+    """Rows for every cell: judged results, plus a `missing` row for an expected cell that has no result file.
+
+    references: {box id: reference dict} (cells.json: the box's reference entry) for the boxes that have one; applies to the reference's own model.
+    """
     rows = []
     for cid, r in sorted(results.items()):
         row = judge(r, (prev_results or {}).get(cid), declared)
@@ -342,12 +351,22 @@ def render_markdown(summary: dict, results: dict, title="Release grid", release=
     return "\n".join(lines)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write_summary(summary: dict, results: dict, out_prefix, **kw):
     out_prefix = Path(out_prefix)
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
-    Path(str(out_prefix) + ".md").write_text(render_markdown(summary, results, **kw), encoding="utf-8")
+    _atomic_write_text(Path(str(out_prefix) + ".md"), render_markdown(summary, results, **kw))
     payload = {"counts": summary["counts"], "rows": summary["rows"], "release": kw.get("release"), "previous": kw.get("prev_label")}
-    Path(str(out_prefix) + ".json").write_text(json.dumps(payload, indent=1, sort_keys=True), encoding="utf-8")
+    _atomic_write_text(Path(str(out_prefix) + ".json"), json.dumps(payload, indent=1, sort_keys=True))
 
 
 def have_room(free_gb: float, need_gb: float, floor_gb: float) -> bool:

@@ -18,8 +18,14 @@ namespace strata::quant {
 namespace generic {
 
 #define UNUSED(x) (void) (x)
+#define STRATA_DOT_GUARD(n, s, vx, vy) \
+    do { \
+        if ((s) == nullptr) [[unlikely]] return; \
+        if ((n) <= 0 || (vx) == nullptr || (vy) == nullptr) [[unlikely]] { *(s) = 0.0f; return; } \
+    } while (0)
 
 void dot_q2_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK2_0;
     const int nb = n / qk;
 
@@ -63,6 +69,7 @@ void dot_q2_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q4_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_0;
     const int nb = n / qk;
 
@@ -94,6 +101,7 @@ void dot_q4_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q4_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_1;
     const int nb = n / qk;
 
@@ -125,6 +133,7 @@ void dot_q4_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q5_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_0;
     const int nb = n / qk;
 
@@ -139,7 +148,7 @@ void dot_q5_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
     for (; ib < nb; ++ib) {
         uint32_t qh;
-        memcpy(&qh, x[ib].qh, sizeof(qh));
+        std::memcpy(&qh, x[ib].qh, sizeof(qh));
 
         int sumi0 = 0;
         int sumi1 = 0;
@@ -163,6 +172,7 @@ void dot_q5_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q5_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_1;
     const int nb = n / qk;
 
@@ -177,7 +187,7 @@ void dot_q5_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
     for (; ib < nb; ++ib) {
         uint32_t qh;
-        memcpy(&qh, x[ib].qh, sizeof(qh));
+        std::memcpy(&qh, x[ib].qh, sizeof(qh));
 
         int sumi0 = 0;
         int sumi1 = 0;
@@ -201,6 +211,7 @@ void dot_q5_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q8_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_0;
     const int nb = n / qk;
 
@@ -226,6 +237,7 @@ void dot_q8_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_iq4_nl_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK4_NL == 0);
     static_assert(QK4_NL == QK8_0, "QK4_NL and QK8_0 must be the same");
 
@@ -250,6 +262,7 @@ void dot_iq4_nl_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
 }
 
 void dot_mxfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_MXFP4 == 0);
     static_assert(QK_MXFP4 == QK8_0, "QK_MXFP4 and QK8_0 must be the same");
 
@@ -276,6 +289,7 @@ void dot_mxfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 }
 
 void dot_nvfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_NVFP4 == 0);
 
     const block_nvfp4* STRATA_RESTRICT x = (const block_nvfp4*) vx;
@@ -306,6 +320,8 @@ void dot_nvfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 }
 
 void dot_q2_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
+    assert(n % QK_K == 0);
 
     const block_q2_K* STRATA_RESTRICT x = (const block_q2_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -353,6 +369,7 @@ void dot_q2_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const uint32_t kmask1 = 0x03030303;
@@ -371,11 +388,11 @@ void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     // automatically produce the best possible set of machine instructions, instead of us having to manually
     // write vectorized versions for AVX, ARM_NEON, etc.
 
-    int8_t  aux8[QK_K];
-    int16_t aux16[8];
-    float   sums [8];
-    int32_t aux32[8];
-    memset(sums, 0, 8*sizeof(float));
+    alignas(32) int8_t  aux8[QK_K];
+    alignas(16) int16_t aux16[8];
+    alignas(32) float   sums [8];
+    alignas(32) int32_t aux32[8];
+    std::memset(sums, 0, 8*sizeof(float));
 
     uint32_t auxs[4];
     const int8_t * scales = (const int8_t*)auxs;
@@ -385,7 +402,7 @@ void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
         const uint8_t * STRATA_RESTRICT q3 = x[i].qs;
         const uint8_t * STRATA_RESTRICT hm = x[i].hmask;
         const  int8_t * STRATA_RESTRICT q8 = y[i].qs;
-        memset(aux32, 0, 8*sizeof(int32_t));
+        std::memset(aux32, 0, 8*sizeof(int32_t));
         int8_t * STRATA_RESTRICT a = aux8;
         uint8_t m = 1;
         for (int j = 0; j < QK_K; j += 128) {
@@ -405,7 +422,7 @@ void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
         }
         a = aux8;
 
-        memcpy(auxs, x[i].scales, 12);
+        std::memcpy(auxs, x[i].scales, 12);
         uint32_t tmp = auxs[2];
         auxs[2] = ((auxs[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
         auxs[3] = ((auxs[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
@@ -427,6 +444,7 @@ void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_q4_K* STRATA_RESTRICT x = (const block_q4_K*) vx;
@@ -443,17 +461,17 @@ void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const uint8_t * scales = (const uint8_t*)&utmp[0];
     const uint8_t * mins   = (const uint8_t*)&utmp[2];
 
-    int8_t  aux8[QK_K];
-    int16_t aux16[8];
-    float   sums [8];
-    int32_t aux32[8];
-    memset(sums, 0, 8*sizeof(float));
+    alignas(32) int8_t  aux8[QK_K];
+    alignas(16) int16_t aux16[8];
+    alignas(32) float   sums [8];
+    alignas(32) int32_t aux32[8];
+    std::memset(sums, 0, 8*sizeof(float));
 
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         const uint8_t * STRATA_RESTRICT q4 = x[i].qs;
         const  int8_t * STRATA_RESTRICT q8 = y[i].qs;
-        memset(aux32, 0, 8*sizeof(int32_t));
+        std::memset(aux32, 0, 8*sizeof(int32_t));
         int8_t * STRATA_RESTRICT a = aux8;
         for (int j = 0; j < QK_K/64; ++j) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
@@ -461,7 +479,7 @@ void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l]  >> 4);
             a += 32; q4 += 32;
         }
-        memcpy(utmp, x[i].scales, 12);
+        std::memcpy(utmp, x[i].scales, 12);
         utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
         const uint32_t uaux = utmp[1] & kmask1;
         utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
@@ -497,6 +515,7 @@ void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_q5_K* STRATA_RESTRICT x = (const block_q5_K*) vx;
@@ -513,18 +532,18 @@ void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const uint8_t * scales = (const uint8_t*)&utmp[0];
     const uint8_t * mins   = (const uint8_t*)&utmp[2];
 
-    int8_t  aux8[QK_K];
-    int16_t aux16[8];
-    float   sums [8];
-    int32_t aux32[8];
-    memset(sums, 0, 8*sizeof(float));
+    alignas(32) int8_t  aux8[QK_K];
+    alignas(16) int16_t aux16[8];
+    alignas(32) float   sums [8];
+    alignas(32) int32_t aux32[8];
+    std::memset(sums, 0, 8*sizeof(float));
 
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         const uint8_t * STRATA_RESTRICT q4 = x[i].qs;
         const uint8_t * STRATA_RESTRICT hm = x[i].qh;
         const  int8_t * STRATA_RESTRICT q8 = y[i].qs;
-        memset(aux32, 0, 8*sizeof(int32_t));
+        std::memset(aux32, 0, 8*sizeof(int32_t));
         int8_t * STRATA_RESTRICT a = aux8;
         uint8_t m = 1;
         for (int j = 0; j < QK_K/64; ++j) {
@@ -536,7 +555,7 @@ void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
             a += 32; m <<= 1;
             q4 += 32;
         }
-        memcpy(utmp, x[i].scales, 12);
+        std::memcpy(utmp, x[i].scales, 12);
         utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
         const uint32_t uaux = utmp[1] & kmask1;
         utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
@@ -572,6 +591,7 @@ void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_q6_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_q6_K* STRATA_RESTRICT x = (const block_q6_K*) vx;
@@ -579,18 +599,18 @@ void dot_q6_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
     const int nb = n / QK_K;
 
-    int8_t  aux8[QK_K];
-    int16_t aux16[8];
-    float   sums [8];
-    int32_t aux32[8];
-    memset(sums, 0, 8*sizeof(float));
+    alignas(32) int8_t  aux8[QK_K];
+    alignas(16) int16_t aux16[8];
+    alignas(32) float   sums [8];
+    alignas(32) int32_t aux32[8];
+    std::memset(sums, 0, 8*sizeof(float));
 
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         const uint8_t * STRATA_RESTRICT q4 = x[i].ql;
         const uint8_t * STRATA_RESTRICT qh = x[i].qh;
         const  int8_t * STRATA_RESTRICT q8 = y[i].qs;
-        memset(aux32, 0, 8*sizeof(int32_t));
+        std::memset(aux32, 0, 8*sizeof(int32_t));
         int8_t * STRATA_RESTRICT a = aux8;
         for (int j = 0; j < QK_K; j += 128) {
             for (int l = 0; l < 32; ++l) {
@@ -622,6 +642,7 @@ void dot_q6_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 }
 
 void dot_iq1_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_iq1_s* STRATA_RESTRICT x = (const block_iq1_s*) vx;
@@ -660,6 +681,7 @@ void dot_iq1_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 }
 
 void dot_iq1_m_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_iq1_m* STRATA_RESTRICT x = (const block_iq1_m*) vx;
@@ -667,7 +689,6 @@ void dot_iq1_m_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 
     const int nb = n / QK_K;
 
-    iq1m_scale_t scale;
 
     int sum1[2], sum2[2], delta[4];
 
@@ -677,9 +698,10 @@ void dot_iq1_m_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
         const int8_t   * q8 = y[i].qs;
         const uint8_t  * qs = x[i].qs;
         const uint8_t  * qh = x[i].qh;
-        const uint16_t * sc = (const uint16_t *)x[i].scales;
+        uint16_t sc[4];
+        std::memcpy(sc, x[i].scales, sizeof(sc));
 
-        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        const uint16_t scale_u16 = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
 
         int sumi1 = 0, sumi2 = 0;
         for (int ib = 0; ib < QK_K/32; ++ib) {
@@ -709,13 +731,14 @@ void dot_iq1_m_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
             qh += 2;
         }
 
-        sumf += fp16_to_fp32(scale.f16) * y[i].d * (sumi1 + IQ1M_DELTA * sumi2);
+        sumf += fp16_to_fp32(scale_u16) * y[i].d * (sumi1 + IQ1M_DELTA * sumi2);
     }
 
     *s = sumf;
 }
 
 void dot_iq2_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_iq2_xxs* STRATA_RESTRICT x = (const block_iq2_xxs*) vx;
@@ -733,7 +756,7 @@ void dot_iq2_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRAT
         const int8_t   * STRATA_RESTRICT q8 = y[i].qs;
         int32_t bsum = 0;
         for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
-            memcpy(aux32, q2, 2*sizeof(uint32_t));
+            std::memcpy(aux32, q2, 2*sizeof(uint32_t));
             q2 += 4;
             const uint32_t ls = 2*(aux32[1] >> 28) + 1;
             int32_t sumi = 0;
@@ -753,6 +776,7 @@ void dot_iq2_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRAT
 }
 
 void dot_iq2_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_iq2_xs* STRATA_RESTRICT x = (const block_iq2_xs*) vx;
@@ -798,6 +822,7 @@ void dot_iq2_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
 }
 
 void dot_iq2_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_iq2_s* STRATA_RESTRICT x = (const block_iq2_s*) vx;
@@ -820,14 +845,14 @@ void dot_iq2_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
             int ls2 = 1 + 2*(x[i].scales[ib32] >>  4);
             int sumi1 = 0, sumi2 = 0;
             for (int l = 0; l < 2; ++l) {
-                const uint8_t * grid = (const uint8_t *)(iq2s_grid + (qs[l] | (qh[ib32] << (8-2*l) & 0x300)));
+                const uint8_t * grid = (const uint8_t *)(iq2s_grid + (qs[l] | ((static_cast<uint32_t>(qh[ib32]) << (8 - 2*l)) & 0x300u)));
                 for (int j = 0; j < 8; ++j) {
                     sumi1 += q8[j] * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1 : 1);
                 }
                 q8 += 8;
             }
             for (int l = 2; l < 4; ++l) {
-                const uint8_t * grid = (const uint8_t *)(iq2s_grid + (qs[l] | (qh[ib32] << (8-2*l) & 0x300)));
+                const uint8_t * grid = (const uint8_t *)(iq2s_grid + (qs[l] | ((static_cast<uint32_t>(qh[ib32]) << (8 - 2*l)) & 0x300u)));
                 for (int j = 0; j < 8; ++j) {
                     sumi2 += q8[j] * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1 : 1);
                 }
@@ -845,6 +870,7 @@ void dot_iq2_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 }
 
 void dot_iq3_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_iq3_xxs* STRATA_RESTRICT x = (const block_iq3_xxs*) vx;
@@ -862,7 +888,7 @@ void dot_iq3_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRAT
         const int8_t  * STRATA_RESTRICT q8 = y[i].qs;
         int32_t bsum = 0;
         for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
-            memcpy(&aux32, gas, sizeof(uint32_t)); gas += sizeof(uint32_t);
+            std::memcpy(&aux32, gas, sizeof(uint32_t)); gas += sizeof(uint32_t);
             const uint32_t ls = 2*(aux32 >> 28) + 1;
             int32_t sumi = 0;
             for (int l = 0; l < 4; ++l) {
@@ -884,6 +910,7 @@ void dot_iq3_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRAT
 }
 
 void dot_iq3_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_iq3_s* STRATA_RESTRICT x = (const block_iq3_s*) vx;
@@ -935,6 +962,7 @@ void dot_iq3_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 }
 
 void dot_iq4_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    STRATA_DOT_GUARD(n, s, vx, vy);
     assert(n % QK_K == 0);
 
     const block_iq4_xs* STRATA_RESTRICT x = (const block_iq4_xs*) vx;

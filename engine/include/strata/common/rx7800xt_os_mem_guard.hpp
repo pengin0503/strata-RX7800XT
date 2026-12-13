@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -22,6 +23,14 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace strata::common {
@@ -344,7 +353,84 @@ inline bool align_region_for_syscall(const void* addr, size_t len, void*& out_ad
     return true;
 }
 
+inline bool win32_prefetch_virtual_memory(void* addr, std::size_t len, int& err_out) noexcept {
+    err_out = 0;
+#if defined(_WIN32)
+    if (!addr || len == 0U) return false;
+    struct LocalMemoryRangeEntry {
+        void* VirtualAddress;
+        SIZE_T NumberOfBytes;
+    };
+    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, LocalMemoryRangeEntry*, ULONG);
+    HMODULE k32 = ::GetModuleHandleA("kernel32.dll");
+    if (!k32) {
+        err_out = static_cast<int>(::GetLastError());
+        return false;
+    }
+    const auto fn = reinterpret_cast<PrefetchFn>(
+        reinterpret_cast<void*>(::GetProcAddress(k32, "PrefetchVirtualMemory")));
+    if (!fn) {
+        err_out = static_cast<int>(::GetLastError());
+        return false;
+    }
+    LocalMemoryRangeEntry entry{addr, static_cast<SIZE_T>(len)};
+    if (fn(::GetCurrentProcess(), 1U, &entry, 0U) != 0) {
+        return true;
+    }
+    err_out = static_cast<int>(::GetLastError());
+    return false;
+#else
+    (void)addr;
+    (void)len;
+    return false;
+#endif
+}
+
+inline bool win32_try_grow_working_set(std::size_t required_bytes) noexcept {
+#if defined(_WIN32)
+    if (required_bytes == 0U) return true;
+    HANDLE self = ::GetCurrentProcess();
+    SIZE_T min_ws = 0;
+    SIZE_T max_ws = 0;
+    DWORD flags = 0;
+    if (!::GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
+        return false;
+    }
+    const SIZE_T margin = static_cast<SIZE_T>(512ULL * 1024ULL * 1024ULL);
+    const SIZE_T req_size = static_cast<SIZE_T>(required_bytes);
+    const SIZE_T req_min = (req_size > (std::numeric_limits<SIZE_T>::max)() - margin)
+                               ? req_size
+                               : (req_size + margin);
+    const SIZE_T new_min = min_ws > req_min ? min_ws : req_min;
+    const SIZE_T min_plus_margin = (new_min > (std::numeric_limits<SIZE_T>::max)() - margin)
+                                       ? new_min
+                                       : (new_min + margin);
+    const SIZE_T new_max = max_ws > min_plus_margin ? max_ws : min_plus_margin;
+    return ::SetProcessWorkingSetSizeEx(
+               self,
+               new_min,
+               new_max,
+               QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) != 0;
+#else
+    (void)required_bytes;
+    return false;
+#endif
+}
+
 } // namespace detail
+
+inline bool disable_win32_eco_qos() noexcept {
+#if defined(_WIN32) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = 0;
+    return ::SetProcessInformation(
+               ::GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)) != 0;
+#else
+    return false;
+#endif
+}
 
 inline LinuxColdRegionAdviceResult advise_linux_cold_region(
     void* addr,

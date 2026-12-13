@@ -1,29 +1,26 @@
-// src/kernels/cuda/q8_sm60.cuh - a Q8_0 decode GEMV for Pascal GP100 (compute capability 6.0), opt-in with
-// STRATA_Q8_SM60=1.  Included by native_mmvq.cu, and by a standalone parity/speed check, so both run this code.
-//
-// Reads the packed planes of STRATA_Q8_PACKED (the SAME int8 values row-major, n_in bytes per row, then one fp16 scale
-// per 32 of them) for every Q8_0 dense matrix and the head, whatever their shape.  Why the packed kernel above is slow
-// on a GP100 die (measured on PH402, 1050 MHz: ~137 GB/s for the dense projections, ~160 for the head, against
-// 220-270 for this layout): one workgroup per row, eight bytes per thread per pass and a __syncthreads() per row - a
-// 2560-wide row is 80 blocks, so the reduction costs more than the row - and the window's activations read as single
-// ints, because a q8_1 block is 36 bytes and its values start at byte 4.
-//
-// Here:
-//   * a workgroup first copies the window's activations into shared memory as an int8 plane per column and a float
-//     scale per 32 (once; the workgroup then loops over rows), so every activation read is a 16-byte shared load;
-//   * TPR threads own a row (a whole warp for n_in >= 2048, a half or a quarter for narrower rows) and read its
-//     weights 16 bytes at a time through the read-only cache; the dot of 4 ints is STRATA_DP4A (vmad on sm_60);
-//   * the sum is a shuffle within those TPR lanes - no shared memory, no barrier per row.
-// The per-32 products are added in another order than the exact kernels', so outputs are not bitwise theirs (float
-// rounding only; the int8 dots are exact).
+// src/kernels/cuda/q8_sm60.cuh - a Q8_0 decode GEMV for Pascal GP100 (compute capability 6.0) and
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, 64 KiB LDS) under __HIP_PLATFORM_AMD__, opt-in with STRATA_Q8_SM60=1.
 #pragma once
 
 #include "strata/core/emulate.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
 namespace q8sm60 {
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "q8_sm60.cuh requires gfx1101 Wave32");
+#endif
+
 constexpr int THREADS = 256;
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr std::size_t MAX_SMEM = 64 * 1024;   // gfx1101 64 KiB LDS per CU
+#else
 constexpr std::size_t MAX_SMEM = 48 * 1024;   // a Pascal workgroup's static + dynamic limit
+#endif
 constexpr int MAX_COLS = 8;                        // columns of one launch (a window of 9..16 rows runs in passes)
 
 inline std::size_t smem_bytes(int ncols, int n_in) {
@@ -31,6 +28,9 @@ inline std::size_t smem_bytes(int ncols, int n_in) {
 }
 
 inline std::size_t device_max_smem() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return MAX_SMEM;
+#else
     static std::size_t cache[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -48,10 +48,37 @@ inline std::size_t device_max_smem() {
         }
     }
     return cache[dev];
+#endif
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <int O>
+__device__ __forceinline__ float dpp_xor_f32(float v) {
+    const int x = __float_as_int(v);
+    if constexpr (O == 16) {
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    } else {
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+    }
+}
+
+template <int TPR>
+__device__ __forceinline__ float subwarp_sum_f32(float v) {
+    if constexpr (TPR >= 32) v += dpp_xor_f32<16>(v);
+    if constexpr (TPR >= 16) v += dpp_xor_f32<8>(v);
+    if constexpr (TPR >= 8)  v += dpp_xor_f32<4>(v);
+    if constexpr (TPR >= 4)  v += dpp_xor_f32<2>(v);
+    if constexpr (TPR >= 2)  v += dpp_xor_f32<1>(v);
+    return v;
+}
+#endif
+
 template<int NCOLS, int TPR>
+#if defined(__HIP_PLATFORM_AMD__)
+__launch_bounds__(THREADS, 4)
+#else
 __launch_bounds__(THREADS)
+#endif
 __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl, const Q81Block* __restrict__ x,
                        float* __restrict__ y, int n_in, int n_out) {
     extern __shared__ int4 q8sm60_smem[];
@@ -97,9 +124,13 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
         }
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {                                       // every lane takes part, row or not
+#if defined(__HIP_PLATFORM_AMD__)
+            const float v = subwarp_sum_f32<TPR>(acc[j]);
+#else
             float v = acc[j];
 #pragma unroll
             for (int o = TPR / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, TPR);
+#endif
             if (lane == 0 && row < n_out) y[std::size_t(j) * n_out + row] = v;
         }
     }
@@ -137,11 +168,16 @@ inline int blocks_per_sm() {
 }
 
 inline int sm_count() {
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int kDefaultSms = 60;
+#else
+    constexpr int kDefaultSms = 48;
+#endif
     static int cache[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         cudaGetLastError();
-        return 48;
+        return kDefaultSms;
     }
     if (cache[dev] == 0) {
         int n = 0;
@@ -149,7 +185,7 @@ inline int sm_count() {
             cache[dev] = n;
         } else {
             cudaGetLastError();
-            cache[dev] = 48;
+            cache[dev] = kDefaultSms;
         }
     }
     return cache[dev];
@@ -157,6 +193,9 @@ inline int sm_count() {
 
 template<int NCOLS, int TPR>
 inline bool configure_smem(std::size_t smem) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return smem <= MAX_SMEM;
+#else
     static std::size_t configured[64] = {};
     static bool carveout_done[64] = {};
     int dev = 0;
@@ -179,6 +218,7 @@ inline bool configure_smem(std::size_t smem) {
         configured[dev] = smem;
     }
     return true;
+#endif
 }
 
 template<int NCOLS, int TPR>
@@ -216,6 +256,9 @@ inline bool launch(const int8_t* qs, const half* d, const Q81Block* x, float* y,
 }
 
 // GGUF Q8_0 blocks (34 bytes, 2-byte aligned) -> the packed planes, on the device (the head's 0.6 GiB stays off the host)
+#if defined(__HIP_PLATFORM_AMD__)
+__launch_bounds__(256, 4)
+#endif
 __global__ void pack_kernel(const Q80Block* __restrict__ blocks, int8_t* __restrict__ qs, half* __restrict__ d,
                             std::size_t count) {
     const std::size_t b = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;

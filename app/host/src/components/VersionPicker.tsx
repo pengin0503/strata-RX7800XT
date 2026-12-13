@@ -25,8 +25,8 @@ export function versionName(v: CatalogVersion): string {
 const MAKERS: Record<string, string> = { qwen: 'GSQ-RCO', coder: 'GSQ-RCO', swift: 'Swift', unsloth: 'Unsloth', gyro: 'Gyro', nvfp4: 'NVFP4', qwen36: 'Unsloth', ornith: 'Ornith AI' };
 const makerOf = (v: CatalogVersion): string | undefined => v.custom ? 'Local files' : (v.sourceFamily === 'inkling-2-mini' ? (/^UD-/i.test(v.model) ? 'Unsloth GGUF' : /^GSQ-RCO-/i.test(v.model) ? 'GSQ-RCO GGUF' : 'Strata') : MAKERS[v.sourceFamily]);
 
-const gb = (n: number) => `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
-const whole = (n: number) => `${Math.round(n)} GB`;
+const gb = (n: number) => typeof n === 'number' && Number.isFinite(n) ? `${Number.isInteger(n) ? n : n.toFixed(1)} GB` : '—';
+const whole = (n: number) => typeof n === 'number' && Number.isFinite(n) ? `${Math.round(n)} GB` : '—';
 function plainVersionHint(v: CatalogVersion): string {
   const note = versionNote(v.model);
   if (note) return note;
@@ -78,20 +78,21 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   const [open, setOpen] = useState(false);
   const [details, setDetails] = useState(detailsOpen);
   useEffect(() => setDetails(detailsOpen), [detailsOpen]);
-  const selected = versions.find(v => v.id === selectedId);
+  const safeVersions = Array.isArray(versions) ? versions : [];
+  const selected = safeVersions.find(v => v.id === selectedId);
   // Where the recommended ones are shown outside the menu, the menu holds only the others.
-  const rows = recommendedVersions(versions, pick);
+  const rows = recommendedVersions(safeVersions, pick);
   const apart = new Set(showRecommended ? [] : rows.map(x => x.v.id));
   const recommendedIds = rows.map(x => x.v.id);
   // Inkling-2-Mini: SQ-20 first, GSQ-RCO IQ3_S second, UD-Q4_K_XL third at the top; SQ-15, SQ-10 and any custom/legacy builds folded under More versions.
-  const inklingList = versions.length > 0 && versions.every(v => v.sourceFamily === 'inkling-2-mini')
-    ? orderInklingSizes(versions.filter(v => !apart.has(v.id)).map(v => ({ ...v, installed: v.installed || !!downloaded?.has(v.id) })))
+  const inklingList = safeVersions.length > 0 && safeVersions.every(v => v.sourceFamily === 'inkling-2-mini')
+    ? orderInklingSizes(safeVersions.filter(v => !apart.has(v.id)).map(v => ({ ...v, installed: v.installed || !!downloaded?.has(v.id) })))
     : null;
-  const hy4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'hy4-flash')
-    ? orderHy4Sizes(versions.filter(v => !apart.has(v.id)))
+  const hy4List = safeVersions.length > 0 && safeVersions.every(v => v.sourceFamily === 'hy4-flash')
+    ? orderHy4Sizes(safeVersions.filter(v => !apart.has(v.id)))
     : null;
-  const qwen36List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen36' || v.sourceFamily === 'ornith')
-    ? orderQwen36Sizes(versions.filter(v => !apart.has(v.id)))
+  const qwen36List = safeVersions.length > 0 && safeVersions.every(v => v.sourceFamily === 'qwen36' || v.sourceFamily === 'ornith')
+    ? orderQwen36Sizes(safeVersions.filter(v => !apart.has(v.id)))
     : null;
   const { top, more } = inklingList
     ? (showRecommended
@@ -101,14 +102,15 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
       ? { top: hy4List as CatalogVersion[], more: [] as CatalogVersion[] }
       : qwen36List
         ? { top: qwen36List as CatalogVersion[], more: [] as CatalogVersion[] }
-        : versionGroups(versions, apart, downloaded, recommendedIds);
+        : versionGroups(safeVersions, apart, downloaded, recommendedIds);
   const shown = selected && !apart.has(selected.id) ? selected : undefined;
   // The folded part opens by itself when it holds the chosen version or when there is nothing above it.
   const [moreOpen, setMoreOpen] = useState(false);
   const foldedOpen = moreOpen || !top.length || more.some(v => v.id === selectedId);
 
   const need = (v: CatalogVersion, technical: boolean) => {
-    const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb : fitOn(v, hardware, true, cache).memoryGb;       // the files without the lookup table: the figure the label uses
+    const fitMem = fitOn(v, hardware, true, cache)?.memoryGb;
+    const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb : (typeof fitMem === 'number' && Number.isFinite(fitMem) ? fitMem : NaN);       // the files without the lookup table: the figure the label uses
     if (technical) return tr("{0} RAM + VRAM", [gb(size)]);
     return tr("Needs {0} of memory", [whole(size)]);
   };
@@ -119,12 +121,13 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     const technical = [makerOf(v), need(v, true), v.credit ? tr(v.credit) : ''].filter(Boolean).join(' · ');
     const note = versionNote(v.model);
     const hint = plainVersionHint(v);
+    const remGb = typeof v.remaining_download_gb === 'number' && Number.isFinite(v.remaining_download_gb) ? v.remaining_download_gb : 0;
     const sizeText = have || v.custom
       ? gb(v.download_gb)
       : onDisk
-        ? ((v.remaining_download_gb ?? 0) > 0 ? tr("{0} download", [gb(v.remaining_download_gb!)]) : tr("On disk"))
+        ? (remGb > 0 ? tr("{0} download", [gb(remGb)]) : tr("On disk"))
         : tr("{0} download", [gb(v.download_gb)]);
-    return <button key={v.id} role="menuitemradio" aria-checked={on} className={cx('version-row', on && 'is-on')} onClick={() => { onSelect(v.id); setOpen(false); }}>
+    return <button key={v.id} type="button" role="menuitemradio" aria-checked={on} className={cx('version-row', on && 'is-on')} onClick={() => { onSelect(v.id); setOpen(false); }}>
       <span className="version-row__check">{tr(on ? <Icon name="check" size={14}/> : null)}</span>
       <span className="version-row__body">
         <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(have || onDisk || v.offered === false || v.custom ? <span className="version-row__tags">{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? <span className="version-tag">{tr("No longer offered")}</span> : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
@@ -137,7 +140,11 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   };
   // The open menu opens on the chosen version, not at the top of a long list.
   const menu = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (open) menu.current?.querySelector('.is-on')?.scrollIntoView({ block: 'nearest' }); }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    try { menu.current?.querySelector('.is-on')?.scrollIntoView({ block: 'nearest' }); }
+    catch { /* ignore WebKitGTK scrollIntoView edge cases */ }
+  }, [open]);
   return <>
     <button ref={trigger} type="button" className="version-trigger" aria-haspopup="menu" aria-expanded={open} aria-label={tr("Model version")} onClick={() => setOpen(v => !v)}>
       <strong>{shown ? versionName(shown) : tr(moreLabel ?? "Choose a version")}</strong>{tr(shown?.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : shown && downloaded?.has(shown.id) ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : shown?.files_on_disk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}
@@ -148,12 +155,12 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
       <div className="version-menu" ref={menu}>
         {tr(top.length ? <div className="version-section" role="group" aria-label={tr("Model version")}>{tr(top.map(row))}</div> : null)}
         {tr(more.length ? <div className="version-section" role="group" aria-label={tr("More versions")}>
-          {tr(top.length ? <button role="menuitem" className="version-more" aria-expanded={foldedOpen} onClick={() => setMoreOpen(!foldedOpen)}><span>{tr("More versions")} <span className="muted">{more.length}</span></span><Icon name="chevron" size={14} className={cx('version-more__chev', foldedOpen && 'is-open')}/></button> : null)}
+          {tr(top.length ? <button type="button" role="menuitem" className="version-more" aria-expanded={foldedOpen} onClick={() => setMoreOpen(!foldedOpen)}><span>{tr("More versions")} <span className="muted">{more.length}</span></span><Icon name="chevron" size={14} className={cx('version-more__chev', foldedOpen && 'is-open')}/></button> : null)}
           {tr(foldedOpen ? <div className="version-more__rows">{tr(more.map(row))}</div> : null)}
         </div> : null)}
         <div className="version-foot">
-          <button role="menuitem" className="version-foot__btn" onClick={() => { setOpen(false); onOwnGguf(); }}><Icon name="folder" size={14}/>{tr("Use local model files (.strata or .gguf)…")}</button>
-          <button role="menuitem" className="version-foot__btn" aria-pressed={details} onClick={() => setDetails(d => !d)}>{tr(details ? "Hide details" : "Show details")}</button>
+          <button type="button" role="menuitem" className="version-foot__btn" onClick={() => { setOpen(false); onOwnGguf(); }}><Icon name="folder" size={14}/>{tr("Use local model files (.strata or .gguf)…")}</button>
+          <button type="button" role="menuitem" className="version-foot__btn" aria-pressed={details} onClick={() => setDetails(d => !d)}>{tr(details ? "Hide details" : "Show details")}</button>
         </div>
       </div>
     </FloatingMenu> : null)}

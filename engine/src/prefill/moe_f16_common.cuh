@@ -54,11 +54,8 @@ constexpr int GU_ACT_LD = kMoeEmbd / 64 * AB, H_LD = kMoeFF / 64 * AB;   // byte
 
 /// STRATA_PF_F16=1 (or =2, on top of STRATA_PF_FUSED=1): the covered formats take the F16 kernels on gfx11.
 inline bool requested() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PF_F16");
-        return v != nullptr && (v[0] == '1' || v[0] == '2');
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_F16");
+    return v != nullptr && (v[0] == '1' || v[0] == '2');
 }
 
 /// Two tiles a work item when an expert has a tile's rows or more on average.  gfx1151, Q4_K, top 10 over 512
@@ -66,11 +63,9 @@ inline bool requested() {
 /// 4.76 / 4.59, 16384 9.19 / 8.46; Q5_1 down 2048 1.02 / 1.04, 4096 1.61 / 1.48, 16384 5.29 / 4.83.
 /// STRATA_PF_F16_BN=64|128 forces one.
 inline int pick_bn(int64_t n, int n_expert) {
-    static const int forced = [] {
-        const char* v = std::getenv("STRATA_PF_F16_BN");
-        const int t = v ? std::atoi(v) : 0;
-        return t == kTileRows || t == 2 * kTileRows ? t : 0;
-    }();
+    const char* v = std::getenv("STRATA_PF_F16_BN");
+    const int t = v ? std::atoi(v) : 0;
+    const int forced = (t == kTileRows || t == 2 * kTileRows) ? t : 0;
     if (forced) return forced;
     return (double) n / (n_expert > 0 ? n_expert : 1) >= kTileRows ? 2 * kTileRows : kTileRows;
 }
@@ -178,8 +173,8 @@ constexpr int GU_EPI_STRIDE = 18, GU_EPI_PLANE = 16 * GU_EPI_STRIDE;
 constexpr int GU_EPI_BYTES = 8 * GU_EPI_PLANE * 4, D_EPI_BYTES = 8 * 256 * 4;
 
 /// Gate/up epilogue (every wave; `lds` at least GU_EPI_BYTES, free): per token tile, each wave's 16 x 16
-/// accumulators as plane [token][row] (waves 0-3 the gate rows, 4-7 the up rows), then a thread per (token, half of
-/// the 64 features): SwiGLU, H as int8 per 32 features with its scale and the codes' sum (native_w11_kernel's H).
+/// accumulators as plane [token][row] (waves 0-3 the gate rows, 4-7 the up rows), then SwiGLU + int8 quantization
+/// per 32 features with scale and code sum (native_w11_kernel's H).
 template <int BN>
 __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* lds, int tid, int live_tiles, int nrows, int row0,
                                             int fb, uint8_t* __restrict__ out) {
@@ -192,6 +187,49 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
 #pragma unroll
         for (int l = 0; l < 8; ++l) scratch[sub_lane * GU_EPI_STRIDE + 2 * l + half_id] = acc[j][l];
         __syncthreads();
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+        // RX 7800 XT (gfx1101, Wave32): all 256 threads (8 waves) run in parallel — 8 consecutive lanes per
+        // (token, half) handle 4 features each with single-cycle DPP row_xmask reductions (zero LDS shuffles,
+        // ~36 fewer VGPRs/thread, 100% bit-identical to the 1-wave serial path).
+        {
+            const int t = tid >> 4, hh = (tid >> 3) & 1, sub = tid & 7;
+            const int r = j * 16 + t;
+            if (r < nrows) {
+                float hv[4];
+                float am = 0.0f;
+                const int f0 = sub * 4;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int ft = 32 * hh + f0 + k;
+                    const int idx = (ft >> 4) * GU_EPI_PLANE + t * GU_EPI_STRIDE + (ft & 15);
+                    const float gt = base[idx], up = base[idx + 4 * GU_EPI_PLANE];
+                    hv[k] = gt / (1.0f + __expf(-gt)) * up;
+                    am = fmaxf(am, fabsf(hv[k]));
+                }
+                am = fmaxf(am, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(am), 0x161, 0xF, 0xF, false)));
+                am = fmaxf(am, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(am), 0x162, 0xF, 0xF, false)));
+                am = fmaxf(am, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(am), 0x164, 0xF, 0xF, false)));
+                const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                uint32_t wd = 0u;
+                int csum = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int c = __float2int_rn(hv[k] * inv);
+                    csum += c;
+                    wd |= (uint32_t) (uint8_t) (int8_t) c << (8 * k);
+                }
+                csum += __builtin_amdgcn_mov_dpp(csum, 0x161, 0xF, 0xF, false);
+                csum += __builtin_amdgcn_mov_dpp(csum, 0x162, 0xF, 0xF, false);
+                csum += __builtin_amdgcn_mov_dpp(csum, 0x164, 0xF, 0xF, false);
+                uint8_t* o = out + (size_t) (row0 + r) * H_LD + (size_t) fb * AB;
+                reinterpret_cast<uint32_t*>(o + 32 * hh)[sub] = wd;
+                if (sub == 0) {
+                    *reinterpret_cast<float*>(o + 64 + 4 * hh) = am / 127.0f;
+                    *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) csum;
+                }
+            }
+        }
+#else
         if (tid < 32) {
             const int t = tid >> 1, hh = tid & 1, r = j * 16 + t;
             if (r < nrows) {
@@ -222,7 +260,8 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
                 *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) csum;
             }
         }
-        __syncthreads();
+#endif
+        if (j + 1 < live_tiles) __syncthreads();
     }
 }
 
@@ -247,7 +286,11 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
             const int flat = q * 32 + lane, t = j * 16 + (flat >> 4);
             if constexpr (D16) {
                 const float v = fminf(fmaxf(tile[flat], -65504.0f), 65504.0f);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+                const float nx = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+#else
                 const float nx = __shfl_down(v, 1);
+#endif
                 if (t < nrows && !(flat & 1))
                     reinterpret_cast<uint32_t*>(reinterpret_cast<uint16_t*>(dm) + (size_t) (row0 + t) * kMoeEmbd + r0 + (flat & 15))[0] =
                         (uint32_t) __half_as_ushort(__float2half(v)) | ((uint32_t) __half_as_ushort(__float2half(nx)) << 16);
@@ -255,7 +298,7 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
                 if (t < nrows) dm[(size_t) (row0 + t) * kMoeEmbd + r0 + (flat & 15)] = tile[flat];
             }
         }
-        __builtin_amdgcn_wave_barrier();
+        if (j + 1 < live_tiles) __builtin_amdgcn_wave_barrier();
     }
 }
 

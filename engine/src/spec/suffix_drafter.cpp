@@ -3,8 +3,11 @@
 #include "strata/spec/sam_drafter.hpp"
 
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
-#include <string>
+#include <limits>
+#include <vector>
 
 namespace strata::spec {
 
@@ -14,7 +17,10 @@ struct SuffixDrafter::SamHolder {
 };
 
 namespace {
-uint64_t mix(uint64_t x) {
+constexpr int kNumWindow = 400;
+constexpr int kStackToksCap = 64;
+
+inline uint64_t mix(uint64_t x) noexcept {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdull;
     x ^= x >> 33;
@@ -27,34 +33,57 @@ struct Seg {
     bool num;
 };
 
-// a column of numbers that is a polynomial (degree 0..3) of the row: the backward difference table at the last known sample, advanced one sample at a time
+// A column of numbers that is a polynomial (degree 0..3) of the row: the backward difference table
+// at the last known sample, advanced one sample at a time. Guards signed 64-bit overflow cleanly.
 struct ColFit {
     bool ok = false;
     int deg = 0;
     int at = -1;   // number index of the sample the table is at
     long long tab[4] = {0, 0, 0, 0};
-    long long advance() {
-        for (int k = deg - 1; k >= 0; --k) tab[k] += tab[k + 1];
-        return tab[0];
+
+    bool advance(long long& out_val) noexcept {
+        for (int k = deg - 1; k >= 0; --k) {
+            const long long a = tab[k];
+            const long long b = tab[k + 1];
+            if ((b > 0 && a > std::numeric_limits<long long>::max() - b) ||
+                (b < 0 && a < std::numeric_limits<long long>::min() - b)) {
+                return false;
+            }
+            tab[k] = a + b;
+        }
+        out_val = tab[0];
+        return out_val >= 0;
     }
 };
 
-bool fit_column(const std::vector<long long>& v, ColFit& f) {
-    const int t = static_cast<int>(v.size());
-    if (t < 3) return false;
+bool fit_column(const long long* v, int t, ColFit& f) noexcept {
+    if (v == nullptr || t < 3 || t > 8) return false;
     long long lvl[4][8];
     int len[4];
     for (int i = 0; i < t; ++i) lvl[0][i] = v[i];
     len[0] = t;
     for (int k = 1; k < 4; ++k) {
         len[k] = std::max(0, len[k - 1] - 1);
-        for (int i = 0; i < len[k]; ++i) lvl[k][i] = lvl[k - 1][i + 1] - lvl[k - 1][i];
+        for (int i = 0; i < len[k]; ++i) {
+            const long long a = lvl[k - 1][i + 1];
+            const long long b = lvl[k - 1][i];
+            if ((b < 0 && a > std::numeric_limits<long long>::max() + b) ||
+                (b > 0 && a < std::numeric_limits<long long>::min() + b)) {
+                return false;
+            }
+            lvl[k][i] = a - b;
+        }
     }
     for (int deg = 0; deg < 4; ++deg) {
         const int need = deg == 0 ? 3 : deg + 2;   // samples needed so that the deg-th difference is confirmed twice
         if (t < need || len[deg] < 2) continue;
         bool constant = true;
-        for (int i = 1; i < len[deg]; ++i) constant = constant && lvl[deg][i] == lvl[deg][0];
+        for (int i = 1; i < len[deg]; ++i) {
+            if (lvl[deg][i] != lvl[deg][0]) {
+                constant = false;
+                break;
+            }
+        }
         if (!constant) continue;
         f.ok = true;
         f.deg = deg;
@@ -64,7 +93,20 @@ bool fit_column(const std::vector<long long>& v, ColFit& f) {
     return false;
 }
 
-uint64_t trigram_key(int32_t a, int32_t b, int32_t c) {
+// Zero-allocation decimal formatter for non-negative long long values (at most 19 digits).
+inline int format_nonneg_ll(long long x, char out[24]) noexcept {
+    if (x < 0) return 0;
+    char rev[24];
+    int n = 0;
+    do {
+        rev[n++] = static_cast<char>('0' + (x % 10));
+        x /= 10;
+    } while (x > 0 && n < 24);
+    for (int i = 0; i < n; ++i) out[i] = rev[n - 1 - i];
+    return n;
+}
+
+inline uint64_t trigram_key(int32_t a, int32_t b, int32_t c) noexcept {
     const uint64_t ua = static_cast<uint32_t>(a);
     const uint64_t ub = static_cast<uint32_t>(b);
     const uint64_t uc = static_cast<uint32_t>(c);
@@ -73,15 +115,17 @@ uint64_t trigram_key(int32_t a, int32_t b, int32_t c) {
 
 template <typename TokAt>
 int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
-                int min_match, int max_match, int max_k, int32_t* out, int& last_match) {
+                int min_match, int max_match, int max_k, int32_t* out, int& last_match) noexcept {
     last_match = 0;
+    if (pos == nullptr || out == nullptr || max_k <= 0) return 0;
+    const int ways = std::clamp(n_pos, 0, SuffixDrafter::WAYS);
     size_t best_end = 0;
     int best_len = 0;
-    for (int w = 0; w < n_pos; ++w) {
+    for (int w = 0; w < ways; ++w) {
         const size_t p = pos[w];
         if (p >= cur) continue;                             // the current suffix itself
         int len = 0;
-        while (len < max_match && len <= static_cast<int>(p) &&
+        while (len < max_match && static_cast<size_t>(len) <= p &&
                tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
             ++len;
         }
@@ -97,16 +141,18 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
 
 template <typename TokAt>
 int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
-                    int min_match, int max_match, int cons_single, int max_k, int32_t* out, int& last_match) {
+                    int min_match, int max_match, int cons_single, int max_k, int32_t* out, int& last_match) noexcept {
     last_match = 0;
+    if (pos == nullptr || out == nullptr || max_k <= 0) return 0;
+    const int ways = std::clamp(n_pos, 0, SuffixDrafter::WAYS);
     size_t ends[SuffixDrafter::WAYS];
     int lens[SuffixDrafter::WAYS];
     int m = 0;
-    for (int w = 0; w < n_pos; ++w) {
+    for (int w = 0; w < ways; ++w) {
         const size_t p = pos[w];
         if (p >= cur) continue;
         int len = 0;
-        while (len < max_match && len <= static_cast<int>(p) &&
+        while (len < max_match && static_cast<size_t>(len) <= p &&
                tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
             ++len;
         }
@@ -136,134 +182,197 @@ int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t 
     last_match = lens[best];
     return k;
 }
-}  // namespace
 
-int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, int32_t* out) {
-    const int n = static_cast<int>(h.size());
-    if (d0 < 0 || n < 8 || max_k <= 0) return 0;
-    auto isd = [&](int t) { return t >= d0 && t < d0 + 10; };
-    const int W = std::min(n, 400);
-    std::vector<Seg> segs;
-    segs.reserve(96);
+// Stack-only numeric progression drafter over a contiguous token span (zero heap allocations for max_k <= 64).
+int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, int32_t* out) {
+    if (h == nullptr || out == nullptr || d0 < 0 || n < 8 || max_k <= 0) return 0;
+    auto isd = [d0](int32_t t) noexcept { return t >= d0 && t < d0 + 10; };
+    const int W = std::min(n, kNumWindow);
+
+    // Low-latency fast-path: a progression needs >= 4 number segments (hence >= 4 digit tokens);
+    // skip segment-buffer construction on non-numeric prose/code.
+    int digit_cnt = 0;
+    for (int i = n - W; i < n; ++i) {
+        if (isd(h[i]) && ++digit_cnt >= 4) break;
+    }
+    if (digit_cnt < 4) return 0;
+
+    Seg segs_buf[kNumWindow];
+    int n_segs = 0;
     for (int i = n - W; i < n;) {
         const bool d = isd(h[i]);
         int j = i + 1;
         while (j < n && isd(h[j]) == d) ++j;
-        segs.push_back({i, j, d});
+        segs_buf[n_segs++] = Seg{i, j, d};
         i = j;
     }
-    if (segs.size() > 1) segs.erase(segs.begin());   // the first one may be cut by the window
-    std::vector<int> ns;                             // segment index of every number
-    for (size_t k = 0; k < segs.size(); ++k)
-        if (segs[k].num) ns.push_back(static_cast<int>(k));
-    const int m = static_cast<int>(ns.size());
+    const Seg* segs = segs_buf;
+    if (n_segs > 1) {
+        // Drop the first segment because it may be cut by the sliding window.
+        ++segs;
+        --n_segs;
+    }
+
+    int ns[kNumWindow];   // segment index of every number
+    int m = 0;
+    for (int k = 0; k < n_segs; ++k) {
+        if (segs[k].num) ns[m++] = k;
+    }
     if (m < 4) return 0;
-    const bool ends_num = segs.back().num;
+
+    const bool ends_num = segs[n_segs - 1].num;
     const int kn = ends_num ? m - 1 : m;   // complete numbers: 0 .. kn-1
-    std::vector<long long> val(kn, -1);
+    long long val[kNumWindow];
     for (int i = 0; i < kn; ++i) {
         const Seg& g = segs[ns[i]];
-        if (g.e - g.s > 12) continue;
+        if (g.e - g.s > 12) {
+            val[i] = -1;
+            continue;
+        }
         long long x = 0;
         for (int j = g.s; j < g.e; ++j) x = x * 10 + (h[j] - d0);
         val[i] = x;
     }
-    // separator after number i (a full one for i <= m-2): the segment that follows it
-    auto sep_len = [&](int i) { const Seg& g = segs[ns[i] + 1]; return g.e - g.s; };
-    auto sep_tok = [&](int i, int j) { return h[segs[ns[i] + 1].s + j]; };
-    auto sep_eq = [&](int a, int b) {
-        if (sep_len(a) != sep_len(b)) return false;
-        for (int j = 0; j < sep_len(a); ++j)
-            if (sep_tok(a, j) != sep_tok(b, j)) return false;
+
+    // Separator after number i (a full one for i <= m-2): the segment that follows it.
+    auto sep_len = [&](int i) noexcept { const Seg& g = segs[ns[i] + 1]; return g.e - g.s; };
+    auto sep_tok = [&](int i, int j) noexcept { return h[segs[ns[i] + 1].s + j]; };
+    auto sep_eq = [&](int a, int b) noexcept {
+        const int la = sep_len(a);
+        if (la != sep_len(b)) return false;
+        const int sa = segs[ns[a] + 1].s;
+        const int sb = segs[ns[b] + 1].s;
+        for (int j = 0; j < la; ++j) {
+            if (h[sa + j] != h[sb + j]) return false;
+        }
         return true;
     };
+
+    int32_t stack_toks[kStackToksCap];
+    std::vector<int32_t> heap_toks;
+    int32_t* toks = stack_toks;
+    if (max_k > kStackToksCap) [[unlikely]] {
+        heap_toks.resize(static_cast<size_t>(max_k));
+        toks = heap_toks.data();
+    }
+
     for (int p = 1; p <= 8; ++p) {
         if (m < 3 * p + 1) break;
         bool same = true;
         for (int i = m - 1 - 2 * p; i <= m - 2 && same; ++i) same = sep_eq(i, i - p);
         if (!same) continue;
-        auto tsep = [&](int c) {   // number index whose separator is the template of column c
+
+        auto tsep = [&](int c) noexcept {   // number index whose separator is the template of column c
             int j = m - 2;
             while (j >= 0 && j % p != c) --j;
             return j;
         };
+
         ColFit fits[8];
         bool fitted[8] = {false, false, false, false, false, false, false, false};
         for (int c = 0; c < p; ++c) {
-            std::vector<long long> v;
+            long long v_rev[6];
+            int v_len = 0;
             int last = -1;
-            for (int i = kn - 1; i >= 0 && static_cast<int>(v.size()) < 6; --i)
+            for (int i = kn - 1; i >= 0 && v_len < 6; --i) {
                 if (i % p == c) {
-                    if (val[i] < 0) { v.clear(); break; }
+                    if (val[i] < 0) { v_len = 0; break; }
                     if (last < 0) last = i;
-                    v.push_back(val[i]);
+                    v_rev[v_len++] = val[i];
                 }
-            std::reverse(v.begin(), v.end());
-            if (last >= 0 && fit_column(v, fits[c])) {
-                fits[c].at = last;
-                fitted[c] = true;
+            }
+            if (last >= 0 && v_len >= 3) {
+                long long v[6];
+                for (int r = 0; r < v_len; ++r) v[r] = v_rev[v_len - 1 - r];
+                if (fit_column(v, v_len, fits[c])) {
+                    fits[c].at = last;
+                    fitted[c] = true;
+                }
             }
         }
-        auto number_at = [&](int idx, long long& x) {   // the predicted value of number idx (idx >= kn), advancing its column's table
+
+        auto number_at = [&](int idx, long long& x) noexcept {   // predicted value of number idx (idx >= kn)
             const int c = idx % p;
             if (!fitted[c]) return false;
             ColFit& f = fits[c];
-            while (f.at < idx) { x = f.advance(); f.at += p; }
+            while (f.at < idx) {
+                if (!f.advance(x)) return false;
+                f.at += p;
+            }
             return x >= 0;
         };
-        std::vector<int32_t> toks;
+
+        int n_toks = 0;
+        auto emit_tok = [&](int32_t tok) noexcept {
+            if (n_toks < max_k) toks[n_toks++] = tok;
+        };
+
         int idx = m - 1;
+        char dbuf[24];
         if (ends_num) {
             long long x = 0;
             if (!number_at(idx, x)) continue;
-            const std::string d = std::to_string(x);
-            const Seg& g = segs.back();
+            const int dlen = format_nonneg_ll(x, dbuf);
+            const Seg& g = segs[n_segs - 1];
             const int lp = g.e - g.s;
-            if (static_cast<int>(d.size()) < lp) continue;
+            if (dlen < lp) continue;
             bool pre = true;
-            for (int j = 0; j < lp && pre; ++j) pre = (d[j] - '0') == h[g.s + j] - d0;
+            for (int j = 0; j < lp && pre; ++j) pre = (dbuf[j] - '0') == (h[g.s + j] - d0);
             if (!pre) continue;
-            for (size_t j = lp; j < d.size(); ++j) toks.push_back(d0 + (d[j] - '0'));
+            for (int j = lp; j < dlen && n_toks < max_k; ++j) emit_tok(d0 + (dbuf[j] - '0'));
             const int t = tsep(idx % p);
             if (t < 0) continue;
-            for (int j = 0; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+            const int sl = sep_len(t);
+            for (int j = 0; j < sl && n_toks < max_k; ++j) emit_tok(sep_tok(t, j));
         } else {
             const int t = tsep(idx % p);
             if (t < 0) continue;
-            const Seg& g = segs.back();   // the partial separator after number m-1
+            const Seg& g = segs[n_segs - 1];   // the partial separator after number m-1
             const int lp = g.e - g.s;
-            if (lp > sep_len(t)) continue;
+            const int sl = sep_len(t);
+            if (lp > sl) continue;
             bool pre = true;
             for (int j = 0; j < lp && pre; ++j) pre = h[g.s + j] == sep_tok(t, j);
             if (!pre) continue;
-            for (int j = lp; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+            for (int j = lp; j < sl && n_toks < max_k; ++j) emit_tok(sep_tok(t, j));
         }
-        while (static_cast<int>(toks.size()) < max_k) {
+
+        while (n_toks < max_k) {
             ++idx;
             long long x = 0;
             if (!number_at(idx, x)) break;
-            const std::string d = std::to_string(x);
-            for (char ch : d) toks.push_back(d0 + (ch - '0'));
+            const int dlen = format_nonneg_ll(x, dbuf);
+            for (int j = 0; j < dlen && n_toks < max_k; ++j) emit_tok(d0 + (dbuf[j] - '0'));
             const int t = tsep(idx % p);
             if (t < 0) break;
-            for (int j = 0; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+            const int sl = sep_len(t);
+            for (int j = 0; j < sl && n_toks < max_k; ++j) emit_tok(sep_tok(t, j));
         }
-        const int k = std::min<int>(max_k, static_cast<int>(toks.size()));
-        if (k <= 0) continue;
-        for (int i = 0; i < k; ++i) out[i] = toks[i];
-        return k;
+
+        if (n_toks <= 0) continue;
+        for (int i = 0; i < n_toks; ++i) out[i] = toks[i];
+        return n_toks;
     }
     return 0;
 }
 
+}  // namespace
+
+int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, int32_t* out) {
+    if (h.empty() || h.size() > static_cast<size_t>(INT_MAX)) return 0;
+    return numeric_progression_draft_span(h.data(), static_cast<int>(h.size()), d0, max_k, out);
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)) {
-    const size_t min_cap = std::max<size_t>(capacity_tokens, 16);
+    constexpr size_t kMaxCapTokens = static_cast<size_t>(1) << 24;   // 16M tokens upper bound to guard shift overflow
+    const size_t clamped_cap = std::min(capacity_tokens, kMaxCapTokens);
+    const size_t min_cap = std::max<size_t>(clamped_cap, 16);
     size_t cap = 1;
     while (cap < min_cap * 2) cap <<= 1;                  // load factor <= 0.5 at the nominal capacity
     table_.assign(cap, Slot{});
     mask_ = cap - 1;
-    hist_.reserve(capacity_tokens);
+    hist_.reserve(clamped_cap);
 }
 
 void SuffixDrafter::set_shadow_sam(bool on) {
@@ -277,7 +386,7 @@ void SuffixDrafter::set_shadow_sam(bool on) {
 void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
     if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
-    if (const char* s = std::getenv("STRATA_SHADOW_SAM"); s != nullptr && s[0] == '1') set_shadow_sam(true);
+    if (const char* s = std::getenv("STRATA_SHADOW_SAM"); s != nullptr && s[0] != '\0') set_shadow_sam(s[0] == '1');
 }
 
 void SuffixDrafter::reset() {
@@ -308,14 +417,17 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     if (tokens == nullptr || n == 0) return;
+    if (n > 1 && n <= std::numeric_limits<size_t>::max() - hist_.size() && hist_.capacity() < hist_.size() + n) {
+        hist_.reserve(hist_.size() + n);
+    }
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
-        if (end < 2) continue;
+        if (end < 2 || end > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) continue;
         Slot* s = find_slot(key_at(end), true);
         if (s == nullptr) continue;
         for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-        s->pos[0] = (uint32_t) end;
+        s->pos[0] = static_cast<uint32_t>(end);
         if (s->n < WAYS) ++s->n;
     }
 }
@@ -327,7 +439,7 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
     const size_t cur = n - 1;
     const Slot* s = find_slot(key_at(cur), false);
     if (s == nullptr) return 0;
-    auto tok_at = [this](size_t idx) { return hist_[idx]; };
+    auto tok_at = [this](size_t idx) noexcept { return hist_[idx]; };
     return match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
 }
 
@@ -339,7 +451,7 @@ int SuffixDrafter::propose_consensus(int max_k, int32_t* out) {
     const size_t cur = n - 1;
     const Slot* s = find_slot(key_at(cur), false);
     if (s == nullptr) return 0;
-    auto tok_at = [this](size_t idx) { return hist_[idx]; };
+    auto tok_at = [this](size_t idx) noexcept { return hist_[idx]; };
     return match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_);
 }
 
@@ -348,7 +460,11 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     if (out == nullptr || max_k <= 0) { last_match_ = 0; return 0; }
     int nn = 0;
     int32_t nb[16];
-    if (digit0_ >= 0) nn = numeric_progression_draft(hist_, digit0_, std::min(max_k, 16), nb);
+    if (digit0_ >= 0 && hist_.size() >= 8) {
+        const size_t w = std::min<size_t>(hist_.size(), static_cast<size_t>(kNumWindow));
+        nn = numeric_progression_draft_span(hist_.data() + (hist_.size() - w), static_cast<int>(w),
+                                            digit0_, std::min(max_k, 16), nb);
+    }
     const int nl = cons_single_ > 0 ? propose_consensus(max_k, out) : propose_plain(max_k, out);
     if (nn > 0 && nn >= nl) {
         std::copy(nb, nb + nn, out);
@@ -368,16 +484,14 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
             sam_holder_->sam.append(hist_.data() + sam_synced_, hist_.size() - sam_synced_);
             sam_synced_ = hist_.size();
         }
-        const int sm = sam_holder_->sam.match_len();
-        if (sm >= min_match_) {
-            const auto sv = sam_holder_->sam.draft(static_cast<size_t>(std::min(max_k, 32)));
-            const int ns = static_cast<int>(sv.size());
-            if (ns > 0 && (nl == 0 || sm > last_match_ || (sm == last_match_ && ns > nl))) {
-                std::copy(sv.begin(), sv.end(), out);
-                last_match_ = sm;
-                last_source_ = 3;
-                return ns;
-            }
+        int32_t sb[32];
+        int sm = 0;
+        const int ns = sam_holder_->sam.propose_after(nullptr, 0, std::min(max_k, 32), sb, &sm);
+        if (sm >= min_match_ && ns > 0 && (nl == 0 || sm > last_match_ || (sm == last_match_ && ns > nl))) {
+            std::copy(sb, sb + ns, out);
+            last_match_ = sm;
+            last_source_ = 3;
+            return ns;
         }
     }
     return nl;
@@ -390,19 +504,18 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     // Non-mutating virtual view over hist_ ++ extra[0..n_extra-1]: never resizes or reallocates hist_.
     const size_t n0 = hist_.size();
     const size_t total = n0 + static_cast<size_t>(n_extra);
-    auto tok_at = [this, n0, extra](size_t idx) -> int32_t {
+    auto tok_at = [this, n0, extra](size_t idx) noexcept -> int32_t {
         return idx < n0 ? hist_[idx] : extra[idx - n0];
     };
 
     int nn = 0;
     int32_t nb[16];
     if (digit0_ >= 0 && total >= 8) {
-        const size_t w = std::min<size_t>(total, 400);
+        const size_t w = std::min<size_t>(total, static_cast<size_t>(kNumWindow));
         const size_t start = total - w;
-        std::vector<int32_t> tail;
-        tail.reserve(w);
-        for (size_t i = start; i < total; ++i) tail.push_back(tok_at(i));
-        nn = numeric_progression_draft(tail, digit0_, std::min(max_k, 16), nb);
+        int32_t tail[kNumWindow];
+        for (size_t i = 0; i < w; ++i) tail[i] = tok_at(start + i);
+        nn = numeric_progression_draft_span(tail, static_cast<int>(w), digit0_, std::min(max_k, 16), nb);
     }
 
     last_match_ = 0;

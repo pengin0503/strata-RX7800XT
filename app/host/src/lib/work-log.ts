@@ -42,8 +42,8 @@ function normalizePhaseStem(text: string): string {
  * (for example, consecutive `"Thinking... 1 tokens"` -> `"Thinking... 49 tokens"` frames).
  */
 export function isProgressiveActivityUpdate(prevText: string, nextText: string): boolean {
-  const a = prevText.trim();
-  const b = nextText.trim();
+  const a = typeof prevText === 'string' ? prevText.trim() : '';
+  const b = typeof nextText === 'string' ? nextText.trim() : '';
   if (!a || !b) return false;
   if (a === b) return true;
   if (PROGRESSIVE_PREFIX_RE.test(a) && PROGRESSIVE_PREFIX_RE.test(b)) {
@@ -187,7 +187,7 @@ export function summarizeWorkLog(
   entries: readonly RawActivityEntry[] | undefined | null,
   streaming = false,
 ): WorkLogSummary {
-  if (!entries?.length) {
+  if (!Array.isArray(entries) || !entries.length) {
     return { steps: [], totalDurationMs: 0, rawCount: 0 };
   }
 
@@ -252,18 +252,19 @@ export function summarizeWorkLog(
  * True only when the work log contains real tool, file, search, or subagent work beyond boilerplate turn lifecycle lines.
  */
 export function hasMeaningfulWorkSteps(steps: readonly WorkLogStep[] | undefined | null): boolean {
-  if (!steps?.length) return false;
+  if (!Array.isArray(steps) || !steps.length) return false;
   return steps.some((s) => {
-    if (s.kind === 'start' || s.kind === 'done' || s.kind === 'think') return false;
-    if (s.kind === 'read' && /^(?:read|reading) your message$/i.test(s.title.trim())) return false;
-    if (s.kind === 'write' && /^(?:wrote|writing)(?: the)? answer/i.test(s.title.trim())) return false;
+    if (!s || s.kind === 'start' || s.kind === 'done' || s.kind === 'think') return false;
+    const title = typeof s.title === 'string' ? s.title.trim() : '';
+    if (s.kind === 'read' && /^(?:read|reading) your message$/i.test(title)) return false;
+    if (s.kind === 'write' && /^(?:wrote|writing)(?: the)? answer/i.test(title)) return false;
     return true;
   });
 }
 
 /** Compact step duration formatter (`0.8s`, `23s`, `1m 12s`). */
 export function formatStepDuration(ms: number | undefined): string {
-  if (!ms || !Number.isFinite(ms) || ms < 250) return '';
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 250) return '';
   if (ms < 10_000) {
     const tenths = Math.round(ms / 100) / 10;
     return Number.isInteger(tenths) ? `${tenths}s` : `${tenths.toFixed(1)}s`;

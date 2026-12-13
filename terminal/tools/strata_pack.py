@@ -29,8 +29,9 @@ if sys.platform == "win32":
 import argparse
 import hashlib
 import json
+import os
 import pathlib
-import sys
+import tempfile
 
 import numpy as np
 
@@ -68,6 +69,8 @@ def pack_codes(codes: np.ndarray, bits: int) -> bytes:
     kernel has one unpacking loop rather than one per source type.
     """
     flat = codes.reshape(-1).astype(np.uint8)
+    if bits not in (1, 2, 4, 8):
+        raise ValueError("unsupported bit width %r (expected 1, 2, 4 or 8)" % (bits,))
     if bits == 8:
         return flat.tobytes()
     per = 8 // bits
@@ -81,6 +84,8 @@ def pack_codes(codes: np.ndarray, bits: int) -> bytes:
 
 
 def unpack_codes(buf: bytes, bits: int, n: int) -> np.ndarray:
+    if bits not in (1, 2, 4, 8):
+        raise ValueError("unsupported bit width %r (expected 1, 2, 4 or 8)" % (bits,))
     if bits == 8:
         return np.frombuffer(buf, dtype=np.uint8)[:n].copy()
     per = 8 // bits
@@ -91,9 +96,10 @@ def unpack_codes(buf: bytes, bits: int, n: int) -> np.ndarray:
     return out.reshape(-1)[:n].copy()
 
 
-def choose_scale_dtype(scales: np.ndarray) -> tuple[np.ndarray, bool]:
+def choose_scale_dtype(scales: np.ndarray) -> tuple[bytes, bool]:
     """FP16 when the round-trip is exact, else FP32.  Returns (bytes, is_fp16)."""
-    as16 = scales.astype(np.float16)
+    with np.errstate(over="ignore", invalid="ignore"):
+        as16 = scales.astype(np.float16)
     if np.array_equal(as16.astype(np.float32), scales):
         return as16.tobytes(), True
     return scales.astype("<f4").tobytes(), False
@@ -196,6 +202,40 @@ def decode_entry(head: bytes, ent: dict) -> np.ndarray:
     return out.reshape(-1)
 
 
+def _close_mmap(mm) -> None:
+    if mm is None:
+        return
+    close_fn = getattr(mm, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except OSError:
+            pass
+
+
+def _atomic_write_text(path: pathlib.Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def sha256(path: pathlib.Path, chunk: int = 1 << 24) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -239,76 +279,109 @@ def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_
             (out_dir / name).unlink(missing_ok=True)
     g = G.GGUFFile(gguf)
     head, flen = open_shard(gguf)
-    data_off = data_section_offset(g, flen)
-    print("source %s: %d tensors, data at %d" % (gguf.name, len(g.tensors), data_off))
+    try:
+        data_off = data_section_offset(g, flen)
+        print("source %s: %d tensors, data at %d" % (gguf.name, len(g.tensors), data_off))
 
-    n_layers = 48 if n_layers is None else n_layers
-    man = {
-        "format": "strata-pack", "format_version": FORMAT_VERSION,
-        "source": {"shard1": str(gguf), "shard2": str(SHARD2)},
-        "n_layers": n_layers, "align": ALIGN,
-        "codebooks": {"IQ4NL": [float(x) for x in KV_IQ4NL]},
-        "tensors": {}, "experts": {}, "n_experts_per_layer": PL.NE,
-    }
+        n_layers = 48 if n_layers is None else n_layers
+        man = {
+            "format": "strata-pack", "format_version": FORMAT_VERSION,
+            "source": {"shard1": str(gguf), "shard2": str(SHARD2)},
+            "n_layers": n_layers, "align": ALIGN,
+            "codebooks": {"IQ4NL": [float(x) for x in KV_IQ4NL]},
+            "tensors": {}, "experts": {}, "n_experts_per_layer": PL.NE,
+        }
 
-    # ---- experts.bin: delegated to pack_layer so the blob layout has exactly ONE implementation
-    # pack_layer reads its own hardcoded SHARD1, so a different --gguf would silently take the expert arena
-    # from a different file than the dense tensors.  Refuse rather than produce a mixed-source pack.
-    # the expert arena and the dense tensors come from the same file: point pack_layer at it
-    PL.SHARD1 = pathlib.Path(gguf).resolve()
-    shard2 = pathlib.Path(str(PL.SHARD1).replace("00001-of-00002", "00002-of-00002"))
-    man["source"]["shard2"] = str(shard2)
-    exp_path = out_dir / "experts.bin"
-    print("experts.bin: %d layers, %.2f GiB" % (n_layers, n_layers * PL.NE * PL.BLOB_BYTES / 2**30))
-    em = PL.build(n_layers, exp_path)
-    man["experts"] = {"blob_bytes": em["blob_bytes"], "offsets": em["offsets"],
-                      "layers": em["layers"], "total_bytes": em["total_bytes"],
-                      "scales_fp16": True, "source_type": "Q2_0", "form": "S2"}
+        # ---- experts.bin: delegated to pack_layer so the blob layout has exactly ONE implementation
+        # pack_layer reads its own hardcoded SHARD1, so a different --gguf would silently take the expert arena
+        # from a different file than the dense tensors.  Refuse rather than produce a mixed-source pack.
+        # the expert arena and the dense tensors come from the same file: point pack_layer at it
+        PL.SHARD1 = pathlib.Path(gguf).resolve()
+        shard2 = pathlib.Path(str(PL.SHARD1).replace("00001-of-00002", "00002-of-00002"))
+        man["source"]["shard2"] = str(shard2)
+        exp_path = out_dir / "experts.bin"
+        print("experts.bin: %d layers, %.2f GiB" % (n_layers, n_layers * PL.NE * PL.BLOB_BYTES / 2**30))
+        em = PL.build(n_layers, exp_path)
+        man["experts"] = {"blob_bytes": em["blob_bytes"], "offsets": em["offsets"],
+                          "layers": em["layers"], "total_bytes": em["total_bytes"],
+                          "scales_fp16": True, "source_type": "Q2_0", "form": "S2"}
 
-    # ---- dense.bin and embd.bin
-    dense = []
-    embd = []
-    for t in g.tensors:
-        if is_expert(t.name):
-            continue
-        (embd if t.name == EMBD_NAME else dense).append(t)
+        # ---- dense.bin and embd.bin
+        dense = []
+        embd = []
+        for t in g.tensors:
+            if is_expert(t.name):
+                continue
+            (embd if t.name == EMBD_NAME else dense).append(t)
 
-    for fname, group in (("dense.bin", dense), ("embd.bin", embd)):
-        path = out_dir / fname
-        seg_base = 0
-        with open(path, "wb") as fh:
-            for t in group:
-                if t.type_name not in MAPPINGS:
-                    print("  %s: NO MAPPING for %s - refusing to build" % (t.name, t.type_name))
+        for fname, group in (("dense.bin", dense), ("embd.bin", embd)):
+            path = out_dir / fname
+            seg_base = 0
+            fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=f".{fname}.", suffix=".tmp")
+            fd_owned = True
+            failed = False
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fd_owned = False
+                    for t in group:
+                        if t.type_name not in MAPPINGS:
+                            print("  %s: NO MAPPING for %s - refusing to build" % (t.name, t.type_name))
+                            failed = True
+                            break
+                        raw = head[data_off + t.offset: data_off + t.offset + (t.expected_bytes() or 0)]
+                        if len(raw) != (t.expected_bytes() or 0):
+                            print("  %s: SHORT READ - refusing to build" % t.name)
+                            failed = True
+                            break
+                        blob, ent = tensor_entry(t.name, t, t.type_name, raw, seg_base)
+                        ent["file"] = fname
+                        fh.write(blob)
+                        seg_base += len(blob)
+                        man["tensors"][t.name] = ent
+                    if not failed:
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                if failed:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
                     return 1
-                raw = head[data_off + t.offset: data_off + t.offset + (t.expected_bytes() or 0)]
-                if len(raw) != (t.expected_bytes() or 0):
-                    print("  %s: SHORT READ - refusing to build" % t.name)
-                    return 1
-                blob, ent = tensor_entry(t.name, t, t.type_name, raw, seg_base)
-                ent["file"] = fname
-                fh.write(blob)
-                seg_base += len(blob)
-                man["tensors"][t.name] = ent
-        print("%s: %d tensors, %.2f GiB" % (fname, len(group), path.stat().st_size / 2**30))
+                os.replace(tmp_name, path)
+            except BaseException:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            print("%s: %d tensors, %.2f GiB" % (fname, len(group), path.stat().st_size / 2**30))
 
-    man["files"] = {"experts.bin": exp_path.stat().st_size,
-                    "dense.bin": (out_dir / "dense.bin").stat().st_size,
-                    "embd.bin": (out_dir / "embd.bin").stat().st_size}
-    if not skip_hash:
-        print("hashing shards (this is the slow part)...")
-        man["source"]["shard1_sha256"] = sha256(gguf)
-        man["source"]["shard2_sha256"] = sha256(shard2) if shard2.exists() else None
-    # shard 2 is NOT copied: the PLE table stays where it is and the manifest records how to find it
-    if shard2.exists():
-        g2 = G.GGUFFile(shard2)
-        t2 = [t for t in g2.tensors if t.name == "per_layer_token_embd.weight"][0]
-        man["shard2_tensor"] = {"name": t2.name, "type": t2.type_name, "shape": list(t2.shape),
-                                "offset": t2.offset, "elements": t2.elements,
-                                "path": str(shard2)}
-    (out_dir / "manifest.json").write_text(json.dumps(man, indent=1), encoding="utf-8")
-    print("manifest.json: %d tensor entries" % len(man["tensors"]))
-    return 0
+        man["files"] = {"experts.bin": exp_path.stat().st_size,
+                        "dense.bin": (out_dir / "dense.bin").stat().st_size,
+                        "embd.bin": (out_dir / "embd.bin").stat().st_size}
+        if not skip_hash:
+            print("hashing shards (this is the slow part)...")
+            man["source"]["shard1_sha256"] = sha256(gguf)
+            man["source"]["shard2_sha256"] = sha256(shard2) if shard2.exists() else None
+        # shard 2 is NOT copied: the PLE table stays where it is and the manifest records how to find it
+        if shard2.exists():
+            g2 = G.GGUFFile(shard2)
+            t2_list = [t for t in g2.tensors if t.name == "per_layer_token_embd.weight"]
+            if t2_list:
+                t2 = t2_list[0]
+                man["shard2_tensor"] = {"name": t2.name, "type": t2.type_name, "shape": list(t2.shape),
+                                        "offset": t2.offset, "elements": t2.elements,
+                                        "path": str(shard2)}
+        _atomic_write_text(out_dir / "manifest.json", json.dumps(man, indent=1, allow_nan=False))
+        print("manifest.json: %d tensor entries" % len(man["tensors"]))
+        return 0
+    finally:
+        _close_mmap(head)
 
 
 def rebuild_role(blob: bytes, role: str) -> bytes:
@@ -338,33 +411,42 @@ def rebuild_role(blob: bytes, role: str) -> bytes:
 
 def verify_experts(gguf: pathlib.Path, out_dir: pathlib.Path, man: dict, every: int) -> int:
     """Verify the expert arena: 85% of the pack by bytes and the part Phase 2 reads 480x per token."""
+    if every <= 0:
+        return 0
     g = G.GGUFFile(gguf)
     head, flen = open_shard(gguf)
-    data_off = data_section_offset(g, flen)
-    by_name = {t.name: t for t in g.tensors}
-    exp_mm, _ = open_shard(out_dir / "experts.bin")
-    blob = man["experts"]["blob_bytes"]
-    n_layers = man["n_layers"]
-    checked = bad = 0
-    for layer in range(n_layers):
-        for e in range(0, PL.NE, every):
-            base = (layer * PL.NE + e) * blob
-            b = exp_mm[base:base + blob]
-            for role in ("gate", "up", "down"):
-                t = by_name["blk.%d.ffn_%s_exps.weight" % (layer, role)]
-                per_expert = t.elements // PL.NE
-                nbytes = per_expert * PL.BLOCK_BYTES // PL.QK
-                src = head[data_off + t.offset + e * nbytes: data_off + t.offset + (e + 1) * nbytes]
-                ref = reference_values("Q2_0", src)
-                got = MAPPINGS["Q2_0"].dec(canonicalise(t.name, "Q2_0", rebuild_role(b, role))[:2])
-                checked += 1
-                if not np.array_equal(ref, got):
-                    print("  layer %d expert %d %-4s *** MISMATCH *** max|d| %.3e"
-                          % (layer, e, role, np.abs(ref.astype(np.float64) - got.astype(np.float64)).max()))
-                    bad += 1
-    print("experts: %d layer/expert/role checks (%d layers, every %dth expert), %d bad"
-          % (checked, n_layers, every, bad))
-    return bad
+    exp_mm = None
+    try:
+        data_off = data_section_offset(g, flen)
+        by_name = {t.name: t for t in g.tensors}
+        exp_mm, _ = open_shard(out_dir / "experts.bin")
+        blob = man["experts"]["blob_bytes"]
+        n_layers = man["n_layers"]
+        checked = bad = 0
+        for layer in range(n_layers):
+            for e in range(0, PL.NE, every):
+                base = (layer * PL.NE + e) * blob
+                b = exp_mm[base:base + blob]
+                for role in ("gate", "up", "down"):
+                    t = by_name["blk.%d.ffn_%s_exps.weight" % (layer, role)]
+                    per_expert = t.elements // PL.NE
+                    nbytes = per_expert * PL.BLOCK_BYTES // PL.QK
+                    src = head[data_off + t.offset + e * nbytes: data_off + t.offset + (e + 1) * nbytes]
+                    ref = reference_values("Q2_0", src)
+                    got = MAPPINGS["Q2_0"].dec(canonicalise(t.name, "Q2_0", rebuild_role(b, role))[:2])
+                    checked += 1
+                    if not np.array_equal(ref, got):
+                        diff = np.abs(ref.astype(np.float64) - got.astype(np.float64))
+                        max_d = float(diff.max()) if diff.size else 0.0
+                        print("  layer %d expert %d %-4s *** MISMATCH *** max|d| %.3e"
+                              % (layer, e, role, max_d))
+                        bad += 1
+        print("experts: %d layer/expert/role checks (%d layers, every %dth expert), %d bad"
+              % (checked, n_layers, every, bad))
+        return bad
+    finally:
+        _close_mmap(exp_mm)
+        _close_mmap(head)
 
 
 def verify(gguf: pathlib.Path, out_dir: pathlib.Path, limit: int | None, expert_every: int) -> int:
@@ -381,29 +463,35 @@ def verify(gguf: pathlib.Path, out_dir: pathlib.Path, limit: int | None, expert_
             return 1
     g = G.GGUFFile(gguf)
     head, flen = open_shard(gguf)
-    data_off = data_section_offset(g, flen)
-    by_name = {t.name: t for t in g.tensors}
     files = {}
     bad = 0
     n_t = n_el = 0
-    for i, (name, ent) in enumerate(sorted(man["tensors"].items())):
-        if limit is not None and i >= limit:
-            break
-        if ent["file"] not in files:
-            files[ent["file"]] = open_shard(out_dir / ent["file"])[0]
-        t = by_name[name]
-        raw = head[data_off + t.offset: data_off + t.offset + (t.expected_bytes() or 0)]
-        ref = reference_values(t.type_name, raw)
-        got = decode_entry(files[ent["file"]], ent)
-        n_t += 1
-        n_el += ref.size
-        if ref.shape != got.shape or not np.array_equal(ref, got):
-            d = np.abs(ref.astype(np.float64) - got.astype(np.float64)) if ref.shape == got.shape else None
-            print("  %-40s *** MISMATCH *** %s" % (name, ("max|d| %.3e" % d.max()) if d is not None else
-                                                   "shape %s vs %s" % (ref.shape, got.shape)))
-            bad += 1
-        elif i < 3 or i % 200 == 0:
-            print("  %-40s bit-exact  (%d elements, %s)" % (name, ref.size, ent["form"]))
+    try:
+        data_off = data_section_offset(g, flen)
+        by_name = {t.name: t for t in g.tensors}
+        for i, (name, ent) in enumerate(sorted(man["tensors"].items())):
+            if limit is not None and i >= limit:
+                break
+            if ent["file"] not in files:
+                files[ent["file"]] = open_shard(out_dir / ent["file"])[0]
+            t = by_name[name]
+            raw = head[data_off + t.offset: data_off + t.offset + (t.expected_bytes() or 0)]
+            ref = reference_values(t.type_name, raw)
+            got = decode_entry(files[ent["file"]], ent)
+            n_t += 1
+            n_el += ref.size
+            if ref.shape != got.shape or not np.array_equal(ref, got):
+                d = np.abs(ref.astype(np.float64) - got.astype(np.float64)) if ref.shape == got.shape else None
+                max_d = float(d.max()) if (d is not None and d.size) else 0.0
+                print("  %-40s *** MISMATCH *** %s" % (name, ("max|d| %.3e" % max_d) if d is not None else
+                                                       "shape %s vs %s" % (ref.shape, got.shape)))
+                bad += 1
+            elif i < 3 or i % 200 == 0:
+                print("  %-40s bit-exact  (%d elements, %s)" % (name, ref.size, ent["form"]))
+    finally:
+        for mm in files.values():
+            _close_mmap(mm)
+        _close_mmap(head)
     print()
     print("verify: %d tensors, %d elements, %d bad" % (n_t, n_el, bad))
     if expert_every > 0:
@@ -421,7 +509,7 @@ def info(out_dir: pathlib.Path) -> int:
     for e in man["tensors"].values():
         forms[e["form"]] = forms.get(e["form"], 0) + 1
     print("  dense/embd by form: %s" % ", ".join("%s=%d" % kv for kv in sorted(forms.items())))
-    print("  experts: %d blobs x %d B, %s" % (man["experts"]["layers"].__len__() * man["n_experts_per_layer"],
+    print("  experts: %d blobs x %d B, %s" % (len(man["experts"]["layers"]) * man["n_experts_per_layer"],
                                               man["experts"]["blob_bytes"], man["experts"]["source_type"]))
     return 0
 

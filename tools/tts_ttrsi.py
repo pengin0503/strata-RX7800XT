@@ -24,6 +24,7 @@ import concurrent.futures
 import dataclasses
 import difflib
 import json
+import math
 import os
 import re
 import subprocess
@@ -199,6 +200,7 @@ def run_python_verification(
     timeout_sec: float = 5.0,
     max_blocks: int = 3,
 ) -> List[CodeCheckResult]:
+    timeout_sec = max(0.1, float(timeout_sec)) if math.isfinite(timeout_sec) else 5.0
     blocks = extract_python_blocks(text)[:max_blocks]
     results: List[CodeCheckResult] = []
     for idx, code in enumerate(blocks):
@@ -216,6 +218,8 @@ def run_python_verification(
                 [sys.executable, "-I", tmp_path],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_sec,
             )
             results.append(
@@ -297,7 +301,7 @@ class OpenAICompatClient:
         self.endpoint = endpoint
         self.model = model
         self.api_key = api_key
-        self.timeout_sec = timeout_sec
+        self.timeout_sec = max(0.1, float(timeout_sec)) if math.isfinite(timeout_sec) else 180.0
         self.enable_thinking = enable_thinking
         self.cvec_enabled = cvec_enabled
         self._transport = transport
@@ -314,7 +318,7 @@ class OpenAICompatClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                raw = resp.read().decode("utf-8")
+                raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw)
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
@@ -350,6 +354,8 @@ class OpenAICompatClient:
         else:
             data = self._http_post(payload)
 
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Expected JSON object in API response, got {type(data).__name__}")
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"Empty choices in API response: {data}")
@@ -425,12 +431,12 @@ class TTRSIOrchestrator:
         self.n_candidates = max(1, int(n_candidates))
         self.max_rounds = max(0, int(max_rounds))
         self.budget = budget or TokenBudget()
-        self.convergence_threshold = float(convergence_threshold)
-        self.initial_temperature = float(initial_temperature)
-        self.critique_temperature = float(critique_temperature)
-        self.synthesis_temperature = float(synthesis_temperature)
+        self.convergence_threshold = float(convergence_threshold) if math.isfinite(convergence_threshold) else 0.92
+        self.initial_temperature = float(initial_temperature) if math.isfinite(initial_temperature) else 0.65
+        self.critique_temperature = float(critique_temperature) if math.isfinite(critique_temperature) else 0.1
+        self.synthesis_temperature = float(synthesis_temperature) if math.isfinite(synthesis_temperature) else 0.25
         self.verify_python = bool(verify_python)
-        self.python_timeout_sec = float(python_timeout_sec)
+        self.python_timeout_sec = max(0.1, float(python_timeout_sec)) if math.isfinite(python_timeout_sec) else 5.0
         self.concurrency = max(1, int(concurrency))
         self.system_prompt = system_prompt or (
             "You are a rigorous reasoning assistant. Be concise, verify edge cases once, "
@@ -935,8 +941,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     result = orch.run(prompt)
 
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
+        out_parent = os.path.dirname(os.path.abspath(args.out))
+        if out_parent:
+            os.makedirs(out_parent, exist_ok=True)
+        fd, tmp_out = tempfile.mkstemp(dir=out_parent or ".", prefix=".tmp_ttrsi_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
+                f.flush()
+            os.replace(tmp_out, args.out)
+        except Exception:
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
+            raise
 
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))

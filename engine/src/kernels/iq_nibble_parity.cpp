@@ -813,8 +813,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if ((shards.empty() && !syn_only) || NE < 16 || NE > 512) {
-        std::fprintf(stderr, "iq_nibble_parity: give at least one model shard (.gguf); --ne 16..512\n");
+    if ((shards.empty() && !syn_only) || NE < 16 || NE > 512 || per_fmt < 1 || plans < 1 || syn < 0) {
+        std::fprintf(stderr, "iq_nibble_parity: give at least one model shard (.gguf); --ne 16..512, --layers-per-fmt >= 1, --plans >= 1, --synthetic >= 0\n");
         return 2;
     }
     CK(cudaSetDevice(0));
@@ -833,15 +833,25 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::mt19937 rng(20261019);
-    void* scr = nullptr;
-    float* dout = nullptr;
-    void* dx = nullptr;
+    struct MainDevGuard {
+        void* scr = nullptr;
+        float* dout = nullptr;
+        void* dx = nullptr;
+        ~MainDevGuard() {
+            if (dx) (void) cudaFree(dx);
+            if (dout) (void) cudaFree(dout);
+            if (scr) (void) cudaFree(scr);
+        }
+    } dev_guard;
     const int64_t capmax = (int64_t) kTok * 10;
-    CK(cudaMalloc(&scr, K::native_expert_scratch_bytes(capmax, kFf)));
-    CK(cudaMalloc((void**) &dout, (size_t) capmax * kEmbd * 4));
+    CK(cudaMalloc(&dev_guard.scr, K::native_expert_scratch_bytes(capmax, kFf)));
+    CK(cudaMalloc((void**) &dev_guard.dout, (size_t) capmax * kEmbd * 4));
     const std::vector<Q81> hx = make_x(rng);
-    CK(cudaMalloc(&dx, hx.size() * sizeof(Q81)));
-    CK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(Q81), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&dev_guard.dx, hx.size() * sizeof(Q81)));
+    CK(cudaMemcpy(dev_guard.dx, hx.data(), hx.size() * sizeof(Q81), cudaMemcpyHostToDevice));
+    void* scr = dev_guard.scr;
+    float* dout = dev_guard.dout;
+    void* dx = dev_guard.dx;
 
     if (syn_only) {   // no model: every gate/up format with each down type, random experts
         long long total_s = 0;
@@ -895,7 +905,7 @@ int main(int argc, char** argv) {
         for (int l = 0; l < 256; ++l) {
             int gt = -1, dt = -1;
             if (!layer_fmt(*model, l, gt, dt)) break;
-            if (!nib::fmt_built(gt)) continue;
+            if (!nib::fmt_built(gt) || gt < 0 || gt >= 64) continue;
             const bool want = only.empty() ? count[gt]++ < per_fmt : std::find(only.begin(), only.end(), l) != only.end();
             if (want) pick.push_back(l);
         }

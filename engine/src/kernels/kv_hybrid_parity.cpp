@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -32,11 +33,25 @@ int g_fail = 0;
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
-template <typename T> T* dalloc(size_t n) {
-    T* p = nullptr;
-    ck(cudaMalloc(&p, n * sizeof(T) + 64), "malloc");
-    ck(cudaMemset(p, 0, n * sizeof(T) + 64), "memset");
-    return p;
+
+template <typename T>
+struct DevBuf {
+    T* ptr = nullptr;
+    explicit DevBuf(size_t n) {
+        ck(cudaMalloc(&ptr, n * sizeof(T) + 64), "malloc");
+        ck(cudaMemset(ptr, 0, n * sizeof(T) + 64), "memset");
+    }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    ~DevBuf() {
+        if (ptr) cudaFree(ptr);
+    }
+    operator T*() const noexcept { return ptr; }
+};
+
+// NaN-propagating maximum for parity error checks (std::max masks NaN when NaN is the 2nd argument).
+inline void update_max_err(double& acc, double e) noexcept {
+    if (!std::isnan(acc) && (std::isnan(e) || e > acc)) acc = e;
 }
 
 // kv_q4_parity.cpp's exact CPU references.
@@ -75,6 +90,11 @@ void quantize_block_q4_0_host(const float* x, k::block_q4_0& blk) {
 }  // namespace
 
 int main() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("SKIP: no CUDA/HIP device available\n");
+        return 77;
+    }
     std::printf("=== Running kv_hybrid_parity test ===\n");
     k::QsaShapes s = k::qsa_real_shapes();
     s.page_size = 64;
@@ -86,7 +106,7 @@ int main() {
 
     std::vector<int32_t> table(pages);
     for (int i = 0; i < pages; ++i) table[i] = (i * 5 + 3) % pages;
-    int32_t* d_table = dalloc<int32_t>(pages);
+    DevBuf<int32_t> d_table(pages);
     ck(cudaMemcpy(d_table, table.data(), pages * 4, cudaMemcpyHostToDevice), "table");
 
     std::vector<float> K((size_t) cells * H * D), V((size_t) cells * H * D);
@@ -101,7 +121,7 @@ int main() {
             for (int g = 0; g < G; ++g) {
                 float amax = 0.0f;
                 for (int t = 0; t < k::KV_Q8_GROUP; ++t)
-                    amax = std::max(amax, std::fabs(K[((size_t) c * H + h) * D + g * k::KV_Q8_GROUP + t]));
+                    amax = std::fmax(amax, std::fabs(K[((size_t) c * H + h) * D + g * k::KV_Q8_GROUP + t]));
                 const uint16_t sb = k::f16_from_f32(amax / 127.0f);
                 const float sf = k::f32_from_f16(sb);
                 for (int t = 0; t < k::KV_Q8_GROUP; ++t) {
@@ -126,11 +146,11 @@ int main() {
 
     // ---- device: one cell appended through the COMPOSED hybrid calls, then gathered
     const int64_t q4_row = (int64_t) k::kv_q4_bytes_per_head(D);
-    int8_t* d_kq = dalloc<int8_t>((size_t) cells * H * D);
-    uint16_t* d_ks = dalloc<uint16_t>((size_t) cells * H * G);
-    uint8_t* d_v4 = dalloc<uint8_t>((size_t) cells * H * q4_row);
-    float *d_kcur = dalloc<float>((size_t) H * D), *d_vcur = dalloc<float>((size_t) H * D);
-    int32_t* d_step = dalloc<int32_t>(k::kStepCount);
+    DevBuf<int8_t> d_kq((size_t) cells * H * D);
+    DevBuf<uint16_t> d_ks((size_t) cells * H * G);
+    DevBuf<uint8_t> d_v4((size_t) cells * H * q4_row);
+    DevBuf<float> d_kcur((size_t) H * D), d_vcur((size_t) H * D);
+    DevBuf<int32_t> d_step(k::kStepCount);
 
     int append_bad = 0, gather_bad = 0;
     for (int c = 0; c < cells; ++c) {
@@ -143,7 +163,7 @@ int main() {
         k::fwht256_inplace_cuda(d_vcur, H, nullptr);
         k::kv_append_q8_step(d_kq, d_kq, d_ks, d_ks, d_table, d_step, d_kcur, d_kcur, s, nullptr, nullptr);
         k::kv_append_q4_step(d_v4, d_v4, d_table, d_step, d_vcur, d_vcur, s, nullptr, nullptr);
-        ck(cudaGetLastError() != cudaSuccess ? cudaGetLastError() : cudaSuccess, "append");
+        ck(cudaGetLastError(), "append");
     }
     ck(cudaDeviceSynchronize(), "append sync");
 
@@ -176,15 +196,16 @@ int main() {
     // gather every cell (ids = all, ascending - the identity selection for width = cells)
     std::vector<int32_t> ids(cells);
     for (int i = 0; i < cells; ++i) ids[i] = i;
-    int32_t* d_ids = dalloc<int32_t>(cells);
+    DevBuf<int32_t> d_ids(cells);
     ck(cudaMemcpy(d_ids, ids.data(), cells * 4, cudaMemcpyHostToDevice), "ids");
     int32_t step[k::kStepCount];
     k::qsa_step_fill(step, cells - 1, s);
     step[k::kStepWidth] = cells;   // select everything
     ck(cudaMemcpy(d_step, step, sizeof step, cudaMemcpyHostToDevice), "step2");
-    uint16_t *d_ksc = dalloc<uint16_t>((size_t) cells * H * D), *d_vsc = dalloc<uint16_t>((size_t) cells * H * D);
+    DevBuf<uint16_t> d_ksc((size_t) cells * H * D), d_vsc((size_t) cells * H * D);
     k::kv_gather_q8_step(d_kq, d_kq, d_ks, d_ks, d_table, d_ids, d_step, cells, s, d_ksc, d_ksc, nullptr);
     k::kv_gather_q4_step(d_v4, d_v4, d_table, d_ids, d_step, cells, s, d_vsc, d_vsc, nullptr);
+    ck(cudaGetLastError(), "gather launch");
     ck(cudaDeviceSynchronize(), "gather sync");
     std::vector<uint16_t> h_ksc((size_t) cells * H * D), h_vsc((size_t) cells * H * D);
     ck(cudaMemcpy(h_ksc.data(), d_ksc, h_ksc.size() * 2, cudaMemcpyDeviceToHost), "ksc");
@@ -206,14 +227,15 @@ int main() {
     // ---- attention: qsa_decode_attn KV_MODE 3 over the hybrid pools + output fwht, vs fp32 references
     std::vector<float> q((size_t) QH * D);
     for (auto& x : q) x = nd(rng);
-    float* d_q = dalloc<float>(q.size());
+    DevBuf<float> d_q(q.size());
     ck(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "q");
     k::QsaAttnPools pools;
     pools.k_q = d_kq; pools.k_scale = d_ks; pools.v_q4 = d_v4; pools.page_table = d_table;
-    float* d_scr = dalloc<float>(k::qsa_decode_attn_scratch_floats(cells, s) + 16);
-    float* d_attn = dalloc<float>((size_t) QH * D);
+    DevBuf<float> d_scr(k::qsa_decode_attn_scratch_floats(cells, s) + 16);
+    DevBuf<float> d_attn((size_t) QH * D);
     k::qsa_decode_attn_step(d_q, pools, d_ids, d_step, cells, s, d_scr, d_attn, nullptr);
     k::fwht256_inplace_cuda(d_attn, QH, nullptr);   // the engine's inverse rotation of the output
+    ck(cudaGetLastError(), "attn launch");
     ck(cudaDeviceSynchronize(), "attn sync");
     std::vector<float> h_attn((size_t) QH * D);
     ck(cudaMemcpy(h_attn.data(), d_attn, h_attn.size() * 4, cudaMemcpyDeviceToHost), "attn");
@@ -231,7 +253,7 @@ int main() {
                 for (int t = 0; t < D; ++t)
                     d_ += q[(size_t) h * D + t] * Keq[((size_t) c * H + kvh) * D + t];
                 sc[c] = d_ / std::sqrt((float) D);
-                m = std::max(m, sc[c]);
+                if (!std::isnan(m) && (std::isnan(sc[c]) || sc[c] > m)) m = sc[c];
             }
             float l = 0.0f;
             for (int c = 0; c < cells; ++c) { sc[c] = std::exp(sc[c] - m); l += sc[c]; }
@@ -259,24 +281,25 @@ int main() {
         const int nq = 2;
         std::vector<float> q2((size_t) nq * QH * D);
         for (auto& x : q2) x = nd(rng);
-        float* d_q2 = dalloc<float>(q2.size());
+        DevBuf<float> d_q2(q2.size());
         ck(cudaMemcpy(d_q2, q2.data(), q2.size() * 4, cudaMemcpyHostToDevice), "q2");
         // the batched kernel indexes ids[z * cap + ...]: one FULL selection per query
         std::vector<int32_t> ids2((size_t) nq * cells);
         for (int i = 0; i < nq; ++i) for (int c = 0; c < cells; ++c) ids2[(size_t) i * cells + c] = c;
-        int32_t* d_ids2 = dalloc<int32_t>((size_t) nq * cells);
+        DevBuf<int32_t> d_ids2((size_t) nq * cells);
         ck(cudaMemcpy(d_ids2, ids2.data(), ids2.size() * 4, cudaMemcpyHostToDevice), "ids2");
-        int32_t* d_steps2 = dalloc<int32_t>(nq * k::kStepCount);
+        DevBuf<int32_t> d_steps2(nq * k::kStepCount);
         for (int i = 0; i < nq; ++i) {
             int32_t st2[k::kStepCount];
             k::qsa_step_fill(st2, cells - 1 - i, s);
             st2[k::kStepWidth] = cells - i;   // slightly different widths, as verify's windows have
-            ck(cudaMemcpy(d_steps2 + i * k::kStepCount, st2, sizeof st2, cudaMemcpyHostToDevice), "steps2");
+            ck(cudaMemcpy(d_steps2.ptr + i * k::kStepCount, st2, sizeof st2, cudaMemcpyHostToDevice), "steps2");
         }
-        float* d_scr2 = dalloc<float>(k::qsa_decode_attn_scratch_floats(cells, s) * nq + 64);
-        float* d_at2 = dalloc<float>((size_t) nq * QH * D);
+        DevBuf<float> d_scr2(k::qsa_decode_attn_scratch_floats(cells, s) * nq + 64);
+        DevBuf<float> d_at2((size_t) nq * QH * D);
         k::qsa_decode_attn_batch(d_q2, pools, d_ids2, d_steps2, cells, s, d_scr2, d_at2, nq, nullptr);
         k::fwht256_inplace_cuda(d_at2, (int64_t) nq * QH, nullptr);
+        ck(cudaGetLastError(), "attn2 launch");
         ck(cudaDeviceSynchronize(), "attn2 sync");
         std::vector<float> h_at2((size_t) nq * QH * D);
         ck(cudaMemcpy(h_at2.data(), d_at2, h_at2.size() * 4, cudaMemcpyDeviceToHost), "at2");
@@ -293,7 +316,7 @@ int main() {
                     for (int t = 0; t < D; ++t)
                         d_ += q2[((size_t) i * QH + h) * D + t] * Kdq[((size_t) c * H + h / PER) * D + t];
                     sc[c] = d_ / std::sqrt((float) D);
-                    m = std::max(m, sc[c]);
+                    if (!std::isnan(m) && (std::isnan(sc[c]) || sc[c] > m)) m = sc[c];
                 }
                 float l = 0.0f;
                 for (int c = 0; c < w; ++c) { sc[c] = std::exp(sc[c] - m); l += sc[c]; }
@@ -301,12 +324,15 @@ int main() {
                     float acc = 0.0f;
                     for (int c = 0; c < w; ++c)
                         acc += sc[c] / l * Vdq_un[((size_t) c * H + h / PER) * D + d];   // dim d only
-                    const double e = (double) std::fabs(h_at2[((size_t) i * QH + h) * D + d] - acc);
-                    max_b = std::max(max_b, e);
-                    per_q[i] = std::max(per_q[i], e);
+                    const float got = h_at2[((size_t) i * QH + h) * D + d];
+                    const double e = (std::isfinite(got) && std::isfinite(acc))
+                                         ? (double) std::fabs(got - acc)
+                                         : std::numeric_limits<double>::quiet_NaN();
+                    update_max_err(max_b, e);
+                    update_max_err(per_q[i], e);
                 }
             }
-        const bool bok = max_b < 5e-3;
+        const bool bok = std::isfinite(max_b) && max_b < 5e-3;
         std::printf("       (per-query max: q0 %.2e, q1 %.2e)\n", per_q[0], per_q[1]);
         std::printf("[4/4] mode-3 BATCHED attention (verify's form): %s (vs dequant ref %.2e)\n",
                     bok ? "PASS" : "FAIL", max_b);
@@ -318,15 +344,21 @@ int main() {
     host_attn(K, V, ref_true);
     double max_deq = 0.0, max_true = 0.0;
     for (size_t i = 0; i < h_attn.size(); ++i) {
-        max_deq = std::max(max_deq, (double) std::fabs(h_attn[i] - ref_deq[i]));
-        max_true = std::max(max_true, (double) std::fabs(h_attn[i] - ref_true[i]));
+        const double ed = (std::isfinite(h_attn[i]) && std::isfinite(ref_deq[i]))
+                              ? (double) std::fabs(h_attn[i] - ref_deq[i])
+                              : std::numeric_limits<double>::quiet_NaN();
+        const double et = (std::isfinite(h_attn[i]) && std::isfinite(ref_true[i]))
+                              ? (double) std::fabs(h_attn[i] - ref_true[i])
+                              : std::numeric_limits<double>::quiet_NaN();
+        update_max_err(max_deq, ed);
+        update_max_err(max_true, et);
     }
     // The tensor-core prompt path (qsa_prompt_attn, 0.1.22+) takes hybrid pools as KV_MODE 3: INT8 K, and V
     // dequantized from its q4_0 blocks to fp16 at gather. Its summation order differs from the old kernel's
     // (accuracy-level, not bitwise - qsa_prompt_attn.hpp says the same of its int8 mode), so: tolerance check
     // against the SAME dequant reference, output un-rotated exactly as prefill.cpp does.
     {
-        float* d_at4 = dalloc<float>((size_t) QH * D);
+        DevBuf<float> d_at4((size_t) QH * D);
         const bool took = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_step, cells, s, d_at4, 1, nullptr);
         if (!took) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
@@ -335,8 +367,9 @@ int main() {
 #else
             // a card below compute capability 7.0 (Pascal) never had the tensor-core prompt kernels: the old kernel runs
             int dev5 = 0, major5 = 0;
-            cudaGetDevice(&dev5);
-            cudaDeviceGetAttribute(&major5, cudaDevAttrComputeCapabilityMajor, dev5);
+            (void) cudaGetDevice(&dev5);
+            (void) cudaDeviceGetAttribute(&major5, cudaDevAttrComputeCapabilityMajor, dev5);
+            (void) cudaGetLastError();
             if (major5 > 0 && major5 < 7) {
                 std::printf("[5/5] qsa_prompt_attn mode 3: PASS (refused below sm_70 - the old kernel runs)\n");
             } else {
@@ -346,20 +379,25 @@ int main() {
 #endif
         } else {
             k::fwht256_inplace_cuda(d_at4, QH, nullptr);
+            ck(cudaGetLastError(), "at4 launch");
             ck(cudaDeviceSynchronize(), "at4 sync");
             std::vector<float> h_at4((size_t) QH * D);
             ck(cudaMemcpy(h_at4.data(), d_at4, h_at4.size() * 4, cudaMemcpyDeviceToHost), "at4");
             double max_p = 0.0;
-            for (size_t i = 0; i < h_at4.size(); ++i)
-                max_p = std::max(max_p, (double) std::fabs(h_at4[i] - ref_deq[i]));
-            const bool pok = max_p < 1e-2;
+            for (size_t i = 0; i < h_at4.size(); ++i) {
+                const double ep = (std::isfinite(h_at4[i]) && std::isfinite(ref_deq[i]))
+                                      ? (double) std::fabs(h_at4[i] - ref_deq[i])
+                                      : std::numeric_limits<double>::quiet_NaN();
+                update_max_err(max_p, ep);
+            }
+            const bool pok = std::isfinite(max_p) && max_p < 1e-2;
             std::printf("[5/5] qsa_prompt_attn mode 3 (tensor cores): %s (vs dequant ref %.2e)\n",
                         pok ? "PASS" : "FAIL", max_p);
             if (!pok) g_fail = 1;
         }
     }
 
-    const bool attn_ok = max_deq < 5e-3;   // fp32 kernel math vs fp64-ish host accumulation
+    const bool attn_ok = std::isfinite(max_deq) && max_deq < 5e-3;   // fp32 kernel math vs fp64-ish host accumulation
     std::printf("[3/3] mode-3 attention + output fwht: %s (vs dequant ref %.2e, vs true fp32 %.2e)\n",
                 attn_ok ? "PASS" : "FAIL", max_deq, max_true);
 

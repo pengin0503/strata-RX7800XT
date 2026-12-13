@@ -19,22 +19,53 @@ Exit 0 when the gate passes, 1 when it fails, 2 on a usage or file error.
 """
 import argparse
 import csv
-import json
 import math
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 VOCAB = int(os.environ.get("CLEAN_GATE_VOCAB", "120832"))   # the env var is for the self-test only
 HERE = Path(__file__).resolve().parent
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".clean_gate_", suffix=".tmp", dir=str(path.parent))
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd_owned = False
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def load_cases(path):
-    with open(path, newline="") as f:
+    with open(path, encoding="utf-8", newline="") as f:
         cases = list(csv.DictReader(f, delimiter="\t"))
     for c in cases:
-        if len(c["token_ids"].split(",")) != int(c["prefix"]) + int(c["rows"]):
+        rows = int(c["rows"])
+        prefix = int(c["prefix"])
+        if rows <= 0:
+            sys.exit("non-positive row count in case %s" % c["case"])
+        if prefix < 0:
+            sys.exit("negative prefix count in case %s" % c["case"])
+        if len(c["token_ids"].split(",")) != prefix + rows:
             sys.exit("bad token count in case %s" % c["case"])
     return cases
 
@@ -69,11 +100,13 @@ def metrics(ref, got, n):
         b = b - b.max(1, keepdims=True)
         a -= np.log(np.exp(a).sum(1, keepdims=True))   # log-softmax
         b -= np.log(np.exp(b).sum(1, keepdims=True))
-        kl += float((np.exp(a) * (a - b)).sum())
+        kl += max(0.0, float((np.exp(a) * (a - b)).sum()))
     return hits, kl, max_abs, first
 
 
 def compare(ref_dir, got_dir, cases, label):
+    if not cases:
+        raise ValueError("no parity cases loaded")
     tot_hits = tot_rows = ident = 0
     tot_kl = 0.0
     worst = 0.0
@@ -83,13 +116,18 @@ def compare(ref_dir, got_dir, cases, label):
         n = int(c["rows"])
         ref = read_dump(Path(ref_dir) / (c["case"] + ".f32"), n)
         got = read_dump(Path(got_dir) / (c["case"] + ".f32"), n)
-        hits, kl, mx, first = metrics(ref, got, n)
+        try:
+            hits, kl, mx, first = metrics(ref, got, n)
+        finally:
+            del ref, got
         tot_hits += hits
         tot_rows += n
         tot_kl += kl
         worst = max(worst, mx)
         ident += hits == n
         print("%-26s %9s %11.3g %12.3g %9s" % (c["case"], "%d/%d" % (hits, n), kl / n, mx, first if first >= 0 else "-"))
+    if tot_rows <= 0:
+        raise ValueError("total rows must be positive")
     top1 = tot_hits / tot_rows
     mkl = tot_kl / tot_rows
     print("total: top-1 %d/%d = %.4f %%, mean KL %.4g, max|delta| %.3g, greedy-identical %d/%d cases"
@@ -106,7 +144,7 @@ def cmd_compare(a):
     except (OSError, ValueError) as e:
         print("error: %s" % e)
         return 2
-    ok = top1 >= 0.998 and mkl < 5e-4 and idf >= 0.90
+    ok = top1 >= 0.998 and math.isfinite(mkl) and 0.0 <= mkl < 5e-4 and idf >= 0.90
     print("GATE (top-1 >= 99.8 %%, mean KL < 5e-4, greedy-identical >= 90 %% of cases): %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -116,19 +154,34 @@ def cmd_run(a):
     only = set(a.only.split(",")) if a.only else None
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if a.timeout <= 0:
+        print("error: --timeout must be positive")
+        return 2
+    try:
+        extra_args = shlex.split(a.extra) if a.extra else []
+    except ValueError as exc:
+        print("error: invalid --extra arguments (%s)" % exc)
+        return 2
     for c in cases:
         name, n = c["case"], int(c["rows"])
         if only and name not in only:
             continue
         ids = out / (name + ".ids")
-        ids.write_text(c["token_ids"])
+        _atomic_write_text(ids, c["token_ids"])
         dump = out / (name + ".f32")
         dump.unlink(missing_ok=True)
         cmd = [a.strata, "--native", a.model, "--pack", a.pack, "--tokens-file", str(ids),
-               "--prefix-tokens", c["prefix"], "--dump-logits", str(dump)] + (a.extra.split() if a.extra else [])
+               "--prefix-tokens", c["prefix"], "--dump-logits", str(dump)] + extra_args
         log = out / (name + ".log")
-        with open(log, "w") as lf:
-            rc = subprocess.run(cmd, stdout=lf, stderr=lf).returncode
+        try:
+            with open(log, "w", encoding="utf-8") as lf:
+                rc = subprocess.run(cmd, stdout=lf, stderr=lf, timeout=a.timeout).returncode
+        except subprocess.TimeoutExpired:
+            print("%s: timed out after %ds, see %s" % (name, a.timeout, log))
+            return 2
+        except OSError as exc:
+            print("%s: failed to launch engine (%s)" % (name, exc))
+            return 2
         if rc or not dump.is_file() or dump.stat().st_size != n * VOCAB * 4:
             print("%s: failed (exit %d), see %s" % (name, rc, log))
             return 2
@@ -147,6 +200,7 @@ def main():
     r.add_argument("--cases", default=str(HERE / "parity_cases.tsv"))
     r.add_argument("--only", default="")
     r.add_argument("--extra", default="")
+    r.add_argument("--timeout", type=int, default=600)
     r.set_defaults(fn=cmd_run)
     c = sub.add_parser("compare")
     c.add_argument("--ref", required=True)

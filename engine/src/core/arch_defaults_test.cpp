@@ -7,6 +7,8 @@
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/core/spill_gate.hpp"
+#include "strata/core/sota_profile_presets.hpp"
+#include "strata/core/sota_runtime_orchestrator.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -831,6 +833,99 @@ int main() {
         CHECK(!spill_allowed(true, false));     // Metal: one pool, "free VRAM" is the OS's available RAM
         CHECK(!spill_allowed(false, true));     // an integrated GPU (Strix Halo gfx1151, APUs): the same
         CHECK(!spill_allowed(true, true));
+    }
+    {   // Pack 23 Lane 8: opt-in STRATA_SOTA_PROFILE expansion & SotaRuntimeOrchestrator wiring
+        const auto all_sota_pairs = to_env_pairs(get_sota_profile_spec(SotaProfileId::BaselineOff));
+        auto clear_sota_env = [&]() {
+            for (const auto& kv : all_sota_pairs) {
+                unset(std::string(kv.first).c_str());
+            }
+        };
+        auto env_eq = [](const char* k, const char* want) {
+            const char* v = std::getenv(k);
+            return v != nullptr && std::strcmp(v, want) == 0;
+        };
+
+        // 1. Unset, empty, explicit BaselineOff, and unknown profile names touch 0 SOTA env vars.
+        for (const char* raw : {static_cast<const char*>(nullptr), "", "BaselineOff", "unknown_sota_profile"}) {
+            clear_sota_env();
+            if (raw != nullptr) put("STRATA_SOTA_PROFILE", raw);
+            const auto baseline_set = apply_arch_defaults("gfx1030", false);
+            CHECK(baseline_set.empty());
+            for (const auto& kv : all_sota_pairs) {
+                if (kv.first == kSotaProfileEnvVar) continue;
+                CHECK(std::getenv(std::string(kv.first).c_str()) == nullptr);
+            }
+        }
+
+        // 2. STRATA_SOTA_PROFILE=Rx7800XtLowLatency expands expected SOTA flags, preserves HC_Q8=0 / KV_FP8=0,
+        //    and respects explicit user NAME=0 overrides.
+        clear_sota_env();
+        put("STRATA_SOTA_PROFILE", "Rx7800XtLowLatency");
+        put("STRATA_OVERLAP_SCHEDULER", "0");   // explicit user override must win
+        const auto low_lat_set = apply_arch_defaults("gfx1030", false);
+        CHECK(low_lat_set.size() == all_sota_pairs.size() - 2u);   // excludes STRATA_SOTA_PROFILE + STRATA_OVERLAP_SCHEDULER
+        CHECK(env_eq("STRATA_HC_Q8", "0"));
+        CHECK(env_eq("STRATA_KV_FP8", "0"));
+        CHECK(env_eq("STRATA_ZERO_SSD_PASS", "1"));
+        CHECK(env_eq("STRATA_GDN_LINEAR_ONLY", "1"));
+        CHECK(env_eq("STRATA_RDNA3_WMMA_PLANNER", "1"));
+        CHECK(env_eq("STRATA_INFINITY_CACHE_TILER", "1"));
+        CHECK(env_eq("STRATA_WAVE32_DPP_REDUCE", "1"));
+        CHECK(env_eq("STRATA_MALLPIN_SPEC_MOE", "1"));
+        CHECK(env_eq("STRATA_ENTROPY_SPEC_DEPTH", "1"));
+        CHECK(env_eq("STRATA_PREGATED_MOE_SCHED", "1"));
+        CHECK(env_eq("STRATA_OVERLAP_SCHEDULER", "0"));
+        CHECK(env_eq("STRATA_HETERO_ZEROBUBBLE", "0"));
+        for (const auto& k : low_lat_set) CHECK(k != "STRATA_OVERLAP_SCHEDULER" && k != "STRATA_SOTA_PROFILE");
+        {
+            const SotaRuntimeOrchestrator orch(SotaHardwareProfile::rx7800xt_single_gpu());
+            CHECK(orch.any_hook_active());
+            CHECK(orch.verify_hard_invariants().ok);
+            const std::string banner = orch.format_runtime_telemetry_summary();
+            CHECK(banner.find("PASS(KV_FP8=0, HC_Q8=0, 0-SSD_PASS, GDN_LINEAR_ONLY)") != std::string::npos);
+        }
+
+        // 3. DualGpuDreamTeam28G expands dual-GPU flags, preserves safety invariants, and is idempotent on second call.
+        clear_sota_env();
+        put("STRATA_SOTA_PROFILE", "DualGpuDreamTeam28G");
+        const auto dual_set = apply_arch_defaults("gfx1030", false);
+        CHECK(dual_set.size() == all_sota_pairs.size() - 1u);   // excludes STRATA_SOTA_PROFILE
+        CHECK(env_eq("STRATA_HC_Q8", "0"));
+        CHECK(env_eq("STRATA_KV_FP8", "0"));
+        CHECK(env_eq("STRATA_HETERO_ZEROBUBBLE", "1"));
+        CHECK(env_eq("STRATA_PAGED_KV_MANAGER", "1"));
+        CHECK(env_eq("STRATA_ZEN5_DUALSTREAM_IQ", "1"));
+        CHECK(env_eq("STRATA_DUO_TURBO_QUEST", "1"));
+        CHECK(env_eq("STRATA_MALLPIN_SPEC_MOE", "1"));
+        CHECK(env_eq("STRATA_THERMAL_SUSTAIN_GOV", "1"));
+        CHECK(apply_arch_defaults("gfx1030", false).empty());   // idempotent
+        clear_sota_env();
+
+        // 4. Fail-closed runtime invariant gate: forbidden env vars must block SOTA profile expansion (0 env vars set).
+        const std::pair<const char*, const char*> forbidden_cases[] = {
+            {"STRATA_KV_FP8", "1"},
+            {"STRATA_HC_Q8", "1"},
+            {"STRATA_ALLOW_SSD_KV_SPILL", "1"},
+            {"STRATA_GDN_QUANT_UNSAFE", "1"},
+            {"STRATA_DRIVE_TEMP", "/tmp/ssd_cache"},
+            {"STRATA_ZERO_SSD_PASS", "0"},
+            {"STRATA_GDN_LINEAR_ONLY", "0"},
+        };
+        for (const auto& fc : forbidden_cases) {
+            clear_sota_env();
+            unset("STRATA_ALLOW_SSD_KV_SPILL");
+            unset("STRATA_GDN_QUANT_UNSAFE");
+            unset("STRATA_DRIVE_TEMP");
+            put("STRATA_SOTA_PROFILE", "Rx7800XtLowLatency");
+            put(fc.first, fc.second);
+            const auto blocked = apply_arch_defaults("gfx1030", false);
+            CHECK(blocked.empty());
+            CHECK(std::getenv("STRATA_MALLPIN_SPEC_MOE") == nullptr);
+            CHECK(std::getenv("STRATA_RDNA3_WMMA_PLANNER") == nullptr);
+            unset(fc.first);
+        }
+        clear_sota_env();
     }
     return fails ? 1 : 0;
 }

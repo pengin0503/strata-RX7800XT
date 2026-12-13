@@ -1,5 +1,6 @@
-// src/ling32/ling32_vision_run.hpp - the runner's side of picture input (CUDA build): picks the encoder (GPU at 24 GB of VRAM or more, CPU below, or by flag), encodes the pictures of a prompt,
-// expands the placeholders, builds the M-RoPE positions, and prefills the prompt through Ling32Engine::forward_mm in chunks.  Header only (included by ling32_main.cpp).
+// src/ling32/ling32_vision_run.hpp - the runner's side of picture input (RX 7800 XT gfx1101 / ROCm 10.2 HIP + Zen 5 Linux):
+// picks the encoder (GPU at 24 GB of VRAM or more, CPU below, or by flag), encodes the pictures of a prompt, expands the
+// placeholders, builds the M-RoPE positions, and prefills the prompt through Ling32Engine::forward_mm in chunks.  Header only (included by ling32_main.cpp).
 #pragma once
 
 #include "ling32_engine.hpp"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -24,11 +26,11 @@ namespace strata::ling32 {
 class VisionRun {
 public:
     explicit VisionRun(const VisionRunOpts& o) : o_(o) {}
-    const VisionCfg& cfg() const { return cfg_; }
+    const VisionCfg& cfg() const noexcept { return cfg_; }
     // "cpu" or "gpu": the backend that encode() uses
     std::string backend() const { return backend_; }
-    VisionGpu* gpu() { return gpu_.get(); }
-    const VisionGpuStats& gpu_stats() const { return gpu_stats_; }   // of the last GPU encode
+    VisionGpu* gpu() noexcept { return gpu_.get(); }
+    const VisionGpuStats& gpu_stats() const noexcept { return gpu_stats_; }   // of the last GPU encode
 
     bool init(std::string& err) {
         if (o_.file.empty()) { err = "pictures need --vision FILE (Ling-3.2-Air-Vision.strata)"; return false; }
@@ -94,14 +96,17 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
     VisionCfg c = vr.cfg();
     if (o.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, o.max_pixels);
     if (c.out_dim != D) { err = "vision output width " + std::to_string(c.out_dim) + " != model width " + std::to_string(D); return false; }
-    std::vector<PreparedImage> ims(o.images.size());
+    const size_t n_imgs = o.images.size();
+    std::vector<PreparedImage> ims(n_imgs);
     std::vector<int> tok;
+    tok.reserve(n_imgs);
     std::vector<std::pair<int, int>> grids;
-    for (size_t i = 0; i < o.images.size(); ++i) {
+    grids.reserve(n_imgs);
+    for (size_t i = 0; i < n_imgs; ++i) {
         if (!vision_prepare_file(c, o.images[i], ims[i], err)) return false;
         tok.push_back(ims[i].tokens());
-        grids.push_back({ims[i].gh, ims[i].gw});
-        if (log && vr.backend() == "cpu" && ims[i].tokens() > 1000)   // measured on 12 threads (z440): 196 tokens 4 s, 2040 tokens 110 s
+        grids.emplace_back(ims[i].gh, ims[i].gw);
+        if (log && vr.backend() == "cpu" && ims[i].tokens() > 1000)
             std::printf("note: %s is a large picture (%d embeddings) for the CPU encoder; --vision-max-pixels N lowers the budget, --vision-device gpu needs 24 GB or more\n", o.images[i].c_str(), ims[i].tokens());
     }
     // one placeholder per picture (the chat template's <|vision_start|><|image_pad|><|vision_end|>): expand like the processor; a prompt that already carries the full runs is used as it is
@@ -115,7 +120,7 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
         }
     bool need_expand = false;
     for (int t : tok) need_expand = need_expand || t != 1;
-    if (runs == o.images.size() && pads == runs && all_single && need_expand) {
+    if (runs == n_imgs && pads == runs && all_single && need_expand) {
         if (!vision_expand_pads(c, ids_in, tok, o.newline_id, mp.ids, err)) return false;
     } else {
         mp.ids = ids_in;
@@ -126,27 +131,35 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
     mp.row.assign(mp.ids.size(), -1);
     size_t total = 0;
     for (int t : tok) total += static_cast<size_t>(t);
-    mp.emb.assign(total * D, 0.0f);
+    mp.emb.resize(total * static_cast<size_t>(D));
+    std::vector<float> e;   // reused across pictures to avoid repeated heap allocations
     size_t at = 0, k = 0;
     for (size_t i = 0; i < mp.ids.size();) {
         if (mp.ids[i] != c.image_token) { ++i; continue; }
-        for (int j = 0; j < tok[k]; ++j) mp.row[i + static_cast<size_t>(j)] = static_cast<int>(at + static_cast<size_t>(j));
-        std::vector<float> e;
+        const int tk = tok[k];
+        for (int j = 0; j < tk; ++j) mp.row[i + static_cast<size_t>(j)] = static_cast<int>(at + static_cast<size_t>(j));
+        e.clear();
         double ms = 0;
         if (!o.ref_dir.empty()) {
-            std::string stem = o.images[k].substr(o.images[k].find_last_of("/\\") == std::string::npos ? 0 : o.images[k].find_last_of("/\\") + 1);
-            stem = stem.substr(0, stem.find_last_of('.'));
+            const size_t slash = o.images[k].find_last_of('/');
+            std::string stem = o.images[k].substr(slash == std::string::npos ? 0 : slash + 1);
+            const size_t dot = stem.find_last_of('.');
+            if (dot != std::string::npos) stem.resize(dot);
             std::ifstream rf(o.ref_dir + "/" + stem + ".out.f32", std::ios::binary);
-            e.resize(static_cast<size_t>(tok[k]) * D);
-            if (!rf || !rf.read(reinterpret_cast<char*>(e.data()), static_cast<std::streamsize>(e.size() * 4))) { err = "cannot read the reference embeddings " + o.ref_dir + "/" + stem + ".out.f32"; return false; }
+            e.resize(static_cast<size_t>(tk) * static_cast<size_t>(D));
+            if (!rf || !rf.read(reinterpret_cast<char*>(e.data()), static_cast<std::streamsize>(e.size() * sizeof(float)))) {
+                err = "cannot read the reference embeddings " + o.ref_dir + "/" + stem + ".out.f32";
+                return false;
+            }
         } else if (!vr.encode(ims[k], e, err, &ms)) return false;
-        if (static_cast<int>(e.size()) != tok[k] * D) { err = "encoder returned " + std::to_string(e.size() / D) + " rows, expected " + std::to_string(tok[k]); return false; }
-        for (float v : e)
-            if (!std::isfinite(v)) { err = "NaN / Inf in the picture embeddings of " + o.images[k]; return false; }
-        std::copy(e.begin(), e.end(), mp.emb.begin() + static_cast<std::ptrdiff_t>(at * D));
-        if (log) std::printf("picture %zu: %s -> %dx%d, %d embeddings, %s encoder %.0f ms\n", k + 1, o.images[k].c_str(), ims[k].w, ims[k].h, tok[k], vr.backend().c_str(), ms);
-        at += static_cast<size_t>(tok[k]);
-        i += static_cast<size_t>(tok[k]);
+        const size_t expect_n = static_cast<size_t>(tk) * static_cast<size_t>(D);
+        if (e.size() != expect_n) { err = "encoder returned " + std::to_string(e.size() / static_cast<size_t>(D)) + " rows, expected " + std::to_string(tk); return false; }
+        for (size_t j = 0; j < expect_n; ++j)
+            if (__builtin_expect(!std::isfinite(e[j]), 0)) { err = "NaN / Inf in the picture embeddings of " + o.images[k]; return false; }
+        std::memcpy(mp.emb.data() + at * static_cast<size_t>(D), e.data(), expect_n * sizeof(float));
+        if (log) std::printf("picture %zu: %s -> %dx%d, %d embeddings, %s encoder %.0f ms\n", k + 1, o.images[k].c_str(), ims[k].w, ims[k].h, tk, vr.backend().c_str(), ms);
+        at += static_cast<size_t>(tk);
+        i += static_cast<size_t>(tk);
         ++k;
     }
     return true;
@@ -156,29 +169,44 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
 // on_chunk(done, total) after every chunk (false: stop here, *cancelled = true and the rope delta stays unset); the engine state is then the partial prompt
 inline bool prefill_mm(Ling32Engine& E, int chunk, const MmPrompt& mp, std::vector<float>* last, std::string& err, const std::function<bool(int, int)>& on_chunk = nullptr, bool* cancelled = nullptr) {
     const int D = mp.D, V = E.model().cfg.V, n_all = static_cast<int>(mp.ids.size());
+    const size_t max_n = static_cast<size_t>(std::min(chunk, std::max(n_all, 1)));
     std::vector<float> emb;
     std::vector<uint8_t> flag;
     std::vector<int> mpos;
+    std::vector<float> lg;   // reused across chunks (only populated on is_last)
+    emb.reserve(max_n * static_cast<size_t>(D));
+    flag.reserve(max_n);
+    mpos.reserve(max_n * 3);
+    const size_t row_bytes = static_cast<size_t>(D) * sizeof(float);
     for (int t0 = 0; t0 < n_all; t0 += chunk) {
         const int n = std::min(chunk, n_all - t0);
-        emb.assign(static_cast<size_t>(n) * D, 0.0f);
-        flag.assign(static_cast<size_t>(n), 0);
-        mpos.resize(static_cast<size_t>(n) * 3);
+        const size_t nu = static_cast<size_t>(n);
+        // embed_override only reads emb[i] where flag[i] != 0; skip full zero-fill per chunk.
+        emb.resize(nu * static_cast<size_t>(D));
+        flag.resize(nu);
+        std::memset(flag.data(), 0, nu);
+        mpos.resize(nu * 3);
         bool any = false;
+        const int* p0 = mp.pos.p[0].data() + t0;
+        const int* p1 = mp.pos.p[1].data() + t0;
+        const int* p2 = mp.pos.p[2].data() + t0;
         for (int i = 0; i < n; ++i) {
             const int r = mp.row[static_cast<size_t>(t0 + i)];
             if (r >= 0) {
-                std::copy(mp.emb.begin() + static_cast<std::ptrdiff_t>(r) * D, mp.emb.begin() + static_cast<std::ptrdiff_t>(r + 1) * D, emb.begin() + static_cast<std::ptrdiff_t>(i) * D);
+                std::memcpy(emb.data() + static_cast<size_t>(i) * static_cast<size_t>(D),
+                            mp.emb.data() + static_cast<size_t>(r) * static_cast<size_t>(D), row_bytes);
                 flag[static_cast<size_t>(i)] = 1;
                 any = true;
             }
-            for (int a = 0; a < 3; ++a) mpos[static_cast<size_t>(i) * 3 + a] = mp.pos.p[a][static_cast<size_t>(t0 + i)];
+            int* mp_dst = mpos.data() + static_cast<size_t>(i) * 3;
+            mp_dst[0] = p0[i];
+            mp_dst[1] = p1[i];
+            mp_dst[2] = p2[i];
         }
         Ling32Engine::MmChunk mm;
         mm.mpos = mpos.data();
         if (any) { mm.embeds = emb.data(); mm.is_embed = flag.data(); }
         const bool is_last = t0 + n >= n_all;
-        std::vector<float> lg;
         if (!E.forward_mm(mp.ids.data() + t0, n, is_last ? 1 : 0, is_last ? &lg : nullptr, mm, err)) return false;
         if (is_last && last) last->assign(lg.end() - V, lg.end());
         if (on_chunk && !on_chunk(t0 + n, n_all) && !is_last) {
@@ -199,18 +227,23 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
     const int V = E.model().cfg.V;
     std::string line;
     std::unique_ptr<VisionRun> gpu_run;
+    std::vector<float> lg;
+    std::vector<float> last;
+    std::vector<int> out;
+    std::vector<float> margin;
     while (std::getline(bf, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::vector<std::string> f;
+        f.reserve(8);
         std::stringstream ls(line);
-        for (std::string t; std::getline(ls, t, ';');) f.push_back(t);
+        for (std::string t; std::getline(ls, t, ';');) f.push_back(std::move(t));
         if (f.size() < 5) { err = "bad batch line: " + line; return 1; }
-        const std::string tag = f[0];
+        const std::string& tag = f[0];
         VisionRunOpts vo = base;
         vo.backend = f[2];
-        if (vo.backend.rfind("ref:", 0) == 0) { vo.ref_dir = vo.backend.substr(4); vo.backend = "cpu"; }   // backend "ref:DIR": float64 reference embeddings from DIR (the CPU object only supplies the config)
+        if (vo.backend.rfind("ref:", 0) == 0) { vo.ref_dir = vo.backend.substr(4); vo.backend = "cpu"; }   // backend "ref:DIR": reference embeddings from DIR (the CPU object only supplies the config)
         vo.images.clear();
-        for (std::stringstream is(f[3]); is.good();) { std::string t; std::getline(is, t, ','); if (!t.empty()) vo.images.push_back(t); }
+        for (std::stringstream is(f[3]); is.good();) { std::string t; std::getline(is, t, ','); if (!t.empty()) vo.images.push_back(std::move(t)); }
         const int gen = std::atoi(f[4].c_str());
         std::vector<int> ids;
         {
@@ -221,7 +254,7 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
         if (ids.empty()) { err = "no ids in " + f[1]; return 1; }
         E.reset();
         const auto t0 = std::chrono::steady_clock::now();
-        std::vector<float> last;
+        last.clear();
         MmPrompt mp;
         double t_vis = 0;
         if (vo.backend == "none") {
@@ -229,7 +262,6 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
             for (size_t t = 0; t < ids.size(); t += static_cast<size_t>(chunk)) {
                 const int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(chunk), ids.size() - t));
                 const bool is_last = t + static_cast<size_t>(n) >= ids.size();
-                std::vector<float> lg;
                 if (!E.forward(ids.data() + t, n, is_last ? 1 : 0, is_last ? &lg : nullptr, err)) return 1;
                 if (is_last) last.assign(lg.end() - V, lg.end());
             }
@@ -260,22 +292,38 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
             if (!prefill_mm(E, chunk, mp, &last, err)) return 1;
         }
         const double t_pre = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::vector<int> out;
-        std::vector<float> margin;   // top-1 minus top-2 logit of every generated step: a divergence between two encoders at a step with a tiny margin is a rounding near-tie
+        out.clear();
+        margin.clear();
+        if (gen > 0) {
+            out.reserve(static_cast<size_t>(gen));
+            margin.reserve(static_cast<size_t>(gen));
+        }
         const auto td = std::chrono::steady_clock::now();
         for (int i = 0; i < gen; ++i) {
-            const int next = static_cast<int>(std::max_element(last.begin(), last.end()) - last.begin());
-            float second = -INFINITY;
-            for (int v = 0; v < V; ++v)
-                if (v != next && last[static_cast<size_t>(v)] > second) second = last[static_cast<size_t>(v)];
-            margin.push_back(last[static_cast<size_t>(next)] - second);
+            // Single-pass top-1 + top-2 scan over V logits (halves host memory traffic per generated token).
+            int next = 0;
+            float best = -INFINITY, second = -INFINITY;
+            const float* lp = last.data();
+            for (int v = 0; v < V; ++v) {
+                const float val = lp[v];
+                if (val > best) {
+                    second = best;
+                    best = val;
+                    next = v;
+                } else if (val > second) {
+                    second = val;
+                }
+            }
+            margin.push_back(best - second);
             out.push_back(next);
             if (next == 156895 || next == 156892) break;
             if (!E.forward(&next, 1, 1, &last, err)) return 1;
         }
         const double t_gen = std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count();
         bool bad = false;
-        for (float v : last) bad = bad || !std::isfinite(v);
+        for (float v : last) {
+            if (__builtin_expect(!std::isfinite(v), 0)) { bad = true; break; }
+        }
         std::printf("RUN %s: prompt %zu tokens, ready+prefill %.2f s, generated %zu tokens in %.2f s (%.1f tok/s)%s\nGEN %s:", tag.c_str(), mp.ids.size(), t_pre, out.size(), t_gen, out.size() / std::max(1e-9, t_gen),
                     bad ? "  NaN/Inf IN LOGITS" : "", tag.c_str());
         for (int t : out) std::printf(" %d", t);

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
+import { useImeKeys } from '../lib/ime-keys';
 import { Btn } from './ui';
 
 type OptimizerSettings = { enabled: boolean; baseUrl: string; model: string; timeoutMs: number };
@@ -12,42 +13,66 @@ export function ContextOptimizerSetting() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const aliveRef = useRef(true);
+  const submitSeqRef = useRef(0);
+  const ime = useImeKeys();
 
   useEffect(() => {
+    aliveRef.current = true;
     const controller = new AbortController();
     api.get<OptimizerSettings>(path, controller.signal).then(settings => {
+      if (!aliveRef.current) return;
       setDraft(settings);
       setEnabled(settings.enabled);
     }).catch(() => {
-      if (!controller.signal.aborted) setError(tr('Context Optimizer settings are unavailable.'));
+      if (aliveRef.current && !controller.signal.aborted) setError(tr('Context Optimizer settings are unavailable.'));
     });
-    return () => controller.abort();
+    return () => {
+      aliveRef.current = false;
+      controller.abort();
+    };
   }, []);
 
-  if (!draft) return <span className="xs muted" role="status">{error || tr('Loading…')}</span>;
+  if (!draft) return <span className={error ? 'xs' : 'xs muted'} role={error ? 'alert' : 'status'}>{error || tr('Loading…')}</span>;
   const edit = (patch: Partial<OptimizerSettings>) => {
-    setDraft({ ...draft, ...patch });
+    setDraft(prev => (prev ? { ...prev, ...patch } : prev));
     setNotice('');
     setError('');
   };
+  const guardImeKey = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+      if (e.key === 'Escape' || e.key === 'Enter') e.preventDefault();
+      e.stopPropagation();
+    }
+  };
   const submit = async (test: boolean) => {
+    const seq = ++submitSeqRef.current;
     setBusy(true);
     setError('');
     setNotice('');
     try {
       if (test) {
         const result = await api.post<{ ok: boolean; durationMs: number }>(path + '/test', draft);
-        if (result.ok) setNotice(tr('Model test passed ({0} ms).', [result.durationMs]));
-        else setError(tr('The local model did not return a usable selection. Check the server, model ID and timeout.'));
+        if (!aliveRef.current || seq !== submitSeqRef.current) return;
+        if (result.ok) {
+          const ms = Number.isFinite(result.durationMs) && result.durationMs >= 0 ? Math.round(result.durationMs) : 0;
+          setNotice(tr('Model test passed ({0} ms).', [ms]));
+        } else setError(tr('The local model did not return a usable selection. Check the server, model ID and timeout.'));
       } else {
         const saved = await api.post<OptimizerSettings>(path, draft);
+        if (!aliveRef.current || seq !== submitSeqRef.current) return;
         setDraft(saved);
         setEnabled(saved.enabled);
         setNotice(tr('Saved. The next assistant request applies this after active chats finish.'));
       }
-    } catch (e) { setError(e instanceof Error ? tr(e.message) : tr('Context Optimizer settings are unavailable.')); }
-    finally { setBusy(false); }
+    } catch (e) {
+      if (aliveRef.current && seq === submitSeqRef.current) setError(e instanceof Error ? tr(e.message) : tr('Context Optimizer settings are unavailable.'));
+    } finally {
+      if (aliveRef.current && seq === submitSeqRef.current) setBusy(false);
+    }
   };
+
+  const timeoutSecValue = Number.isFinite(draft.timeoutMs) && draft.timeoutMs > 0 ? draft.timeoutMs / 1000 : '';
 
   return <details>
     <summary>{tr('Configure local model')} · {tr(enabled ? 'On' : 'Off')}</summary>
@@ -58,14 +83,25 @@ export function ContextOptimizerSetting() {
       </label>
       <label className="input-field"><span>{tr('Base URL')}</span>
         <input className="st-input" type="url" value={draft.baseUrl} placeholder="http://127.0.0.1:8080/v1" spellCheck={false}
+          {...ime.events}
+          onKeyDown={guardImeKey}
           onChange={e => edit({ baseUrl: e.target.value.trim() })}/>
       </label>
       <label className="input-field"><span>{tr('Model ID')}</span>
-        <input className="st-input" value={draft.model} spellCheck={false} onChange={e => edit({ model: e.target.value.trim() })}/>
+        <input className="st-input" value={draft.model} spellCheck={false}
+          {...ime.events}
+          onKeyDown={guardImeKey}
+          onChange={e => edit({ model: e.target.value.trim() })}/>
       </label>
       <label className="input-field"><span>{tr('Timeout in seconds')}</span>
-        <input className="st-input" type="number" min={1} max={60} step={1} value={draft.timeoutMs ? draft.timeoutMs / 1000 : ''}
-          onChange={e => edit({ timeoutMs: Number(e.target.value) * 1000 })}/>
+        <input className="st-input" type="number" min={1} max={60} step={1} value={timeoutSecValue}
+          {...ime.events}
+          onKeyDown={guardImeKey}
+          onChange={e => {
+            if (e.target.value === '') { edit({ timeoutMs: 0 }); return; }
+            const sec = Number(e.target.value);
+            if (Number.isFinite(sec)) edit({ timeoutMs: Math.max(0, Math.min(60, Math.round(sec))) * 1000 });
+          }}/>
       </label>
       <span className="row">
         <Btn size="sm" disabled={!draft.baseUrl || !draft.model} onClick={() => void submit(true)}>{tr('Test model')}</Btn>

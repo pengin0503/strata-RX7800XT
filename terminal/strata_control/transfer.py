@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import ipaddress
+import math
 import os
 import re
 import shutil
@@ -269,19 +270,27 @@ _USER_AGENT = "strata-updater/1"
 
 
 _SERVER_DATE: list = []
+_SERVER_DATE_LOCK = threading.Lock()
 
 
 def server_date():
     """The time the update server named in the `Date` header of its last answer (a timezone-aware datetime), or None. It lets a feed that
     looks expired be told from a PC whose clock is wrong."""
-    return _SERVER_DATE[-1] if _SERVER_DATE else None
+    with _SERVER_DATE_LOCK:
+        return _SERVER_DATE[-1] if _SERVER_DATE else None
+
+
+def _clear_server_date() -> None:
+    with _SERVER_DATE_LOCK:
+        _SERVER_DATE.clear()
 
 
 def _remember_date(response) -> None:
     try:
         parsed = email.utils.parsedate_to_datetime(response.headers.get("Date") or "")
         if parsed is not None:
-            _SERVER_DATE[:] = [parsed if parsed.tzinfo else parsed.replace(tzinfo=_dt.timezone.utc)]
+            with _SERVER_DATE_LOCK:
+                _SERVER_DATE[:] = [parsed if parsed.tzinfo else parsed.replace(tzinfo=_dt.timezone.utc)]
     except (TypeError, ValueError):
         pass
 
@@ -301,14 +310,14 @@ def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, 
     timeout on a PC whose next 24 answered in half a second (measured on a 3060 PC: the first-run card said "offline" a moment before the install's
     own read worked). The first try therefore waits at most 12 s; the second the full `timeout`."""
     kind = kind_of(location)
-    _SERVER_DATE.clear()                                 # only the answer of this read counts
+    _clear_server_date()                                 # only the answer of this read counts
     try:
         if kind in ("http", "https"):
             check_url_policy(location)
             request = urllib.request.Request(location, headers={"User-Agent": _USER_AGENT, "Cache-Control": "no-cache", **hf_auth_headers(location)})
             try:                                         # the network rule: 12 s, then one retry with the full timeout; clear failures at once
                 def attempt(req, timeout):
-                    _SERVER_DATE.clear()                 # only the answer of the try that worked counts
+                    _clear_server_date()                 # only the answer of the try that worked counts
                     return _open_small(req, timeout, limit)
                 data = netpolicy.open_url(attempt, request, limits=(min(timeout, FIRST_TRY_SECONDS), timeout), say=say,
                                         automatic=automatic)   # automatic: a read nobody asked for (netpolicy rule 4b)   # say: the waiting line (W1)
@@ -322,13 +331,16 @@ def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, 
     except TransferError:
         raise
     except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:                                # noqa: BLE001
+            pass
         raise TransferError(f"the update server answered {exc.code} for {location}") from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         reason = getattr(exc, "reason", exc)
-        hint = ""
         if tls.is_certificate_error(exc):
             raise TransferError(tls.explain(tls.host_of(location))) from None
-        raise TransferError(f"could not read {location} ({type(exc).__name__}: {reason}){hint}") from None
+        raise TransferError(f"could not read {location} ({type(exc).__name__}: {reason})") from None
     if len(data) > limit:
         raise TransferError(f"{location} is larger than {limit} bytes")
     return data
@@ -384,8 +396,11 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
             if clock.expired():
                 words = clock.words(what, now, size)
                 raise TransferError(f"{words[0]} {words[1]}", resumable=True) from None
-            if (cancel or threading.Event()).wait(netpolicy.RETRY_GAP_S):
-                raise Cancelled()
+            if cancel is not None:
+                if cancel.wait(netpolicy.RETRY_GAP_S):
+                    raise Cancelled()
+            else:
+                time.sleep(netpolicy.RETRY_GAP_S)
     elif progress:
         progress(size, size)
     final = partial.stat().st_size
@@ -413,18 +428,24 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
             if have:
                 headers["Range"] = f"bytes={have}-"
             request = urllib.request.Request(location, headers=headers)
-            opener = _opener_for(float(timeout or netpolicy.STALL_S))
+            stall_s = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0 else netpolicy.STALL_S
+            opener = _opener_for(stall_s)
             try:
                 answer = netpolicy.open_url(opener.open, request, say=say, check_memory=first)
             except netpolicy.NetFailure as failure:
                 raise Unreachable(failure, what, resumable=True) from None
+            restart = False
             with answer as response:
                 if have and not _resumes_at(response, have, size):
-                    if response.status == 206:               # another range: its bytes are not the file's, ask again from the start
+                    if response.status == 206:               # another range: close this response first, then ask again from the start
                         partial.unlink(missing_ok=True)
-                        return _transfer(location, partial, 0, size, progress, cancel, timeout, first=first, what=what, say=say)
-                    have = done = 0                          # the server ignored the range and sent the whole file: start over, never append to a prefix
-                _copy(response, partial, "wb" if not have else "ab", done, size, progress, cancel)
+                        restart = True
+                    else:
+                        have = done = 0                      # the server ignored the range and sent the whole file: start over, never append to a prefix
+                if not restart:
+                    _copy(response, partial, "wb" if not have else "ab", done, size, progress, cancel)
+            if restart:
+                return _transfer(location, partial, 0, size, progress, cancel, timeout, first=first, what=what, say=say)
         else:
             path = _local_path(location)
             try:
@@ -443,6 +464,10 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
     except (Cancelled, Unreachable):
         raise
     except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:                                # noqa: BLE001
+            pass
         if exc.code == 416:
             partial.unlink(missing_ok=True)
             raise TransferError(f"the server could not resume {location}; the partial file was removed, try again",
@@ -490,7 +515,7 @@ def _copy(source, partial: Path, mode: str, done: int, size: int, progress, canc
         try:
             out.write(data)
         except OSError as exc:
-            if exc.errno in _DEST_ERRNOS:
+            if exc.errno in _DEST_ERRNOS or _no_room_kind(exc):
                 _destination(exc)
             raise
 
@@ -515,7 +540,8 @@ def _copy(source, partial: Path, mode: str, done: int, size: int, progress, canc
                             break                          # this read waited for the server: do not hold what we have any longer
                 except BaseException:
                     source_failed = True
-                    put(out, gathered)                     # a stall or a break: what did arrive stays on disk
+                    if gathered:
+                        put(out, gathered)                 # a stall or a break: what did arrive stays on disk
                     raise
                 if gathered:
                     if done + len(gathered) > size:
@@ -528,6 +554,6 @@ def _copy(source, partial: Path, mode: str, done: int, size: int, progress, canc
                     break
             out.flush()
     except OSError as exc:                                 # a buffered write fails at flush or close: the same rule
-        if not source_failed and exc.errno in _DEST_ERRNOS:
+        if not source_failed and (exc.errno in _DEST_ERRNOS or _no_room_kind(exc)):
             _destination(exc)
         raise

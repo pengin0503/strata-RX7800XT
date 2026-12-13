@@ -8,7 +8,8 @@ const wrapped = new WeakSet();
 export function apply(ctx, config = {}) {
   // This plugin lives beside the isolated compaction service. Its pre-step
   // listener calls the original Cordis instance, including its internal methods.
-  const compaction = ctx.compaction;
+  const compaction = ctx?.compaction;
+  if (!compaction) return;
   const log = (level, text) => { try { ctx.logger?.[level]?.(text); } catch { /* logging never blocks */ } };
   guardPressureCompaction(compaction[Symbol.for('cordis.original')] ?? compaction, ctx.tokenMeter, log, config?.limits);
 }
@@ -30,8 +31,10 @@ const SKIP_PRESSURE_COMPACTION = Symbol('skip pressure compaction');
  */
 export function guardPressureCompaction(compaction, meter, log, limits = null) {
   if (!compaction || !meter || typeof compaction.compactIfNeeded !== 'function'
-      || typeof compaction.compactRegion !== 'function' || wrapped.has(compaction)) return;
+      || typeof compaction.compactRegion !== 'function' || typeof meter.measure !== 'function'
+      || wrapped.has(compaction)) return;
   wrapped.add(compaction);
+  const safeLog = typeof log === 'function' ? log : () => {};
   const compactIfNeeded = compaction.compactIfNeeded;
   const compactRegion = compaction.compactRegion;
   const pressure = new AsyncLocalStorage();
@@ -50,20 +53,27 @@ export function guardPressureCompaction(compaction, meter, log, limits = null) {
   compaction.compactRegion = async function (start, end, agent, signal) {
     if (pressure.getStore() !== agent) return compactRegion.call(this, start, end, agent, signal);
     signal?.throwIfAborted();
-    const session = agent.session;
-    const { nodes, totalTokens } = meter.measure(session);
-    const first = nodes.findIndex(node => node.seq === start);
-    const last = nodes.findIndex(node => node.seq === end);
+    const session = agent?.session;
+    if (!session) return compactRegion.call(this, start, end, agent, signal);
+    const measured = meter.measure(session);
+    const nodes = measured?.nodes;
+    const totalTokens = measured?.totalTokens;
+    if (!Array.isArray(nodes)) return compactRegion.call(this, start, end, agent, signal);
+    const first = nodes.findIndex(node => node?.seq === start);
+    const last = nodes.findIndex(node => node?.seq === end);
     // The Harness still validates stale or unbalanced ranges itself.
     if (first < 0 || last < first) return compactRegion.call(this, start, end, agent, signal);
     const range = nodes.slice(first, last + 1);
-    const tokens = range.reduce((total, node) => total + node.tokens, 0);
+    const tokens = range.reduce((total, node) => total + (Number.isFinite(node?.tokens) ? node.tokens : 0), 0);
     const config = session.requestHeader?.()?.config;
-    const key = JSON.stringify([config?.provider, config?.model, range.map(node => node.seq)]);
+    const key = JSON.stringify([config?.provider, config?.model, range.map(node => node?.seq)]);
     if (tokens < MIN_PRESSURE_SOURCE_TOKENS || failed.get(session) === key) throw SKIP_PRESSURE_COMPACTION;
-    const limit = limits?.[config?.provider]?.[config?.model];
-    if (limit > 0 && Number.isFinite(totalTokens) && totalTokens - tokens + Math.min(tokens, MIN_SUMMARY_TOKENS) >= limit) {
-      log('info', `skipping pressure compaction: the ${totalTokens - tokens} tokens outside this range already reach the ${limit}-token limit, a summary cannot bring the conversation under it`);
+    const providerLimits = limits && typeof limits === 'object' && typeof config?.provider === 'string' && Object.hasOwn(limits, config.provider)
+      ? limits[config.provider] : null;
+    const limit = providerLimits && typeof providerLimits === 'object' && typeof config?.model === 'string' && Object.hasOwn(providerLimits, config.model)
+      ? providerLimits[config.model] : undefined;
+    if (Number.isFinite(limit) && limit > 0 && Number.isFinite(totalTokens) && totalTokens - tokens + Math.min(tokens, MIN_SUMMARY_TOKENS) >= limit) {
+      safeLog('info', `skipping pressure compaction: the ${totalTokens - tokens} tokens outside this range already reach the ${limit}-token limit, a summary cannot bring the conversation under it`);
       throw SKIP_PRESSURE_COMPACTION;
     }
     try {
@@ -76,7 +86,7 @@ export function guardPressureCompaction(compaction, meter, log, limits = null) {
       if (signal?.aborted || !(error?.code === 'MAX_TOKENS'
           || /^summary is not smaller than the shadowed content \(/.test(error?.message ?? ''))) throw error;
       failed.set(session, key);
-      log('info', 'skipping further pressure compaction of an unchanged source range');
+      safeLog('info', 'skipping further pressure compaction of an unchanged source range');
       throw SKIP_PRESSURE_COMPACTION;
     }
   };

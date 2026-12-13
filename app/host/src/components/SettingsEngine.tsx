@@ -1,10 +1,12 @@
 import '../styles/engine-tab.css';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { useNative } from '../lib/native';
 import { changeInstalledEngine, engineGroupTitle, engineMake, engineSize, modelsNeedingNewer, useEngineList, type InstalledEngine } from '../lib/engines';
 import { ApiError } from '../lib/client';
 import { Btn, Dialog, ErrorNotice, Icon } from './ui';
+
+const safeBytes = (n: unknown): number => typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0;
 
 /** Why this computer cannot run an engine: Control gives a code and its values, the page words it (so every language has it). */
 function unfitWords(engine: InstalledEngine): string {
@@ -24,36 +26,50 @@ function unfitWords(engine: InstalledEngine): string {
 export function SettingsEngine() {
   const native = useNative();
   const { list, failed, reload } = useEngineList();
+  const mountedRef = useRef(true);
   const [use, setUse] = useState<InstalledEngine | null>(null);
   const [del, setDel] = useState<InstalledEngine | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<{ message: string; detail?: string } | null>(null);
   const [said, setSaid] = useState('');
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   const running = (native?.instances.length ?? 0) > 0;
   const busy = !!native?.jobs.some(j => j.state === 'running') || pending;
   const groups = list?.families ?? [];
   const count = groups.reduce((sum, g) => sum + g.engines.length, 0);
 
   async function run(action: 'use' | 'remove', engine: InstalledEngine) {
+    if (pending) return;
     setPending(true);
     setError(null);
     setSaid('');
     try {
       await changeInstalledEngine(action, engine);
-      setSaid(action === 'use' ? tr("Engine {0} is now in use.", [engine.version]) : tr("Engine {0} was deleted.", [engine.version]));
+      if (mountedRef.current) {
+        setSaid(action === 'use' ? tr("Engine {0} is now in use.", [engine.version]) : tr("Engine {0} was deleted.", [engine.version]));
+      }
     } catch (e) {
-      const body = e instanceof ApiError ? e.body as { details?: string } | undefined : undefined;
-      setError({ message: e instanceof Error ? e.message : String(e), detail: body?.details });
+      if (mountedRef.current) {
+        const body = e instanceof ApiError ? e.body as { details?: string } | undefined : undefined;
+        setError({ message: e instanceof Error ? e.message : String(e), detail: body?.details });
+      }
     } finally {
-      setUse(null);
-      setDel(null);
-      setPending(false);
-      void reload();
+      if (mountedRef.current) {
+        setUse(null);
+        setDel(null);
+        setPending(false);
+        void reload();
+      }
     }
   }
 
   function row(engine: InstalledEngine) {
-    const facts = [engineMake(engine.backend), engineSize(engine.bytes, localeTag()), engine.newest ? tr("Newest") : ''].filter(Boolean).join(' · ');
+    const facts = [engineMake(engine.backend), engineSize(safeBytes(engine.bytes), localeTag()), engine.newest ? tr("Newest") : ''].filter(Boolean).join(' · ');
     return <div className="engine-row" key={`${engine.root ?? ''}${engine.folder}`} data-active={engine.active ? 'true' : undefined} data-unfit={engine.fits ? undefined : 'true'}>
       <Icon name="engine" size={20}/>
       <span className="engine-row__text">
@@ -82,7 +98,7 @@ export function SettingsEngine() {
         {groups.length > 1 ? <h3 className="engine-group__title">{group.title ? tr(group.title) : engineGroupTitle(group, native?.catalog?.families)}</h3> : null}
         {group.engines.map(row)}
       </div>)}
-      {count > 0 ? <p className="small muted engine-total">{tr("Engines take {0} on this computer.", [engineSize(list?.total_bytes ?? 0, localeTag())])}</p> : null}
+      {count > 0 ? <p className="small muted engine-total">{tr("Engines take {0} on this computer.", [engineSize(safeBytes(list?.total_bytes), localeTag())])}</p> : null}
       {count > 0 ? <details className="native-settings-diagnostic engine-details"><summary className="small">{tr("Details")}</summary>{groups.flatMap(g => g.engines).map(e => <p key={`${e.root ?? ''}${e.folder}`} className="small muted">{e.version} · {e.path}{e.build_id ? ` · ${e.build_id}` : ''}</p>)}</details> : null}
       <div role="status" aria-live="polite">{said ? <p className="small">{said}</p> : null}</div>
       {error ? <ErrorNotice message={error.message} detail={error.detail}/> : null}
@@ -98,7 +114,7 @@ export function SettingsEngine() {
 
     <Dialog open={!!del} compact title={tr("Delete engine {0}?", [del?.version ?? ''])} onClose={() => { if (!pending) setDel(null); }}
       actions={<><Btn disabled={pending} onClick={() => setDel(null)}>{tr("Keep engine")}</Btn><Btn variant="danger" disabled={pending} onClick={() => del && void run('remove', del)}>{pending ? tr("Working…") : tr("Delete engine")}</Btn></>}>
-      <p>{tr("This frees {0}. Your models and settings are kept.", [engineSize(del?.bytes ?? 0, localeTag())])}</p>
+      <p>{tr("This frees {0}. Your models and settings are kept.", [engineSize(safeBytes(del?.bytes), localeTag())])}</p>
       <p className="small muted">{del?.newest ? tr("The newest engine can be downloaded again with Update in About.") : tr("Strata can only download the newest engine, so a deleted older engine can't be brought back.")}</p>
     </Dialog>
   </div>;

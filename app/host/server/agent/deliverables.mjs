@@ -10,11 +10,12 @@
  * sent again as it grows (same id) and closed when text follows.
  */
 
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const SKIP_DIR = /^(?:\.|node_modules$|__pycache__$|\$)/;
 const MAX_FILES = 4000, MAX_TEXT = 200_000, MAX_TOTAL = 24_000_000, BUDGET_MS = 1500;
+const MAX_CLAIMS_PER_FOLDER = 2000, MAX_TRACKED_PATHS = MAX_FILES * 2, MAX_SEEN_TOOLS = 4096, MAX_GROUP_FILES = 500;
 
 const TYPES = {
   html: ['html', 'htm'], markdown: ['md', 'markdown'], pdf: ['pdf'], csv: ['csv', 'tsv'],
@@ -23,7 +24,7 @@ const TYPES = {
   text: ['txt', 'log', 'ini', 'cfg'],
 };
 export function fileType(path) {
-  const ext = extname(String(path)).slice(1).toLowerCase();
+  const ext = extname(String(path ?? '')).slice(1).toLowerCase();
   for (const [type, list] of Object.entries(TYPES)) if (list.includes(ext)) return type;
   return 'other';
 }
@@ -32,10 +33,12 @@ const isTextual = type => ['html', 'markdown', 'csv', 'code', 'text'].includes(t
 const linesOf = text => (text === '' ? [] : text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n'));
 /** Lines added and removed between two versions (a count of lines that are in one and not the other; order is not compared). */
 export function lineDelta(before, after) {
+  const prev = Array.isArray(before) ? before : [];
+  const next = Array.isArray(after) ? after : [];
   const bag = new Map();
-  for (const l of before) bag.set(l, (bag.get(l) ?? 0) + 1);
+  for (const l of prev) bag.set(l, (bag.get(l) ?? 0) + 1);
   let added = 0;
-  for (const l of after) { const n = bag.get(l) ?? 0; if (n > 0) bag.set(l, n - 1); else added += 1; }
+  for (const l of next) { const n = bag.get(l) ?? 0; if (n > 0) bag.set(l, n - 1); else added += 1; }
   let removed = 0; for (const n of bag.values()) removed += n;
   return { added, removed };
 }
@@ -43,10 +46,12 @@ export function lineDelta(before, after) {
 /** A file made or changed this long before the turn started still counts (clock rounding on some file systems). */
 const START_SLACK_MS = 2000;
 const same = process.platform === 'win32' || process.platform === 'darwin' ? p => p.toLowerCase() : p => p;
+const safeRealpath = p => { try { return realpathSync(p); } catch { return null; } };
 /** True when `child` is `parent` or inside it. */
 export function isWithin(parent, child) {
+  if (typeof parent !== 'string' || typeof child !== 'string' || !parent || !child || parent.includes('\0') || child.includes('\0')) return false;
   const rel = relative(same(resolve(parent)), same(resolve(child)));
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !rel.startsWith('../') && !isAbsolute(rel));
 }
 
 /**
@@ -61,9 +66,13 @@ export class FolderClaims {
   #active = new Map();     // folder key -> Set(owner)
   #overlap = new Map();    // folder key + owner -> true
   #claims = new Map();     // folder key -> Map(rel path -> owner)
-  #key(root) { return same(resolve(String(root))); }
+  #key(root) {
+    if (typeof root !== 'string' || !root || root.includes('\0')) return null;
+    return same(resolve(root));
+  }
   begin(root, owner) {
     const k = this.#key(root);
+    if (!k || owner == null || owner === '') return;
     const set = this.#active.get(k) ?? new Set();
     const others = [...set].filter(o => o !== owner);
     if (others.length) { for (const o of [...others, owner]) this.#overlap.set(`${k}|${o}`, true); }
@@ -71,6 +80,7 @@ export class FolderClaims {
   }
   end(root, owner) {
     const k = this.#key(root);
+    if (!k || owner == null || owner === '') return;
     const set = this.#active.get(k);
     if (!set) return;
     set.delete(owner); this.#overlap.delete(`${k}|${owner}`);
@@ -78,13 +88,23 @@ export class FolderClaims {
   }
   claim(root, rel, owner) {
     const k = this.#key(root);
-    if (!this.#active.has(k)) return;
+    if (!k || typeof rel !== 'string' || !rel || rel.includes('\0') || owner == null || owner === '' || !this.#active.has(k)) return;
     const m = this.#claims.get(k) ?? new Map();
-    m.set(rel, owner); this.#claims.set(k, m);
+    m.delete(rel);
+    m.set(rel, owner);
+    if (m.size > MAX_CLAIMS_PER_FOLDER) m.delete(m.keys().next().value);
+    this.#claims.set(k, m);
   }
-  ownerOf(root, rel) { return this.#claims.get(this.#key(root))?.get(rel) ?? null; }
+  ownerOf(root, rel) {
+    const k = this.#key(root);
+    if (!k || typeof rel !== 'string' || !rel || rel.includes('\0')) return null;
+    return this.#claims.get(k)?.get(rel) ?? null;
+  }
   /** True when another turn was running in this folder at any time during this owner's turn. */
-  overlapped(root, owner) { return this.#overlap.get(`${this.#key(root)}|${owner}`) === true; }
+  overlapped(root, owner) {
+    const k = this.#key(root);
+    return k && owner != null && owner !== '' ? this.#overlap.get(`${k}|${owner}`) === true : false;
+  }
 }
 
 export class DeliverableTracker {
@@ -94,17 +114,23 @@ export class DeliverableTracker {
    * tracked at all. The turn only reports files the turn itself wrote: an explicit file-tool call, or (for scripts) a file whose modified
    * or creation time is after the turn started.
    */
-  constructor(root, { now = Date.now, exclude = [], forbid = [], claims = null, owner = null } = {}) {
-    this.root = root ? resolve(root) : null;
+  constructor(root, opts = {}) {
+    const { now = Date.now, exclude = [], forbid = [], claims = null, owner = null } = opts ?? {};
+    const safePath = p => typeof p === 'string' && p.length > 0 && !p.includes('\0');
+    const forbidList = Array.isArray(forbid) ? forbid.filter(safePath) : [];
+    const excludeList = Array.isArray(exclude) ? exclude.filter(safePath) : [];
+    this.root = safePath(root) ? resolve(root) : null;
     this.claims = claims; this.owner = owner;
-    this.now = now;
-    if (this.root && forbid.filter(Boolean).some(p => isWithin(p, this.root))) this.root = null;
+    this.now = typeof now === 'function' ? now : Date.now;
+    if (this.root && forbidList.some(p => isWithin(p, this.root))) this.root = null;
     // only the folders that lie inside the chat's folder matter for the search
-    this.exclude = this.root ? [...exclude, ...forbid].filter(Boolean).map(p => resolve(p)).filter(p => p !== this.root && isWithin(this.root, p)) : [];
+    this.exclude = this.root ? [...excludeList, ...forbidList].map(p => resolve(p)).filter(p => p !== this.root && isWithin(this.root, p)) : [];
     this.startedAt = Date.now();
+    this.bytes = 0;
     this.before = new Map();   // rel path -> { size, mtimeMs, lines|null }
     this.sent = new Map();     // rel path -> signature of what was last reported
     this.truncated = false;
+    this.snapshotTruncated = false;
   }
 
   #snapshotting = false;
@@ -117,7 +143,8 @@ export class DeliverableTracker {
     const walk = dir => {
       let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
-        if (count >= MAX_FILES || this.now() - t0 > BUDGET_MS) { this.truncated = true; if (this.#snapshotting) this.snapshotTruncated = true; return; }
+        const elapsed = this.now() - t0;
+        if (count >= MAX_FILES || (Number.isFinite(elapsed) && elapsed > BUDGET_MS)) { this.truncated = true; if (this.#snapshotting) this.snapshotTruncated = true; return; }
         const full = join(dir, e.name);
         if (e.isDirectory()) { if (!SKIP_DIR.test(e.name) && !this.#excluded(full)) walk(full); }
         else if (e.isFile()) { count += 1; fn(full); }
@@ -127,7 +154,7 @@ export class DeliverableTracker {
   }
 
   #read(full, size, type) {
-    if (!isTextual(type) || size > MAX_TEXT || this.bytes > MAX_TOTAL) return null;
+    if (!isTextual(type) || !Number.isFinite(size) || size < 0 || size > MAX_TEXT || this.bytes > MAX_TOTAL) return null;
     try { const buf = readFileSync(full); if (buf.subarray(0, 2048).includes(0)) return null; this.bytes += buf.length; return linesOf(buf.toString('utf8')); } catch { return null; }
   }
 
@@ -143,11 +170,16 @@ export class DeliverableTracker {
   }
 
   /** The deliverable for one path now, compared with the snapshot (and the last report), or null when nothing changed. */
-  check(rawPath, { explicit = false } = {}) {
-    if (!this.root) return null;
-    const full = resolve(this.root, String(rawPath ?? ''));
+  check(rawPath, opts = {}) {
+    const explicit = opts?.explicit === true;
+    if (typeof rawPath !== 'string' || !this.root || !rawPath || rawPath.includes('\0')) return null;
+    const full = resolve(this.root, rawPath);
+    if (!isWithin(this.root, full)) return null;
     const rel = relative(this.root, full).split(sep).join('/');
-    if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.split('/').some(seg => SKIP_DIR.test(seg)) || this.#excluded(dirname(full))) return null;
+    if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel) || rel.split('/').some(seg => SKIP_DIR.test(seg)) || this.#excluded(full) || this.#excluded(dirname(full))) return null;
+    const realRoot = safeRealpath(this.root);
+    const realFull = safeRealpath(full);
+    if (realRoot && realFull && (!isWithin(realRoot, realFull) || this.#excluded(realFull))) return null;
     let st; try { st = statSync(full); } catch { return null; }
     if (!st.isFile()) return null;
     // A file this chat's own file tool wrote is this chat's, whoever else works in the folder (#5008).
@@ -161,9 +193,13 @@ export class DeliverableTracker {
     if (lines) { const d = lineDelta(old?.lines ?? [], lines); added = d.added; removed = d.removed; if (old && !old.lines) { added = null; removed = null; } }
     const sig = `${st.size}:${st.mtimeMs}`;
     if (this.sent.get(rel) === sig) return null;
+    this.sent.delete(rel);
     this.sent.set(rel, sig);
+    if (this.sent.size > MAX_TRACKED_PATHS) this.sent.delete(this.sent.keys().next().value);
     // the next change to this file is measured against what was just reported
+    this.before.delete(rel);
     this.before.set(rel, { size: st.size, mtimeMs: st.mtimeMs, lines });
+    if (this.before.size > MAX_TRACKED_PATHS) this.before.delete(this.before.keys().next().value);
     return { type: 'deliverable', path: rel, abs: full, name: basename(rel), kind: type, status: old ? 'changed' : 'created', size: st.size, lines: lines ? lines.length : null, added, removed };
   }
 
@@ -178,8 +214,9 @@ export class DeliverableTracker {
     this.#walk(full => {
       let st; try { st = statSync(full); } catch { return; }
       // modified during the turn; or created during it (a copy that kept its old modified time), which is only certain when the first look saw the whole folder
-      const fresh = st.mtimeMs >= since || (!this.snapshotTruncated && (st.birthtimeMs || 0) >= since);
-      if (!fresh) return;
+      const mtimeOk = Number.isFinite(st.mtimeMs) && st.mtimeMs >= since;
+      const birthOk = !this.snapshotTruncated && Number.isFinite(st.birthtimeMs) && st.birthtimeMs >= since;
+      if (!mtimeOk && !birthOk) return;
       const rel = relative(this.root, full).split(sep).join('/');
       if (this.claims && this.owner) {
         // Another chat's file tool wrote it: not ours. Written by a script while another chat was working in the same folder: nobody can say whose it is.
@@ -211,14 +248,24 @@ const count = (n, [one, many]) => `${n === 1 ? 'a' : n} ${n === 1 ? one : many}`
 
 /** "Ran 2 commands, read a file +225 -0" */
 export function groupLine(counts, added, removed) {
-  const parts = ORDER.filter(k => counts[k] > 0);
+  if (!counts || typeof counts !== 'object') return '';
+  const parts = ORDER.filter(k => Number.isFinite(counts[k]) && counts[k] > 0);
   if (!parts.length) return '';
   const text = parts.map((k, i) => `${VERB[k][i === 0 ? 0 : 1]} ${count(counts[k], NOUN[k])}`).join(', ');
-  return (added || removed) ? `${text} +${added ?? 0} −${removed ?? 0}` : text;
+  const a = Number.isFinite(added) && added > 0 ? Math.floor(added) : 0;
+  const r = Number.isFinite(removed) && removed > 0 ? Math.floor(removed) : 0;
+  return (a || r) ? `${text} +${a} −${r}` : text;
 }
 
 export class ActivityGroups {
-  constructor({ emit, tracker = null }) { this.emit = emit; this.tracker = tracker; this.seq = 0; this.current = null; this.seen = new Set(); }
+  constructor(opts = {}) {
+    const { emit, tracker = null } = opts ?? {};
+    this.emit = typeof emit === 'function' ? emit : () => {};
+    this.tracker = tracker;
+    this.seq = 0;
+    this.current = null;
+    this.seen = new Set();
+  }
   #open() { if (!this.current) this.current = { id: `g${++this.seq}`, counts: {}, files: new Map(), added: 0, removed: 0, tools: 0 }; return this.current; }
   #send(closed) {
     const g = this.current; if (!g) return;
@@ -227,11 +274,14 @@ export class ActivityGroups {
   }
   /** A tool card frame (every state change). Counted once, when it is done or has failed. */
   card(tool, deliverable = null) {
-    if (!tool || !['done', 'error', 'denied'].includes(tool.state)) return;
+    if (!tool || typeof tool !== 'object' || !['done', 'error', 'denied'].includes(tool.state)) return;
     if (tool.name === 'todo_write' || tool.name === 'present' || tool.name === 'mcp__strata-memory__memory_remember') return;
     if ((tool.name === 'read' || tool.name === 'read_image') && /[/\\]chat-(?:uploads?|photos?|images?)[/\\]/i.test(String(tool.args?.file_path ?? tool.args?.path ?? ''))) return;
-    if (this.seen.has(tool.id)) { if (deliverable) this.#file(deliverable, true); return; }
-    this.seen.add(tool.id);
+    if (tool.id != null) {
+      if (this.seen.has(tool.id)) { if (deliverable) this.#file(deliverable, true); return; }
+      this.seen.add(tool.id);
+      if (this.seen.size > MAX_SEEN_TOOLS) this.seen.delete(this.seen.values().next().value);
+    }
     if (tool.state === 'denied') return;
     const g = this.#open(); const kind = KIND_OF(tool.name);
     g.counts[kind] = (g.counts[kind] ?? 0) + 1; g.tools += 1;
@@ -239,9 +289,17 @@ export class ActivityGroups {
     this.#send(false);
   }
   #file(d, resend) {
+    if (!d || typeof d !== 'object' || !d.path) return;
     const g = this.#open(); const prev = g.files.get(d.path);
-    if (prev) { g.added += (d.added ?? 0) - (prev.added ?? 0); g.removed += (d.removed ?? 0) - (prev.removed ?? 0); } else { g.added += d.added ?? 0; g.removed += d.removed ?? 0; }
+    const nextAdded = Number.isFinite(d.added) && d.added > 0 ? Math.floor(d.added) : 0;
+    const nextRemoved = Number.isFinite(d.removed) && d.removed > 0 ? Math.floor(d.removed) : 0;
+    const prevAdded = Number.isFinite(prev?.added) && prev.added > 0 ? Math.floor(prev.added) : 0;
+    const prevRemoved = Number.isFinite(prev?.removed) && prev.removed > 0 ? Math.floor(prev.removed) : 0;
+    if (prev) { g.added = Math.max(0, g.added + nextAdded - prevAdded); g.removed = Math.max(0, g.removed + nextRemoved - prevRemoved); }
+    else { g.added += nextAdded; g.removed += nextRemoved; }
+    g.files.delete(d.path);
     g.files.set(d.path, { path: d.path, name: d.name, kind: d.kind, status: d.status, added: d.added, removed: d.removed });
+    if (g.files.size > MAX_GROUP_FILES) g.files.delete(g.files.keys().next().value);
     if (resend) this.#send(false);
   }
   /** A file a script made: part of the group it was made in, without counting a tool. */

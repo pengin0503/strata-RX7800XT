@@ -24,17 +24,20 @@ const emit = () => listeners.forEach(fn => fn());
 
 /** Take a status frame for a chat. An older frame (lower `seq`) never replaces a newer one. Returns whether the line changed. */
 export function applyStatusFrame(sessionId: string, raw: Record<string, unknown>, now = Date.now()): boolean {
+  if (!sessionId || !raw || typeof raw !== 'object') return false;
   const seq = Number(raw.seq);
   const phase = String(raw.phase ?? '');
   const current = frames.get(sessionId);
   if (Number.isFinite(seq) && current && seq < current.seq) return false;
   if (phase === 'idle' || !phase) { const had = frames.delete(sessionId); if (had) emit(); return had; }
+  const rawElapsed = Number(raw.elapsedMs);
   frames.set(sessionId, {
     seq: Number.isFinite(seq) ? seq : (current?.seq ?? 0) + 1,
     phase, code: String(raw.code ?? phase), text: String(raw.text ?? ''),
-    args: raw.args && typeof raw.args === 'object' ? raw.args as Record<string, unknown> : undefined,
-    tokens: typeof raw.tokens === 'number' ? raw.tokens : undefined,
-    elapsedMs: Number(raw.elapsedMs) || 0, receivedAt: now,
+    args: raw.args && typeof raw.args === 'object' && !Array.isArray(raw.args) ? raw.args as Record<string, unknown> : undefined,
+    tokens: typeof raw.tokens === 'number' && Number.isFinite(raw.tokens) ? raw.tokens : undefined,
+    elapsedMs: Number.isFinite(rawElapsed) && rawElapsed >= 0 ? rawElapsed : 0,
+    receivedAt: Number.isFinite(now) ? now : Date.now(),
   });
   emit();
   return true;
@@ -71,7 +74,8 @@ const SHELLS = new Set(['pwsh', 'bash']);
 
 /** The words for a frame. `rotation` counts how many times the playful word has advanced (the page advances it every few seconds). */
 export function statusWords(frame: StatusFrame, rotation = 0): string {
-  if (isPlayful(frame)) return tr(PLAYFUL_VERBS[((rotation % PLAYFUL_VERBS.length) + PLAYFUL_VERBS.length) % PLAYFUL_VERBS.length]);
+  const safeRot = Number.isFinite(rotation) ? Math.trunc(rotation) : 0;
+  if (isPlayful(frame)) return tr(PLAYFUL_VERBS[((safeRot % PLAYFUL_VERBS.length) + PLAYFUL_VERBS.length) % PLAYFUL_VERBS.length]);
   const a = frame.args ?? {};
   const target = typeof a.target === 'string' && a.target ? a.target : '';
   const tool = typeof a.tool === 'string' ? a.tool : '';
@@ -93,7 +97,10 @@ export function statusWords(frame: StatusFrame, rotation = 0): string {
       return verb ? `${verb}${target ? ` · ${target}` : ''}…` : tr(frame.text);
     }
     case 'waiting-approval': return tr('Waiting for your answer…');
-    case 'helpers': return tr('Helpers are working ({0})…', [Number(a.n) || 1]);
+    case 'helpers': {
+      const count = Number(a.n);
+      return tr('Helpers are working ({0})…', [Number.isFinite(count) && count > 0 ? Math.floor(count) : 1]);
+    }
     case 'goal-step': return tr('Working on the goal…');
     default: return tr(frame.text);
   }
@@ -101,12 +108,14 @@ export function statusWords(frame: StatusFrame, rotation = 0): string {
 
 /** "14s", "1m 04s": how long the turn has been going. */
 export function elapsedText(startedAt: number, now: number): string {
+  if (!Number.isFinite(startedAt) || !Number.isFinite(now)) return '0s';
   const total = Math.max(0, Math.round((now - startedAt) / 1000));
   return total < 60 ? `${total}s` : `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, '0')}s`;
 }
 
 /** Formats turn duration with hours when >= 60 minutes ("1h 09m" instead of "69m 27s"). */
 export function formatTurnElapsed(startedAt: number, now: number): string {
+  if (!Number.isFinite(startedAt) || !Number.isFinite(now)) return '0s';
   const total = Math.max(0, Math.round((now - startedAt) / 1000));
   if (total < 3600) return elapsedText(startedAt, now);
   const h = Math.floor(total / 3600);
@@ -129,8 +138,8 @@ export interface LiveStatusContext {
  * or multi-step work shows concrete stage feedback instead of passive "Waiting for the model…".
  */
 export function activeStatusWords(frame: StatusFrame, rotation = 0, ctx: LiveStatusContext = {}): string {
-  if (ctx.stalledSec && ctx.stalledSec >= 45 && frame.phase === 'waiting') {
-    return tr('No activity for {0}s', [ctx.stalledSec]);
+  if (typeof ctx.stalledSec === 'number' && Number.isFinite(ctx.stalledSec) && ctx.stalledSec >= 45 && frame.phase === 'waiting') {
+    return tr('No activity for {0}s', [Math.floor(ctx.stalledSec)]);
   }
   if ((frame.phase === 'answering' || frame.code === 'answering') && ctx.hasContent === false && ctx.hasReasoning) {
     return tr('Thinking…');
@@ -138,7 +147,7 @@ export function activeStatusWords(frame: StatusFrame, rotation = 0, ctx: LiveSta
   if (frame.phase === 'waiting' && frame.code === 'model-working') {
     if (ctx.enginePhase === 'prompt' || ctx.enginePhase === 'prefill') return tr('Reading context…');
     if (ctx.stageTitle) return `${ctx.stageTitle}…`;
-    if ((ctx.completedStages && ctx.completedStages > 0) || (ctx.enginePhase && ctx.enginePhase !== 'idle' && ctx.enginePhase !== 'unavailable')) {
+    if ((typeof ctx.completedStages === 'number' && Number.isFinite(ctx.completedStages) && ctx.completedStages > 0) || (ctx.enginePhase && ctx.enginePhase !== 'idle' && ctx.enginePhase !== 'unavailable')) {
       return tr('Generating next step…');
     }
   }

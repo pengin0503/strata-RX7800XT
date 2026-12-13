@@ -68,6 +68,43 @@ static inline __m512i rows8(const long long* tab, const uint8_t* qs, uint64_t wr
     return zmm_concat_i256(lo, hi);
 }
 
+template <int KB, int NT>
+void rows_t_nt(const int16_t* table, const uint8_t* w, size_t row_bytes, int nb, const TqAct* const* a,
+               float* const* out, int r0, int r1) {
+    constexpr size_t bsz = 2 + 4 * KB;
+    const long long* tab = (const long long*) table;
+    const __m512i z = _mm512_setzero_si512();
+
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* x = w + (size_t) r * row_bytes;
+        if (r + 1 < r1) _mm_prefetch((const char*) (x + row_bytes), _MM_HINT_T0);
+        __m128 acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            if (i + 8 < nb) _mm_prefetch((const char*) (x + (size_t) (i + 8) * bsz), _MM_HINT_T0);
+            const uint8_t* blk = x + (size_t) i * bsz;
+            const uint8_t* qs = blk + 2;
+            const uint64_t wr = tq_wrap<KB>(qs);
+            // states 8k .. 8k+7 -> weights 32k .. 32k+31 = Q8_0 sub-block k
+            const __m512i w0 = rows8<KB>(tab, qs, wr,  0), w1 = rows8<KB>(tab, qs, wr,  8);
+            const __m512i w2 = rows8<KB>(tab, qs, wr, 16), w3 = rows8<KB>(tab, qs, wr, 24);
+            const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
+            for (int t = 0; t < NT; ++t) {
+                const int16_t* q = a[t]->q + 128 * i;
+                const __m128i s = reduce4(_mm512_dpwssd_epi32(z, w0, _mm512_load_si512((const void*) (q +  0))),
+                                          _mm512_dpwssd_epi32(z, w1, _mm512_load_si512((const void*) (q + 32))),
+                                          _mm512_dpwssd_epi32(z, w2, _mm512_load_si512((const void*) (q + 64))),
+                                          _mm512_dpwssd_epi32(z, w3, _mm512_load_si512((const void*) (q + 96))));
+                const __m128 sc = _mm_mul_ps(dx, _mm_load_ps(a[t]->d + 4 * i));
+                acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s), sc, acc[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            out[t][r] = hsum_tq4(acc[t]) * (1.0f / 8192.0f);
+        }
+    }
+}
+
 template <int KB>
 void rows_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt, float* const* out, int r0,
             int r1) {
@@ -78,36 +115,19 @@ void rows_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n, con
             for (int t = 0; t < nt; ++t) out[t][r] = 0.0f;
         return;
     }
-
-    constexpr size_t bsz = 2 + 4 * KB;
-    const long long* tab = (const long long*) table;
-    const __m512i z = _mm512_setzero_si512();
-
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t* x = w + (size_t) r * row_bytes;
-        __m128 acc[kTqMaxTokens];
-        for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
-        for (int i = 0; i < nb; ++i) {
-            if (i + 2 < nb) _mm_prefetch((const char*) (x + (size_t) (i + 2) * bsz), _MM_HINT_T0);
-            const uint8_t* blk = x + (size_t) i * bsz;
-            const uint8_t* qs = blk + 2;
-            const uint64_t wr = tq_wrap<KB>(qs);
-            // states 8k .. 8k+7 -> weights 32k .. 32k+31 = Q8_0 sub-block k
-            const __m512i w0 = rows8<KB>(tab, qs, wr,  0), w1 = rows8<KB>(tab, qs, wr,  8);
-            const __m512i w2 = rows8<KB>(tab, qs, wr, 16), w3 = rows8<KB>(tab, qs, wr, 24);
-            const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
-            for (int t = 0; t < nt; ++t) {
-                const int16_t* q = a[t]->q + 128 * i;
-                const __m128i s = reduce4(_mm512_dpwssd_epi32(z, w0, _mm512_loadu_si512((const __m512i*) (q +  0))),
-                                          _mm512_dpwssd_epi32(z, w1, _mm512_loadu_si512((const __m512i*) (q + 32))),
-                                          _mm512_dpwssd_epi32(z, w2, _mm512_loadu_si512((const __m512i*) (q + 64))),
-                                          _mm512_dpwssd_epi32(z, w3, _mm512_loadu_si512((const __m512i*) (q + 96))));
-                const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a[t]->d + 4 * i));
-                acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s), sc, acc[t]);
-            }
-        }
-        for (int t = 0; t < nt; ++t) {
-            out[t][r] = hsum_tq4(acc[t]) * (1.0f / 8192.0f);
+    for (int t0 = 0; t0 < nt; t0 += kTqMaxTokens) {
+        const int k = nt - t0 < kTqMaxTokens ? nt - t0 : kTqMaxTokens;
+        const TqAct* const* ap = a + t0;
+        float* const* op = out + t0;
+        switch (k) {
+            case 1: rows_t_nt<KB, 1>(table, w, row_bytes, nb, ap, op, r0, r1); break;
+            case 2: rows_t_nt<KB, 2>(table, w, row_bytes, nb, ap, op, r0, r1); break;
+            case 3: rows_t_nt<KB, 3>(table, w, row_bytes, nb, ap, op, r0, r1); break;
+            case 4: rows_t_nt<KB, 4>(table, w, row_bytes, nb, ap, op, r0, r1); break;
+            case 5: rows_t_nt<KB, 5>(table, w, row_bytes, nb, ap, op, r0, r1); break;
+            case 6: rows_t_nt<KB, 6>(table, w, row_bytes, nb, ap, op, r0, r1); break;
+            case 7: rows_t_nt<KB, 7>(table, w, row_bytes, nb, ap, op, r0, r1); break;
+            default: rows_t_nt<KB, 8>(table, w, row_bytes, nb, ap, op, r0, r1); break;
         }
     }
 }

@@ -14,6 +14,8 @@ Pure functions, no I/O.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import math
 from typing import Any
 
 from strata_control import gpu_fit
@@ -28,20 +30,27 @@ NO_CARD_LINE = "This engine needs a graphics card to start. Turn one on."
 
 
 def _idx(c: dict) -> int:
-    return int(c.get("index", 0))
+    v = c.get("index", 0)
+    return int(v) if v is not None else 0
 
 
 def _mem(c: dict) -> float:
-    return float(c.get("vram_gb") or 0)
+    v = c.get("vram_gb")
+    if isinstance(v, bool) or v is None:
+        return 0.0
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) and f > 0 else 0.0
 
 
 def _speed(c: dict) -> float:
     v = c.get("speed")
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 0.0
-
-
-def rnd_(x: float) -> int:
-    return round(x)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        f = float(v)
+        return f if math.isfinite(f) and f > 0 else 0.0
+    return 0.0
 
 
 def _shares(c: dict) -> bool:
@@ -94,7 +103,7 @@ def pick_main(cs: list[dict]) -> tuple[dict | None, str]:
     group = [c for c in pool if _speed(c) * SAME_SPEED >= top] if top > 0 else list(pool)
     main = sorted(group, key=lambda c: (-round(_mem(c)), _idx(c)))[0]
     why = "faster" if len(group) == 1 else "same"
-    if len(group) > 1 and len({(str(c.get("name")), rnd_(_mem(c))) for c in group}) == 1:
+    if len(group) > 1 and len({(str(c.get("name")), round(_mem(c))) for c in group}) == 1:
         main = max(group, key=_idx)       # identical cards: the HIGHEST number is Main, so the engine order stays [0, 1] as it always was
     if top <= 0 and len({round(_mem(c)) for c in pool}) > 1:
         why = "memory"              # speeds unknown: the card with the most memory
@@ -168,7 +177,7 @@ def set_role(roles: dict[int, str], cards: list[dict], idx: int, role: str) -> t
             note = f"old_main_helper:{old}"
     elif role == "helper":
         if out.get(idx) == "main":
-            others = sorted([i for i in out if i != idx and out[i] == "helper"], key=lambda i: (-_speed(cs[i]), i))
+            others = sorted([i for i in out if i != idx and i in cs and out[i] == "helper"], key=lambda i: (-_speed(cs[i]), i))
             if not others:
                 return out, "only_main"
             out[idx] = "helper"
@@ -180,7 +189,7 @@ def set_role(roles: dict[int, str], cards: list[dict], idx: int, role: str) -> t
         was_main = out.get(idx) == "main"
         out[idx] = "off"
         if was_main:
-            nxt = sorted([i for i in out if out[i] == "helper"], key=lambda i: (-_speed(cs[i]), i))
+            nxt = sorted([i for i in out if i in cs and out[i] == "helper"], key=lambda i: (-_speed(cs[i]), i))
             if nxt:
                 out[nxt[0]] = "main"
                 note = f"promoted:{nxt[0]}"
@@ -252,7 +261,7 @@ def roles_from_text(text: str, cards: list[dict]) -> dict[int, str]:
     return normalize(full, cards)
 
 
-def speed_stage_order(order: list[int], speeds: dict[int, float], vram_mib: "dict[int, int] | Callable[[], dict[int, int] | None] | None" = None) -> tuple[list[int], str, tuple[int, int] | None]:
+def speed_stage_order(order: list[int], speeds: dict[int, float], vram_mib: dict[int, int] | Callable[[], dict[int, int] | None] | None = None) -> tuple[list[int], str, tuple[int, int] | None]:
     """THE decision of the card order of an automatic layer split (#1352, #1576, #1760), shared by the start (serve/server.py ordered_gpus) and the plan
     (`from_legacy`, strata launch --plan): the same function, so the plan can never name a different Main card than the run.
     `order`: the cards as the config lists them.  `speeds`: {index: multiprocessors x max clock}, every card of `order`.  `vram_mib`: {index: MiB}, or a function
@@ -264,6 +273,8 @@ def speed_stage_order(order: list[int], speeds: dict[int, float], vram_mib: "dic
       "faster-last" the cards are put in speed order, the faster card LAST (it runs the head, the draft layer and the verify; a prompt chunk waits on it)."""
     gl = list(order)
     if len(gl) < 2:
+        return gl, "same", None
+    if any(i not in speeds or not math.isfinite(speeds[i]) or speeds[i] <= 0 for i in gl):
         return gl, "same", None
     if max(speeds[i] for i in gl) < SAME_SPEED * min(speeds[i] for i in gl):
         return gl, "same", None     # #1760: cards within 5% of each other are the same card (two 5070 Ti read 1.2% apart on the clock): keep the order
@@ -279,11 +290,10 @@ def speed_stage_order(order: list[int], speeds: dict[int, float], vram_mib: "dic
 def from_legacy(gpu: Any, cards: list[dict], gpu_order: str | None = None, speed_order: bool = True) -> dict[int, str]:
     """Roles of an old "gpu" setting, for display: the LAST card of the engine's order is Main, earlier ones are Helpers, unlisted cards are Off.
     `gpu` None / "" / []: the recommendation (nothing was chosen)."""
-    items: list[int] = []
-    if isinstance(gpu, (list, tuple)):
-        items = [int(x) for x in gpu]
-    elif gpu is not None and str(gpu).strip() != "":
-        items = [int(x) for x in str(gpu).split(",") if x.strip() != ""]
+    try:
+        items = _int_list(gpu)
+    except ValueError:
+        items = []
     cs = {_idx(c): c for c in cards}
     items = [i for i in items if i in cs]
     if not items:
@@ -335,7 +345,7 @@ def warnings(roles: dict[int, str], cards: list[dict], *, spill_gb: float = 0.0,
 def spill_for(roles: dict[int, str], cards: list[dict], memory_gb: float | None, ram_gb: float | None) -> float:
     """About how many GB of the model would be read from the drive with the cards that are on (0 when unknown): gpu_fit's arithmetic, every
     extra card costing its own dense layers."""
-    if not memory_gb or not ram_gb:
+    if not memory_gb or not ram_gb or not math.isfinite(memory_gb) or not math.isfinite(ram_gb) or memory_gb <= 0 or ram_gb <= 0:
         return 0.0
     cs = {_idx(c): c for c in cards}
     on = [cs[i] for i in _on(roles) if i in cs and not _shares(cs[i])]
@@ -482,6 +492,17 @@ def _ordinals(value: str | None, indexes: list[int]) -> list[int] | None:
     return out
 
 
+def _canon_vendor(vendor: str | None) -> str | None:
+    v = str(vendor or "").strip().lower()
+    if v in ("amd", "hip", "rocm"):
+        return "amd"
+    if v in ("nvidia", "cuda"):
+        return "nvidia"
+    if v in ("intel", "sycl"):
+        return "intel"
+    return v or None
+
+
 def env_visible(indexes: list[int], vendor: str | None, environ: dict | None = None, *, alike: bool = False) -> list[int] | None:
     """The card numbers (the numbers `--gpu` takes) that CUDA_VISIBLE_DEVICES leaves visible (NVIDIA), or ROCR_VISIBLE_DEVICES and then HIP_VISIBLE_DEVICES (AMD); None when
     nothing restricts them or the list cannot be read (a UUID, or CUDA's own card order when the cards differ and CUDA_DEVICE_ORDER is not PCI_BUS_ID).
@@ -489,7 +510,8 @@ def env_visible(indexes: list[int], vendor: str | None, environ: dict | None = N
     import os
     env = os.environ if environ is None else environ
     cards = sorted(indexes)
-    if vendor == "amd":
+    v = _canon_vendor(vendor)
+    if v == "amd":
         seen: list[int] | None = None
         for name in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
             raw = env.get(name)
@@ -500,9 +522,9 @@ def env_visible(indexes: list[int], vendor: str | None, environ: dict | None = N
                 return None
             seen = got
         return seen
-    if vendor == "intel":
+    if v == "intel":
         return _ordinals(env.get("ZE_AFFINITY_MASK"), cards)
-    if vendor != "nvidia":
+    if v != "nvidia":
         return None
     raw = env.get("CUDA_VISIBLE_DEVICES")
     if raw is not None and raw.strip() and len(cards) > 1 and not alike and str(env.get("CUDA_DEVICE_ORDER") or "").strip().upper() != "PCI_BUS_ID":
@@ -512,10 +534,22 @@ def env_visible(indexes: list[int], vendor: str | None, environ: dict | None = N
 
 def visible_cards(cards: list[dict], vendor: str | None, environ: dict | None = None, keep: set[int] | frozenset[int] = frozenset()) -> list[dict]:
     """`cards` without the ones the environment hides (env_visible); a card in `keep` (named with --gpu, which the server sets the visibility from) stays."""
-    vis = env_visible([_idx(c) for c in cards], vendor, environ, alike=len({(str(c.get("name")), rnd_(_mem(c))) for c in cards}) <= 1)
+    target = _canon_vendor(vendor)
+    if target is None:
+        groups: dict[str | None, list[dict]] = {}
+        for c in cards:
+            groups.setdefault(_canon_vendor(c.get("vendor")), []).append(c)
+        vis_by_vendor = {
+            cv: (env_visible([_idx(x) for x in grp], cv, environ,
+                             alike=len({(str(x.get("name")), round(_mem(x))) for x in grp}) <= 1) if cv is not None else None)
+            for cv, grp in groups.items()
+        }
+        return [c for c in cards if (vis := vis_by_vendor[_canon_vendor(c.get("vendor"))]) is None or _idx(c) in vis or _idx(c) in keep]
+    same = [c for c in cards if _canon_vendor(c.get("vendor")) in (None, target)]
+    vis = env_visible([_idx(c) for c in same], target, environ, alike=len({(str(c.get("name")), round(_mem(c))) for c in same}) <= 1)
     if vis is None:
         return list(cards)
-    return [c for c in cards if _idx(c) in vis or _idx(c) in keep]
+    return [c for c in cards if _canon_vendor(c.get("vendor")) not in (None, target) or _idx(c) in vis or _idx(c) in keep]
 
 
 # ---- speed of each card (the same measure the engine orders a split by: multiprocessors x max clock) ------------------------------------
@@ -544,10 +578,16 @@ def nvidia_speeds(timeout: float = 20.0) -> dict[int, float]:
         env.pop("CUDA_VISIBLE_DEVICES", None)
         # stdin=DEVNULL (A9, measured): inside the app's MCP server (stdin and stdout are pipes to the host) this child ran into its 20 s limit with the parent's stdin and its answer was thrown away;
         # with no stdin it takes 0.05 s. It made the app's first read of the PC take 25 s instead of 4.
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env, stdin=subprocess.DEVNULL)
         out = {}
         for line in r.stdout.splitlines():
-            i, sm, khz = (int(x) for x in line.split())
+            parts = line.split()
+            if len(parts) != 3:
+                continue
+            try:
+                i, sm, khz = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
             if sm > 0 and khz > 0:
                 out[i] = float(sm) * float(khz)
         return out
@@ -555,12 +595,45 @@ def nvidia_speeds(timeout: float = 20.0) -> dict[int, float]:
         return {}
 
 
+def amd_speeds(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, float]:
+    """{HIP ordinal: SIMDs x max compute clock} from Linux ROCm KFD topology; {} when unavailable."""
+    import os
+    try:
+        nodes = sorted(int(n) for n in os.listdir(root) if n.isdigit())
+    except OSError:
+        return {}
+    out: dict[int, float] = {}
+    ordinal = 0
+    for n in nodes:
+        try:
+            props: dict[str, str] = {}
+            with open(os.path.join(root, str(n), "properties"), encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) == 2:
+                        props[parts[0]] = parts[1]
+            simd = int(props.get("simd_count", 0))
+            clk = int(props.get("max_engine_clk_fcompute", 0))
+        except (OSError, ValueError):
+            continue
+        if simd > 0:
+            if clk > 0:
+                out[ordinal] = float(simd) * float(clk)
+            ordinal += 1
+    return out
+
+
 def add_speeds(gpus: list[dict]) -> None:
-    """Puts "speed" on the NVIDIA cards of a hardware report (in place); a card it cannot measure keeps none."""
-    nv = [g for g in gpus if str(g.get("vendor")) == "nvidia"]
-    if not nv:
-        return
-    sp = nvidia_speeds()
-    for g in nv:
-        if g.get("index") in sp:
-            g["speed"] = sp[g["index"]]
+    """Puts "speed" on NVIDIA (CUDA) and AMD (Linux ROCm KFD) cards of a hardware report (in place); a card it cannot measure keeps none."""
+    nv = [g for g in gpus if _canon_vendor(g.get("vendor")) == "nvidia"]
+    if nv:
+        sp = nvidia_speeds()
+        for g in nv:
+            if g.get("index") is not None and _idx(g) in sp:
+                g["speed"] = sp[_idx(g)]
+    amd = [g for g in gpus if _canon_vendor(g.get("vendor")) == "amd"]
+    if amd:
+        sp = amd_speeds()
+        for g in amd:
+            if g.get("index") is not None and _idx(g) in sp:
+                g["speed"] = sp[_idx(g)]

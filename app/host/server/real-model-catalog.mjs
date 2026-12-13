@@ -3,7 +3,13 @@
  * engine is on), because these files are named without a hash. Models come from the Models screen of the native engine, which pins them.
  * Never relabel these as demo weights.
  */
-export const REAL_VARIANTS = [
+function deepFreeze(value) {
+  if (!value || typeof value !== 'object') return value;
+  for (const v of Object.values(value)) deepFreeze(v);
+  return Object.freeze(value);
+}
+
+export const REAL_VARIANTS = deepFreeze([
   {
     id: 'qwen2.5-0.5b-q4km',
     name: 'Starter',
@@ -139,5 +145,4 @@ export const REAL_VARIANTS = [
       bytes: 12_890_000_000,
     },
   },
-];
-
+]);

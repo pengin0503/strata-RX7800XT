@@ -10,7 +10,8 @@
  *   made (exFAT, FAT, a network share) the models simply go in `<data>/models`.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, parse, resolve } from 'node:path';
 
@@ -35,7 +36,13 @@ export function libraryFolderFromPick(picked) {
 /** Make a folder the person asked for; a refusal of the disk is said in words. */
 export function makeFolder(path) {
   try { mkdirSync(path, { recursive: true }); }
-  catch (error) { throw new Error(`Strata could not create ${path} (${error.code === 'EACCES' || error.code === 'EPERM' ? 'access was denied' : error.code === 'ENOSPC' ? 'the drive is full' : error.message}). Choose another folder.`); }
+  catch (error) {
+    const reason = error.code === 'EACCES' || error.code === 'EPERM' ? 'access was denied'
+      : error.code === 'EROFS' ? 'the drive is read-only'
+      : error.code === 'ENOSPC' ? 'the drive is full'
+      : error.message;
+    throw new Error(`Strata could not create ${path} (${reason}). Choose another folder.`);
+  }
   return path;
 }
 
@@ -51,7 +58,7 @@ export function alignModels(data, library, { link = symlinkSync } = {}) {
 
 
 function readSettings(file) {
-  try { const parsed = JSON.parse(readFileSync(file, 'utf8').replace(/^﻿/, '')); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}; } catch { return {}; }
+  try { const parsed = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}; } catch { return {}; }
 }
 
 /** The data folder a settings file names and when it was last changed (`data_dir_at`, seconds; the file's own time for a file that has none). */
@@ -75,18 +82,26 @@ export function terminalSettingsFile(env = process.env, platform = process.platf
  *  throws: the folder still works for the app, only the Terminal and the installer's own check lose the shared setting. */
 export function rememberDataFolder(file, folder, at = Date.now() / 1000, touch = false) {
   if (!file || !folder) return false;
+  let temp = null;
   try {
     const current = readSettings(file);
     if (current.data_dir === folder && !touch) return false;
+    const stamp = Number.isFinite(at) && at > 0 ? at : Date.now() / 1000;
     mkdirSync(dirname(file), { recursive: true });
-    const temp = `${file}.${process.pid}.tmp`;
-    writeFileSync(temp, JSON.stringify({ ...current, data_dir: folder, data_dir_at: at }, null, 1) + '\n', { mode: 0o600 });
+    temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    writeFileSync(temp, JSON.stringify({ ...current, data_dir: folder, data_dir_at: stamp }, null, 1) + '\n', { mode: 0o600 });
     renameSync(temp, file);
+    temp = null;
     return true;
-  } catch { return false; }
+  } catch {
+    if (temp) { try { unlinkSync(temp); } catch { /* best-effort cleanup */ } }
+    return false;
+  }
 }
 
-const same = (a, b) => resolve(a).toLowerCase() === resolve(b).toLowerCase();
+const same = (a, b) => (process.platform === 'win32' || process.platform === 'darwin'
+  ? resolve(a).toLowerCase() === resolve(b).toLowerCase()
+  : resolve(a) === resolve(b));
 
 /**
  * One models folder for the app and the Terminal. The app keeps its choice in its own settings file (`appFile`), the Terminal in `terminalFile`;

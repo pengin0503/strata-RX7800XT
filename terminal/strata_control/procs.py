@@ -21,10 +21,13 @@ from __future__ import annotations
 
 from strata_control.private_files import private_mkdir as _private_mkdir
 import json
+import math
 import os
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,7 +78,10 @@ def start_token(pid: int) -> str | None:
                              timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    return None if not out or out.endswith("Z") else "s:" + out.rsplit(None, 1)[0]
+    parts = out.rsplit(None, 1) if out else []
+    if len(parts) < 2 or "Z" in parts[1]:
+        return None
+    return "s:" + parts[0]
 
 
 def started_epoch(pid: int) -> float | None:
@@ -95,9 +101,16 @@ def started_epoch(pid: int) -> float | None:
     if sys.platform.startswith("linux"):
         token = start_token(pid)
         try:
-            boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
-            return boot + int(token[2:]) / os.sysconf("SC_CLK_TCK") if token else None
-        except (OSError, ValueError, StopIteration):
+            boot = next(
+                int(line.split()[1])
+                for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.startswith("btime ")
+            )
+            clk = os.sysconf("SC_CLK_TCK")
+            if not token or clk <= 0:
+                return None
+            return boot + int(token[2:]) / clk
+        except (OSError, ValueError, StopIteration, ZeroDivisionError):
             return None
     return None
 
@@ -215,9 +228,27 @@ def write_record(pid: int, role: str, *, profile: str | None = None, cmd: list[s
                   "profile": profile, "parent": {"pid": parent_pid, "token": parent_token},
                   "written_at": time.time()}
         path = procs_dir() / f"{pid}.json"
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(record), encoding="utf-8")
-        _atomic_mod.replace(tmp, path)
+        payload = json.dumps(record, allow_nan=False).encode("utf-8")
+        fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{pid}-", suffix=".tmp")
+        fd_owned = True
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                fd_owned = False
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _atomic_mod.replace(temp_name, path)
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
         return token
     except (OSError, ValueError):
         return None
@@ -238,7 +269,8 @@ def drop_record(pid: int, token: str | None = None) -> None:
 
 def _load(path: Path) -> dict | None:
     try:
-        if path.stat().st_size > 16 * 1024:
+        details = path.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_size > 16 * 1024:
             return None
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -323,7 +355,10 @@ def end_one(record: dict, *, grace: float = 8.0, settle: float = 10.0, say=None)
             _signal_verified(record, signal.SIGKILL)
     else:
         if is_same(pid, record["token"], record["cmd"]):
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)      # one PID, verified just above
+            try:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=10)      # one PID, verified just above
+            except (OSError, subprocess.SubprocessError):
+                pass
     started = time.monotonic()
     deadline = started + settle
     told = 0
@@ -342,7 +377,12 @@ def end_one(record: dict, *, grace: float = 8.0, settle: float = 10.0, say=None)
 def end_leftovers(profile: str | None = None, *, grace: float = 8.0, settle: float = 10.0, say=None) -> dict:
     """End every verified leftover (children first: a record whose parent is itself a leftover goes last)."""
     to_end, unverifiable = leftovers(profile)
-    children_first = sorted(to_end, key=lambda r: r["written_at"], reverse=True)
+    def _written_at(rec: dict) -> float:
+        val = rec.get("written_at")
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            return float(val)
+        return 0.0
+    children_first = sorted(to_end, key=_written_at, reverse=True)
     result = {"ended": [], "gone": [], "stuck": [], "unverifiable": [
         {"pid": r["pid"], "role": r.get("role")} for r in unverifiable]}
     for record in children_first:

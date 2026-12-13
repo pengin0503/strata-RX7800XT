@@ -37,6 +37,9 @@ _BARE_URL_RE = re.compile(r"(https?://[^\s<>)\]]+)")
 _PATH_RE = re.compile(r"([A-Za-z]:\\[^\s\"'<>|]+|(?<![A-Za-z0-9_])(?:\.{1,2}/|/)[A-Za-z0-9_./\-]+)")
 _TEMPLATE_VAR_RE = re.compile(r"(\{\{[^{}]+\}\}|\$\{[^{}]+\})")
 _SENTINEL_RE = re.compile(r'<x id="(\d+)"/>')
+_SENTINEL_SPLIT_RE = re.compile(r'(<x id="\d+"/>)')
+_DIGIT_DOT_RE = re.compile(r"\d\.$")
+_FENCE_OPEN_RE = re.compile(r"(^|\n)(```|~~~)")
 
 _BYPASS_JA_TRIGGERS = (
     "翻訳して", "英訳", "和訳", "敬語", "ビジネスメール", "お詫びメール", "稟議",
@@ -118,7 +121,7 @@ def translate_with_protection(
     if ok:
         return restored
 
-    parts = re.split(r'(<x id="\d+"/>)', protected.masked)
+    parts = _SENTINEL_SPLIT_RE.split(protected.masked)
     rebuilt: List[str] = []
     for part in parts:
         m = _SENTINEL_RE.fullmatch(part)
@@ -150,7 +153,8 @@ def build_pfml3_prompt(
         chunks.append(f"<|plamo:tag|>context<|plamo:msg|>{context}")
 
     src_key = f"<|plamo:key|>lang<|plamo:val|>{source_lang}" if source_lang else ""
-    for prev_src, prev_tgt in history[-max_history:]:
+    recent_history = history[-max_history:] if max_history > 0 else ()
+    for prev_src, prev_tgt in recent_history:
         chunks.append(f"<|plamo:tag|>input{src_key}<|plamo:msg|>{prev_src}")
         chunks.append(f"<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{target_lang}<|plamo:msg|>{prev_tgt}")
 
@@ -231,7 +235,7 @@ class StreamingMarkdownTranslatorFSM:
             lower = stripped.lower()
             if any(lower.endswith(ab) for ab in _ABBREV_ENDINGS):
                 return False
-            if re.search(r"\d\.$", stripped):
+            if _DIGIT_DOT_RE.search(stripped):
                 return False
             return True
         if not self._emitted_first_prose and len(stripped.split()) >= self._eager_first_words:
@@ -243,32 +247,37 @@ class StreamingMarkdownTranslatorFSM:
         out: List[str] = []
         self._buf += token
 
-        if self._in_fence is None:
-            m = re.search(r"(^|\n)(```|~~~)", self._buf)
-            if m:
-                prefix = self._buf[: m.start(2)]
-                fence_part = self._buf[m.start(2) :]
-                if prefix:
-                    out.append(translate_with_protection(prefix, self._translate))
+        while self._buf:
+            if self._in_fence is None:
+                m = _FENCE_OPEN_RE.search(self._buf)
+                if m:
+                    prefix = self._buf[: m.start(2)]
+                    fence = m.group(2)
+                    rest = self._buf[m.end(2) :]
+                    if prefix:
+                        out.append(translate_with_protection(prefix, self._translate))
+                        self._emitted_first_prose = True
+                    self._in_fence = fence
+                    out.append(fence)
+                    self._buf = rest
+                    continue
+                if self._is_sentence_boundary(self._buf):
+                    out.append(translate_with_protection(self._buf, self._translate))
                     self._emitted_first_prose = True
-                self._in_fence = m.group(2)
-                self._buf = ""
-                out.append(fence_part)
-                return out
-            if self._is_sentence_boundary(self._buf):
-                out.append(translate_with_protection(self._buf, self._translate))
-                self._emitted_first_prose = True
-                self._buf = ""
-        else:
-            if self._in_fence in self._buf:
-                idx = self._buf.index(self._in_fence) + len(self._in_fence)
-                out.append(self._buf[:idx])
-                self._buf = self._buf[idx:]
-                self._in_fence = None
-            elif len(self._buf) > 4:
-                flush_len = len(self._buf) - 3
-                out.append(self._buf[:flush_len])
-                self._buf = self._buf[flush_len:]
+                    self._buf = ""
+                break
+            else:
+                if self._in_fence in self._buf:
+                    idx = self._buf.index(self._in_fence) + len(self._in_fence)
+                    out.append(self._buf[:idx])
+                    self._buf = self._buf[idx:]
+                    self._in_fence = None
+                    continue
+                if len(self._buf) > 4:
+                    flush_len = len(self._buf) - 3
+                    out.append(self._buf[:flush_len])
+                    self._buf = self._buf[flush_len:]
+                break
         return out
 
     def flush(self) -> List[str]:

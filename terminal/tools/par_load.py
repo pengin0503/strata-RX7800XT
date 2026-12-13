@@ -23,7 +23,7 @@ Labelling for the paired analysis (tools/par_analyze.py): --arm A|B --pair N --l
 `blocks` list holds one entry per (workload, level) with the headline metrics.  See Desktop 30thOctober results/par/HARNESS.md.
 Prompts are deterministic from --seed and carry a unique nonce, so the prompt cache cannot help unless W6 asks for a shared prefix.
 """
-import argparse, http.client, json, os, platform, random, statistics, sys, threading, time, urllib.parse, urllib.request
+import argparse, collections, http.client, json, math, os, platform, random, statistics, sys, threading, time, urllib.parse, urllib.request
 
 HARNESS_VERSION = "1.0"
 WORDS = ("time year people way day man thing woman life child world school state family student group country problem hand "
@@ -53,6 +53,7 @@ class Prompter:
         self.tok_per_word = (calib or {}).get("tok_per_word")
         self.overhead = (calib or {}).get("overhead", 40)
         self.calib = calib or {}
+        self._lock = threading.Lock()
 
     def words(self, n, rng):
         return " ".join(rng.choice(WORDS) for _ in range(n))
@@ -63,18 +64,21 @@ class Prompter:
     def calibrate(self):
         if self.tok_per_word:
             return
-        n = 1500
-        text = "[calibration] " + self.body_text("calib", n) + "\nSay ok."
-        u = chat_once(self.url, self.key, self.model, text, 1, self.think)
-        pt = u.get("usage", {}).get("prompt_tokens")
-        if not pt:
-            self.tok_per_word, self.overhead = 1.3, 40            # server gave no usage: a guess, the ledger says so
-            self.calib = {"tok_per_word": 1.3, "overhead": 40, "guess": True}
-            return
-        # prompt = template overhead (about 25-40 tokens) + n words; assume the overhead is the same as the tail
-        self.overhead = 40
-        self.tok_per_word = max(0.5, (pt - self.overhead) / n)
-        self.calib = {"tok_per_word": self.tok_per_word, "overhead": self.overhead, "probe_prompt_tokens": pt, "probe_words": n}
+        with self._lock:
+            if self.tok_per_word:
+                return
+            n = 1500
+            text = "[calibration] " + self.body_text("calib", n) + "\nSay ok."
+            u = chat_once(self.url, self.key, self.model, text, 1, self.think)
+            pt = (u.get("usage") or {}).get("prompt_tokens")
+            if not pt:
+                self.tok_per_word, self.overhead = 1.3, 40        # server gave no usage: a guess, the ledger says so
+                self.calib = {"tok_per_word": 1.3, "overhead": 40, "guess": True}
+                return
+            # prompt = template overhead (about 25-40 tokens) + n words; assume the overhead is the same as the tail
+            self.overhead = 40
+            self.tok_per_word = max(0.5, (pt - self.overhead) / n)
+            self.calib = {"tok_per_word": self.tok_per_word, "overhead": self.overhead, "probe_prompt_tokens": pt, "probe_words": n}
 
     def make(self, key, target_tokens, prefix=None, share=0.0, tail="Now write a long, detailed essay about "):
         """A prompt of ~target_tokens.  With prefix (a stable string) and share: the first share*target tokens are
@@ -121,11 +125,18 @@ def _body(model, text, max_tokens, think, stream, extra=None):
 def chat_once(url, key, model, text, max_tokens, think):
     c, base = _conn(url)
     h = {"Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})}
-    c.request("POST", base + "/v1/chat/completions", json.dumps(_body(model, text, max_tokens, think, False)), h)
-    r = c.getresponse()
-    d = json.loads(r.read() or b"{}")
-    c.close()
-    return d
+    try:
+        c.request("POST", base + "/v1/chat/completions", json.dumps(_body(model, text, max_tokens, think, False)), h)
+        r = c.getresponse()
+        raw = r.read() or b"{}"
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return {}
+    except (OSError, http.client.HTTPException):
+        return {}
+    finally:
+        c.close()
 
 
 def stream_request(url, key, model, text, max_tokens, think, sched_t0, extra=None, keep_times=False, keep_text=False):
@@ -139,6 +150,7 @@ def stream_request(url, key, model, text, max_tokens, think, sched_t0, extra=Non
     rec["t_send"] = time.perf_counter()
     last = None
     sse_tokens = 0
+    c = None
     try:
         c, base = _conn(url)
         h = {"Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})}
@@ -196,9 +208,11 @@ def stream_request(url, key, model, text, max_tokens, think, sched_t0, extra=Non
                     rec["tokens_source"] = "usage"
                 if j.get("timings"):
                     rec["timings"] = j["timings"]
-        c.close()
     except Exception as e:  # noqa: BLE001
         rec["err"] = repr(e)[:300]
+    finally:
+        if c is not None:
+            c.close()
     rec["t_end"] = time.perf_counter()
     if rec["completion_tokens"] is None:
         rec["completion_tokens"] = sse_tokens
@@ -229,9 +243,10 @@ def finish_record(rec, t0):
 
 # --------------------------------------------------------------------------------------------------------- aggregates
 def pct(v, p):
-    v = sorted(x for x in v if x is not None)
+    v = sorted(x for x in v if x is not None and math.isfinite(x))
     if not v:
         return None
+    p = min(1.0, max(0.0, p))
     k = (len(v) - 1) * p
     lo = int(k)
     hi = min(lo + 1, len(v) - 1)
@@ -268,10 +283,10 @@ class Ctx:
         self.a, self.p = a, prompter
 
 
-def closed_loop(ctx, level, n_requests, make_job, label):
+def closed_loop(ctx, level, n_requests, make_job, label=None):
     """level concurrent clients pull jobs 0..n_requests-1 from one queue; the window is first submit -> last end."""
     a = ctx.a
-    jobs = list(range(n_requests))
+    jobs = collections.deque(range(n_requests))
     lock = threading.Lock()
     recs = [None] * n_requests
     t0 = time.perf_counter()
@@ -281,7 +296,7 @@ def closed_loop(ctx, level, n_requests, make_job, label):
             with lock:
                 if not jobs:
                     return
-                i = jobs.pop(0)
+                i = jobs.popleft()
             text, mt, extra = make_job(i)
             recs[i] = stream_request(a.url, a.key, a.model, text, mt, a.think, time.perf_counter(), extra, a.keep_times, a.keep_text)
 
@@ -290,8 +305,8 @@ def closed_loop(ctx, level, n_requests, make_job, label):
         t.start()
     for t in th:
         t.join()
-    t1 = max(r["t_end"] for r in recs)
-    fr = [finish_record(r, t0) for r in recs]
+    t1 = max((r["t_end"] for r in recs if r is not None), default=t0)
+    fr = [finish_record(r, t0) for r in recs if r is not None]
     return fr, t1 - t0
 
 
@@ -315,7 +330,7 @@ def run_closed(ctx, wl, levels):
         for i, r in enumerate(fr):
             r.update({"workload": wl, "level": c, "idx": i})
         allreq += fr
-        print(f"{wl} c={c}: {agg['tokens']} tokens / {wall:.1f}s = {agg['agg_tps']:.1f} tok/s  ttft p50/p95 "
+        print(f"{wl} c={c}: {agg['tokens']} tokens / {wall:.1f}s = {fmt(agg['agg_tps'], 1)} tok/s  ttft p50/p95 "
               f"{fmt(agg['ttft_p50'])}/{fmt(agg['ttft_p95'])}  tpot p50 {fmt(agg['tpot_p50'], 4)}  max_gap p95 {fmt(agg['max_gap_p95'])}"
               f"  err {agg['errors']}", flush=True)
     return blocks, allreq
@@ -336,7 +351,7 @@ def run_w4(ctx, levels):
             t0 = time.perf_counter()
 
             def dec(i):
-                res[("d", i)] = stream_request(a.url, a.key, a.model, ctx.p.make(f"{tag}-d{i}", a.prompt_tokens), a.decoder_tokens, a.think, time.perf_counter(), None, a.keep_times or True)
+                res[("d", i)] = stream_request(a.url, a.key, a.model, ctx.p.make(f"{tag}-d{i}", a.prompt_tokens), a.decoder_tokens, a.think, time.perf_counter(), None, True)
 
             def joiner():
                 time.sleep(a.joiner_at)
@@ -347,7 +362,7 @@ def run_w4(ctx, levels):
                 t.start()
             for t in th:
                 t.join()
-            wall = max(r["t_end"] for r in res.values()) - t0
+            wall = max((r["t_end"] for r in res.values()), default=t0) - t0
             fr = {k: finish_record(r, t0) for k, r in res.items()}
             j = fr[("j", 0)]
             ts_j = j["t_send"]
@@ -357,14 +372,15 @@ def run_w4(ctx, levels):
             for (k, i), r in fr.items():
                 if k != "d":
                     continue
-                ct = [x for x in r.get("chunk_t", [])]
+                ct = r.get("chunk_t", ())
                 for x, y in zip(ct, ct[1:]):
                     if y >= ts_j and x <= te_j + 1.0:
                         gaps.append(y - x)
             agg = aggregate(list(fr.values()), wall)
             allreq += [dict(r, workload="w4", level=c, round=rd, role=k[0]) for k, r in fr.items()]
-            for r in allreq[-len(fr):]:
-                r.pop("chunk_t", None) if not a.keep_times else None
+            if not a.keep_times:
+                for r in allreq[-len(fr):]:
+                    r.pop("chunk_t", None)
             decs = [r for k, r in fr.items() if k[0] == "d"]
             agg.update({"workload": "w4", "level": c, "mode": "closed", "round": rd, "joiner_tokens": a.joiner_tokens,
                         "joiner_ttft": j["ttft"], "joiner_prompt_tokens": j["prompt_tokens"],
@@ -400,7 +416,7 @@ def run_w6(ctx, levels):
             for i, r in enumerate(fr):
                 r.update({"workload": "w6", "level": c, "share": share, "idx": i})
             allreq += fr
-            print(f"w6 c={c} share={share}: {fmt(agg['agg_tps'], 1)} tok/s ttft p50 {fmt(agg['ttft_p50'])} cached mean {agg['cached_tokens_mean']:.0f}", flush=True)
+            print(f"w6 c={c} share={share}: {fmt(agg['agg_tps'], 1)} tok/s ttft p50 {fmt(agg['ttft_p50'])} cached mean {fmt(agg['cached_tokens_mean'], 0)}", flush=True)
     return blocks, allreq
 
 
@@ -410,6 +426,8 @@ def run_open(ctx, wl, rates):
     a = ctx.a
     blocks, allreq = [], []
     for rate in rates:
+        if not math.isfinite(rate) or rate <= 0:
+            raise SystemExit(f"--open-rates must be positive finite numbers, got {rate!r}")
         rng = random.Random(f"{a.seed}/open/{rate}")
         sched, t = [], 0.0
         while True:
@@ -448,9 +466,9 @@ def run_open(ctx, wl, rates):
         # tokens finished inside the arrival window over that window; the drain is reported separately
         inwin = [r for r in fr if r["t_end"] <= a.duration]
         agg = aggregate(fr, window, slo)
-        agg["tps_in_window"] = sum(r["completion_tokens"] or 0 for r in inwin if not r["err"]) / a.duration
+        agg["tps_in_window"] = (sum(r["completion_tokens"] or 0 for r in inwin if not r["err"]) / a.duration) if a.duration > 0 else None
         agg.update({"workload": wl, "mode": "open", "offered_rate": rate, "offered_requests": len(sched), "unfinished": unfinished,
-                    "duration": a.duration, "drain_s": a.drain_s, "achieved_rate": len(inwin) / a.duration,
+                    "duration": a.duration, "drain_s": a.drain_s, "achieved_rate": (len(inwin) / a.duration) if a.duration > 0 else None,
                     "slo_pass_frac": (agg.get("slo_pass", 0) / len(sched)) if sched else None})
         blocks.append(agg)
         allreq += [dict(r, workload=wl, offered_rate=rate, idx=i) for i, r in enumerate(fr)]
@@ -510,7 +528,8 @@ def main(argv=None):
     levels = [1] if a.workload == "w1" else [int(x) for x in a.conc.split(",")]
     calib = None
     if a.calib and os.path.exists(a.calib):
-        calib = json.load(open(a.calib)).get("calibration")
+        with open(a.calib, encoding="utf-8") as fh:
+            calib = json.load(fh).get("calibration")
     p = Prompter(a.url, a.key, a.model, a.seed, a.think, calib)
     ctx = Ctx(a, p)
     status0 = get_json(a.url + "/v1/status")
@@ -526,7 +545,8 @@ def main(argv=None):
     status1 = get_json(a.url + "/v1/status")
     settings = None
     if a.settings and os.path.exists(a.settings):
-        settings = open(a.settings, errors="replace").read()[:20000]
+        with open(a.settings, encoding="utf-8", errors="replace") as fh:
+            settings = fh.read()[:20000]
     for b in blocks:
         b.update({"arm": a.arm, "pair": a.pair, "label": a.label})
     invalid = sum(b.get("invalid_token_source", 0) for b in blocks)
@@ -534,8 +554,19 @@ def main(argv=None):
               "args": {k: v for k, v in vars(a).items() if k != "key"}, "calibration": p.calib, "valid": invalid == 0,
               "invalid_reason": None if invalid == 0 else f"{invalid} requests without server usage: token counts are SSE chunks",
               "status_before": status0, "status_after": status1, "settings": settings, "blocks": blocks, "requests": reqs}
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    json.dump(ledger, open(a.out, "w"), indent=1)
+    out_path = os.path.abspath(a.out)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp_path = f"{out_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(ledger, fh, indent=1)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     print("ledger:", a.out, "valid" if invalid == 0 else "INVALID (no usage)")
     return 0 if invalid == 0 and all(b["errors"] == 0 for b in blocks) else 1
 

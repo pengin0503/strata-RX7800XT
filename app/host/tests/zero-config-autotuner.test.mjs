@@ -41,14 +41,26 @@ test("resolveDynamicContext expands silently across 0-SSD tiers and fails safe o
   assert.equal(grow.activeCtx, 32768);
   assert.equal(grow.autoExpanded, true);
 
+  assert.equal(OS_PROFILES.windows_11_wddm.safeCeilingMib, 14336);
+  assert.equal(OS_PROFILES.ubuntu_2404_display.safeCeilingMib, 14848);
+  assert.equal(OS_PROFILES.ubuntu_2404_headless.safeCeilingMib, 15360);
+
   const winCap = resolveDynamicContext({
     usedTokens: 220000,
     currentCtx: 65536,
     osProfile: "windows_11_wddm",
   });
-  assert.equal(winCap.activeCtx, 196608);
-  assert.equal(winCap.maxCtx, 196608);
+  assert.equal(winCap.activeCtx, 131072);
+  assert.equal(winCap.maxCtx, 131072);
   assert.equal(winCap.vramBudgetMib, 14848);
+
+  const displayCap = resolveDynamicContext({
+    usedTokens: 220000,
+    currentCtx: 65536,
+    osProfile: "ubuntu_2404_display",
+  });
+  assert.equal(displayCap.activeCtx, 196608);
+  assert.equal(displayCap.maxCtx, 196608);
 
   const unknownProfile = resolveDynamicContext({
     usedTokens: 220000,
@@ -57,7 +69,17 @@ test("resolveDynamicContext expands silently across 0-SSD tiers and fails safe o
   });
   assert.equal(unknownProfile.osProfile, "windows_11_wddm");
   assert.equal(unknownProfile.vramBudgetMib, 14848);
-  assert.equal(unknownProfile.activeCtx, 196608);
+  assert.equal(unknownProfile.activeCtx, 131072);
+
+  for (const protoKey of ["toString", "constructor"]) {
+    const protoProfile = resolveDynamicContext({
+      usedTokens: 220000,
+      currentCtx: 65536,
+      osProfile: protoKey,
+    });
+    assert.equal(protoProfile.osProfile, "windows_11_wddm");
+    assert.equal(protoProfile.maxCtx, 131072);
+  }
 });
 
 test("resolveBatchSizes scales n_batch and n_ubatch with prompt length", () => {
@@ -130,7 +152,7 @@ test("applyManualAutoTuneOverrides clamps Dual-OS bounds and resists NaN/Infinit
   assert.equal(overridden.isOverridden, true);
   assert.equal(overridden.osProfile, "windows_11_wddm");
   assert.equal(overridden.vramBudgetMib, 14848);
-  assert.equal(overridden.nCtx, 196608);
+  assert.equal(overridden.nCtx, 131072);
   assert.equal(overridden.draftN, 6);
   assert.equal(overridden.temperature, 0.9);
 
@@ -138,9 +160,63 @@ test("applyManualAutoTuneOverrides clamps Dual-OS bounds and resists NaN/Infinit
     temperature: Number.NaN,
     nCtx: Number.POSITIVE_INFINITY,
     draftN: Number.NaN,
+    osProfile: "constructor",
   });
   assert.equal(malformed.isOverridden, false);
   assert.equal(malformed.temperature, base.temperature);
   assert.equal(malformed.nCtx, base.nCtx);
   assert.equal(malformed.draftN, base.draftN);
+
+  const coerced = applyManualAutoTuneOverrides(base, {
+    temperature: "",
+    nCtx: null,
+    draftN: false,
+  });
+  assert.equal(coerced.isOverridden, false);
+  assert.equal(coerced.temperature, base.temperature);
+  assert.equal(coerced.nCtx, base.nCtx);
+  assert.equal(coerced.draftN, base.draftN);
+});
+
+test("strict isNumericInput rejects Infinity, boolean, whitespace-only, array, and Symbol without coercing or throwing", () => {
+  const base = computeZeroConfigAutoTune({
+    promptText: "Debug HIP kernel",
+    usedTokens: 4000,
+    osProfile: "ubuntu_2404_headless",
+  });
+
+  const invalidInputs = [Infinity, -Infinity, true, false, "   ", [], Symbol("x")];
+  for (const bad of invalidInputs) {
+    const overridden = applyManualAutoTuneOverrides(base, {
+      temperature: bad,
+      nCtx: bad,
+      draftN: bad,
+    });
+    assert.equal(overridden.isOverridden, false);
+    assert.equal(overridden.temperature, base.temperature);
+    assert.equal(overridden.nCtx, base.nCtx);
+    assert.equal(overridden.draftN, base.draftN);
+
+    const dyn = resolveDynamicContext({
+      usedTokens: bad,
+      currentCtx: bad,
+      growThresholdRatio: bad,
+    });
+    assert.equal(dyn.activeCtx, 8192);
+    assert.equal(dyn.autoExpanded, false);
+
+    assert.deepEqual(resolveBatchSizes(bad), { nBatch: 512, nUbatch: 256 });
+
+    const draft = resolveAdaptiveDraftN({
+      observedAcceptanceRate: bad,
+      previousEwma: bad,
+      alpha: bad,
+    });
+    assert.equal(draft.ewmaAcceptanceRate, 0.65);
+    assert.equal(draft.draftN, 5);
+
+    const ring = computeContextRingState({ usedTokens: bad, autoTune: base, radius: bad });
+    assert.equal(ring.usedTokens, 0);
+    assert.equal(ring.radius, 8);
+  }
 });

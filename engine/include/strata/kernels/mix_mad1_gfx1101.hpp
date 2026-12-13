@@ -92,14 +92,54 @@ void mix_swiglu_mul_f32(
     int n,
     void* stream);
 
-/// Add gated shared expert output into routed MoE output:
-/// y[i] = routed[i] + sigmoid(sg[0]) * shared[i].
-void mix_moe_add_shared_f32(
-    const float* d_routed,
-    const float* d_shared,
-    const float* d_sg,
-    float* d_y,
-    int n,
+/// Wave 8B: Fused SwiGLU + FWHT128 for batched shared expert [T, K] (K % 128 == 0).
+void mix_swiglu_fwht128_batch_f32(
+    const float* d_gate,
+    const float* d_up,
+    float* d_out_rot,
+    int T,
+    int K,
+    void* stream);
+
+/// Wave 9A: Fused SwiGLU + FWHT128 directly to FP16 [T, K] for prefill shared expert.
+void mix_swiglu_fwht128_batch_f16(
+    const float* d_gate,
+    const float* d_up,
+    uint16_t* d_out_rot_f16,
+    int T,
+    int K,
+    void* stream);
+
+/// Wave 9A: Fused FWHT128 + FP16 conversion (optionally also writing FP32 d_x_rot if non-null).
+void mix_fwht128_batch_to_f16(
+    const float* d_x,
+    float* d_x_rot_f32,
+    uint16_t* d_x_rot_f16,
+    int T,
+    int K,
+    void* stream);
+
+/// Wave 9A: Fused gather_rows + FP32->FP16 for MoE prefill input (eliminates p_moe_in FP32 round-trip).
+void mix_gather_rows_f32_to_f16(
+    const float* d_src,
+    const int* d_idx,
+    uint16_t* d_dst_f16,
+    int M,
+    int D,
+    void* stream);
+
+/// Wave 8B: Fused GDN (a, b) FP32 GEMV + softplus/sigmoid gate/beta computation (-30 dispatches/round).
+void mix_gdn_ab_gates_batch_f32(
+    const float* d_w_a,
+    const float* d_w_b,
+    const float* d_x,
+    const float* d_dt_bias,
+    const float* d_ssm_a,
+    float* d_gate,
+    float* d_beta,
+    int T,
+    int hv,
+    int K,
     void* stream);
 
 /// Fused routed + gated shared expert merge directly into HC residual streams:
@@ -264,6 +304,35 @@ struct Mix1DedupPlan {
 /// Deduplicates experts shared across verify tokens so each unique expert's gate_up and down
 /// weights are loaded and decoded ONCE, writing per-slot down outputs to d_down_tmp[M, n_embd].
 /// Follow with mix_moe_combine_shared_hc_inject_batch_f32 for bit-exact weighted sum + HC inject.
+void mix_mad1_moe_topk_dedup_gate_up_batch_f32(
+    const Mix1ExpertDesc* d_gate_up_table,
+    const int32_t* d_top_ids,
+    const float* d_x,
+    float* d_x_rot,
+    float* d_gu,
+    Mix1DedupPlan* d_plan,
+    int T,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+void mix_mad1_moe_topk_dedup_down_batch_f32(
+    const Mix1ExpertDesc* d_down_table,
+    const float* d_gu,
+    float* d_h_rot,
+    float* d_down_tmp,
+    const Mix1DedupPlan* d_plan,
+    int T,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
 void mix_mad1_moe_topk_dedup_batch_f32(
     const Mix1ExpertDesc* d_gate_up_table,
     const Mix1ExpertDesc* d_down_table,
@@ -330,22 +399,6 @@ void mix_gdn_gates_f32(
     int T,
     void* stream);
 
-/// Dequantize a MIX1 v1 mix.mad1 matrix [N, K] (u2/u3/u4/u5) into row-major BF16 [N, K] for WMMA GEMM prefill.
-void mix_mad1_dequant_to_bf16_f32(
-    const uint8_t* d_codes,
-    const void* d_scale,
-    uint16_t* d_w_bf16,
-    int N,
-    int K,
-    int bits,
-    bool group_bf16_scale,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream);
-
-/// Convert float32 buffer [n] to BF16 [n] (round-to-nearest-even).
-void mix_f32_to_bf16_f32(const float* d_in, uint16_t* d_out, int n, void* stream);
-
 /// Dequantize a MIX1 v1 mix.mad1 matrix [N, K] (u2/u3/u4/u5) into row-major FP16 [N, K] for RDNA3 WMMA GEMM.
 void mix_mad1_dequant_to_f16_f32(
     const uint8_t* d_codes,
@@ -383,19 +436,6 @@ struct alignas(8) Mix1PrefillTask {
     int32_t offset;    // start slot in gathered [M_slots, dim]
 };
 
-/// Single-launch load-balanced grouped MoE projection for batched prefill.
-void mix_mad1_moe_prefill_tasks_f32(
-    const Mix1ExpertDesc* d_table,
-    const Mix1PrefillTask* d_tasks,
-    int n_tasks,
-    const float* d_in,
-    float* d_out,
-    int N_out,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream);
-
 /// Gather rows from src[*, dim] into dst[count, dim] using device indices d_idx[count].
 void mix_gather_rows_f32(const float* d_src, const int32_t* d_idx, float* d_dst, int count, int dim, void* stream);
 
@@ -407,20 +447,6 @@ void mix_scatter_add_weighted_f32(
     float* d_dst,
     int count,
     int dim,
-    void* stream);
-
-/// Single-launch grouped MoE projection for batched prefill (replaces 256 serial GEMM launches/layer).
-/// d_exp_off[n_exp + 1] gives the contiguous range [eo, eo+cnt) in d_in[M_slots, K] -> d_out[M_slots, N_out].
-void mix_mad1_moe_prefill_grouped_f32(
-    const Mix1ExpertDesc* d_table,
-    const int32_t* d_exp_off,
-    const float* d_in,
-    float* d_out,
-    int n_exp,
-    int N_out,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b,
     void* stream);
 
 /// Fused SwiGLU + FWHT128 on [count, 2*n_ff] -> [count, n_ff] (for batched prefill MoE).
@@ -439,7 +465,7 @@ void mix_quantize_i8_to_q4_indexed_f32(
     void* stream);
 
 /// Remap a single device argmax index in [0..N_sub-1] back to the full vocabulary ID via d_row_ids.
-void mix_remap_token_id_f32(int32_t* d_arg, const int32_t* d_row_ids, void* stream);
+void mix_remap_token_id_f32(int32_t* d_arg, const int32_t* d_row_ids, int N_sub, void* stream);
 
 /// Broadcast add for MTP: R[t][c][d] = h2[t][c][d] + e2[t][d] (128-bit float4 I/O).
 void mix_add_bcast_f32(
@@ -500,6 +526,397 @@ void mix_mad1_moe_prefill_wmma_f32(
     int K,
     uint32_t mad_a,
     uint32_t mad_b,
+    void* stream);
+
+/// BM=64 variant of fused MAD1-to-LDS + RDNA3 WMMA FP16 Grouped MoE Prefill (cuts weight dequant 2x for cnt > 32).
+void mix_mad1_moe_prefill_wmma_bm64_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Fused MoE SwiGLU + FWHT128 + FP16 output (eliminates p_hrot f32 write + f32_to_f16 read in prefill).
+void mix_moe_swiglu_fwht128_batch_f16(
+    const float* d_gu,
+    uint16_t* d_h_rot_f16,
+    int count,
+    int n_ff,
+    void* stream);
+
+/// Prefill router post-pass after WMMA logits[N, E]: softmax + top-K (normalized) + shared gate sigmoid(dot(sgw, x)).
+void mix_router_topk_sg_f32(
+    const float* d_logits,
+    const float* d_x,
+    const float* d_sgw,
+    float* d_sg,
+    int32_t* d_idx,
+    float* d_w,
+    int N,
+    int E,
+    int D,
+    int top_k,
+    bool norm_topk,
+    void* stream);
+
+/// Multi-layer GPU FP16 dense LoRA add (handles arbitrary rank R <= 512, T <= 5):
+///   z[t, r] = dot(A_f16[r, :], x[t, :])
+///   y[t, n] += scale * dot(B_f16[n, :], z[t, :])
+void mix_dense_lora_add_f16_f32(
+    const uint16_t* d_A_f16,
+    const uint16_t* d_B_f16,
+    const float* d_x,
+    float* d_z,
+    float* d_y,
+    int T,
+    int N_out,
+    int R,
+    int K_in,
+    float scale,
+    void* stream);
+
+/// Fused MoE rank-2 GPU FP16 LoRA down add directly into d_down_tmp[T * top_k, D]:
+/// Computes silu(gate)*up on the fly from d_gu[slot, 2*n_ff], projects via A[e, 2, n_ff] & B[e, D, 2].
+void mix_moe_lora_down_r2_add_f16_f32(
+    const uint16_t* d_A_exps_f16,
+    const uint16_t* d_B_exps_f16,
+    const float* d_gu,
+    const int32_t* d_top_ids,
+    float* d_down_tmp,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    float scale,
+    void* stream);
+
+/// Paired GPU FP16 dense LoRA add sharing a single A projection (handles arbitrary rank R, T <= 5 fast-path):
+///   z[t, r]    = dot(A_f16[r, :], x[t, :])          (computed ONCE)
+///   out1[t, n] += scale1 * dot(B1_f16[n, :], z[t, :])
+///   out2[t, n] += scale2 * dot(B2_f16[n, :], z[t, :])
+void mix_dense_lora_pair_shared_a_add_f16_f32(
+    const uint16_t* d_A_f16,
+    const uint16_t* d_B1_f16,
+    const uint16_t* d_B2_f16,
+    const float* d_x,
+    float* d_z,
+    float* d_out1,
+    float* d_out2,
+    int T,
+    int N1_out,
+    int N2_out,
+    int R,
+    int K_in,
+    float scale1,
+    float scale2,
+    void* stream);
+
+/// General-rank (1 <= R <= 64) fused MoE GPU FP16 LoRA down add directly into d_down_tmp[T * top_k, D]:
+/// Supports both dedup decode and prefill layouts; fast-paths R == 2 to mix_moe_lora_down_r2_add_f16_f32.
+void mix_moe_lora_down_general_add_f16_f32(
+    const uint16_t* d_A_exps_f16,
+    const uint16_t* d_B_exps_f16,
+    const float* d_gu,
+    const int32_t* d_top_ids,
+    float* d_down_tmp,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    void* stream);
+
+/// Fused HC RMSNorm writing both FP32 (for hc_mix/inject) and FP16 (for hc.down WMMA) in one pass.
+void mix_hc_norm_f32_f16(
+    const float* d_h,
+    const float* d_w,
+    int N,
+    int hc,
+    int D,
+    float eps,
+    float* d_hn_f32,
+    uint16_t* d_hn_f16,
+    void* stream);
+
+/// Fused HC down activation (silu(t / hc)) writing directly to FP16 for hc.up WMMA.
+void mix_hc_down_act_f16(
+    const float* d_t,
+    uint16_t* d_t_f16,
+    int N,
+    int rank,
+    int hc,
+    void* stream);
+
+/// Zero-atomic fused prefill MoE combine + shared MLP + HC inject (replaces memset + atomic scatter_add + moe_add_shared_hc_inject).
+/// d_tok_slots[n * top_k] holds the grouped row index in d_dn_out for each (tok, k); d_rw[n * top_k] holds the top-K routing weight.
+void mix_pf_moe_combine_hc_inject_f32(
+    float* d_h,
+    const float* d_dn_out,
+    const int32_t* d_tok_slots,
+    const float* d_rw,
+    const float* d_shared,
+    const float* d_sg,
+    const float* d_raw,
+    int n,
+    int top_k,
+    int hc,
+    int D,
+    void* stream);
+
+
+/// Maximum number of LoRA adapter slots fused into a single batch GEMV kernel launch.
+constexpr int kMixLoraBatchMaxSlots = 16;
+
+/// Per-slot descriptor for fused multi-LoRA batch GEMV (2D dense or 3D MoE).
+/// - 2D dense: A_f16 [rank, K_in], B_f16 [N_out, rank], n_exp = 0 (unused).
+/// - 3D MoE:   A_f16 [n_exp, rank, K_in], B_f16 [n_exp, N_out, rank], n_exp > 0.
+struct StrataMixLoraSlotArg {
+    const uint16_t* A_f16;
+    const uint16_t* B_f16;
+    int rank;
+    float eff_scale;
+    int n_exp;
+};
+
+/// Fused Multi-LoRA Batch 2D Dense GEMV (up to 16 slots in one kernel launch):
+/// Loads each K-tile of x[t, :] into __shared__ LDS once per block, skips slots with
+/// eff_scale == 0.0f, computes z_i = A_i @ x in FP32, and accumulates
+///   y[t, n] += sum_i (eff_scale_i * dot(B_i[n, :], z_i))
+/// in FP32 before a single write-back to d_y.
+void launch_mix_lora_batch_2d_f16(
+    const StrataMixLoraSlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    float* d_y,
+    int T,
+    int N_out,
+    int K_in,
+    void* stream);
+
+/// Per-slot descriptor for fused multi-LoRA Q8_0 batch GEMV (2D dense or 3D MoE).
+/// - 2D dense: A_q8 [rank, K_in] Q8_0, B_q8 [N_out, rank] Q8_0, n_exp = 0 (unused).
+/// - 3D MoE:   A_q8 [n_exp, rank, K_in] Q8_0, B_q8 [n_exp, N_out, rank] Q8_0, n_exp > 0.
+struct StrataMixLoraQ8SlotArg {
+    const void* A_q8;  // raw Q8_0 bytes [rank, ceil(K_in/32) * 34]
+    const void* B_q8;  // raw Q8_0 bytes [N_out, ceil(rank/32) * 34]
+    int rank;
+    float eff_scale;
+    int n_exp;
+};
+
+/// Fused Multi-LoRA Batch 2D Dense Q8_0 GEMV (up to 16 slots in one kernel launch):
+/// Loads each K-tile of x[t, :] into __shared__ LDS once per block, skips slots with
+/// eff_scale == 0.0f, computes z_i = A_i_q8 @ x in FP32, and accumulates
+///   y[t, n] += sum_i (eff_scale_i * dot(B_i_q8[n, :], z_i))
+/// in FP32 before a single write-back to d_y.
+void launch_mix_lora_batch_2d_q8_0(
+    const StrataMixLoraQ8SlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    float* d_y,
+    int T,
+    int N_out,
+    int K_in,
+    void* stream);
+
+/// Fused Multi-LoRA Batch 3D MoE GEMV (up to 16 slots in one kernel launch):
+/// For each active expert slot s in [0, T * top_k) with expert id e = d_top_ids[s]:
+/// Loads each K-tile of x into __shared__ LDS once per block, skips slots with
+/// eff_scale == 0.0f (or e >= n_exp), computes z_i = A_i[e] @ x in FP32, and accumulates
+///   y[s, n] += sum_i (eff_scale_i * dot(B_i[e, n, :], z_i))
+/// in FP32 before a single write-back to d_y.
+/// When broadcast_x is false (default), d_x has shape [T * top_k, K_in];
+/// when broadcast_x is true, d_x has shape [T, K_in] and is broadcast across top_k.
+void launch_mix_lora_batch_3d_moe_f16(
+    const StrataMixLoraSlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_y,
+    int T,
+    int top_k,
+    int N_out,
+    int K_in,
+    void* stream,
+    bool broadcast_x = false);
+
+/// Fused Multi-LoRA Batch 3D MoE Native Q8_0 GEMV (up to 16 slots in one kernel launch):
+/// For each active expert slot s in [0, T * top_k) with expert id e = d_top_ids[s]:
+/// Loads each K-tile of x into __shared__ LDS once per block, skips slots with
+/// eff_scale == 0.0f (or e >= n_exp), computes z_i = A_i_q8[e] @ x in FP32, and accumulates
+///   y[s * eff_y_stride + y_col_offset + n] += sum_i (eff_scale_i * dot(B_i_q8[e, n, :], z_i))
+/// in FP32 before a single write-back to d_y (eff_y_stride = (y_stride > 0) ? y_stride : N_out).
+/// Supports both R % 32 == 0 and arbitrary R continuous linear Q8_0 block packing.
+/// When broadcast_x is false (default), d_x has shape [T * top_k, K_in];
+/// when broadcast_x is true, d_x has shape [T, K_in] and is broadcast across top_k.
+void launch_mix_lora_batch_3d_moe_q8_0(
+    const StrataMixLoraQ8SlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_y,
+    int T,
+    int top_k,
+    int N_out,
+    int K_in,
+    void* stream,
+    bool broadcast_x = false,
+    int y_stride = 0,
+    int y_col_offset = 0);
+
+
+/// Native Q8_0 dense LoRA add (Wave32 DPP reduction, fast-path T=1..5 + fallback for T > 5):
+///   z[t, r] = dot(dequant_q8(A[r, :]), x[t, :])
+///   out[t, n] += scale * dot(dequant_q8(B[n, :]), z[t, :])
+/// Supports both R % 32 == 0 fast-path and arbitrary R (continuous linear Q8_0 block packing).
+void mix_dense_lora_add_q8_0_f32(
+    const uint8_t* d_A_q8,
+    const uint8_t* d_B_q8,
+    const float* d_x,
+    float* d_z,
+    float* d_out,
+    int T,
+    int N_out,
+    int R,
+    int K_in,
+    float scale,
+    void* stream);
+
+/// Paired native Q8_0 dense LoRA add sharing a single A projection (fast-path T=1..5 + fallback):
+///   z[t, r] = dot(dequant_q8(A[r, :]), x[t, :])       (computed ONCE)
+///   out1[t, n] += scale1 * dot(dequant_q8(B1[n, :]), z[t, :])
+///   out2[t, n] += scale2 * dot(dequant_q8(B2[n, :]), z[t, :])
+void mix_dense_lora_pair_shared_a_add_q8_0_f32(
+    const uint8_t* d_A_q8,
+    const uint8_t* d_B1_q8,
+    const uint8_t* d_B2_q8,
+    const float* d_x,
+    float* d_z,
+    float* d_out1,
+    float* d_out2,
+    int T,
+    int N1_out,
+    int N2_out,
+    int R,
+    int K_in,
+    float scale1,
+    float scale2,
+    void* stream);
+
+/// Fused MoE gate/up FP16 LoRA add (1 <= R <= 64):
+/// For each slot s in [0, T*top_k), token t = s / top_k, expert e = d_top_ids[s] (skipped if e < 0),
+/// adds scale * B[e] @ (A[e] @ x[t]) into d_gu[s, (is_up ? n_ff : 0) .. +n_ff-1].
+void mix_moe_lora_gate_up_add_f16_f32(
+    const uint16_t* d_A_exps_f16,
+    const uint16_t* d_B_exps_f16,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_gu,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    bool is_up,
+    void* stream);
+
+/// Fused MoE gate/up native Q8_0 LoRA add (1 <= R <= 64):
+/// For each slot s in [0, T*top_k), token t = s / top_k, expert e = d_top_ids[s] (skipped if e < 0),
+/// adds scale * dequant_q8(B[e]) @ (dequant_q8(A[e]) @ x[t]) into d_gu[s, (is_up ? n_ff : 0) .. +n_ff-1].
+void mix_moe_lora_gate_up_add_q8_0_f32(
+    const uint8_t* d_A_exps_q8,
+    const uint8_t* d_B_exps_q8,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_gu,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    bool is_up,
+    void* stream);
+
+/// General-rank (1 <= R <= 64) fused MoE native Q8_0 LoRA down add directly into d_down_tmp[T * top_k, D]:
+/// Computes silu(gate) * up tiled in LDS, then applies Q8_0 A[e] and B[e] for expert e = d_top_ids[s].
+void mix_moe_lora_down_general_add_q8_0_f32(
+    const uint8_t* d_A_exps_q8,
+    const uint8_t* d_B_exps_q8,
+    const float* d_gu,
+    const int32_t* d_top_ids,
+    float* d_down_tmp,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    void* stream);
+
+/// Wave 16: GPU-side prefill MoE router plan builder (zero CPU sync, zero D2H/H2D DMA).
+/// d_plan_buf must hold at least (4 * E + 3) int32 elements; d_plan_buf[0] receives total n_tasks.
+void mix_pf_router_build_plan_gpu(
+    const int32_t* d_ridx,
+    const float* d_rw,
+    int32_t* d_plan_buf,
+    int32_t* d_gather,
+    int32_t* d_tok_slots,
+    float* d_scatter_w,
+    int32_t* d_slot_eid,
+    Mix1PrefillTask* d_tasks,
+    int M_slots,
+    int E,
+    int top_k,
+    int moe_tile,
+    void* stream);
+
+/// Device-task-count variant of mix_mad1_moe_prefill_wmma_f32 (launched with upper-bound max_tasks;
+/// blocks with blockIdx.y >= d_n_tasks[0] early-exit cleanly).
+void mix_mad1_moe_prefill_wmma_dev_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int max_tasks,
+    const int32_t* d_n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Device-task-count variant of mix_mad1_moe_prefill_wmma_bm64_f32 (honors STRATA_MIX_BM64_TEMPLATE_SPLIT=1).
+void mix_mad1_moe_prefill_wmma_bm64_dev_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int max_tasks,
+    const int32_t* d_n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Wave 13B: Token-confidence-gated dynamic Top-K pruning (ACE/BEAM).
+/// Keeps top experts until cumulative softmax mass >= mass_thresh (at least min_k experts),
+/// sets pruned slots to eid = -1 and weight = 0.0f, and renormalizes surviving weights to 1.0f.
+void mix_router_prune_mass_f32(
+    int32_t* d_ridx,
+    float* d_rw,
+    int N,
+    int top_k,
+    int min_k,
+    float mass_thresh,
     void* stream);
 
 }  // namespace strata::kernels

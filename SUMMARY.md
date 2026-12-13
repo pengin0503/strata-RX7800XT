@@ -1,34 +1,23 @@
-# SUMMARY.md — Strata desktop app slider controls (feat/app-control-sliders)
+# SUMMARY.md — Qwen4-35B-A3B Wave 9 on `rx7800xt-opt`
 
 ## Status
-DONE (steps (a)–(g) complete, committed on `feat/app-control-sliders`, not pushed). Typecheck passes; targeted tests pass; full suite run (24 pre-existing environmental failures, none from these changes — see below).
+**TASK_DONE**: Completed Step 0 (`w9_base` baseline lock), Step 1 (dequant path audit, tail audit, zero-code A/B), Step 2 (`STRATA_PF_MOE_FUSED_DEQUANT=1` fused dequant+WMMA GEMM implementation & A/B), and Step 3 (`w9_final` full suite including 256K 192K-needle 3/3 recall).
 
-## What changed (11 files under app/, all in implementation.patch)
-- (a) `app/host/src/components/ui.tsx`: shared `Slider` — native `type="range"` with live `<output>` readout, `aria-valuetext`, FieldContext labelling. Detent mode (`steps` array, position = index) and continuous mode (`min`/`max`/`step`). `app/host/src/styles/liquid.css`: `.st-slider-field` / `.st-slider__readout` layout (kit `.st-slider` track/thumb styles already existed; theme tokens only, no colour literals).
-- (b) `app/host/src/lib/store.ts`: `CHAT_BUDGET_STEPS = [0,256,512,768,1024,2048,4096,8192,16384,32768]` (768 included per owner request); `CHAT_BUDGET_CHOICES` kept as a back-compat alias. `validThinkingBudget()` accepts any integer 0..32768 and clamps out-of-range to the nearest bound (stored 768 survives reload). `formatThinkingBudget()` generates labels from the value (0 → "No limit", 2048 → "2K", 768 → "768").
-- (c) `app/host/src/components/ComposerControls.tsx`: Reasoning-effort menu buttons → detent Slider over the active effort list (Off/Low/Medium/High/Max; Hy4 keeps its 3-detent Off/High/Max; effort strings unchanged, same `thinking` preference wiring; apiOnlyDefault still disables). Token-limit menu → Slider over `CHAT_BUDGET_STEPS` with generated labels, keeping the collapsible section and the disabled-when-Off state. API-model path (no budget UI) unchanged.
-- (d) `app/host/src/components/ChatDefaultsSetting.tsx`: effort `Select` → detent Slider; budget `Select` + fixed `BUDGET_LABELS` map → Slider over `CHAT_BUDGET_STEPS` with `formatThinkingBudget` labels (disabled when Off, mirroring the composer). Mode `Select` unchanged.
-- (e) `app/host/src/components/NativeSettings.tsx`: `reasoning_budget_tokens` renders the budget Slider PLUS the existing `DecimalInput` (full 0..1048576 kept; server validation in `native-settings.mjs` untouched). Sampling `temperature` renders a continuous Slider (0..2, step 0.05) PLUS its existing numeric input. Inkling hidden-fields behaviour unchanged.
-- (f) `app/host/src/components/NativeModels.tsx`: "Conversation context" `Select` → detent Slider over `contextChoices(contextList, context)` (catalog contexts + current value when off-list; the brief's 32768/65536/131072/262144/393216/524288 are in the default catalog fallback), wired to the same `setContextPicked`/`setContext` — applies on next model load. The legacy ModelRun card (32/64/128/256K presets) was left unchanged (native path is primary).
-- (g) `app/host/server/agent/llm-shape.mjs`: `BUDGETS` [2048,8192,32768] → [256,512,768,1024,2048,4096,8192,16384,32768] (positive steps; `nearestBudget` logic unchanged, 0 stays 0) so a composer-chosen 768 actually reaches the engine on agent turns. Direct-chat path already forwarded any positive budget (`index.mjs`), unchanged.
-- Tests: `chat-defaults.test.mjs` (clamp expectation + new 768-survives-reload / steps-include-768 / effort-unchanged / label-format test), `agent-shape.test.mjs` (BUDGETS + nearestBudget expectations), `thinking-direct.test.mjs` (menu constant → slider constant assertion).
+## Key Highlights (`docs/research/qwen4-wave9-results.md`)
+- **Step 1 (Audit & Zero-Code A/B)**:
+  - Confirmed all 40 layers of `UD-IQ3_S` ran on the independent FP16 dequant path (`iq_dequant_gu_f16` + `iq_dequant_f16`: 6.0 MiB write + 6.0 MiB read = 12.0 MiB/expert, ~2.31 TB intermediate VRAM traffic over 96K prefill).
+  - `--prefill 4096` alone boosted 16K prefill to **3,000.29 tok/s (+11.9%)** and 96K prefill to **2,421.38 tok/s (+19.9%)**. `--vram-reserve-mib` reduction gave 0% gain.
+- **Step 2 (`STRATA_PF_MOE_FUSED_DEQUANT=1`, opt-in, default OFF)**:
+  - Enabled `native_h11p_kernel` (on-the-fly register/LDS dequant + FP16 WMMA GEMM) for all 256-value super-block `down` formats when `D_ROWS_K % 256 == 0` (`q4_lite` `n_ff=512`) on `gfx11` WMMA (`engine/src/prefill/moe_fused_iq.cu`, `engine/src/prefill/prefill.cpp`).
+  - Passed all KLD gates (`ΔKLD ≤ 0.003075`), 100% top-1 match, zero decode regression.
+- **Step 3 (`w9_final` = `w8_base` + `STRATA_PF_MOE_FUSED_DEQUANT=1` + `--prefill 4096`)**:
+  - **16K prefill**: `2,680.13 → 3,575.17 tok/s` (**+33.4%**), decode `130.39 tok/s`, `ΔKLD=0.000016`, `top1=True`.
+  - **96K needle (128K)**: `2,019.38 → 3,071.98 tok/s` (**+52.1%**), decode `100.11 tok/s`, **3/3 exact recall**, `ΔKLD=0.003075`.
+  - **192K needle (256K)**: `1,883.07 (w8) → 2,505.92 tok/s` (**+33.1%**), decode `88.47 tok/s`, **3/3 exact recall**.
+  - **32K decode**: `ja` **112.49 tok/s** (+4.7%), `code` **139.40 tok/s** (+5.8%).
 
-## Test-intentional changes (old → new, per clause 8)
-- `chat-defaults.test.mjs` "a stored value the composer cannot offer falls back": stored `thinkingBudget: 999999` expected **0** → now expects **32768**. Why: BRIEF.md requires clamping out-of-range budgets to the nearest valid bound rather than silently resetting to 0 (No limit); 999999 is above the 32768 top step, so it clamps to 32768. Test renamed to "out-of-range stored defaults clamp to the nearest valid bound instead of resetting".
-- `agent-shape.test.mjs`: `BUDGETS` [2048,8192,32768] → [256,512,768,1024,2048,4096,8192,16384,32768]; `nearestBudget(5000)` 2048 → 4096 (nearest offered step); added `nearestBudget(768) === 768`. Why: the server must offer every positive slider step so 768 reaches the engine on agent turns.
-- `thinking-direct.test.mjs`: asserts `CHAT_BUDGET_STEPS` (slider) instead of the removed `THINKING_BUDGETS` (menu). Why: the menu constant no longer exists; the behaviour pinned (budget travels from control to request) is unchanged.
-- No test was deleted, skipped, or loosened; test count grew by one (the 768 test). Pre-fix failure proof: not run via CI/GCE — the new/changed expectations encode the brief's intentional behaviour change and were verified by the local runs below (the changed tests fail against the old `CHAT_BUDGET_CHOICES.includes` validation by construction: 768/999999 would not produce 768/32768).
-
-## Test results (exact commands, from disk this run)
-- Typecheck: `cd app/host && npm run typecheck` — **PASS** (tsc --noEmit, exit 0, node v24.22.1).
-- Targeted: `node --test tests/chat-defaults.test.mjs tests/agent-shape.test.mjs tests/thinking-direct.test.mjs` — **14 tests: 13 pass, 0 fail, 1 skipped** (skip = pre-existing env guard `STRATA_HARNESS_DIR is not set`).
-- Related sweep: `node --test tests/native-settings.test.mjs tests/native-models-context.test.mjs tests/native-models.test.mjs tests/api-reasoning-effort.test.mjs tests/openrouter-reasoning.test.mjs tests/hy4-family.test.mjs tests/context-ui.test.mjs tests/chat-store.test.mjs tests/harness-budget.test.mjs tests/model-run.test.mjs` — **81 tests: 78 pass, 0 fail, 3 skipped** (harness-env guards).
-- Full suite: `npm test` (STRATA_TEST_TIMEOUT_MS=240000) — **2536 tests: 2364 pass, 24 fail, 148 skipped** (274.7s). All 24 failures are pre-existing/environmental, verified individually: every one opens files under repo-root `terminal/**`, but this worktree is a sparse checkout (`core.sparseCheckout=true`, patterns: app, docs/research, tools) so the tracked `terminal/` tree (1601 files) is absent — e.g. `kit-copy.test.mjs` ENOENT `terminal/serve/web/components.css`, `run-config-check.test.mjs` ENOENT `terminal/setup.py`, `gpu-roles.test.mjs` ENOENT `terminal/tests/data/gpu_roles_vectors.json`, locale/catalog tests ENOENT `terminal/serve/web/locales`, `tune-and-timeskip-routes` spawn python3 ENOENT in the suite's scrubbed env. None of the 24 touch the slider files, and the slider-related tests inside the full run all passed (visible in the log). Fix would be expanding the sparse checkout — out of scope for this budget; recorded here and in PROGRESS.md, with the full log kept at `full-suite-run7.log` (workdir root, uncommitted).
-
-## Context-limit finding (verified, implemented)
-The user-editable field that ultimately sets the engine's context is `NativeModels.tsx` "Conversation context" (catalog contexts via `contextList`, applied on next model load). Step (f) wires the detent Slider to that same field. No new config key was invented. The legacy ModelRun card presets were left as-is (documented above).
-
-## Assumptions
-- Defaults unchanged: mode=manual, thinking=Medium, budget=0 (No limit). Effort strings sent to the engine unchanged. API-model budget-UI absence unchanged. Inkling hidden-fields unchanged. Server-side validation limits unchanged.
-- Install: `npm ci --include=dev` succeeded earlier via `--cache $PWD/.npm-cache`; `app/host/.npm-cache/` is uncommitted (must stay out of git). `tools/*.ps1` phantom mods pre-date this work and were not touched.
-- Deliverable: `implementation.patch` = `git diff -- app/` regenerated this run (11 files, 37,855 B, includes `thinking-direct.test.mjs` which the run6 patch missed); `git apply --check --reverse implementation.patch` passes.
+## Deliverables
+- `docs/research/qwen4-wave9-results.md`
+- `implementation.patch`
+- `PROGRESS.md`
+- `SUMMARY.md`

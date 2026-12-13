@@ -1,10 +1,7 @@
-// src/prefill/rocblas_tuning.hpp - the rocBLAS solution table of the prompt path's FP16-out GEMMs (HIP, gfx103x/gfx1101).
+// src/prefill/rocblas_tuning.hpp - RX 7800 XT (gfx1101) rocBLAS solution table for prompt-path FP16-out GEMMs (ROCm 10.2).
 //
-// rocBLAS picks a kernel per GEMM shape from its own table, and on gfx1030 that pick is up to 6x slower than the best
-// kernel the library holds for the same shape (N=10240 K=2560 below T=1152: tools/hip/tune_rocblas.cpp).  A table
-// made by that tool names, per shape and token bucket, the solution index to run instead; Gemm::f16_inplace reads it
-// through STRATA_ROCBLAS_TUNING.  Indices are valid for one architecture and one rocBLAS build (its full version
-// string), and the table carries both; any other pair is refused and the default kernels run.
+// Gemm::f16_inplace reads a tuned solution table through STRATA_ROCBLAS_TUNING. Indices are valid for one
+// architecture (feature-normalized, e.g., gfx1101 / gfx1101:xnack-) and one rocBLAS build string.
 #pragma once
 
 #include <algorithm>
@@ -20,10 +17,16 @@
 
 namespace strata::prefill::rocblas_tuning {
 
-// RX 7800 XT (gfx1101) workspace & memory cap invariants (opt-in default OFF).
+// RX 7800 XT (gfx1101) hardware, workspace & memory cap invariants (opt-in guard default OFF).
+inline constexpr int kGfx1101CuCount = 60;
+inline constexpr int kGfx1101WgpCount = 30;
+inline constexpr int kGfx1101WaveSize = 32;
+inline constexpr uint64_t kGfx1101LdsMaxBytes = 65536ULL;
 inline constexpr uint64_t kGfx1101MallBytes = 64ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kGfx1101VramBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kGfx1101SafeHipCapMiB = 14848ULL;
 inline constexpr uint64_t kGfx1101SafeHipCapBytes = kGfx1101SafeHipCapMiB * 1024ULL * 1024ULL;
+inline constexpr uint64_t kGfx1101DefaultWorkspaceBytes = 32ULL * 1024ULL * 1024ULL;
 
 struct Row {
     int n = 0;
@@ -54,9 +57,13 @@ inline bool gfx1101_workspace_guard_enabled() {
 #endif
 }
 
-inline bool is_gfx1101_arch(const std::string& arch) {
+inline std::string strip_arch_features(const std::string& arch) {
     const auto colon = arch.find(':');
-    return (colon == std::string::npos ? arch : arch.substr(0, colon)) == "gfx1101";
+    return colon == std::string::npos ? arch : arch.substr(0, colon);
+}
+
+inline bool is_gfx1101_arch(const std::string& arch) {
+    return strip_arch_features(arch) == "gfx1101";
 }
 
 /// Clamp rocBLAS workspace bytes to gfx1101 64 MiB MALL & 14848 MiB Safe HIP Cap when `guard_enabled` is true.
@@ -67,6 +74,11 @@ inline uint64_t clamp_gfx1101_workspace_bytes(uint64_t requested_bytes, uint64_t
     if (live_vram_bytes >= kGfx1101SafeHipCapBytes) return 0ULL;
     const uint64_t headroom = kGfx1101SafeHipCapBytes - live_vram_bytes;
     return std::min({requested_bytes, kGfx1101MallBytes, headroom});
+}
+
+/// Recommended RX 7800 XT (gfx1101, 16 GiB VRAM / 64 MiB MALL) rocBLAS workspace size.
+inline uint64_t recommend_gfx1101_workspace_bytes(uint64_t live_vram_bytes, bool guard_enabled) {
+    return clamp_gfx1101_workspace_bytes(kGfx1101DefaultWorkspaceBytes, live_vram_bytes, "gfx1101", guard_enabled);
 }
 
 class Table {
@@ -94,7 +106,7 @@ public:
                     err = "invalid rocBLAS tuning header at line " + std::to_string(line_number);
                     return false;
                 }
-                if (arch != expected_arch) {
+                if (strip_arch_features(arch) != strip_arch_features(expected_arch)) {
                     err = "rocBLAS tuning architecture mismatch: file=" + arch + " runtime=" + expected_arch;
                     return false;
                 }

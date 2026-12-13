@@ -27,9 +27,11 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -56,7 +58,9 @@ STALE_PARTIAL_SECONDS = 24 * 3600
 def megabytes(n) -> int:
     """Decimal megabytes (1 MB = 1,000,000 bytes), rounded half up, at least 1: the one figure for an engine's size in the Terminal, the app
     (app/host/src/lib/format.ts megabytes) and the release page. Both sides are tested on the same numbers."""
-    return max(1, int((n or 0) / 1_000_000 + 0.5))
+    if isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(float(n)):
+        return 1
+    return max(1, int(max(0.0, float(n)) / 1_000_000 + 0.5))
 
 
 class UpdateError(RuntimeError):
@@ -189,6 +193,88 @@ def library_hint(library: str, family: str | None = None) -> str:
 
 # ---------------------------------------------------------------------------------------------- state
 
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _json_loads(raw: str):
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
+def _preserve_rocm_env(env: dict[str, str]) -> dict[str, str]:
+    """On Linux, preserve $ROCM_PATH/lib and $ROCM_PATH/lib64 in LD_LIBRARY_PATH."""
+    if os.name == "nt" or sys.platform == "darwin":
+        return env
+    rocm_root = env.get("ROCM_PATH") or os.environ.get("ROCM_PATH")
+    if not rocm_root and Path("/opt/rocm").is_dir():
+        rocm_root = "/opt/rocm"
+    if not rocm_root:
+        return env
+    extras = [str(Path(rocm_root) / sub) for sub in ("lib", "lib64") if (Path(rocm_root) / sub).is_dir()]
+    if not extras:
+        return env
+    existing = [p for p in (env.get("LD_LIBRARY_PATH") or "").split(os.pathsep) if p]
+    for d in extras:
+        if d not in existing:
+            existing.append(d)
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(existing)
+    return env
+
+
+def _read_tail_bytes(path: Path, limit: int) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - limit))
+        return f.read(limit)
+
+
+def _run_reaped(cmd: list[str], *, timeout: float, env: dict | None = None, cwd: str | None = None) -> subprocess.CompletedProcess:
+    """Run a subprocess in its own POSIX session with UTF-8 decoding and SIGTERM->SIGKILL->wait() cleanup on timeout."""
+    kw: dict = dict(
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+        text=True, encoding="utf-8", errors="replace", env=env, cwd=cwd,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if os.name != "nt":
+        kw["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kw)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    try:
+                        proc.terminate() if sig == signal.SIGTERM else proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=grace)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        raise
+
+
 def updates_dir(root: Path) -> Path:
     return root / STATE_DIR
 
@@ -235,7 +321,7 @@ class State:
 
     def _read(self) -> dict:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            data = _json_loads(self.path.read_text(encoding="utf-8-sig", errors="replace"))
             if isinstance(data, dict):
                 return data
         except (OSError, ValueError):
@@ -258,13 +344,23 @@ class State:
         self.data["schema_version"] = 1
         descriptor, temp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=self.path.parent)
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            try:
+                stream = os.fdopen(descriptor, "w", encoding="utf-8")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            with stream:
                 json.dump(self.data, stream, indent=1, sort_keys=True)
                 stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
             _atomic_mod.replace(temp, self.path)
         finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
+            try:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------------------------- hardware
@@ -275,7 +371,7 @@ def _gfx_names() -> list[str]:
     if kfd.is_dir():
         for node in sorted(kfd.iterdir()):
             try:
-                text = (node / "properties").read_text()
+                text = (node / "properties").read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             match = re.search(r"^gfx_target_version\s+(\d+)", text, re.MULTILINE)
@@ -286,8 +382,7 @@ def _gfx_names() -> list[str]:
         tool = shutil.which("rocminfo") if os.name != "nt" else shutil.which("hipInfo")
         if tool:
             try:
-                done = subprocess.run([tool], capture_output=True, text=True, errors="replace", timeout=10,
-                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                done = _run_reaped([tool], timeout=10)
                 found = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,4}\b", done.stdout)))
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -513,7 +608,9 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             elif m.isfile():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 source = tar.extractfile(m)
-                with target.open("wb") as out:
+                if source is None:
+                    continue
+                with source, target.open("wb") as out:
                     shutil.copyfileobj(source, out)
                 if m.mode & 0o111:
                     target.chmod(0o755)
@@ -1001,7 +1098,7 @@ def _config_component_id(source) -> str:
     cfg = source
     if not isinstance(cfg, dict):
         try:
-            cfg = json.loads(Path(source).read_text(encoding="utf-8-sig"))
+            cfg = _json_loads(Path(source).read_text(encoding="utf-8-sig", errors="replace"))
         except (OSError, ValueError, TypeError):
             return ec.COMPONENT_ID
     if not isinstance(cfg, dict):
@@ -1118,8 +1215,7 @@ def hip_test_cards(component: ec.EngineComponent, env: dict, timeout: float = 60
     if not probe.is_file():
         return None, []
     try:
-        done = subprocess.run([str(probe), "--list-devices"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env,
-                              cwd=str(component.root), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        done = _run_reaped([str(probe), "--list-devices"], timeout=timeout, env=env, cwd=str(component.root))
     except (OSError, subprocess.SubprocessError):
         return None, []
     if done.returncode != 0:
@@ -1147,12 +1243,28 @@ def _same_failure_again(ctx: "Context | None", component: ec.EngineComponent, re
     path = updates_dir(ctx.components) / "logs" / "test-start-last-failure.json"
     now = {"version": component.version, "reason": reason[:600]}
     try:
-        before = json.loads(path.read_text(encoding="utf-8"))
+        before = _json_loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         before = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(now), encoding="utf-8")
+        descriptor, temp = tempfile.mkstemp(prefix=".last-fail-", suffix=".tmp", dir=path.parent)
+        try:
+            try:
+                stream = os.fdopen(descriptor, "w", encoding="utf-8")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            with stream:
+                json.dump(now, stream)
+                stream.flush()
+            _atomic_mod.replace(temp, path)
+        finally:
+            try:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            except OSError:
+                pass
     except OSError:
         pass
     return isinstance(before, dict) and before.get("version") == now["version"] and before.get("reason") == now["reason"]
@@ -1165,14 +1277,16 @@ def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Conte
     package has code for (hip_test_cards), and a failure names the cards it ran with."""
     var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
     env = dict(os.environ)
-    env[var] = os.pathsep.join(ec.package_lib_dirs(component.root)) + os.pathsep + env.get(var, "")
+    lib_parts = [p for p in ec.package_lib_dirs(component.root) if p]
+    existing_parts = [p for p in (env.get(var) or "").split(os.pathsep) if p]
+    env[var] = os.pathsep.join(dict.fromkeys([*lib_parts, *existing_parts]))
+    _preserve_rocm_env(env)
     visible, devices = hip_test_cards(component, env)
     if visible is not None:
         env["HIP_VISIBLE_DEVICES"] = visible
     command = [str(component.exe), "--version"]
     try:
-        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout, env=env,
-                              cwd=str(component.root), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        done = _run_reaped(command, timeout=timeout, env=env, cwd=str(component.root))
     except (OSError, subprocess.SubprocessError) as exc:
         _keep_text(ctx, component, f"$ {' '.join(command)}\n{type(exc).__name__}: {exc}\n")
         raise TestStartFailed(component.version, f"the engine could not run ({type(exc).__name__}: {exc})") from None
@@ -1209,7 +1323,7 @@ def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Conte
 def _log_tail(sandbox: Path, component: ec.EngineComponent) -> str:
     log = sandbox / "engine.log"
     try:
-        lines = log.read_text(errors="replace").splitlines()[-3:]
+        lines = _read_tail_bytes(log, 65536).decode("utf-8", errors="replace").splitlines()[-3:]
     except OSError:
         return ""
     # Keep the end: startup diagnostics and long model paths can otherwise push the actual error out of the retained reason.
@@ -1220,7 +1334,7 @@ def _keep_log(sandbox: Path, component: ec.EngineComponent, ctx: Context) -> Non
     """The engine's log from the test start (the last 64 KiB), kept in ``.updates/logs`` so a failed update can be read afterwards."""
     log = sandbox / "engine.log"
     try:
-        data = log.read_bytes()[-65536:]
+        data = _read_tail_bytes(log, 65536)
         target = updates_dir(ctx.components) / "logs"
         target.mkdir(parents=True, exist_ok=True)
         (target / f"test-start-{component.version}.log").write_bytes(data)
@@ -1264,10 +1378,10 @@ def _keep_records(sandbox: Path, component: ec.EngineComponent, ctx: Context) ->
             try:
                 if not source.is_file():
                     continue
-                data = source.read_bytes()[-_RECORD_LIMIT:]
+                data = _read_tail_bytes(source, _RECORD_LIMIT)
                 if source.suffix == ".json":
                     try:
-                        data = (json.dumps(_scrub(json.loads(data.decode("utf-8-sig"))), indent=1) + "\n").encode("utf-8")
+                        data = (json.dumps(_scrub(_json_loads(data.decode("utf-8-sig", errors="replace"))), indent=1) + "\n").encode("utf-8")
                     except ValueError:
                         pass                                                   # not JSON after all: kept as it is
                 (target / source.name).write_bytes(data)
@@ -1332,7 +1446,7 @@ def _test_start_failure(component: ec.EngineComponent, started: dict, ctx: Conte
                                     "`strata update` again." + kept)
     reason = f"it did not answer a one-token probe ({error or started.get('state')}){tail}"
     try:
-        library = missing_library(tail) or missing_library(log.read_text(errors="replace"))
+        library = missing_library(tail) or missing_library(_read_tail_bytes(log, 262144).decode("utf-8", errors="replace"))
     except OSError:
         library = missing_library(tail)
     if library:                                          # the engine program never ran: the system lacks a library it needs
@@ -1422,9 +1536,10 @@ _LOW_RAM_FLAGS = ("--mmap-experts", "--resident-experts")
 def _flag_number(args: list[str], flag: str) -> float | None:
     if flag in args[:-1]:
         try:
-            return float(args[args.index(flag) + 1])
-        except ValueError:
+            val = float(args[args.index(flag) + 1])
+        except (ValueError, TypeError):
             return None
+        return val if math.isfinite(val) and val >= 0 else None
     return None
 
 
@@ -1503,7 +1618,9 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
     from strata_control import profiles, runtime
     sandbox = Path(tempfile.mkdtemp(prefix="t-", dir=stage_root))
     try:
-        cfg = json.loads(source.read_text(encoding="utf-8-sig"))
+        cfg = _json_loads(source.read_text(encoding="utf-8-sig", errors="replace"))
+        if not isinstance(cfg, dict):
+            raise TestStartFailed(component.version, f"run config {source} is not a JSON object")
         # paths setup wrote inside a Control folder that is gone (an AppImage's /tmp/.mount_<random>, a moved install): this Control's own files (QAGUI-LIN 0213)
         from strata_control import control_paths
         cfg = control_paths.repoint(cfg)
@@ -2061,7 +2178,7 @@ def control_dir(root: Path) -> Path:
 
 def active_control(root: Path) -> dict | None:
     try:
-        data = json.loads((control_dir(root) / "active.json").read_text(encoding="utf-8-sig"))
+        data = _json_loads((control_dir(root) / "active.json").read_text(encoding="utf-8-sig", errors="replace"))
         return data if isinstance(data, dict) and data.get("version") and data.get("folder") else None
     except (OSError, ValueError):
         return None
@@ -2103,9 +2220,8 @@ def _control_version(interpreter: str, entry: Path, stage: Path, ctx: Context, v
     done = None
     for attempt, timeout in enumerate(CONTROL_VERSION_TIMEOUTS):
         try:
-            done = subprocess.run([interpreter, str(entry), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(stage),
-                                  env={**ctx.environ, "PYTHONNOUSERSITE": "1", "STRATA_NO_ACQUIRE": "1", "STRATA_HANDOVER": "1"},
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            done = _run_reaped([interpreter, str(entry), "--version"], timeout=timeout, cwd=str(stage),
+                               env={**ctx.environ, "PYTHONNOUSERSITE": "1", "STRATA_NO_ACQUIRE": "1", "STRATA_HANDOVER": "1"})
             last_error = None
             if done.returncode == 0 and version in done.stdout:
                 return done
@@ -2207,9 +2323,25 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         section = state.section("control")
         section["previous"] = previous
         pointer = control_dir(root) / "active.json"
-        temp = pointer.with_suffix(".tmp")
-        temp.write_text(json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256}), encoding="utf-8")
-        _atomic_mod.replace(temp, pointer)
+        payload = json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256})
+        descriptor, temp = tempfile.mkstemp(prefix=".active-", suffix=".tmp", dir=pointer.parent)
+        try:
+            try:
+                stream = os.fdopen(descriptor, "w", encoding="utf-8")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            with stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _atomic_mod.replace(temp, pointer)
+        finally:
+            try:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            except OSError:
+                pass
         keep = {pkg.version} | ({previous["folder"]} if previous and previous.get("folder") else set())
         for entry_dir in control_dir(root).iterdir():
             if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):      # (never the Control a running server runs from)
@@ -2232,7 +2364,9 @@ def app_public_key(environ=None) -> str | None:
     if explicit:
         return explicit
     try:
-        data = json.loads(signing.BUILTIN_KEYS.read_text(encoding="utf-8-sig"))
+        data = _json_loads(signing.BUILTIN_KEYS.read_text(encoding="utf-8-sig", errors="replace"))
+        if not isinstance(data, dict):
+            return None
         value = data.get("app_minisign_public")
         return value if isinstance(value, str) and value else None
     except (OSError, ValueError):

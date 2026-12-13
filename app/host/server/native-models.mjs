@@ -6,9 +6,11 @@ const tokens = value => Number.isInteger(value) && value > 0 ? value : undefined
 
 export function nativeModelEntries(instances) {
   const rows = [];
-  for (const i of instances ?? []) {
-    if (i.status !== 'ready') continue;
+  if (!Array.isArray(instances)) return rows;
+  for (const i of instances) {
+    if (!i || i.status !== 'ready' || typeof i.apiModelId !== 'string' || !i.apiModelId.trim()) continue;
     const n_ctx = tokens(i.metrics?.engine?.max_context) ?? tokens(i.context);
+    const aliases = Array.isArray(i.aliases) ? i.aliases : [];
     // #5893: also as context_length, the field OpenAI-style clients read; a client that needs the window then has no reason to use the
     // engine's private port, whose key is new at every load
     const entry = {
@@ -23,9 +25,11 @@ export function nativeModelEntries(instances) {
     rows.push(entry);
     // Alias rows mirror the engine: full entries that name their canonical id. The app's default alias is often the model tag itself,
     // so an alias equal to the canonical id is skipped rather than duplicating the row.
-    for (const alias of i.aliases ?? []) {
-      if (typeof alias !== 'string' || !alias || alias === i.apiModelId) continue;
-      rows.push({ ...entry, id: alias, alias_of: i.apiModelId });
+    const seen = new Set([i.apiModelId]);
+    for (const alias of aliases) {
+      if (typeof alias !== 'string' || !alias || seen.has(alias)) continue;
+      seen.add(alias);
+      rows.push({ ...entry, meta: { ...entry.meta }, id: alias, alias_of: i.apiModelId });
     }
   }
   return rows;

@@ -8,7 +8,7 @@ import { tr } from './i18n';
 
 export interface PlainFailure { message: string; next?: string; detail?: string; kind: string }
 
-interface Rule { kind: string; match: RegExp; message: string | ((m: RegExpMatchArray) => string); next?: string; detail?: (m: RegExpMatchArray, raw: string) => string | undefined }
+interface Rule { kind: string; match: RegExp; message: string | ((m: RegExpMatchArray) => string); next?: string }
 
 const MEMORY = 'The model stopped while starting, most likely because the PC ran low on memory.';
 const MEMORY_NEXT = 'Close other programs and try again, or choose “Leave room for my work”. In Expert mode you can also turn on the low-RAM option, so part of the model is read from the SSD.';
@@ -64,16 +64,30 @@ const RULES: Rule[] = [
   { kind: 'integrity', match: /sha-?256|checksum|does not match|did not match|hash mismatch|safety check/i, message: 'A downloaded file didn’t pass Strata’s safety check.', next: 'Press Resume download and Strata will fetch it again.' },
   { kind: 'assistant-missing', match: /agent component|deepseek harness|component-missing|harness .*not (?:installed|found)/i, message: 'The coding assistant isn’t installed on this computer yet.', next: 'Chat works without it.' },
   { kind: 'control', match: /strata control (?:could not start|did not answer|stopped)|control did not answer/i, message: 'Strata couldn’t read its own components.', next: 'Close and reopen Strata. If this keeps happening, reinstall the app.' },
-  { kind: 'technical', match: /traceback|\bexit(?:ed)?(?: code)? \d+|errno|ERR_[A-Z_]+|\bat \S+:\d+|\[X\]|\bENOENT\b|\bEPERM\b|\bEACCES\b/i, message: 'Something went wrong.', next: 'Try again. If it keeps happening, open Details and share them when you ask for help.' },
+  { kind: 'technical', match: /traceback|\bexit(?:ed)?(?: code)? \d+|errno|ERR_[A-Z_]+|\bat \S+:\d+|\[X\]/i, message: 'Something went wrong.', next: 'Try again. If it keeps happening, open Details and share them when you ask for help.' },
 ];
+
+function asErrorText(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (raw == null) return '';
+  if (raw instanceof Error) return typeof raw.message === 'string' ? raw.message : '';
+  if (typeof raw === 'object') {
+    try { return JSON.stringify(raw); } catch { /* fall through */ }
+  }
+  try { return String(raw); } catch { return ''; }
+}
+
+function normalizeErrorText(raw: unknown): string {
+  return unwrapErrorPayload(asErrorText(raw).replace(/^\s*Fixture:\s*/i, '').trim());
+}
 
 /** The message as a person should read it, its next step, and the original text for the Details disclosure. */
 export function plainFailure(raw: string | null | undefined): PlainFailure {
-  const text = unwrapErrorPayload(String(raw ?? '').replace(/^\s*Fixture:\s*/i, '').trim());
+  const text = normalizeErrorText(raw);
   for (const rule of RULES) {
     const m = text.match(rule.match);
     if (!m) continue;
-    return { kind: rule.kind, message: typeof rule.message === 'function' ? rule.message(m) : rule.message, next: rule.next, detail: rule.detail ? rule.detail(m, text) : text };
+    return { kind: rule.kind, message: typeof rule.message === 'function' ? rule.message(m) : rule.message, next: rule.next, detail: text };
   }
   return { kind: 'plain', message: text.replace(/^./, c => c.toUpperCase()) };
 }
@@ -93,13 +107,22 @@ function unwrapErrorPayload(text: string): string {
   const body = text.replace(/^HTTP\s+\d{3}\s*:\s*/i, '').trim();
   if (!body.startsWith('{')) return text;
   try {
-    const parsed = JSON.parse(body) as Record<string, unknown>;
+    const parsed = JSON.parse(body) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return text;
+    const obj = parsed as Record<string, unknown>;
     // FastAPI and the host both use `detail`/`error`/`message`, and `detail`
     // is itself sometimes an object with a `message`.
-    const detail = parsed.detail;
+    const detail = obj.detail;
+    const detailMsg = typeof detail === 'string'
+      ? detail
+      : detail && typeof detail === 'object' && !Array.isArray(detail)
+        ? (detail as Record<string, unknown>).message
+        : undefined;
     // OpenAI-shaped bodies (strata serve, the Responses API) carry {"error": {"type", "message"}}: the message inside is the sentence.
-    const inner = parsed.error && typeof parsed.error === 'object' ? (parsed.error as Record<string, unknown>).message : undefined;
-    const candidate = [parsed.error, inner, parsed.message, typeof detail === 'string' ? detail : (detail as Record<string, unknown> | undefined)?.message]
+    const inner = obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+      ? (obj.error as Record<string, unknown>).message
+      : undefined;
+    const candidate = [obj.error, inner, obj.message, detailMsg]
       .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
     return candidate ? candidate.trim() : text;
   } catch {
@@ -113,14 +136,19 @@ function unwrapErrorPayload(text: string): string {
  * step; the line itself goes under Details. A sentence written for people (a provider's "Insufficient balance.") is shown as it is.
  */
 export function chatFailure(raw: string | null | undefined): PlainFailure {
-  const f = plainFailure(raw);
-  if (f.kind !== 'plain') return f;
-  const text = unwrapErrorPayload(String(raw ?? '').trim());
-  return /^(?:(?:HTTP\s+)?5\d\d\b:?\s*)?[a-z]/.test(text) ? { kind: 'engine-error-answering', message: ENGINE_PROBLEM, next: ENGINE_PROBLEM_NEXT, detail: text } : f;
+  const text = normalizeErrorText(raw);
+  for (const rule of RULES) {
+    const m = text.match(rule.match);
+    if (!m) continue;
+    return { kind: rule.kind, message: typeof rule.message === 'function' ? rule.message(m) : rule.message, next: rule.next, detail: text };
+  }
+  return /^(?:(?:HTTP\s+)?5\d\d\b:?\s*)?[a-z]/.test(text)
+    ? { kind: 'engine-error-answering', message: ENGINE_PROBLEM, next: ENGINE_PROBLEM_NEXT, detail: text }
+    : { kind: 'plain', message: text.replace(/^./, c => c.toUpperCase()) };
 }
 
 /** Translated copy of a failure, ready to show. */
 export function plainFailureText(raw: string | null | undefined) {
   const f = plainFailure(raw);
-  return { ...f, message: tr(f.message), next: f.next ? tr(f.next) : undefined };
+  return { ...f, message: f.message ? tr(f.message) : '', next: f.next ? tr(f.next) : undefined };
 }

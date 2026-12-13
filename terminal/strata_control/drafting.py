@@ -24,10 +24,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import mmap
 import os
 import re
+import shutil
 import struct
+import tempfile
 import sys
 import time
 from dataclasses import dataclass
@@ -38,6 +41,29 @@ MODES = ("auto", "mtp", "dflash2", "off")
 DEFAULT_MODE = "auto"
 LABELS = {"auto": "Auto (recommended)", "mtp": "MTP", "dflash2": "DFlash2", "off": "Off"}
 DRAFTERS = ("mtp", "dflash2", "off")
+_MAX_CACHE_ENTRIES = 64
+_MAX_VOCAB_BYTES = 64 * 1024 * 1024
+
+
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _json_loads(raw: str):
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    tmp = Path(tmp_name)
+    try:
+        with src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1 << 20)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 #: The engine families that have the DFlash2 code (CMakeLists.txt STRATA_HAVE_DFLASH2). Auto picks DFlash2 on these; a computer with any other engine keeps the
 #: MTP. Intel SYCL joined with the DF2-SYCL engine (Arc A750 measured: a tie with the MTP, section 8-9 of phaseA-tests/blackwell/RESULTS-DF2SYCL.md). Metal: the DF2-METAL engine.
@@ -617,6 +643,8 @@ def known_name_of_file(args: list[Any]) -> str | None:
             found = models.known_set_by_header(path)
             prefix = _SET_NAME_PREFIX.get(found.split("/", 1)[0]) if found else None
             name = f"{prefix}-{found.split('/', 1)[1].lower()}" if prefix and found else None
+            if len(_known_names) >= _MAX_CACHE_ENTRIES:
+                _known_names.clear()
             _known_names[key] = name if name and supported_model(name) else None
         return _known_names[key]
     except Exception:                                  # noqa: BLE001 - not known is the general defaults
@@ -662,7 +690,8 @@ def file_fit(args: list[Any], data_dir: str | Path | None = None) -> str:
     if facts["arch"] != TARGET_ARCH:
         return "other"
     want = pack_target(data_dir)
-    if facts["hidden"] == want["hidden"] and (facts["layers"] or 0) > max(want["taps"]) and facts["vocab"] in (None, want["vocab"]):
+    taps = want.get("taps") or PACK_TARGET["taps"]
+    if facts["hidden"] == want["hidden"] and (facts["layers"] or 0) > max(taps) and facts["vocab"] in (None, want["vocab"]):
         return "fits"
     return "family"
 
@@ -720,15 +749,26 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
             return False
         marker = path.with_name(path.name + ".ok")
         try:
-            known = json.loads(marker.read_text(encoding="utf-8"))
-            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") == want_sha:
+            known = _json_loads(marker.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(known, dict) and known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") == want_sha:
                 return True
         except (OSError, ValueError):
             pass
         if sha256_of(path) != want_sha:
             return False
         try:
-            marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": want_sha}), encoding="utf-8")
+            payload = json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": want_sha})
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{marker.name}.", suffix=".tmp", dir=str(marker.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(payload)
+                os.replace(tmp_name, marker)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except OSError:
             pass
         return True
@@ -763,6 +803,8 @@ def engine_reads_selector_q4(exe: str | os.PathLike[str] | None) -> bool:
         return False
     key = (str(path), stat.st_size, stat.st_mtime_ns)
     if key not in _selq4:
+        if len(_selq4) >= _MAX_CACHE_ENTRIES:
+            _selq4.pop(next(iter(_selq4)))
         try:
             with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 _selq4[key] = data.find(_MARK_SELQ4) >= 0
@@ -1009,6 +1051,8 @@ def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
         return None
     key = (str(path), stat.st_size, stat.st_mtime_ns)
     if key not in _forms:
+        if len(_forms) >= _MAX_CACHE_ENTRIES:
+            _forms.pop(next(iter(_forms)))
         _forms[key] = _read_form(path)
     return _forms[key]
 
@@ -1034,19 +1078,25 @@ def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | 
     return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}")
 
 
+def _is_finite_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 def blackwell_w8(backend: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> bool:
     """Desktop Blackwell cc 12.0 (sm_120) with at least 15 GB VRAM and normal expert cache: engine cap is 8 (dflash2_blackwell_w8)."""
-    if str(backend or "").strip().lower() != "cuda" or first_arch(archs) != "sm_120" or not vram_mib or slots is None:
+    if (str(backend or "").strip().lower() != "cuda" or first_arch(archs) != "sm_120"
+            or not _is_finite_num(vram_mib) or float(vram_mib) <= 0 or not _is_finite_num(slots)):
         return False
-    return vram_mib * 1048576 >= BLACKWELL_W8_BYTES and slots >= 3000
+    return float(vram_mib) * 1048576 >= BLACKWELL_W8_BYTES and float(slots) >= 3000
 
 
 def big_blackwell(backend: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> bool:
     """Is this start on the large-VRAM Blackwell class (the window of 8, and the sets' big_blackwell_conf): CUDA, the first card's architecture sm_120 (cc 12.0; the Spark is sm_121), the one card's memory ``vram_mib``
     at least BIG_CARD_BYTES (None = several cards or unknown: no), and ``slots`` in the all-resident step (None counts as unknown: no)? Mirrors the engine's dflash2_big_blackwell."""
-    if str(backend or "").strip().lower() != "cuda" or first_arch(archs) != "sm_120" or not vram_mib or slots is None:
+    if (str(backend or "").strip().lower() != "cuda" or first_arch(archs) != "sm_120"
+            or not _is_finite_num(vram_mib) or float(vram_mib) <= 0 or not _is_finite_num(slots)):
         return False
-    return vram_mib * 1048576 >= BIG_CARD_BYTES and slots >= CONF_STEPS[0][0]
+    return float(vram_mib) * 1048576 >= BIG_CARD_BYTES and float(slots) >= CONF_STEPS[0][0]
 
 
 def big_blackwell_conf_for(backend: str | None, model_name: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> float | None:
@@ -1071,7 +1121,7 @@ def conf_for(backend: str | None, slots: int | float | None) -> float:
 
 def conf_for_slots(slots: int | float | None) -> float:
     """The ``--draft-conf`` for a card that holds ``slots`` experts (CONF_STEPS); DRAFT_CONF when the number is unknown."""
-    if slots is None:
+    if not _is_finite_num(slots):
         return DRAFT_CONF
     for at_least, conf in CONF_STEPS:
         if slots >= at_least:
@@ -1098,9 +1148,14 @@ def expected_slots(vram_mib: float, args: list[Any]) -> int:
     # (--kv-resident is not priced here: the base below was measured on starts that had it, RTX 4080 SUPER 2,710 slots; pricing it raised that start to 3,035.)
     # SLOT_BASE_MIB is the baseline that holds the draft layer (the MTP's ~1.08 GiB, measured); DFlash2 is now the ONLY drafter, so that allowance pays for its own
     # 0.89 GiB (measured: "drafter 799 MiB" + its head's staging, 890 MiB beside the engine without one; 192 MiB less than the MTP layer): nothing more is taken off.
+    if not _is_finite_num(vram_mib) or float(vram_mib) <= 0:
+        return 0
     free = (float(vram_mib) - vram_fit.GAP_OTHER_MIB - SLOT_BASE_MIB - vram_fit.session_mib(ctx, kv) - vram_fit.HEAD_MIB - reserve
             - (vram_fit.PROMPT_BASE_MIB + vram_fit.PROMPT_PER_TOKEN_MIB * chunk))
-    return max(0, min(MAX_SLOTS, int(free / pack_slot_mib(args))))
+    slot_mib = pack_slot_mib(args)
+    if not _is_finite_num(slot_mib) or slot_mib <= 0 or not math.isfinite(free):
+        return 0
+    return max(0, min(MAX_SLOTS, int(free / slot_mib)))
 
 
 _NATIVE_TOTAL = re.compile(r"\bn_expert (\d+), total (\d+)")
@@ -1130,8 +1185,8 @@ def slots_of(args: list[Any], vram_mib: float | None = None) -> int | None:
     given = _flag_value(args, "--expert-cache")
     if given is not None and given.isdigit():
         return min(MAX_SLOTS, int(int(given) * EXPERT_CACHE_SLOTS_PER_N))   # N is a budget of largest blobs; the steps are in the engine's slots
-    if vram_mib:
-        return expected_slots(vram_mib, args)
+    if _is_finite_num(vram_mib) and float(vram_mib) > 0:
+        return expected_slots(float(vram_mib), args)
     return None
 
 
@@ -1412,7 +1467,10 @@ def vocab_ids_fit(path: Path, n_vocab: int | None = None) -> bool:
     """Is this file a draft vocabulary of the model's tokenizer: whole int32 ids, none below zero or past the vocabulary (the drafter pack's own vocabulary size, 248,320 for Qwen3.8-Flash-Next)?"""
     import array
     try:
-        data = Path(path).read_bytes()
+        p = Path(path)
+        if p.stat().st_size > _MAX_VOCAB_BYTES:
+            return False
+        data = p.read_bytes()
     except OSError:
         return False
     if not data or len(data) % 4:
@@ -1448,7 +1506,7 @@ def auto_vocab(cfg: dict, args: list[str], current: Path | None, form: str | Non
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return sha256_of(path)
 
 
 def vocab_target(data_dir: str | Path) -> Path:
@@ -1472,10 +1530,7 @@ def refresh_vocab(data_dir: str | Path | None, choice: str = "cjk") -> Path | No
             shipped_hashes = OLD_VOCAB_SHA256 | {_sha256(shipped_vocab(c)) for c in VOCAB_FILES if shipped_vocab(c).is_file()}
             if old == _sha256(new) or old not in shipped_hashes:
                 return target
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
-        tmp.write_bytes(new.read_bytes())
-        tmp.replace(target)
+        _atomic_copy(new, target)
         return target
     except OSError:
         return None
@@ -1496,10 +1551,7 @@ def provide_vocab(data_dir: str | Path | None, choice: str | None = None) -> Pat
         source = shipped_vocab()
         if not source.is_file():
             return None
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
-        tmp.write_bytes(source.read_bytes())
-        tmp.replace(target)
+        _atomic_copy(source, target)
         return target
     except OSError:
         return None

@@ -9,14 +9,17 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { externalEnvironment } from './external-env.mjs';
+import { fileType } from './agent/deliverables.mjs';
+
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_RAW_FILE_BYTES = 64 * 1024 * 1024;
 
 /** A folder no chat may use as its project: the top of a drive, or the system's own folders. */
-export function refusedFolder(dir) {
-  const p = resolve(dir);
+function checkRefusedPath(p) {
   if (dirname(p) === p) return 'Choose a folder inside a drive, not the whole drive.';
   if (process.platform === 'win32') {
     const win = (process.env.SystemRoot ?? 'C:\\Windows').toLowerCase();
@@ -26,26 +29,83 @@ export function refusedFolder(dir) {
   return null;
 }
 
+function resolveNearestReal(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    const trailing = [];
+    let current = p;
+    for (let depth = 0; depth < 64; depth += 1) {
+      const parent = dirname(current);
+      if (parent === current) break;
+      trailing.push(basename(current));
+      current = parent;
+      try {
+        const realParent = realpathSync(current);
+        return join(realParent, ...trailing.reverse());
+      } catch { /* keep walking up */ }
+    }
+    return null;
+  }
+}
+
+export function refusedFolder(dir) {
+  const raw = String(dir ?? '');
+  if (!raw || raw.includes('\0')) return 'Choose a valid folder path.';
+  const p = resolve(raw);
+  const direct = checkRefusedPath(p);
+  if (direct) return direct;
+  const real = resolveNearestReal(p);
+  if (real && real !== p) return checkRefusedPath(real);
+  return null;
+}
+
 export const isInside = (root, target) => {
+  if (typeof root !== 'string' || typeof target !== 'string' || !root || !target) return false;
+  if (root.includes('\0') || target.includes('\0')) return false;
   const rel = relative(resolve(root), resolve(target));
-  return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
+  return rel === '' || (!!rel && rel !== '..' && !rel.startsWith('..' + sep) && !rel.startsWith('../') && !isAbsolute(rel));
 };
 
 /** The chat -> folder table, kept in one small file. */
 export function createChatFolders({ file }) {
-  let table = {};
-  try { const parsed = JSON.parse(readFileSync(file, 'utf8')); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) table = parsed; } catch { /* first run */ }
+  const table = Object.create(null);
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!UNSAFE_KEYS.has(k) && typeof v === 'string' && !v.includes('\0')) table[k] = v;
+      }
+    }
+  } catch { /* first run */ }
   const save = () => {
-    try { mkdirSync(dirname(file), { recursive: true }); const tmp = file + '.tmp'; writeFileSync(tmp, JSON.stringify(table, null, 2)); renameSync(tmp, file); } catch { /* kept in memory */ }
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmp, JSON.stringify(table, null, 2));
+      renameSync(tmp, file);
+    } catch { /* kept in memory */ }
   };
   const alive = p => { try { return statSync(p).isDirectory(); } catch { return false; } };
+  const validId = id => typeof id === 'string' && id.length > 0 && !UNSAFE_KEYS.has(id);
   return {
     /** The folder of a chat, or null (none chosen, or it was deleted: then the chat falls back to the default). */
-    get(chatId) { const p = table[chatId]; return typeof p === 'string' && alive(p) ? p : null; },
-    info(chatId) { const p = table[chatId]; return p ? { path: p, name: basename(p) || p, exists: alive(p) } : null; },
+    get(chatId) {
+      if (!validId(chatId)) return null;
+      const p = table[chatId];
+      return typeof p === 'string' && alive(p) ? p : null;
+    },
+    info(chatId) {
+      if (!validId(chatId)) return null;
+      const p = table[chatId];
+      return p ? { path: p, name: basename(p) || p, exists: alive(p) } : null;
+    },
     set(chatId, dir) {
-      const target = resolve(String(dir ?? '').trim());
-      if (!String(dir ?? '').trim() || !isAbsolute(target)) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
+      if (!validId(chatId)) throw Object.assign(new Error('Invalid chat identifier.'), { code: 'bad-chat' });
+      const rawDir = String(dir ?? '').trim();
+      if (!rawDir || rawDir.includes('\0')) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
+      const target = resolve(rawDir);
+      if (!isAbsolute(target)) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
       let st; try { st = statSync(target); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
       if (!st.isDirectory()) throw Object.assign(new Error("That's a file, not a folder."), { code: 'folder-missing' });
       const why = refusedFolder(target);
@@ -53,7 +113,7 @@ export function createChatFolders({ file }) {
       table[chatId] = target; save();
       return { path: target, name: basename(target) || target, exists: true };
     },
-    clear(chatId) { delete table[chatId]; save(); },
+    clear(chatId) { if (!validId(chatId)) return; delete table[chatId]; save(); },
   };
 }
 
@@ -65,16 +125,18 @@ export function createChatFolders({ file }) {
  * A folder that no longer exists is skipped. Never null while the default exists, so a chat with no chosen folder can still open its files.
  */
 export function chatRootOf({ chosen = null, used = null, fallback = null } = {}) {
-  const alive = p => { try { return !!p && statSync(p).isDirectory(); } catch { return false; } };
+  const alive = p => { try { return typeof p === 'string' && !!p && !p.includes('\0') && statSync(p).isDirectory(); } catch { return false; } };
   for (const p of [chosen, used, fallback]) if (alive(p)) return resolve(p);
-  return fallback ? resolve(fallback) : null;
+  return typeof fallback === 'string' && fallback && !fallback.includes('\0') ? resolve(fallback) : null;
 }
 
 /** The real path of a file the chat may touch, or throws a plain sentence. Symbolic links are followed before the check. */
 export function resolveChatFile(root, rawPath) {
-  if (!root) throw Object.assign(new Error('This chat has no folder yet. Choose one first.'), { code: 'no-folder' });
+  if (typeof root !== 'string' || !root.trim() || root.includes('\0')) {
+    throw Object.assign(new Error('This chat has no folder yet. Choose one first.'), { code: 'no-folder' });
+  }
   const given = String(rawPath ?? '').trim();
-  if (!given) throw Object.assign(new Error('Which file?'), { code: 'file-missing' });
+  if (!given || given.includes('\0')) throw Object.assign(new Error('Which file?'), { code: 'file-missing' });
   const full = isAbsolute(given) ? resolve(given) : resolve(root, given);
   let real; try { real = realpathSync(full); } catch { throw Object.assign(new Error('That file is no longer there.'), { code: 'file-missing' }); }
   let realRoot; try { realRoot = realpathSync(root); } catch { realRoot = resolve(root); }
@@ -123,17 +185,21 @@ export function openFile(root, rawPath, how = 'app', { platform = process.platfo
 
 // ---- previews, raw bytes and "attach as context" -----------------------------------------------------------------------------------
 
-import { readFileSync as readBytes } from 'node:fs';
-import { fileType } from './agent/deliverables.mjs';
-
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon', pdf: 'application/pdf' };
-export const mimeOf = file => MIME[String(file).split('.').pop().toLowerCase()] ?? 'application/octet-stream';
+export const mimeOf = (file) => {
+  const name = basename(String(file ?? ''));
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+  return MIME[ext] ?? 'application/octet-stream';
+};
 const MAX_PREVIEW_TEXT = 1_000_000;
 
 /** A small CSV/TSV reader for the table preview: quotes, doubled quotes, commas/tabs inside quotes. */
 export function parseCsv(text, delimiter = ',', maxRows = 500) {
+  if (typeof text !== 'string' || text.length === 0) return [];
+  const limit = Number.isFinite(Number(maxRows)) && Number(maxRows) > 0 ? Math.floor(Number(maxRows)) : 500;
   const rows = []; let row = [], cell = '', quoted = false;
-  for (let i = 0; i < text.length && rows.length < maxRows; i++) {
+  for (let i = 0; i < text.length && rows.length < limit; i++) {
     const ch = text[i];
     if (quoted) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else quoted = false; } else cell += ch; }
     else if (ch === '"') quoted = true;
@@ -141,7 +207,7 @@ export function parseCsv(text, delimiter = ',', maxRows = 500) {
     else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
     else cell += ch;
   }
-  if (rows.length < maxRows && (cell !== '' || row.length)) { row.push(cell); rows.push(row); }
+  if (rows.length < limit && (cell !== '' || row.length)) { row.push(cell); rows.push(row); }
   return rows;
 }
 
@@ -152,13 +218,15 @@ export function parseCsv(text, delimiter = ',', maxRows = 500) {
  */
 export function previewFile(root, rawPath, sessionId) {
   const file = resolveChatFile(root, rawPath);
-  const st = statSync(file); const kind = fileType(file);
+  const st = statSync(file);
+  if (!st.isFile()) throw Object.assign(new Error('That is a folder, not a file.'), { code: 'not-file' });
+  const kind = fileType(file);
   const base = { kind, name: basename(file), path: file, size: st.size, mtime: Math.round(st.mtimeMs), url: pathToFileURL(file).href };
-  const raw = `/api/files/raw?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(file)}`;
+  const raw = `/api/files/raw?sessionId=${encodeURIComponent(String(sessionId ?? ''))}&path=${encodeURIComponent(file)}`;
   if (kind === 'image' || kind === 'pdf') return { ...base, rawUrl: raw, mime: mimeOf(file) };
   if (kind === 'other') return { ...base, note: 'This kind of file has no preview. Open it in its own app.' };
   if (st.size > MAX_PREVIEW_TEXT) return { ...base, note: 'This file is too big to show here. Open it in its own app.' };
-  const buf = readBytes(file);
+  const buf = readFileSync(file);
   if (buf.subarray(0, 2048).includes(0)) return { ...base, kind: 'other', note: 'This file is not text, so it has no preview.' };
   const text = buf.toString('utf8');
   if (kind === 'csv') return { ...base, rows: parseCsv(text, file.toLowerCase().endsWith('.tsv') ? '\t' : ','), truncated: text.split('\n').length > 500 };
@@ -182,9 +250,12 @@ export function fileResponseHeaders(mime, length) {
 /** The bytes of a picture or PDF inside the chat's folder. */
 export function rawFile(root, rawPath) {
   const file = resolveChatFile(root, rawPath);
+  const st = statSync(file);
+  if (!st.isFile()) throw Object.assign(new Error('Only pictures and PDFs are served this way.'), { code: 'bad-type' });
   const mime = mimeOf(file);
   if (mime === 'application/octet-stream') throw Object.assign(new Error('Only pictures and PDFs are served this way.'), { code: 'bad-type' });
-  return { bytes: readBytes(file), mime };
+  if (st.size > MAX_RAW_FILE_BYTES) throw Object.assign(new Error('That file is too large to serve directly.'), { code: 'too-large' });
+  return { bytes: readFileSync(file), mime };
 }
 
 /** Files the person attached from a deliverable; the next message to the chat names them (@path), so the assistant reads them again. */
@@ -199,4 +270,4 @@ export function createAttachments() {
   };
 }
 /** The message with its attachments named in front, as the assistant's instructions explain (@path is a file the person pointed at). */
-export const withAttachments = (message, files) => (files.length ? files.map(f => '@' + (/\s/.test(f) ? '"' + f + '"' : f)).join(' ') + ' ' + message : message);
+export const withAttachments = (message, files) => (Array.isArray(files) && files.length ? files.map(f => '@' + (/\s/.test(f) ? '"' + f + '"' : f)).join(' ') + ' ' + message : message);

@@ -10,9 +10,10 @@ export function filesHere(plan:{files_complete?:unknown;partly_downloaded?:unkno
  *  the Prepare page): the files all on this computer say so instead of a download size; part of them here shows what is left. No answer (yet): the download size, as before. */
 export interface CardSize{kind:'download'|'here'|'left';/** the number in the slot (GB); none when the files are all here */value?:number;/** the words in the slot when there is no number */text?:string;/** the small words beside it; none = the page's own caption */caption?:string}
 export function versionCardSize(version:{download_gb:number},here?:FilesHere|null):CardSize{
+ const downloadGb=typeof version?.download_gb==='number'&&Number.isFinite(version.download_gb)&&version.download_gb>=0?version.download_gb:0;
  if(here?.complete)return {kind:'here',text:'Already on this computer'};
- if(here?.partly&&typeof here.left==='number'&&here.left>0&&here.left<version.download_gb)return {kind:'left',value:here.left,caption:'Left to download'};
- return {kind:'download',value:version.download_gb};
+ if(here?.partly&&typeof here.left==='number'&&Number.isFinite(here.left)&&here.left>0&&here.left<downloadGb)return {kind:'left',value:here.left,caption:'Left to download'};
+ return {kind:'download',value:downloadGb};
 }
 /** The Prepare page's title: the check of the files is not a download, and files that are all here are only prepared. */
 export function prepareTitle(running:boolean,progress:DownloadProgress|undefined,here:FilesHere|undefined){
@@ -26,14 +27,15 @@ export function downloadCounter(size:number|undefined,progress:DownloadProgress|
  if(running&&progress?.file==='checking files')return {value:undefined,label:'Preparing files…',key:'preparing'};   // nothing is downloaded while setup checks the files (DL99)
  if(running&&progress){
   if(Number.isFinite(progress.remaining_gb))return {value:Math.max(0,progress.remaining_gb!),label:'GB left to download',key:'total'};
-  if(Number.isFinite(progress.total_gb)&&Number.isFinite(progress.done_gb))return {value:Math.max(0,progress.total_gb!-progress.done_gb!),label:'GB left in this file',key:progress.file??'file'};
-  if(Number.isFinite(progress.total_gb)&&Number.isFinite(progress.percent))return {value:Math.max(0,progress.total_gb!*(1-Math.min(100,Math.max(0,progress.percent!))/100)),label:'GB left in this file',key:progress.file??'file'};
+  if(Number.isFinite(progress.total_gb)&&progress.total_gb!>=0&&Number.isFinite(progress.done_gb))return {value:Math.max(0,progress.total_gb!-progress.done_gb!),label:'GB left in this file',key:progress.file??'file'};
+  if(Number.isFinite(progress.total_gb)&&progress.total_gb!>=0&&Number.isFinite(progress.percent))return {value:Math.max(0,progress.total_gb!*(1-Math.min(100,Math.max(0,progress.percent!))/100)),label:'GB left in this file',key:progress.file??'file'};
  }
  if(running)return {value:undefined,label:progress?'Downloading…':'Preparing files…',key:'preparing'};
  if(here?.complete)return {value:undefined,label:'Already on this computer',key:'here',plain:true};     // every file is here: nothing to download
- if(here?.partly)return typeof here.left==='number'?{value:here.left,label:'GB left to download',key:'left',note:'Part of the model is already here'}
+ if(here?.partly)return typeof here.left==='number'&&Number.isFinite(here.left)&&here.left>=0?{value:here.left,label:'GB left to download',key:'left',note:'Part of the model is already here'}
    :{value:undefined,label:'Part of the model is already here',key:'part',plain:true};
- return {value:size,label:'GB to download',key:'size'};
+ const safeSize=typeof size==='number'&&Number.isFinite(size)&&size>=0?size:undefined;
+ return {value:safeSize,label:'GB to download',key:'size'};
 }
 /** The setup wizard moves on from its download page only when the model is ready. An install that ended with every file in, for a model that is not ready
  *  because the engine for this PC is missing or can't be used, left the page at its last figure (99%) with no word (DL99): it then says so, with the next step. */
@@ -41,13 +43,15 @@ export function engineNotReadyAfterInstall(installState:string|undefined,modelRe
  return installState==='done'&&modelReady!==true&&engineUsable===false;
 }
 export function onboardingError(message:string){
- if(/(?:not enough.*(?:disk|storage)|disk.*(?:space|full)|ENOSPC)/i.test(message)){
-  const needed=message.match(/(?:about\s+)?([\d.]+)\s*GB\s+(?:needed|required)/i)?.[1];
-  const free=message.match(/([\d.]+)\s*GB\s+(?:free|available)/i)?.[1];
+ const msg=typeof message==='string'?message:'';
+ if(/(?:not enough[^\n]{0,120}(?:disk|storage)|disk[^\n]{0,120}(?:space|full)|ENOSPC)/i.test(msg)){
+  const needed=msg.match(/(?:about\s+)?([\d.]+)\s*GB\s+(?:needed|required)/i)?.[1];
+  const free=msg.match(/([\d.]+)\s*GB\s+(?:free|available)/i)?.[1];
   return {title:'You need more storage.',message:needed?`This model needs about ${needed} GB.${free?` You have ${free} GB free.`:''}`:'There isn’t enough free space to download this model.',next:'Choose another folder or a smaller model.',storage:true};
  }
- return {title:'Something needs your attention.',message,next:undefined,storage:false};
+ return {title:'Something needs your attention.',message:msg,next:undefined,storage:false};
 }
 export function modelFolderLabel(path:string){
+ if(typeof path!=='string')return '';
  return /[\\/]Documents[\\/]Strata[\\/]Models[\\/]?$/i.test(path)?'Documents / Strata / Models':path;
 }

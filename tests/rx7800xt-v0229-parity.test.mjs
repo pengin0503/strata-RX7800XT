@@ -158,7 +158,10 @@ describe('Round 27 Strata v0.2.29 Node parity (GSQ-RCO, #7682, #7198, i18n)', ()
     const ja = JSON.parse(readFileSync(join(ROOT, 'app/host/src/locales/rx7800xt-ja.json'), 'utf8'));
     const en = JSON.parse(readFileSync(join(ROOT, 'app/host/src/locales/rx7800xt-en.json'), 'utf8'));
 
-    const referencedKeys = [...drawer.matchAll(/\bja\.(?!json\b)([a-zA-Z0-9_]+)/g)].map(m => m[1]);
+    const referencedKeys = [
+      ...[...drawer.matchAll(/\bja\.(?!json\b)([a-zA-Z0-9_]+)/g)].map(m => m[1]),
+      ...[...drawer.matchAll(/\b(?:rxText\(\s*language\s*,|t\()\s*'([a-zA-Z0-9_]+)'/g)].map(m => m[1]),
+    ];
     assert.ok(referencedKeys.length > 0);
     for (const key of referencedKeys) {
       assert.ok(Object.hasOwn(ja, key), `Missing ja.${key} referenced by Rx7800XtDrawer.tsx`);

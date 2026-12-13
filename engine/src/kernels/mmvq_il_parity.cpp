@@ -81,7 +81,7 @@ double time_us(F fn, int reps, cudaStream_t s, G gap) {
     }
     (void) cudaEventDestroy(e0);
     (void) cudaEventDestroy(e1);
-    return 1000.0 * total / reps;
+    return reps > 0 ? 1000.0 * total / reps : 0.0;
 }
 // --persist: the matrix `w` (wbytes) persisting in L2 for every kernel on `s`; off: the window cleared
 void persist_window(cudaStream_t s, void* w, std::size_t wbytes, bool on) {
@@ -154,8 +154,11 @@ bool ck(cudaError_t e, const char* what) {
 
 int run_case(const Case& c, bool bench, cudaStream_t s) {
     if (std::strstr(c.name, "odd") != nullptr) bench = false;   // parity-only shape: not a timing cell of the table
-    if (c.type == 13 && c.n_out > 100000 && !bench) { /* the head: parity too, just big */ }
     const std::size_t wbytes = native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
+    if (wbytes == 0) {
+        std::printf("%s: invalid weight bytes (0)\n", c.name);
+        return 1;
+    }
     std::mt19937 rng(77u + (unsigned) c.type * 31u + (unsigned) c.n_out);
     std::vector<uint8_t> w(wbytes);
     for (auto& b : w) b = (uint8_t) (rng() & 0xff);
@@ -172,17 +175,24 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
             }
     // --hot: one copy (timed hot); with --gap, 1 + the copies the gap reads (dw[1..]) - the timed call always reads dw[0]
     const int gap_copies = g_gap_bytes > 0 ? (int) std::min<std::size_t>(23, (g_gap_bytes + wbytes - 1) / wbytes) : 0;
-    const int copies = bench && (!g_hot || g_ab) ? (int) std::max<std::size_t>(1, std::min<std::size_t>(24, (192u << 20) / wbytes)) : 1 + gap_copies;
+    const int copies = bench && (!g_hot || g_ab) ? std::max(1 + gap_copies, (int) std::min<std::size_t>(24, (192u << 20) / wbytes)) : 1 + gap_copies;
     std::vector<void*> dw(copies, nullptr);
+    auto free_dw = [&]() {
+        for (void* p : dw) if (p) cudaFree(p);
+    };
     for (int i = 0; i < copies; ++i) {
-        if (!ck(cudaMalloc(&dw[i], wbytes), "malloc w") || !ck(cudaMemcpy(dw[i], w.data(), wbytes, cudaMemcpyHostToDevice), "copy w"))
+        if (!ck(cudaMalloc(&dw[i], wbytes), "malloc w") || !ck(cudaMemcpy(dw[i], w.data(), wbytes, cudaMemcpyHostToDevice), "copy w")) {
+            free_dw();
             return 1;
+        }
     }
     int bad = 0;
     if (bench && g_persist && !g_ab) persist_window(s, dw[0], wbytes, true);
     g_gap_now = g_gap_bytes;
-    const int t_max = std::getenv("MMVQ_IL_TMAX") ? std::atoi(std::getenv("MMVQ_IL_TMAX")) : 8;   // 147-verify: 5-8 columns
-    const int t_min = std::getenv("MMVQ_IL_TMIN") ? std::atoi(std::getenv("MMVQ_IL_TMIN")) : 1;
+    const char* env_tmax = std::getenv("MMVQ_IL_TMAX");
+    const char* env_tmin = std::getenv("MMVQ_IL_TMIN");
+    const int t_max = std::max(1, std::min(8, env_tmax ? std::atoi(env_tmax) : 8));   // 147-verify: 5-8 columns
+    const int t_min = std::max(1, std::min(8, env_tmin ? std::atoi(env_tmin) : 1));
     for (int T = t_min; T <= t_max; ++T) {
         std::vector<float> x((std::size_t) T * c.n_in);
         std::normal_distribution<float> nd(0.f, 1.f);
@@ -194,8 +204,13 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         if (!ck(cudaMalloc(&dx, x.size() * 4), "malloc x") ||
             !ck(cudaMalloc(&xq, native_q8_1_bytes(c.n_in, T)), "malloc xq") ||
             !ck(cudaMalloc(&xil, native_q8_1_il_bytes(c.n_in, T)), "malloc xil") ||
-            !ck(cudaMalloc((void**) &yref, ybytes), "malloc yref") || !ck(cudaMalloc((void**) &yil, ybytes), "malloc yil"))
+            !ck(cudaMalloc((void**) &yref, ybytes), "malloc yref") || !ck(cudaMalloc((void**) &yil, ybytes), "malloc yil")) {
+            if (dx) cudaFree(dx); if (xq) cudaFree(xq); if (xil) cudaFree(xil);
+            if (yref) cudaFree(yref); if (yil) cudaFree(yil);
+            if (bench && g_persist) persist_window(s, dw[0], wbytes, false);
+            free_dw();
             return 1;
+        }
         ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
         quantize_q8_1_rows(dx, T, c.n_in, xq, s);
         if (T >= 2) native_q8_1_interleave(xq, xil, c.n_in, T, s);
@@ -208,7 +223,6 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         ck(cudaMemcpy(a.data(), yref, ybytes, cudaMemcpyDeviceToHost), "read ref");
         double best_ref = 0, best_il[5] = {0, 0, 0, 0, 0};
         std::vector<std::array<double, 5>> pf_il(g_pf.size(), std::array<double, 5>{0, 0, 0, 0, 0});   // per --pf variant
-        int table_r = 0;
         struct Arm { const char* name; bool hot; std::size_t gap; bool persist; };
         const Arm arms_ab[] = {{"cold", false, 0, false}, {"hot", true, 0, false}, {"hot+gap", true, g_gap_bytes, false},
                                {"hot+gap+persist", true, g_gap_bytes, true}, {"cold2", false, 0, false}};
@@ -271,7 +285,6 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         native_mmvq_il_tune(0);
         if (bench) {
             best_ref = time_us([&](int i) { native_mmvq(c.type, dw[g_hot ? 0 : i % copies], xq, yref, c.n_in, c.n_out, T, s); }, 200, s, gap);
-            (void) table_r;
             if (g_pf.empty()) g_cells.push_back({c.type, T, c.n_out, -1, best_ref, {0, best_il[1], best_il[2], 0, best_il[4]}});
             for (std::size_t k = 0; k < g_pf.size(); ++k)
                 g_cells.push_back({c.type, T, c.n_out, g_pf[k], best_ref, {0, pf_il[k][1], pf_il[k][2], 0, pf_il[k][4]}});
@@ -282,7 +295,7 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         cudaFree(dx); cudaFree(xq); cudaFree(xil); cudaFree(yref); cudaFree(yil);
     }
     if (bench && g_persist) persist_window(s, dw[0], wbytes, false);
-    for (void* p : dw) cudaFree(p);
+    free_dw();
     return bad;
 }
 
@@ -308,9 +321,10 @@ void emit_table() {
                 for (const Cell& c : g_cells) {
                     if (c.type != type || c.T != nc || c.pf != pf) continue;
                     const int cc = c.n_out < 2048 ? 0 : c.n_out < 4096 ? 1 : c.n_out < 8192 ? 2 : c.n_out < 12288 ? 3 : 4;
-                    if (cc != cls || c.il[r] <= 0) continue;
+                    if (cc != cls || c.il[r] <= 0 || c.ref <= 0) continue;
                     have = true;
-                    worst = std::max(worst, c.il[r] / c.ref);
+                    const double ratio = c.il[r] / c.ref;
+                    if (!(ratio <= worst)) worst = ratio;
                 }
                 any = any || have;
                 if (have && worst < best_worst) { best_worst = worst; best = pf_sel == -2 ? (std::max(pf, 0) << 4 | r) : r; }
@@ -476,8 +490,8 @@ int main(int argc, char** argv) {
         if (a == "--hot") g_hot = true;
         else if (a == "--ab") g_ab = true;
         else if (a == "--persist") g_persist = true;
-        else if (a == "--gap" && i + 1 < argc) g_gap_bytes = (std::size_t) std::atoi(argv[++i]) << 20;
-        else if (a == "--rounds" && i + 1 < argc) g_rounds = std::atoi(argv[++i]);
+        else if (a == "--gap" && i + 1 < argc) g_gap_bytes = (std::size_t) std::max(0, std::atoi(argv[++i])) << 20;
+        else if (a == "--rounds" && i + 1 < argc) g_rounds = std::max(1, std::atoi(argv[++i]));
         else if (a == "--pf" && i + 1 < argc) {
             const std::string list = argv[++i];
             for (std::size_t p = 0; p < list.size();) {
@@ -488,8 +502,8 @@ int main(int argc, char** argv) {
             }
         }
     }
-    cudaStream_t s;
-    cudaStreamCreate(&s);
+    cudaStream_t s = nullptr;
+    if (!ck(cudaStreamCreate(&s), "stream create")) return 1;
 #if !defined(STRATA_HIP_GFX906)
     if (g_persist || g_ab) {
         int dev = 0, l2 = 0, maxp = 0, maxw = 0;
@@ -515,13 +529,14 @@ int main(int argc, char** argv) {
             (void) cudaMemset(wu, 0, 6144u * 2560u); (void) cudaMemset(xu, 0, native_q8_1_bytes(6144, 1));
             for (int i = 0; i < 6000; ++i) native_mmvq(12, wu, xu, yu, 6144, 2560, 1, s);
             (void) cudaStreamSynchronize(s);
-            (void) cudaFree(wu); (void) cudaFree(yu); (void) cudaFree(xu);
         }
+        if (wu) (void) cudaFree(wu); if (yu) (void) cudaFree(yu); if (xu) (void) cudaFree(xu);
     }
     const char* only = std::getenv("MMVQ_IL_ONLY");   // 143-dense: only the cases whose name contains this
     for (const Case& c : CASES)
         if (only == nullptr || std::strstr(c.name, only) != nullptr) bad += run_case(c, bench, s);
     if (emit) emit_table();
+    (void) cudaStreamDestroy(s);
     std::printf("%s\n", bad ? "mmvq_il_parity: FAIL" : "mmvq_il_parity: OK (every case, T 1-8, rows 1/2/4 and the table, bitwise)");
     return bad ? 1 : 0;
 }

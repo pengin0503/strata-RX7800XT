@@ -1,27 +1,86 @@
 # Opt-in HIP configuration. Strata's CUDA-shaped kernels target wave32 RDNA2 / RDNA3 / RDNA4 (64 KiB LDS per
-# workgroup, a signed dot4 instruction). CMake/compiler discovery stays machine-independent; pass CMAKE_HIP_COMPILER when it
-# is not on PATH.
-if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
-  set(CMAKE_HIP_ARCHITECTURES gfx1100 CACHE STRING "Strata HIP target architecture(s), e.g. gfx1100 or gfx1100;gfx1201")
+# workgroup, a signed dot4 instruction). Primary target: RX 7800 XT (gfx1101) on ROCm 10.2 / Ubuntu 24.04.5 LTS.
+# CMake/compiler discovery stays machine-independent; pass CMAKE_HIP_COMPILER or STRATA_ROCM_PATH when not on PATH.
+
+# ---- ROCm 10.2 path discovery (Ubuntu 24.04.5 LTS apt amdrocm10.2-gfx1101 / /opt/rocm / $ENV{ROCM_PATH}) ----
+set(STRATA_ROCM_PATH "" CACHE PATH "Optional ROCm installation root override (default: $ENV{ROCM_PATH}, $ENV{HIP_PATH}, /opt/rocm)")
+set(_strata_rocm_candidates "")
+if(NOT STRATA_ROCM_PATH STREQUAL "")
+  list(APPEND _strata_rocm_candidates "${STRATA_ROCM_PATH}")
 endif()
-# Validated on real cards: gfx1100 (RX 7900 XT / XTX) and gfx1201 (RX 9070 / 9070 XT, Radeon AI PRO R9700) by the
-# maintainers; gfx1101 (RX 7800 XT, #254) and gfx1200 (RX 9060 XT, #256) by their owners. gfx1102 (RX 7600) has the
-# same LDS limit and dot4 instruction and passed ctest (#192), but no model run has been reported yet. RDNA2 gfx1030 (RX 6800 / 6900) has the
-# same LDS limit and wave32 but an older dot4 instruction (v_dot4_i32_i8, hip_compat/intrinsics.hpp); a community
-# report ran it (#311), the maintainers have not. gfx1151 (Ryzen AI Max / Strix Halo, Radeon 8060S, RDNA3.5) is the
-# same wave32 / 64 KiB LDS / sudot4 family as gfx1100, on a unified-memory APU; experimental.
-set(_strata_hip_validated gfx1100 gfx1103 gfx1151 gfx1201)
-set(_strata_hip_community gfx1101 gfx1150 gfx1200)
+if(DEFINED ENV{ROCM_PATH} AND NOT "$ENV{ROCM_PATH}" STREQUAL "")
+  list(APPEND _strata_rocm_candidates "$ENV{ROCM_PATH}")
+endif()
+if(DEFINED ENV{HIP_PATH} AND NOT "$ENV{HIP_PATH}" STREQUAL "")
+  list(APPEND _strata_rocm_candidates "$ENV{HIP_PATH}")
+endif()
+if(UNIX AND NOT APPLE)
+  list(APPEND _strata_rocm_candidates "/opt/rocm" "/opt/rocm-10.2")
+  file(GLOB _strata_rocm_102_dirs LIST_DIRECTORIES true "/opt/rocm-10.2*")
+  if(_strata_rocm_102_dirs)
+    list(SORT _strata_rocm_102_dirs ORDER DESCENDING)
+    list(APPEND _strata_rocm_candidates ${_strata_rocm_102_dirs})
+  endif()
+endif()
+
+set(_strata_rocm_roots "")
+foreach(_cand IN LISTS _strata_rocm_candidates)
+  if(NOT _cand STREQUAL "" AND EXISTS "${_cand}")
+    file(TO_CMAKE_PATH "${_cand}" _cand_norm)
+    list(APPEND _strata_rocm_roots "${_cand_norm}")
+  endif()
+endforeach()
+if(_strata_rocm_roots)
+  list(REMOVE_DUPLICATES _strata_rocm_roots)
+  foreach(_root IN LISTS _strata_rocm_roots)
+    foreach(_sub "" "/hip" "/lib/cmake" "/lib64/cmake")
+      set(_p "${_root}${_sub}")
+      if(EXISTS "${_p}")
+        list(APPEND CMAKE_PREFIX_PATH "${_p}")
+      endif()
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES CMAKE_PREFIX_PATH)
+endif()
+
+# On Linux, if CMAKE_HIP_COMPILER and ENV{HIPCXX} were not specified explicitly, discover ROCm's clang++.
+if(UNIX AND NOT APPLE AND NOT DEFINED CMAKE_HIP_COMPILER AND NOT DEFINED ENV{HIPCXX})
+  set(_strata_hip_compiler_hints "")
+  foreach(_root IN LISTS _strata_rocm_roots)
+    list(APPEND _strata_hip_compiler_hints "${_root}/llvm/bin" "${_root}/bin")
+  endforeach()
+  find_program(_strata_hip_clang NAMES amdclang++ clang++ HINTS ${_strata_hip_compiler_hints} NO_DEFAULT_PATH)
+  if(_strata_hip_clang)
+    set(CMAKE_HIP_COMPILER "${_strata_hip_clang}" CACHE FILEPATH "HIP compiler" FORCE)
+    message(STATUS "Strata HIP: discovered compiler -> ${CMAKE_HIP_COMPILER}")
+  endif()
+endif()
+
+# ---- Target architecture validation (Wave32 RDNA; default gfx1101 for RX 7800 XT) ----
+if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+  set(CMAKE_HIP_ARCHITECTURES gfx1101 CACHE STRING "Strata HIP target architecture(s), e.g. gfx1101 or gfx1100;gfx1201" FORCE)
+endif()
+# Validated on real cards: gfx1101 (RX 7800 XT, primary target), gfx1100 (RX 7900 XT / XTX), gfx1103, gfx1151,
+# and gfx1201 (RX 9070 / 9070 XT, Radeon AI PRO R9700); gfx1150 / gfx1200 community-validated.
+# RDNA2 gfx1030 (RX 6800 / 6900) has the same LDS limit and wave32 with v_dot4_i32_i8.
+set(_strata_hip_validated gfx1101 gfx1100 gfx1103 gfx1151 gfx1201)
+set(_strata_hip_community gfx1150 gfx1200)
 set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1030 gfx1031 gfx1032 gfx1034 gfx1152 gfx1153 gfx1170 gfx1171 gfx1172 gfx1250)   # gfx1103: Radeon 780M iGPU; gfx1150: Strix Point 890M/880M; gfx1151: Strix Halo; gfx1152: Krackan, Radeon 860M / 840M (#1625); ROCm 10.2 adds gfx1153 (Ryzen AI 400), gfx1170/1171/1172 (RDNA3.5+/Medusa), and gfx1250 (wave32/matrix preview)
 # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
 # spaces, which foreach(IN LISTS) would otherwise treat as one element.
 string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
 set(STRATA_HIP_ARCH_LIST "")
+set(_strata_hip_norm_clean "")
 foreach(_arch IN LISTS _strata_hip_norm)
   if(_arch STREQUAL "")
     continue()
   endif()
-  string(REGEX REPLACE ":.*$" "" _base "${_arch}")      # gfx1100:xnack- -> gfx1100
+  string(REGEX REPLACE ":.*$" "" _base "${_arch}")      # gfx1101:xnack- -> gfx1101
+  if(_base MATCHES "generic")
+    message(FATAL_ERROR
+      "Strata HIP disallows generic architecture targets ('${_arch}') because generic codegen disables "
+      "arch-specific RDNA3 Wave32/WMMA optimizations; specify an explicit target such as gfx1101.")
+  endif()
   if(_base IN_LIST _strata_hip_validated)
   elseif(_base IN_LIST _strata_hip_community)
     message(STATUS "Strata HIP: ${_base} was validated by community reports (docs/AMD_HIP.md)")
@@ -29,18 +88,28 @@ foreach(_arch IN LISTS _strata_hip_norm)
     message(WARNING "Strata HIP: ${_base} builds, but it is not validated on a real card yet; please report results")
   else()
     message(FATAL_ERROR
-      "Strata HIP supports wave32 gfx1100, gfx1101, gfx1200 and gfx1201 (unvalidated: ${_strata_hip_unvalidated}); "
+      "Strata HIP supports wave32 gfx1101, gfx1100, gfx1200 and gfx1201 (unvalidated: ${_strata_hip_unvalidated}); "
       "CMAKE_HIP_ARCHITECTURES is '${CMAKE_HIP_ARCHITECTURES}'")
   endif()
   list(APPEND STRATA_HIP_ARCH_LIST "${_base}")
+  list(APPEND _strata_hip_norm_clean "${_arch}")
 endforeach()
 list(REMOVE_DUPLICATES STRATA_HIP_ARCH_LIST)
+list(REMOVE_DUPLICATES _strata_hip_norm_clean)
 if(NOT STRATA_HIP_ARCH_LIST)
   message(FATAL_ERROR "Strata HIP: CMAKE_HIP_ARCHITECTURES is empty")
 endif()
-# The compiled architectures reach the runtime device check (src/core/device.cu) as "gfx1100,gfx1201": a binary
-# carried to a card it has no code for stops at startup with a clear message instead of "invalid device function".
+# Keep CMAKE_HIP_ARCHITECTURES normalized as a clean semicolon-separated list so CMake never sees stray spaces.
+set(CMAKE_HIP_ARCHITECTURES "${_strata_hip_norm_clean}" CACHE STRING "Strata HIP target architecture(s)" FORCE)
+# The compiled architectures reach the runtime device check (src/core/device.cu) as "gfx1101" or "gfx1100,gfx1201":
+# a binary carried to a card it has no code for stops at startup with a clear message instead of "invalid device function".
 string(REPLACE ";" "," STRATA_HIP_ARCHS "${STRATA_HIP_ARCH_LIST}")
+
+# Guard against accidental wave64 flags in user/environment CMAKE_HIP_FLAGS (Strata HIP kernels assume Wave32).
+if(DEFINED CMAKE_HIP_FLAGS AND CMAKE_HIP_FLAGS MATCHES "(^|[ \t])-mwavefrontsize64([ \t]|$)")
+  message(FATAL_ERROR
+    "Strata HIP requires Wave32 on RDNA targets (${STRATA_HIP_ARCHS}); remove -mwavefrontsize64 from CMAKE_HIP_FLAGS.")
+endif()
 
 enable_language(HIP)
 # The Windows HIP build uses clang's GNU-style driver, so the MSVC-only manifest helper does not run.
@@ -60,10 +129,12 @@ endif()
 # all kernels at -O0 (an RX 6800 decoded at 0.24-0.27 tok/s instead of 28).  Empty ones get what CMake gives a fresh
 # build folder.
 foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-  string(STRIP "${CMAKE_HIP_FLAGS_${_cfg}_INIT}" _strata_init)
-  if("${CMAKE_HIP_FLAGS_${_cfg}}" STREQUAL "" AND NOT "${_strata_init}" STREQUAL "")
-    set(CMAKE_HIP_FLAGS_${_cfg} "${_strata_init}" CACHE STRING
-        "Flags used by the HIP compiler during ${_cfg} builds." FORCE)
+  if(DEFINED CMAKE_HIP_FLAGS_${_cfg}_INIT)
+    string(STRIP "${CMAKE_HIP_FLAGS_${_cfg}_INIT}" _strata_init)
+    if("${CMAKE_HIP_FLAGS_${_cfg}}" STREQUAL "" AND NOT "${_strata_init}" STREQUAL "")
+      set(CMAKE_HIP_FLAGS_${_cfg} "${_strata_init}" CACHE STRING
+          "Flags used by the HIP compiler during ${_cfg} builds." FORCE)
+    endif()
   endif()
 endforeach()
 find_package(hip CONFIG REQUIRED)
@@ -71,7 +142,7 @@ find_package(hipblas CONFIG REQUIRED)
 # Older distro hipBLAS has no workspace API. The compatibility shim uses
 # rocBLAS directly for that version; newer hipBLAS keeps its existing path.
 set(STRATA_HIP_BLAS_TARGETS roc::hipblas)
-if(hipblas_VERSION VERSION_LESS "1.0")
+if(DEFINED hipblas_VERSION AND hipblas_VERSION VERSION_LESS "1.0")
   find_package(rocblas CONFIG REQUIRED)
   list(APPEND STRATA_HIP_BLAS_TARGETS roc::rocblas)
 else()
@@ -99,6 +170,50 @@ else()
   message(STATUS "Strata: rocBLAS CMake package not found; the rocBLAS solution table (gfx103x) is unavailable")
 endif()
 
+# ---- Linux RPATH embedding for ROCm 10.2 (libamdhip64.so / libhipblaslt.so / librocblas.so) ----
+# Set CMAKE_BUILD_RPATH and CMAKE_INSTALL_RPATH before any GPU executables are created so every binary
+# finds ROCm shared libraries without requiring LD_LIBRARY_PATH at runtime.
+if(UNIX AND NOT APPLE)
+  set(_strata_rocm_rpaths "\$ORIGIN" "\$ORIGIN/../lib")
+  foreach(_root IN LISTS _strata_rocm_roots)
+    foreach(_libdir "lib" "lib64" "hip/lib" "hip/lib64" "llvm/lib")
+      if(EXISTS "${_root}/${_libdir}")
+        list(APPEND _strata_rocm_rpaths "${_root}/${_libdir}")
+      endif()
+    endforeach()
+  endforeach()
+  foreach(_tgt IN ITEMS hip::host roc::hipblas roc::hipblaslt roc::rocblas)
+    if(TARGET ${_tgt})
+      foreach(_prop IN ITEMS IMPORTED_LOCATION IMPORTED_LOCATION_RELEASE IMPORTED_LOCATION_NOCONFIG)
+        get_target_property(_loc ${_tgt} ${_prop})
+        if(_loc AND NOT _loc STREQUAL "_loc-NOTFOUND" AND NOT _loc MATCHES "\\$<")
+          get_filename_component(_loc_dir "${_loc}" DIRECTORY)
+          if(EXISTS "${_loc_dir}")
+            list(APPEND _strata_rocm_rpaths "${_loc_dir}")
+          endif()
+        endif()
+      endforeach()
+      get_target_property(_link_dirs ${_tgt} INTERFACE_LINK_DIRECTORIES)
+      if(_link_dirs AND NOT _link_dirs STREQUAL "_link_dirs-NOTFOUND")
+        foreach(_ld IN LISTS _link_dirs)
+          if(NOT _ld MATCHES "\\$<" AND EXISTS "${_ld}")
+            list(APPEND _strata_rocm_rpaths "${_ld}")
+          endif()
+        endforeach()
+      endif()
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _strata_rocm_rpaths)
+  set(STRATA_HIP_RPATH_DIRS "${_strata_rocm_rpaths}")
+  list(APPEND CMAKE_BUILD_RPATH ${_strata_rocm_rpaths})
+  list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
+  list(APPEND CMAKE_INSTALL_RPATH ${_strata_rocm_rpaths})
+  list(REMOVE_DUPLICATES CMAKE_INSTALL_RPATH)
+  set(CMAKE_BUILD_WITH_INSTALL_RPATH OFF)
+  set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
+  message(STATUS "Strata HIP: Linux RPATH -> ${STRATA_HIP_RPATH_DIRS}")
+endif()
+
 # HIP's link step produces a PIE; make Strata and ggml objects PIC for the ROCm linker.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
@@ -107,6 +222,9 @@ add_library(strata_hip_runtime INTERFACE)
 target_include_directories(strata_hip_runtime BEFORE INTERFACE
   "${STRATA_HIP_COMPAT_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(strata_hip_runtime INTERFACE STRATA_USE_HIP=1 "STRATA_HIP_ARCHS=\"${STRATA_HIP_ARCHS}\"")
+# Enforce Wave32 unconditionally on all RDNA HIP translation units (prevents accidental wave64 regressions).
+target_compile_options(strata_hip_runtime INTERFACE
+  "$<$<COMPILE_LANGUAGE:HIP>:-mno-wavefrontsize64>")
 option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on gfx1012" OFF)
 if(STRATA_GFX1012_PORTABLE_DOT)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
@@ -146,23 +264,22 @@ if(MSVC)
   target_compile_options(strata_hip_runtime INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/FI${_strata_hip_force}>")
 else()
   target_compile_options(strata_hip_runtime INTERFACE
-    "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_strata_hip_force}>")
+    "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${_strata_hip_force}\">")
 endif()
 target_compile_options(strata_hip_runtime INTERFACE
-  "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_strata_hip_force}>")
+  "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include \"${_strata_hip_force}\">")
 
 option(STRATA_HIP_GFX1101_FAST_CODEGEN "Opt-in: aggressive RDNA3 (gfx1101) AMDGPU LLVM codegen flags" OFF)
 if(STRATA_HIP_GFX1101_FAST_CODEGEN)
   target_compile_options(strata_hip_runtime INTERFACE
-    "$<$<COMPILE_LANGUAGE:HIP>:-mno-wavefrontsize64>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-fgpu-flush-denormals-to-zero>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-munsafe-fp-atomics>"
     "$<$<COMPILE_LANGUAGE:HIP>:--offload-compress>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-early-inline-all=true>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-function-calls=false>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-kernarg-preload-count=16>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-dpp-combine=true>")
-  message(STATUS "Strata HIP: RDNA3 (gfx1101) fast codegen enabled")
+    "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-dpp-combine=true>")
+  if(NOT STRATA_HIP_EARLY_INLINE_LDS)
+    target_compile_options(strata_hip_runtime INTERFACE
+      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-early-inline-all=true>"
+      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-function-calls=false>")
+  endif()
+  message(STATUS "Strata HIP: RDNA3 (gfx1101) fast codegen enabled (Wave32 + offload-compress + DPP combine)")
 endif()
 
 # CMake does not infer HIP from Strata's existing CUDA-shaped .cu suffixes.

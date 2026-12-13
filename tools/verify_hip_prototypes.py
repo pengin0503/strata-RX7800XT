@@ -185,13 +185,16 @@ def run_syntax_check(
     timeout_sec: int = 30,
 ) -> SyntaxCheckResult:
     """Run `g++ -std=c++20 -x c++ -fsyntax-only -Wall -Wextra` on a header file."""
+    eff_timeout = timeout_sec if isinstance(timeout_sec, (int, float)) and not isinstance(timeout_sec, bool) and timeout_sec > 0 else 30
     cmd = (cxx, "-std=c++20", "-x", "c++", "-fsyntax-only", "-Wall", "-Wextra", str(cuh_path))
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=timeout_sec,
+            encoding="utf-8",
+            errors="replace",
+            timeout=eff_timeout,
             check=False,
         )
     except FileNotFoundError:

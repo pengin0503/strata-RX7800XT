@@ -30,6 +30,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+SUBPROCESS_TIMEOUT = 300
+
 
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
@@ -44,12 +46,16 @@ def elf_sections(path: Path):
     """[(name, offset, size, type)] of a 64-bit little-endian ELF, or None when the file is not one."""
     with open(path, "rb") as f:
         head = f.read(64)
-        if head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
+        if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
             return None
         shoff, = struct.unpack_from("<Q", head, 0x28)
         shentsize, shnum, shstrndx = struct.unpack_from("<HHH", head, 0x3A)
+        if shstrndx >= shnum or shentsize < 40:
+            return None
         f.seek(shoff)
         raw = f.read(shentsize * shnum)
+        if len(raw) < shentsize * shnum:
+            return None
         secs = []
         for i in range(shnum):
             name, typ, _flags, _addr, off, size = struct.unpack_from("<IIQQQQ", raw, i * shentsize)
@@ -60,7 +66,8 @@ def elf_sections(path: Path):
     out = []
     for name, off, size, typ in secs:
         end = strtab.find(b"\0", name)
-        out.append((strtab[name:end].decode("ascii", "replace"), off, size, typ))
+        raw_name = strtab[name:end] if end != -1 else strtab[name:]
+        out.append((raw_name.decode("ascii", "replace"), off, size, typ))
     return out
 
 
@@ -74,6 +81,8 @@ def elf_section_bytes(path: Path, wanted: str):
                 left = size
                 while left:
                     block = f.read(min(left, 1 << 20))
+                    if not block:
+                        break
                     h.update(block)
                     left -= len(block)
             return size, h.hexdigest()
@@ -85,11 +94,14 @@ def elf_build_id(path: Path) -> str:
     for name, off, size, _typ in elf_sections(path) or []:
         if name == ".note.gnu.build-id":
             sec = (off, size)
+            break
     if not sec:
         return ""
     with open(path, "rb") as f:
         f.seek(sec[0])
         raw = f.read(sec[1])
+    if len(raw) < 12:
+        return ""
     namesz, descsz, _typ = struct.unpack_from("<III", raw, 0)
     start = 12 + ((namesz + 3) & ~3)
     return raw[start:start + descsz].hex()
@@ -120,9 +132,9 @@ def do_elf(a) -> int:
         bid = elf_build_id(file)
         dbg = out / (file.name + ".debug")
         before = {s: elf_section_bytes(file, s) for s in (".text", ".nv_fatbin")}
-        subprocess.run([objcopy, "--only-keep-debug", str(file), str(dbg)], check=True)
-        subprocess.run([objcopy, "--strip-debug", str(file)], check=True)
-        subprocess.run([objcopy, "--add-gnu-debuglink=" + str(dbg), str(file)], check=True)
+        subprocess.run([objcopy, "--only-keep-debug", str(file), str(dbg)], check=True, timeout=SUBPROCESS_TIMEOUT)
+        subprocess.run([objcopy, "--strip-debug", str(file)], check=True, timeout=SUBPROCESS_TIMEOUT)
+        subprocess.run([objcopy, "--add-gnu-debuglink=" + str(dbg), str(file)], check=True, timeout=SUBPROCESS_TIMEOUT)
         after = {s: elf_section_bytes(file, s) for s in before}
         if before != after:
             raise SystemExit("keep_symbols.py: %s: .text / .nv_fatbin changed by the strip: %s != %s" % (file, before, after))
@@ -137,10 +149,10 @@ def pe_info(path: Path):
     """(sections {name: (raw offset, raw size)}, codeview (guid hex, age, pdb path) or None) of a PE file, or None."""
     with open(path, "rb") as f:
         data = f.read()
-    if data[:2] != b"MZ":
+    if len(data) < 0x40 or data[:2] != b"MZ":
         return None
     pe = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[pe:pe + 4] != b"PE\0\0":
+    if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
         return None
     nsec, = struct.unpack_from("<H", data, pe + 6)
     optsize, = struct.unpack_from("<H", data, pe + 20)
@@ -230,14 +242,20 @@ def do_pe(a) -> int:
 def macho_uuid(path: Path) -> str:
     with open(path, "rb") as f:
         data = f.read(1 << 16)
+    if len(data) < 32:
+        return ""
     magic, = struct.unpack_from("<I", data, 0)
     if magic != 0xFEEDFACF:
         return ""
     ncmds, = struct.unpack_from("<I", data, 16)
     off = 32
     for _ in range(ncmds):
+        if off + 8 > len(data):
+            break
         cmd, size = struct.unpack_from("<II", data, off)
-        if cmd == 0x1B:
+        if size < 8:
+            break
+        if cmd == 0x1B and off + 24 <= len(data):
             return data[off + 8:off + 24].hex()
         off += size
     return ""
@@ -256,7 +274,7 @@ def do_macho(a) -> int:
         dsym = out / (file.name + ".dSYM")
         if dsym.exists():
             shutil.rmtree(dsym)
-        r = subprocess.run([dsymutil, str(file), "-o", str(dsym)], capture_output=True, text=True)
+        r = subprocess.run([dsymutil, str(file), "-o", str(dsym)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SUBPROCESS_TIMEOUT)
         dwarf = dsym / "Contents" / "Resources" / "DWARF" / file.name
         if r.returncode != 0 or not dwarf.is_file():
             print("%s: dsymutil produced no DWARF (built without -g?): %s" % (file, (r.stderr or r.stdout).strip()[:300]))
@@ -264,7 +282,7 @@ def do_macho(a) -> int:
                 rc = 1
             shutil.rmtree(dsym, ignore_errors=True)
             continue
-        subprocess.run([strip, "-S", str(file)], check=True)
+        subprocess.run([strip, "-S", str(file)], check=True, timeout=SUBPROCESS_TIMEOUT)
         record(out, {"file": file.name, "kind": "macho", "id": uid, "sha256": sha256(file), "symbols": dsym.name,
                      "symbols_sha256": sha256(dwarf), "symbols_bytes": dwarf.stat().st_size})
         print("kept %s -> %s (%.1f MiB DWARF, UUID %s)" % (file.name, dsym, dwarf.stat().st_size / 1048576, uid))
@@ -276,7 +294,13 @@ def record(out: Path, entry: dict) -> None:
     path = out / "symbols.json"
     items = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
     items = [e for e in items if e.get("file") != entry["file"]] + [entry]
-    path.write_text(json.dumps(items, indent=1) + "\n", encoding="utf-8")
+    tmp = out / f".symbols.json.tmp.{os.getpid()}"
+    try:
+        tmp.write_text(json.dumps(items, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def pe_text_shift(pa: Path, pb: Path):
@@ -314,10 +338,12 @@ def pe_text_shift(pa: Path, pb: Path):
 
 def do_check(a) -> int:
     pa, pb = Path(a.a), Path(a.b)
+    is_pe = False
     if elf_sections(pa) is not None:
         names = (".text", ".nv_fatbin", ".rodata")
         get = elf_section_bytes
     elif pe_info(pa) is not None:
+        is_pe = True
         names = (".text", ".nv_fatb", ".rdata")
         get = pe_section_hash
     else:
@@ -328,7 +354,7 @@ def do_check(a) -> int:
         same = x == y
         must = n in (".text", ".nv_fatbin", ".nv_fatb")
         print("%-10s %s  A=%s  B=%s%s" % (n, "EQUAL " if same else "DIFFER", x, y, "" if must else "  (informational: may hold paths and the debug directory)"))
-        if n == ".text" and not same and pe_info(pa) is not None:
+        if n == ".text" and not same and is_pe:
             shift = pe_text_shift(pa, pb)
             if shift is not None:
                 print("           .text differs only in %d rip-relative displacement fields, all moved by %d bytes (the debug directory in .rdata): same instructions" % shift)

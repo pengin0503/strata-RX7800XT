@@ -2,7 +2,7 @@
 import { modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
 import { connectionReasoningEfforts, connectionReasoningFormat, REASONING_FORMATS } from './agent/profile.mjs';
 import { validateChatImages } from './chat-images.mjs';
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { makePrivate } from './private-file.mjs';
@@ -38,9 +38,11 @@ const text = (value, max = 160) => typeof value === 'string' ? value.trim().slic
  *  with no usable first-token time (or under a quarter of a second) the whole time is the best there is. */
 export function answerSpeed(tokensOut, durationMs, firstTokenMs) {
   if (!Number.isFinite(tokensOut) || tokensOut <= 0) return null;
-  const decodeMs = Number.isFinite(firstTokenMs) ? durationMs - firstTokenMs : NaN;
-  const ms = decodeMs >= 250 ? decodeMs : durationMs;
-  return Number((tokensOut / Math.max(0.001, ms / 1000)).toFixed(1));
+  if (!Number.isFinite(durationMs) || durationMs < 0) return null;
+  const decodeMs = Number.isFinite(firstTokenMs) && firstTokenMs >= 0 ? durationMs - firstTokenMs : NaN;
+  const ms = Number.isFinite(decodeMs) && decodeMs >= 250 ? decodeMs : durationMs;
+  const tps = Number((tokensOut / Math.max(0.001, ms / 1000)).toFixed(1));
+  return Number.isFinite(tps) ? tps : null;
 }
 
 export function normalizeBaseUrl(value) {
@@ -48,6 +50,18 @@ export function normalizeBaseUrl(value) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) fail('Use an HTTP or HTTPS base URL without credentials, a query, or a fragment.');
   if (/\/(chat\/completions|responses|messages|models)\/?$/.test(url.pathname)) fail('Enter the API base URL, without /chat/completions, /responses, /messages, or /models.');
   return url.href.replace(/\/+$/, '');
+}
+function withTimeoutSignal(signal, ms) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason);
+  if (signal?.aborted) {
+    onAbort();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error('The model API request timed out.')), ms);
+  timer.unref?.();
+  return { signal: controller.signal, cleanup: () => { clearTimeout(timer); signal?.removeEventListener?.('abort', onAbort); } };
 }
 const publicConnection = ({ apiKey, ...connection }) => ({ ...connection, apiKeySet: !!apiKey });
 const numeric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
@@ -102,18 +116,25 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
   let connections = [];
   if (existsSync(file)) {
     // Do not silently erase connections if a credentials file needs repair.
-    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    let saved;
+    try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { fail('The model connections file is invalid.'); }
     if (!Array.isArray(saved)) fail('The model connections file is invalid.');
     connections = saved; makePrivate(file);
   }
   function list() { return { catalog: PROVIDER_CATALOG, connections: connections.map(publicConnection) }; }
   function persist(next) {
     const temp = `${file}.${randomUUID()}.tmp`;
-    writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    makePrivate(temp); renameSync(temp, file); makePrivate(file);
+    try {
+      writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      makePrivate(temp); renameSync(temp, file); makePrivate(file);
+    } catch (err) {
+      try { unlinkSync(temp); } catch { /* best effort */ }
+      throw err;
+    }
     connections = next; changed(list()); return list();
   }
   function draft(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) fail('Invalid connection payload.');
     const existing = body.id ? connections.find(c => c.id === body.id) : null;
     if (body.id && !existing) fail('This connection no longer exists. Close the editor and try again.');
     const kind = body.kind === 'custom' ? 'custom' : 'provider';
@@ -134,6 +155,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const rows = Array.isArray(body.models) ? body.models : [];
     if (rows.length > 100) fail('Add up to 100 models to one connection.');
     const models = rows.map(row => {
+      if (!row || typeof row !== 'object') fail('Every model needs a model ID.');
       const id = text(row.id, 256); if (!id || /[\r\n]/.test(id)) fail('Every model needs a model ID.');
       return { id, name: text(row.name) || id, contextMax: numeric(row.contextMax), maxOutput: numeric(row.maxOutput), vision: row.vision === true ? true : row.vision === false ? false : null, reasoning: row.reasoning === true ? true : row.reasoning === false ? false : null };
     });
@@ -168,36 +190,38 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     }
     if (!res.ok) {
       // Provider errors can echo credentials/request bodies. Report status, not their raw body.
-      await res.body?.cancel();
+      await res.body?.cancel?.().catch(() => {});
       fail(res.status === 401 || res.status === 403 ? 'The model API rejected the credentials. Check the API key.' : res.status === 404 ? 'The model API could not find this endpoint or model. Check the base URL and model ID.' : res.status === 429 ? 'The model API is rate limited or out of credit. Try again later.' : `The model API returned HTTP ${res.status}. Check the connection and try again.`);
     }
     return res;
   }
   async function discover(body, signal) {
     const connection = draft(body);
-    const timeout = AbortSignal.timeout(20000);
-    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const { signal: requestSignal, cleanup } = withTimeoutSignal(signal, 20000);
     let data, rows = [], after = null;
-    // Anthropic paginates /models. Most compatible APIs return the list in one page.
-    for (let page = 0; page < 20; page++) {
-      const path = connection.protocol === 'anthropic' ? `models?limit=100${after ? `&after_id=${encodeURIComponent(after)}` : ''}` : 'models';
-      const res = await request(connection, path, { signal: requestSignal });
-      try { data = await res.json(); } catch { fail('The API did not return a model list. You can add a model ID manually.'); }
-      if (!Array.isArray(data.data)) fail('The API did not return a model list. You can add a model ID manually.');
-      rows.push(...data.data);
-      if (connection.protocol !== 'anthropic' || !data.has_more) break;
-      after = data.last_id; if (!after) break;
-    }
-    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    try {
+      // Anthropic paginates /models. Most compatible APIs return the list in one page.
+      for (let page = 0; page < 20; page++) {
+        const path = connection.protocol === 'anthropic' ? `models?limit=100${after ? `&after_id=${encodeURIComponent(after)}` : ''}` : 'models';
+        const res = await request(connection, path, { signal: requestSignal });
+        try { data = await res.json(); } catch { fail('The API did not return a model list. You can add a model ID manually.'); }
+        if (!data || typeof data !== 'object' || !Array.isArray(data.data)) fail('The API did not return a model list. You can add a model ID manually.');
+        rows.push(...data.data);
+        if (connection.protocol !== 'anthropic' || !data.has_more) break;
+        after = data.last_id; if (!after) break;
+      }
+    } finally { cleanup(); }
+    const models = [...new Map(rows.filter(m => m && typeof m === 'object' && text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
     return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
   }
   async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, signal, onFrame }) {
     const { connection, model } = resolve(selection);
     const started = Date.now();
     // Pictures only go to OpenAI-style servers (the one protocol every local server shares); other protocols keep the text.
-    const pics = connection.protocol === 'openai-chat' ? images : [];
+    const safeImages = Array.isArray(images) ? images : [];
+    const pics = connection.protocol === 'openai-chat' ? safeImages : [];
     const messages = providerHistory(history, connection.protocol, model.vision, pics.length);
-    messages.push({ role: 'user', content: pics.length ? [{ type: 'text', text: message }, ...pics.map(i => ({ type: 'image_url', image_url: { url: i.url } }))] : message });
+    messages.push({ role: 'user', content: pics.length ? [{ type: 'text', text: message }, ...pics.map(i => ({ type: 'image_url', image_url: { url: i?.url } }))] : message });
     const protocol = connection.protocol;
     const payload = protocol === 'anthropic'
       ? { model: model.id, messages, system: systemPrompt, max_tokens: 8192, stream: true }
@@ -224,9 +248,12 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
           payload.reasoning_effort = effort;
       }
     }
-    const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]) : AbortSignal.timeout(10 * 60 * 1000);
-    const res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
-    if (!res.body) fail('The model API returned an empty response.');
+    const { signal: requestSignal, cleanup: cleanupSignal } = withTimeoutSignal(signal, 10 * 60 * 1000);
+    let res;
+    try {
+      res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
+    } catch (err) { cleanupSignal(); throw err; }
+    if (!res.body) { cleanupSignal(); fail('The model API returned an empty response.'); }
     onFrame({ type: 'start', model: model.name, contextMax: model.contextMax, demo: false });
     let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false;
     function emit(type, value) {
@@ -241,6 +268,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       tokensOut = numeric(value.completion_tokens ?? value.output_tokens) ?? tokensOut;
     }
     function consume(data) {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
       if (data.error || data.type === 'error' || data.type === 'response.failed') fail('The model API could not complete this response. Check the provider and try again.');
       if (protocol === 'anthropic') {
         if (data.type === 'message_start') usage(data.message?.usage);
@@ -262,31 +290,43 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     }
     const reader = res.body.getReader(), decoder = new TextDecoder();
     const stopListening = cancelOnAbort(reader, requestSignal);   // the connection closes when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
-    let buffer = '', eventData = [];
+    const MAX_STREAM_EVENT_CHARS = 4 * 1024 * 1024;
+    let buffer = '', eventData = [], eventDataChars = 0;
     const line = value => {
       if (!value) {
         if (!eventData.length) return;
-        const raw = eventData.join('\n'); eventData = [];
+        const raw = eventData.join('\n'); eventData = []; eventDataChars = 0;
         if (raw === '[DONE]') { finished = true; return; }
         let data; try { data = JSON.parse(raw); } catch { fail('The model API sent an invalid stream event. Partial output is preserved.'); }
         consume(data);
-      } else if (value.startsWith('data:')) eventData.push(value.slice(5).trimStart());
+      } else if (value.startsWith('data:')) {
+        const piece = value.slice(5).trimStart();
+        eventDataChars += piece.length + 1;
+        if (eventDataChars > MAX_STREAM_EVENT_CHARS) fail('The model API sent an oversized stream event.');
+        eventData.push(piece);
+      }
     };
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        if (buffer.length > 4 * 1024 * 1024) fail('The model API sent an oversized stream event.');
+        if (buffer.length > MAX_STREAM_EVENT_CHARS) fail('The model API sent an oversized stream event.');
         let end;
         while ((end = buffer.indexOf('\n')) >= 0) { line(buffer.slice(0, end).replace(/\r$/, '')); buffer = buffer.slice(end + 1); }
       }
+      buffer += decoder.decode();
       if (buffer) line(buffer.replace(/\r$/, '')); line('');
       requestSignal.throwIfAborted();
       if (!finished) fail('The API connection ended early. Partial output is preserved; try again.');
       if (!textLength) fail('The model returned no text. Choose a model that supports text chat.');
-    } finally { stopListening(); await reader.cancel().catch(() => {}); reader.releaseLock(); }
-    const durationMs = Date.now() - started;
+    } finally {
+      cleanupSignal();
+      stopListening();
+      try { await reader.cancel().catch(() => {}); } catch { /* already closed */ }
+      try { reader.releaseLock(); } catch { /* already released */ }
+    }
+    const durationMs = Math.max(0, Date.now() - started);
     const result = { tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: answerSpeed(tokensOut, durationMs, firstToken) };
     onFrame({ type: 'done', ...result }); return result;
   }

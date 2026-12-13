@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,8 @@ namespace {
 
 #if defined(__HIPCC__)
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+constexpr int kGfx1101CUs = 60;
+constexpr unsigned kGfx1101GridCap = kGfx1101CUs * 16u;   // 960 blocks = 16 blocks/CU max for memory-bound helpers
 #else
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
@@ -50,9 +53,13 @@ __device__ __forceinline__ float safe_swiglu(float g, float u) {
 }
 
 __device__ __forceinline__ int find_expert_slot(const int32_t* __restrict__ bounds, int n, int64_t row) {
-    int q = 0;
-    while (q + 1 < n && row >= bounds[q + 1]) ++q;
-    return q;
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (row >= bounds[mid]) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
 }
 
 // ... plus, in the same launch, the expert's 16-byte NVFP4 tail (tail -> tail_dst) and the zeroed MMQ tails after
@@ -62,14 +69,17 @@ __global__ void __launch_bounds__(kHelperThreads)
 copy16_kernel(const uint4* __restrict__ a, int64_t na, const uint4* __restrict__ b, int64_t nb,
               uint4* __restrict__ ab_dst, const uint4* __restrict__ c, int64_t nc, uint4* __restrict__ c_dst,
               const uint4* __restrict__ tail, uint4* __restrict__ tail_dst, int64_t nz) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t n = na + nb + nc;
-    if (i < na) ab_dst[i] = a[i];
-    else if (i < na + nb) ab_dst[i] = b[i - na];
-    else if (i < n) c_dst[i - na - nb] = c[i - na - nb];
-    else if (i < n + nz) ab_dst[na + nb + (i - n)] = make_uint4(0, 0, 0, 0);
-    else if (i < n + 2 * nz) c_dst[nc + (i - n - nz)] = make_uint4(0, 0, 0, 0);
-    else if (i == n + 2 * nz && tail != nullptr) *tail_dst = *tail;
+    const int64_t total = n + 2 * nz + 1;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        if (i < na) ab_dst[i] = a[i];
+        else if (i < na + nb) ab_dst[i] = b[i - na];
+        else if (i < n) c_dst[i - na - nb] = c[i - na - nb];
+        else if (i < n + nz) ab_dst[na + nb + (i - n)] = make_uint4(0, 0, 0, 0);
+        else if (i < n + 2 * nz) c_dst[nc + (i - n - nz)] = make_uint4(0, 0, 0, 0);
+        else if (i == n + 2 * nz && tail != nullptr) *tail_dst = *tail;
+    }
 }
 // copy16_kernel for an MMQ group: blockIdx.y is the expert (first + y); the last one (n - 1) also zeroes nz uint4
 // after its gu and d slots, and each copies its NVFP4 tail (tail_off, in uint4; tail_dst null = none)
@@ -84,22 +94,28 @@ copy16_group_kernel(GroupArgs ga, int first, int n, int64_t na, int64_t nc, int6
     const uint4* src = (const uint4*) ga.blob[q];
     uint4* ab = gu_dst + (int64_t) q * ga.gu_stride;
     uint4* cd = d_dst + (int64_t) q * ga.d_stride;
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t m = 2 * na + nc;
-    if (i < na) ab[i] = src[i];
-    else if (i < 2 * na) ab[i] = src[ga.up_off + (i - na)];
-    else if (i < m) cd[i - 2 * na] = src[ga.down_off + (i - 2 * na)];
-    else if (i < m + nz) { if (q == n - 1) ab[ga.gu_stride + (i - m)] = make_uint4(0, 0, 0, 0); }
-    else if (i < m + 2 * nz) { if (q == n - 1) cd[ga.d_stride + (i - m - nz)] = make_uint4(0, 0, 0, 0); }
-    else if (i == m + 2 * nz && tail_dst != nullptr) tail_dst[q] = src[ga.tail_off];
+    const int64_t total = m + 2 * nz + (tail_dst != nullptr ? 1 : 0);
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        if (i < na) ab[i] = src[i];
+        else if (i < 2 * na) ab[i] = src[ga.up_off + (i - na)];
+        else if (i < m) cd[i - 2 * na] = src[ga.down_off + (i - 2 * na)];
+        else if (i < m + nz) { if (q == n - 1) ab[ga.gu_stride + (i - m)] = make_uint4(0, 0, 0, 0); }
+        else if (i < m + 2 * nz) { if (q == n - 1) cd[ga.d_stride + (i - m - nz)] = make_uint4(0, 0, 0, 0); }
+        else if (i == m + 2 * nz && tail_dst != nullptr) tail_dst[q] = src[ga.tail_off];
+    }
 }
 __global__ void __launch_bounds__(kHelperThreads)
 copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const uint8_t* __restrict__ b, int64_t nb,
              uint8_t* __restrict__ ab_dst, const uint8_t* __restrict__ c, int64_t nc, uint8_t* __restrict__ c_dst) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < na) ab_dst[i] = a[i];
-    else if (i < na + nb) ab_dst[i] = b[i - na];
-    else if (i < na + nb + nc) c_dst[i - na - nb] = c[i - na - nb];
+    const int64_t total = na + nb + nc;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        if (i < na) ab_dst[i] = a[i];
+        else if (i < na + nb) ab_dst[i] = b[i - na];
+        else c_dst[i - na - nb] = c[i - na - nb];
+    }
 }
 
 // Strata blob: gate/up codes [2 F][E / 4 B], down codes [E][F / 4 B], gate/up scales [2 F][E / 64] f16, down scales
@@ -147,6 +163,44 @@ swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows,
     h[i] = safe_swiglu(g, u);
 }
 
+#if defined(__HIPCC__)
+// RX 7800 XT (gfx1101) 128-bit vectorized SwiGLU kernels: 4 elements/thread via float4 loads/stores.
+__global__ void __launch_bounds__(kHelperThreads)
+swiglu_vec4_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff4) {
+    const int64_t total = rows * n_ff4;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const float4* gu4 = reinterpret_cast<const float4*>(gu);
+    float4* h4 = reinterpret_cast<float4*>(h);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const int64_t r = i / n_ff4, k4 = i - r * n_ff4;
+        const float4* row4 = gu4 + r * 2 * n_ff4;
+        const float4 gv = row4[k4];
+        const float4 uv = row4[n_ff4 + k4];
+        h4[i] = make_float4(safe_swiglu(gv.x, uv.x), safe_swiglu(gv.y, uv.y),
+                            safe_swiglu(gv.z, uv.z), safe_swiglu(gv.w, uv.w));
+    }
+}
+
+__global__ void __launch_bounds__(kHelperThreads)
+swiglu_scaled_vec4_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff4,
+                          const int32_t* __restrict__ bounds, int n, const float* __restrict__ tails, int64_t row0) {
+    const int64_t total = rows * n_ff4;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const float4* gu4 = reinterpret_cast<const float4*>(gu);
+    float4* h4 = reinterpret_cast<float4*>(h);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const int64_t r = i / n_ff4, k4 = i - r * n_ff4;
+        const int q = find_expert_slot(bounds, n, row0 + r);
+        const float sg = tails[4 * q], su = tails[4 * q + 1];
+        const float4* row4 = gu4 + r * 2 * n_ff4;
+        const float4 gv = row4[k4];
+        const float4 uv = row4[n_ff4 + k4];
+        h4[i] = make_float4(safe_swiglu(gv.x * sg, uv.x * su), safe_swiglu(gv.y * sg, uv.y * su),
+                            safe_swiglu(gv.z * sg, uv.z * su), safe_swiglu(gv.w * sg, uv.w * su));
+    }
+}
+#endif
+
 // swiglu_kernel on the MMQ gate/up output with each expert's gate and up scales applied as it is read: the products
 // scale_gu_rows stored, without the pass that stored them
 __global__ void __launch_bounds__(kHelperThreads)
@@ -162,19 +216,27 @@ swiglu_scaled_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_
 __global__ void __launch_bounds__(kHelperThreads)
 down_row_scales_kernel(float* __restrict__ sd, const int32_t* __restrict__ bounds, int n,
                        const float* __restrict__ tails, int64_t nrows) {
-    const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= nrows) return;
-    const int q = find_expert_slot(bounds, n, r);
-    sd[r] = finite_or_zero(tails[4 * q + 2]);
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; r < nrows; r += stride) {
+        const int q = find_expert_slot(bounds, n, r);
+        sd[r] = finite_or_zero(tails[4 * q + 2]);
+    }
 }
 
 __global__ void __launch_bounds__(kHelperThreads)
 iota_kernel(int32_t* dst, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = (int32_t) i;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        dst[i] = (int32_t) i;
+    }
 }
 
 unsigned blocks(int64_t n) { return (unsigned) ((n + kHelperThreads - 1) / kHelperThreads); }
+#if defined(__HIPCC__)
+unsigned blocks_60cu(int64_t n, unsigned cap = kGfx1101GridCap) {
+    return std::max<unsigned>(1u, std::min<unsigned>(blocks(n), cap));
+}
+#endif
 
 }  // namespace
 
@@ -198,7 +260,13 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
                       (uintptr_t) tail | (uintptr_t) tail_dst | gu_half_bytes | d_bytes | zero_bytes) % 16 == 0;
     if (a16) {
         const int64_t na = (int64_t) gu_half_bytes / 16, nc = (int64_t) d_bytes / 16, nz = (int64_t) zero_bytes / 16;
-        copy16_kernel<<<blocks(2 * na + nc + 2 * nz + 1), kHelperThreads, 0, s>>>(
+        const int64_t work = 2 * na + nc + 2 * nz + 1;
+#if defined(__HIPCC__)
+        const unsigned grid = blocks_60cu(work);
+#else
+        const unsigned grid = blocks(work);
+#endif
+        copy16_kernel<<<grid, kHelperThreads, 0, s>>>(
             (const uint4*) gate, na, (const uint4*) up, na, (uint4*) gu_dst, (const uint4*) down, nc, (uint4*) d_dst,
             (const uint4*) tail, (uint4*) tail_dst, nz);
     } else {
@@ -208,8 +276,14 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
             cudaMemsetAsync((uint8_t*) d_dst + d_bytes, 0, zero_bytes, s);
         }
         const int64_t na = (int64_t) gu_half_bytes, nc = (int64_t) d_bytes;
-        copy1_kernel<<<blocks(2 * na + nc), kHelperThreads, 0, s>>>((const uint8_t*) gate, na, (const uint8_t*) up, na,
-                                                                    (uint8_t*) gu_dst, (const uint8_t*) down, nc, (uint8_t*) d_dst);
+        const int64_t work = 2 * na + nc;
+#if defined(__HIPCC__)
+        const unsigned grid = blocks_60cu(work);
+#else
+        const unsigned grid = blocks(work);
+#endif
+        copy1_kernel<<<grid, kHelperThreads, 0, s>>>((const uint8_t*) gate, na, (const uint8_t*) up, na,
+                                                     (uint8_t*) gu_dst, (const uint8_t*) down, nc, (uint8_t*) d_dst);
     }
     ck(cudaGetLastError(), "gather_native");
 }
@@ -232,7 +306,13 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
     ga.tail_off = (int64_t) tail_off / 16;
     const int64_t na = (int64_t) gu_half_bytes / 16, nc = (int64_t) d_bytes / 16, nz = (int64_t) zero_bytes / 16;
     const int64_t work = 2 * na + nc + 2 * nz + (tail_dst != nullptr ? 1 : 0);
-    copy16_group_kernel<<<dim3(blocks(work), (unsigned) (g.n - g.first)), kHelperThreads, 0, (cudaStream_t) stream>>>(
+    const unsigned n_exp = (unsigned) (g.n - g.first);
+#if defined(__HIPCC__)
+    const unsigned gx = blocks_60cu(work, std::max<unsigned>(1u, (kGfx1101GridCap + n_exp - 1u) / n_exp));
+#else
+    const unsigned gx = blocks(work);
+#endif
+    copy16_group_kernel<<<dim3(gx, n_exp), kHelperThreads, 0, (cudaStream_t) stream>>>(
         ga, g.first, g.n, na, nc, nz, (uint4*) gu_dst, (uint4*) d_dst, (uint4*) tail_dst);
     ck(cudaGetLastError(), "gather_native_group");
     return true;
@@ -247,24 +327,51 @@ void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stre
 void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
                    const float* tails, int64_t row0, void* stream) {
     if (rows <= 0 || n_ff <= 0 || n <= 0) return;
+#if defined(__HIPCC__)
+    if ((n_ff & 3) == 0 && ((((uintptr_t) gu) | ((uintptr_t) h)) & 15u) == 0) {
+        const int64_t n_ff4 = n_ff >> 2;
+        swiglu_scaled_vec4_kernel<<<blocks_60cu(rows * n_ff4), kHelperThreads, 0, (cudaStream_t) stream>>>(
+            gu, h, rows, n_ff4, bounds, n, tails, row0);
+        ck(cudaGetLastError(), "swiglu_scaled");
+        return;
+    }
+#endif
     swiglu_scaled_kernel<<<blocks(rows * n_ff), kHelperThreads, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, bounds, n, tails, row0);
     ck(cudaGetLastError(), "swiglu_scaled");
 }
 void down_row_scales(float* sd, const int32_t* bounds, int n, const float* tails, int64_t nrows, void* stream) {
     if (nrows <= 0 || n <= 0) return;
-    down_row_scales_kernel<<<blocks(nrows), kHelperThreads, 0, (cudaStream_t) stream>>>(sd, bounds, n, tails, nrows);
+#if defined(__HIPCC__)
+    const unsigned grid = blocks_60cu(nrows);
+#else
+    const unsigned grid = blocks(nrows);
+#endif
+    down_row_scales_kernel<<<grid, kHelperThreads, 0, (cudaStream_t) stream>>>(sd, bounds, n, tails, nrows);
     ck(cudaGetLastError(), "down_row_scales");
 }
 
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
     if (rows <= 0 || n_ff <= 0) return;
+#if defined(__HIPCC__)
+    if (!interleaved && (n_ff & 3) == 0 && ((((uintptr_t) gu) | ((uintptr_t) h)) & 15u) == 0) {
+        const int64_t n_ff4 = n_ff >> 2;
+        swiglu_vec4_kernel<<<blocks_60cu(rows * n_ff4), kHelperThreads, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff4);
+        ck(cudaGetLastError(), "swiglu");
+        return;
+    }
+#endif
     swiglu_kernel<<<blocks(rows * n_ff), kHelperThreads, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved);
     ck(cudaGetLastError(), "swiglu");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {
     if (n <= 0) return;
-    iota_kernel<<<blocks(n), kHelperThreads, 0, (cudaStream_t) stream>>>(dst, n);
+#if defined(__HIPCC__)
+    const unsigned grid = blocks_60cu(n);
+#else
+    const unsigned grid = blocks(n);
+#endif
+    iota_kernel<<<grid, kHelperThreads, 0, (cudaStream_t) stream>>>(dst, n);
     ck(cudaGetLastError(), "iota");
 }
 

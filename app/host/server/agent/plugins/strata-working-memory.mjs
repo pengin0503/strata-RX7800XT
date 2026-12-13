@@ -41,6 +41,9 @@ function referencedPaths(paths, texts) {
  * file contents, model reasoning, or a tool's stdout into the working brief. */
 export function workingBrief(log, jobs = [], currentDirections = [], externalChanges = []) {
   if (!Array.isArray(log)) return '';
+  const safeJobs = Array.isArray(jobs) ? jobs : [];
+  const safeDirections = Array.isArray(currentDirections) ? currentDirections : [];
+  const safeExternal = Array.isArray(externalChanges) ? externalChanges : [];
   const requests = [];
   const calls = new Map();
   const outcomes = new Map();
@@ -49,7 +52,10 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
   // A long tool run may fill the tail without a new human instruction or
   // checklist. Look those up in the full log without replaying tool payloads.
   for (let index = log.length - 1; index >= 0; index--) {
-    const { type, data = {}, seq, time } = log[index];
+    const entry = log[index];
+    if (!entry || typeof entry !== 'object') continue;
+    const { type, seq, time } = entry;
+    const data = entry.data && typeof entry.data === 'object' ? entry.data : {};
     if (type === 'user/message' && requests.length < 2 && human(data)) {
       const text = clip(firstText(data), 360);
       if (text) requests.unshift({ text, at: at(time), seq });
@@ -64,7 +70,8 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
   const inProgress = items.filter(item => item?.status === 'in_progress');
   const openTasks = [...inProgress, ...items.filter(item => item?.status === 'pending')].slice(0, 4);
   for (const event of log.slice(-HISTORY_EVENTS)) {
-    const data = event.data ?? {};
+    if (!event || typeof event !== 'object') continue;
+    const data = event.data && typeof event.data === 'object' ? event.data : {};
     switch (event.type) {
       case 'tool/call': {
         if (!WORK_TOOLS.has(data.name) || typeof data.callId !== 'string') break;
@@ -78,7 +85,7 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
         const call = calls.get(callId);
         if (!call) break;
         calls.delete(callId);
-        const isError = data.message.isError === true;
+        const isError = data.message?.isError === true;
         const label = FILE_TOOLS.has(call.tool) ? call.tool + ':' + call.target : callId;
         outcomes.delete(label);
         outcomes.set(label, { ...call, result: isError ? 'error' : 'returned', seq: event.seq, at: at(event.time) });
@@ -87,11 +94,11 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
     }
   }
 
-  if (outcomes.size === 0 && calls.size === 0 && openTasks.length === 0 && jobs.length === 0 && externalChanges.length === 0) return '';
+  if (outcomes.size === 0 && calls.size === 0 && openTasks.length === 0 && safeJobs.length === 0 && safeExternal.length === 0) return '';
   const recent = [...outcomes.values()].reverse();
   const fileOutcomes = recent.filter(outcome => FILE_TOOLS.has(outcome.tool) && outcome.target);
   const paths = [...new Set(fileOutcomes.map(outcome => pathKey(outcome.target)))];
-  const requested = referencedPaths(paths, currentDirections);
+  const requested = referencedPaths(paths, safeDirections);
   const focus = requested.size ? requested : referencedPaths(paths, inProgress.map(task => task.content));
   const focusedOutcomes = fileOutcomes.filter(outcome => focus.has(pathKey(outcome.target)));
   const rows = [
@@ -99,17 +106,25 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
     'Before changing a previously touched file, use read on its current contents. Use new file text to construct edits. Check whether an unfinished action already took effect before retrying it.',
   ];
   const add = (label, value) => {
-    const row = '\n' + label + ' ' + JSON.stringify(value);
+    let serialized;
+    try {
+      serialized = JSON.stringify(value);
+    } catch {
+      return;
+    }
+    if (typeof serialized !== 'string') return;
+    const row = '\n' + label + ' ' + serialized;
     if (Buffer.byteLength(rows.join('\n') + row, 'utf8') <= MAX_BRIEF_BYTES) rows.push(row.slice(1));
   };
-  for (const change of externalChanges.slice(0, 4)) add('External file change on disk', change);
+  for (const change of safeExternal.slice(0, 4)) add('External file change on disk', change);
   for (const request of requests) add('Prior user request', request);
   for (const item of openTasks) {
     add('Open task', { text: clip(item.content, 160), status: item.status, seq: checklist.seq, at: checklist.at });
   }
   for (const outcome of focusedOutcomes.slice(0, 6)) add('Earlier tool outcome', outcome);
   if (ended?.status) add('Last recorded turn', ended);
-  for (const job of jobs.slice(-3)) {
+  for (const job of safeJobs.slice(-3)) {
+    if (!job || typeof job !== 'object') continue;
     add('Active job in this session', { id: clip(job.id, 64), label: clip(job.label, 120), status: job.status, at: at(job.startedAt) });
   }
   for (const call of [...calls.values()].slice(-3)) add('Tool call without a recorded result', call);
@@ -123,7 +138,7 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
 const XML_READ_BLOCK = /<path>([^<\r\n]+)<\/path>\s*<type>file<\/type>\s*<content>\r?\n([\s\S]*?)<\/content>/u;
 
 function extractObservedFile(data) {
-  if (typeof data?.meta?.path === 'string' && isAbsolute(data.meta.path)) {
+  if (typeof data?.meta?.path === 'string' && !data.meta.path.includes('\0') && isAbsolute(data.meta.path)) {
     const rawLines = Array.isArray(data.meta.lines)
       ? data.meta.lines.map(l => (typeof l === 'string' ? l : typeof l?.text === 'string' ? l.text : ''))
       : null;
@@ -134,7 +149,7 @@ function extractObservedFile(data) {
     for (const part of content) {
       if (part?.type !== 'text' || typeof part.text !== 'string') continue;
       const m = XML_READ_BLOCK.exec(part.text);
-      if (m && isAbsolute(m[1])) {
+      if (m && !m[1].includes('\0') && isAbsolute(m[1])) {
         const numbered = [];
         for (const rawLine of m[2].split(/\r?\n/)) {
           const lm = /^\d+:\s?(.*)$/.exec(rawLine);
@@ -152,8 +167,8 @@ export function detectExternalChanges(log) {
   if (!Array.isArray(log)) return [];
   const seen = new Map();
   for (const event of log.slice(-HISTORY_EVENTS)) {
-    if (event.type !== 'tool/result') continue;
-    const data = event.data ?? {};
+    if (!event || event.type !== 'tool/result') continue;
+    const data = event.data && typeof event.data === 'object' ? event.data : {};
     if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
     const observed = extractObservedFile(data);
     if (!observed) continue;
@@ -191,14 +206,15 @@ export function apply(ctx) {
     const decision = await next();
     // Only attach memory to a turn the user is already starting. A memory note
     // never wakes the agent or starts a new model request at the end of a turn.
-    if (decision.kind !== 'enter' || signal.aborted || step !== 1) return decision;
-    const directions = decision.messages.filter(human);
+    if (!decision || decision.kind !== 'enter' || signal?.aborted || step !== 1) return decision;
+    const directions = Array.isArray(decision.messages) ? decision.messages.filter(human) : [];
     if (!directions.length) return decision;
-    const session = agent.session;
+    const session = agent?.session;
+    if (!session) return decision;
     // A fork or helper may inherit another session's log. Recalling it here
     // would promote the parent's work to evidence for the child's task.
     if (session.header?.parentSession || session.header?.origin === 'subagent') return decision;
-    const jobs = ctx.jobs.list(session.id).filter(job => job.owner === session.id && ['running', 'stopping'].includes(job.status));
+    const jobs = (ctx.jobs?.list?.(session.id) ?? []).filter(job => job && job.owner === session.id && ['running', 'stopping'].includes(job.status));
     const external = detectExternalChanges(session.log);
     const text = workingBrief(session.log, jobs, directions.map(firstText), external);
     if (!text) return decision;

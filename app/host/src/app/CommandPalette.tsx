@@ -31,6 +31,18 @@ interface Command {
 import type { Session, Workspace } from '../lib/types';
 const EMPTY_SESSIONS: Session[] = [];
 const EMPTY_WORKSPACES: Workspace[] = [];
+function invokeCommand(cmd: Command | undefined) {
+    if (!cmd)
+        return;
+    try {
+        const result: unknown = cmd.run();
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function')
+            void Promise.resolve(result).catch(() => undefined);
+    }
+    catch {
+        /* ignore command invocation error */
+    }
+}
 export function CommandPalette({ open }: {
     open: boolean;
 }) {
@@ -56,8 +68,8 @@ export function CommandPalette({ open }: {
         }
     }, [open]);
     const activeId = useStore(s => (open ? s.activeSession : null));
-    const sessions = useStore((s) => (open ? s.sessions : EMPTY_SESSIONS));
-    const workspaces = useStore((s) => (open ? s.workspaces : EMPTY_WORKSPACES));
+    const sessions = useStore((s) => (open ? (s.sessions ?? EMPTY_SESSIONS) : EMPTY_SESSIONS));
+    const workspaces = useStore((s) => (open ? (s.workspaces ?? EMPTY_WORKSPACES) : EMPTY_WORKSPACES));
     const commands = useMemo<Command[]>(() => !open ? [] : getCommands()
         .filter(c => c.palette !== false && (!c.available || c.available()))
         .map(c => ({ ...c, label: tr(c.label), hint: tr(c.hint), scope: 'command', keys: c.binding ? bindingKeys(c.binding, MOD) : undefined, run: () => runCommand(c) })), [open, library, theme, loaded, activeId, sessions, bindings, language]);
@@ -109,11 +121,6 @@ export function CommandPalette({ open }: {
         setCursor(0);
     }, [query]);
     const listRef = useRef<HTMLDivElement>(null);
-    const selectedCmdId = filtered[cursor]?.id;
-    useEffect(() => {
-        if (open && selectedCmdId)
-            listRef.current?.querySelector<HTMLElement>(`[id="command-${selectedCmdId}"]`)?.scrollIntoView({ block: 'nearest' });
-    }, [open, selectedCmdId, cursor]);
     const grouped = useMemo(() => {
         const map = new Map<string, (Command & {
             indices: number[];
@@ -126,13 +133,32 @@ export function CommandPalette({ open }: {
         return [...map.entries()];
     }, [filtered]);
     const flat = grouped.flatMap(([, items]) => items);
+    const safeCursor = flat.length ? Math.max(0, Math.min(cursor, flat.length - 1)) : 0;
+    const selectedCmdId = flat[safeCursor]?.id;
+    useEffect(() => {
+        if (open && selectedCmdId) {
+            const el = document.getElementById(`command-${selectedCmdId}`);
+            if (el && listRef.current?.contains(el)) {
+                try { el.scrollIntoView({ block: 'nearest' }); }
+                catch { /* ignore WebKitGTK scrollIntoView edge cases */ }
+            }
+        }
+    }, [open, selectedCmdId, safeCursor]);
     const onKeyDown = (e: React.KeyboardEvent) => {
-        // A key that belongs to the IME (the Enter that commits a conversion, an arrow in its candidate list) is not the palette's (#5071).
-        if (ime.owns(e))
+        // A key that belongs to the IME (the Enter that commits a conversion, an arrow in its candidate list, Escape cancelling composition) is not the palette's (#5071).
+        if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+            if (e.key === 'Escape' || e.key === 'Process')
+                e.stopPropagation();
             return;
-        if (e.key === 'ArrowDown') {
+        }
+        if (e.key === 'Escape') {
             e.preventDefault();
-            setCursor((c) => Math.min(flat.length - 1, c + 1));
+            e.stopPropagation();
+            setPalette(false);
+        }
+        else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setCursor((c) => (flat.length ? Math.min(flat.length - 1, c + 1) : 0));
         }
         else if (e.key === 'ArrowUp') {
             e.preventDefault();
@@ -140,8 +166,11 @@ export function CommandPalette({ open }: {
         }
         else if (e.key === 'Enter') {
             e.preventDefault();
+            const target = flat[safeCursor];
+            if (!target)
+                return;
             setPalette(false);
-            flat[cursor]?.run();
+            invokeCommand(target);
         }
     };
     let index = -1;
@@ -150,7 +179,7 @@ export function CommandPalette({ open }: {
       <div ref={modalRef} className="modal" data-open={open} role="dialog" aria-modal="true" aria-label={tr("Command palette")} inert={!open}>
         <div className="modal__head">
           <Icon name="search" size={18} style={{ color: 'var(--st-ink-muted)' }}/>
-          <input ref={inputRef} className="st-input st-input--bare" style={{ flex: 1 }} placeholder={tr("Search chats, screens or actions…")} aria-label={tr("Search commands")} aria-activedescendant={flat[cursor] ? `command-${flat[cursor].id}` : undefined} value={query} onChange={(e) => setQuery(e.target.value)} {...ime.events} onKeyDown={onKeyDown}/>
+          <input ref={inputRef} className="st-input st-input--bare" style={{ flex: 1 }} placeholder={tr("Search chats, screens or actions…")} aria-label={tr("Search commands")} aria-activedescendant={flat[safeCursor] ? `command-${flat[safeCursor].id}` : undefined} value={query} onChange={(e) => setQuery(e.target.value)} {...ime.events} onKeyDown={onKeyDown}/>
         </div>
         <div className="palette__list" ref={listRef}>
           {tr(flat.length === 0 ? (<div className="small muted" style={{ padding: 18 }}>{tr("Nothing matches “{0}”. Try > for commands, # for conversations, or @ for workspaces.", [query])}</div>) : (grouped.map(([group, items]) => (<div key={group} style={{ marginBottom: 6 }}>
@@ -159,11 +188,11 @@ export function CommandPalette({ open }: {
                 </div>
                 {tr(items.map((c) => {
                 index += 1;
-                const active = index === cursor;
+                const active = index === safeCursor;
                 const i = index;
                 return (<button key={c.id} id={`command-${c.id}`} type="button" className={cx('navitem', 'palette__row')} data-danger={c.danger || undefined} aria-selected={active} onMouseEnter={() => setCursor(i)} onClick={() => {
                         setPalette(false);
-                        c.run();
+                        invokeCommand(c);
                     }}>
                       <Icon name={c.icon}/>
                       <span className="navitem__text">

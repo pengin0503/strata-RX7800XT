@@ -3,12 +3,26 @@
 #include "strata/artifact/strata_reader.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#define STRATA_HY4_ZEN5_X86 1
+#endif
 
 namespace strata::ngram {
 namespace {
 
+#if !defined(__linux__)
 bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
 #if defined(_WIN32)
     return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0;
@@ -16,9 +30,45 @@ bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
     return fseeko(fp, static_cast<off_t>(off), SEEK_SET) == 0;
 #endif
 }
+#endif
+
+#if defined(__linux__)
+// Strict read-only single-syscall pread with EINTR retry (0 B SSD writes, no stdio lock/seek overhead).
+bool pread_full(int fd, void* dst, size_t len, uint64_t off) noexcept {
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t got = ::pread(fd, p + done, len - done, static_cast<off_t>(off + done));
+        if (got > 0) {
+            done += static_cast<size_t>(got);
+        } else if (got < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+void advise_ram_table_linux(void* p, size_t bytes) noexcept {
+    if (p == nullptr || bytes < (2ull << 20)) return;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t pg = 4096u;
+    const uintptr_t start = (addr + pg - 1u) & ~(pg - 1u);
+    const uintptr_t end = (addr + bytes) & ~(pg - 1u);
+    if (end <= start) return;
+    const size_t len = static_cast<size_t>(end - start);
+#ifdef MADV_HUGEPAGE
+    (void) ::madvise(reinterpret_cast<void*>(start), len, MADV_HUGEPAGE);
+#endif
+#ifdef MADV_RANDOM
+    (void) ::madvise(reinterpret_cast<void*>(start), len, MADV_RANDOM);
+#endif
+}
+#endif
 
 struct Fp8E4M3Lut {
-    float v[256]{};
+    alignas(64) float v[256]{};
     Fp8E4M3Lut() {
         for (int b = 0; b < 256; ++b) {
             const int sign = (b >> 7) & 1;
@@ -37,6 +87,71 @@ struct Fp8E4M3Lut {
     }
 };
 const Fp8E4M3Lut kFp8Lut{};
+
+#if defined(STRATA_HY4_ZEN5_X86)
+struct Hy4SimdCaps {
+    bool avx512 = false;
+    bool avx2   = false;
+};
+
+inline Hy4SimdCaps detect_hy4_simd_caps() noexcept {
+    static const Hy4SimdCaps caps = [] {
+        Hy4SimdCaps c{};
+        if (__get_cpuid_max(0, nullptr) < 7u) return c;
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        if ((ecx & (1u << 27)) == 0u) return c;  // OSXSAVE
+        uint32_t xlo = 0, xhi = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        const uint64_t xcr0 = (static_cast<uint64_t>(xhi) << 32) | xlo;
+        const bool os_ymm = (xcr0 & 0x06ull) == 0x06ull;
+        const bool os_zmm = (xcr0 & 0xE6ull) == 0xE6ull;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        c.avx2 = os_ymm && ((ebx & (1u << 5)) != 0u);
+        constexpr unsigned int kAvx512Need = (1u << 16) | (1u << 30) | (1u << 31);  // F | BW | VL
+        c.avx512 = os_zmm && ((ebx & kAvx512Need) == kAvx512Need);
+        return c;
+    }();
+    return caps;
+}
+
+// Zen 5 AVX-512 fast path: HY4_ENGRAM_ROW_DIM == 96 == 6 x 16 floats (fully unrolled, 0-ULP bit-exact).
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+void decode_raw_row_avx512(const uint8_t raw[HY4_ENGRAM_ROW_BYTES], float* dst96) noexcept {
+    static_assert(HY4_ENGRAM_ROW_DIM == 96, "decode_raw_row_avx512 assumes HY4_ENGRAM_ROW_DIM == 96");
+    float scale = 0.0f;
+    std::memcpy(&scale, raw, 4);
+    const __m512 vs = _mm512_set1_ps(scale);
+    const uint8_t* q = raw + 4;
+    const __m512 f0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 0))));
+    const __m512 f1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16))));
+    const __m512 f2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 32))));
+    const __m512 f3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 48))));
+    const __m512 f4 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 64))));
+    const __m512 f5 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 80))));
+    _mm512_storeu_ps(dst96 + 0,  _mm512_mul_ps(f0, vs));
+    _mm512_storeu_ps(dst96 + 16, _mm512_mul_ps(f1, vs));
+    _mm512_storeu_ps(dst96 + 32, _mm512_mul_ps(f2, vs));
+    _mm512_storeu_ps(dst96 + 48, _mm512_mul_ps(f3, vs));
+    _mm512_storeu_ps(dst96 + 64, _mm512_mul_ps(f4, vs));
+    _mm512_storeu_ps(dst96 + 80, _mm512_mul_ps(f5, vs));
+}
+
+__attribute__((target("avx2")))
+void decode_raw_row_avx2(const uint8_t raw[HY4_ENGRAM_ROW_BYTES], float* dst96) noexcept {
+    static_assert(HY4_ENGRAM_ROW_DIM == 96, "decode_raw_row_avx2 assumes HY4_ENGRAM_ROW_DIM == 96");
+    float scale = 0.0f;
+    std::memcpy(&scale, raw, 4);
+    const __m256 vs = _mm256_set1_ps(scale);
+    const uint8_t* q = raw + 4;
+    for (uint32_t i = 0; i < 96u; i += 16u) {
+        const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + i))));
+        const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + i + 8))));
+        _mm256_storeu_ps(dst96 + i,     _mm256_mul_ps(f0, vs));
+        _mm256_storeu_ps(dst96 + i + 8, _mm256_mul_ps(f1, vs));
+    }
+}
+#endif
 
 }  // namespace
 
@@ -78,11 +193,28 @@ bool Hy4EngramReader::open(
     std::memcpy(shard_sha256_, hdr_reader.header().sections[4].sha256, 32);
     hdr_reader.close();
 
+#if defined(__linux__)
+    // Strict read-only NVMe open (0 B SSD writes) + POSIX_FADV_RANDOM to suppress wasteful page-cache read-ahead.
+    const int fd = ::open(shard_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err = "Failed to open Engram shard: " + shard_path;
+        return false;
+    }
+    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    fp_ = ::fdopen(fd, "rb");
+    if (!fp_) {
+        ::close(fd);
+        err = "Failed to open Engram shard stream: " + shard_path;
+        return false;
+    }
+    (void) std::setvbuf(fp_, nullptr, _IONBF, 0);
+#else
     fp_ = std::fopen(shard_path.c_str(), "rb");
     if (!fp_) {
         err = "Failed to open Engram shard: " + shard_path;
         return false;
     }
+#endif
 
     // Parse optional 64 MiB Section 2 static seed table
     if (section2_seed && section2_bytes >= 64 && std::memcmp(section2_seed, "ENGR", 4) == 0) {
@@ -104,6 +236,9 @@ bool Hy4EngramReader::open(
                     std::memcpy(&seed_index_[i].slot, p + 8, 4);
                 }
                 seed_rows_.assign(section2_seed + data_off, section2_seed + data_off + data_bytes);
+#if defined(__linux__)
+                advise_ram_table_linux(seed_rows_.data(), seed_rows_.size());
+#endif
             }
         }
     }
@@ -114,20 +249,30 @@ bool Hy4EngramReader::open(
         lru_ref_.assign(lru_cap_, 0);
         lru_data_.resize(lru_cap_ * HY4_ENGRAM_ROW_BYTES);
         lru_map_.reserve(lru_cap_);
+#if defined(__linux__)
+        advise_ram_table_linux(lru_data_.data(), lru_data_.size());
+#endif
     }
     return true;
 }
 
 bool Hy4EngramReader::lookup_seed(uint64_t row_id, uint8_t out_raw[HY4_ENGRAM_ROW_BYTES]) const noexcept {
-    if (seed_index_.empty()) return false;
-    size_t lo = 0, hi = seed_index_.size();
-    while (lo < hi) {
-        const size_t mid = lo + (hi - lo) / 2;
-        if (seed_index_[mid].row_id < row_id) lo = mid + 1;
-        else hi = mid;
+    const size_t n = seed_index_.size();
+    if (n == 0) return false;
+    // Branchless binary search over sorted seed_index_ (eliminates mispredicts on random 64 MiB seed probes).
+    const SeedIdx* base = seed_index_.data();
+    size_t len = n;
+    while (len > 1) {
+        const size_t half = len >> 1;
+#if defined(STRATA_HY4_ZEN5_X86)
+        _mm_prefetch(reinterpret_cast<const char*>(base + (half >> 1)), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(base + half + (half >> 1)), _MM_HINT_T0);
+#endif
+        base += (base[half].row_id <= row_id) ? half : 0;
+        len -= half;
     }
-    if (lo < seed_index_.size() && seed_index_[lo].row_id == row_id) {
-        const uint32_t slot = seed_index_[lo].slot;
+    if (base->row_id == row_id) {
+        const uint32_t slot = base->slot;
         std::memcpy(out_raw, seed_rows_.data() + static_cast<size_t>(slot) * HY4_ENGRAM_ROW_BYTES, HY4_ENGRAM_ROW_BYTES);
         return true;
     }
@@ -135,6 +280,17 @@ bool Hy4EngramReader::lookup_seed(uint64_t row_id, uint8_t out_raw[HY4_ENGRAM_RO
 }
 
 void Hy4EngramReader::decode_raw_row(const uint8_t raw[HY4_ENGRAM_ROW_BYTES], float* dst96) const noexcept {
+#if defined(STRATA_HY4_ZEN5_X86)
+    const Hy4SimdCaps caps = detect_hy4_simd_caps();
+    if (caps.avx512) {
+        decode_raw_row_avx512(raw, dst96);
+        return;
+    }
+    if (caps.avx2) {
+        decode_raw_row_avx2(raw, dst96);
+        return;
+    }
+#endif
     float scale = 0.0f;
     std::memcpy(&scale, raw, 4);
     const int8_t* q = reinterpret_cast<const int8_t*>(raw + 4);
@@ -154,9 +310,10 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
         size_t   out_idx;
         uint64_t row_id;
     };
-    std::vector<Miss> misses;
-    misses.reserve(n);
-    uint8_t tmp[HY4_ENGRAM_ROW_BYTES];
+    static thread_local std::vector<Miss> misses;
+    misses.clear();
+    if (misses.capacity() < n) misses.reserve(n);
+    alignas(64) uint8_t tmp[HY4_ENGRAM_ROW_BYTES];
 
     for (size_t i = 0; i < n; ++i) {
         const uint64_t rid = global_row_ids[i];
@@ -184,18 +341,31 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
     if (misses.empty()) return true;
 
     // Sort misses by physical 4 KiB page for sequential/deduplicated NVMe reads
-    std::sort(misses.begin(), misses.end(), [](const Miss& a, const Miss& b) { return a.page_id < b.page_id; });
+    if (misses.size() > 1) {
+        std::sort(misses.begin(), misses.end(), [](const Miss& a, const Miss& b) { return a.page_id < b.page_id; });
+    }
 
-    uint8_t page_buf[HY4_ENGRAM_PAGE_BYTES];
+    alignas(4096) uint8_t page_buf[HY4_ENGRAM_PAGE_BYTES];
     uint64_t cur_page = UINT64_MAX;
+#if defined(__linux__)
+    const int fd = ::fileno(fp_);
+#endif
 
     for (const auto& m : misses) {
         if (m.page_id != cur_page) {
-            if (!seek_abs(fp_, sec4_offset_ + m.page_id * HY4_ENGRAM_PAGE_BYTES) ||
+            const uint64_t off = sec4_offset_ + m.page_id * HY4_ENGRAM_PAGE_BYTES;
+#if defined(__linux__)
+            if (!pread_full(fd, page_buf, HY4_ENGRAM_PAGE_BYTES, off)) {
+                err = "Engram SSD 4 KiB page read failed at page " + std::to_string(m.page_id);
+                return false;
+            }
+#else
+            if (!seek_abs(fp_, off) ||
                 std::fread(page_buf, 1, HY4_ENGRAM_PAGE_BYTES, fp_) != HY4_ENGRAM_PAGE_BYTES) {
                 err = "Engram SSD 4 KiB page read failed at page " + std::to_string(m.page_id);
                 return false;
             }
+#endif
             cur_page = m.page_id;
             ++stats_.ssd_page_reads;
             stats_.ssd_bytes_read += HY4_ENGRAM_PAGE_BYTES;

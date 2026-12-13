@@ -99,12 +99,21 @@ def neutral_profile_if_other_shape(shipped, first_shard, pack, GGUFFile, say=pri
             table = [[-1] * n_expert for _ in range(n_layer)]
             for slot, (layer, e) in enumerate(ranked):
                 table[layer][e] = slot
-            with open(out, "wb") as f:
-                f.write(b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked)))
-                for layer, e in ranked:
-                    f.write(struct.pack("<HH", layer, e))
-                for layer in range(n_layer):
-                    f.write(struct.pack("<%di" % n_expert, *table[layer]))
+            tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+            try:
+                with open(tmp, "wb") as f:
+                    f.write(b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked)))
+                    for layer, e in ranked:
+                        f.write(struct.pack("<HH", layer, e))
+                    for layer in range(n_layer):
+                        f.write(struct.pack("<%di" % n_expert, *table[layer]))
+                os.replace(tmp, out)
+            except BaseException:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
         say("  This model's shape differs from Flash-Next, so a neutral expert profile is used.")
         return out
     except (OSError, ValueError, StopIteration, struct.error):
@@ -123,8 +132,8 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     esp = inp.esp
     fam = inp.fam
     family = inp.family
-    gpu = inp.gpu
-    gpu_uma = bool((gpu or {}).get("uma"))
+    gpu = inp.gpu or {}
+    gpu_uma = bool(gpu.get("uma"))
     hip = inp.hip
     in_budget = inp.in_budget
     lib_dirs = inp.lib_dirs
@@ -253,7 +262,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         # here); the draft layer as 4-bit copies (+3.5% decode, 3 paired rounds, answers identical: the drafter's proposals are verified
         # by the target); one norm per hyper-connection stream in the draft layer (llama.cpp's graph: acceptance 0.60 -> 0.63, decode +4.3%
         # [1.009, 1.078], 5 of 5 greedy answers identical)
-        if "--prefill" in args:
+        if "--prefill" in args[:-1]:
             args[args.index("--prefill") + 1] = "auto:32768"
         if "--mtp" in args:
             args += ["--mtp-q4", "all", "--mtp-hnorm", "stream"]
@@ -265,8 +274,11 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             "and Korean drafts).")
     disk = None if is_wsl() else rotational_disk(ple)  # #605 (WSL's virtual disk says rotational)
     if disk:
-        tensor = None if ready else next((t for t in GGUFFile(ple).tensors if t.name == "per_layer_token_embd.weight"), None)
-        size = ple.stat().st_size if ready else getattr(tensor, "expected_bytes", lambda: None)()
+        try:
+            tensor = None if ready else next((t for t in GGUFFile(ple).tensors if t.name == "per_layer_token_embd.weight"), None)
+            size = ple.stat().st_size if ready else getattr(tensor, "expected_bytes", lambda: None)()
+        except Exception:
+            size = None
         table_gb = size / 1e9 if size else 28.8
         if ram >= MODELS[model]["ram_gb"] + table_gb + 4:
             args += ["--ple-io", "ram"]
@@ -334,7 +346,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         args += ["--resident-budget-gib", f"{budget:g}"]   # GiB kept in RAM (#498: a layer split had no budget)
         work_budget = resident_budget_gib(model, ram, kv_ram_gb if "--kv-resident" in args else 0.0, gpu_uma, work=True)
         work_asked = a.resident_budget_gib
-        if gpu.get("uma") and "--expert-cache" in args:
+        if gpu.get("uma") and "--expert-cache" in args[:-1]:
             # #1715: the cache and the budget draw on the same RAM: a number that leaves the OS its room, not `auto`
             slots = uma_expert_cache(model, ram, budget, kv_ram_gb if "--kv-resident" in args else 0.0)
             if slots is not None:
@@ -356,7 +368,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             print(f"  tip: images on a {gpu['vram_gb']:.0f} GB card can leave little VRAM free; if a request stalls, "
                   f"run setup again with --vram-reserve-mib {VISION_GPU_SMALL_RESERVE_MIB}")
     if a.vram_reserve_mib is not None:                 # #493: VRAM left free for other programs (only when given)
-        if "--vram-reserve-mib" in args:
+        if "--vram-reserve-mib" in args[:-1]:
             i = args.index("--vram-reserve-mib") + 1
             if vision == "gpu" and a.vram_reserve_mib < int(args[i]):
                 warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU needs ~{args[i]} MiB of "
@@ -388,7 +400,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             if plan is not None:
                 nctx, nkv, nmtp, slack = plan
                 changes = []
-                if nctx != ctx:
+                if nctx != ctx and "--max-context" in args[:-1]:
                     args[args.index("--max-context") + 1] = str(nctx)
                     changes.append(f"context {ctx} -> {nctx}")
                     ctx = nctx
@@ -421,9 +433,18 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         say("  tip: this card drives a display. If the PC freezes or the screen goes black once the model is loaded "
             f"(#779), keep more VRAM free: run setup again with --vram-reserve-mib {DISPLAY_RESERVE_MIB}")   # a tip only
     if not hip:
+        chosen_vendors = {
+            c.get("index"): str(c.get("vendor") or "").lower()
+            for c in (chosen or []) if isinstance(c, dict) and c.get("index") is not None
+        }
         for gi in ([g for g in multi] if multi else [gpu.get("index", 0)]):
             gi = gi["index"] if isinstance(gi, dict) else gi
-            w = compute_mode_warning(gi, gpu_compute_mode(gi))
+            if gi is None or chosen_vendors.get(gi) not in ("", "nvidia", None):
+                continue
+            try:
+                w = compute_mode_warning(gi, gpu_compute_mode(gi))
+            except Exception:                             # noqa: BLE001 - heterogeneous secondary GPU probe never blocks setup
+                w = None
             if w:
                 warn(w)                                   # #1445: a warning only, never a refusal
     if esp is not None:
@@ -440,23 +461,24 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         cfg["env"] = uenv
     if hip:
         cfg["backend"] = "hip"
+        gpu_arch = str(gpu.get("arch") or "")
         # the dense prompt GEMMs through hipBLASLt with kernels measured on this GPU generation (tools/hip; +40-60%
         # prompt speed on the 7900 XTX): only a table for this card's arch AND the installed hipBLASLt version (the
         # engine refuses any other one and falls back to plain hipBLAS)
         if CONTROL:
             pass    # the app's engine is a package: the server picks its tuning/ table for the card when it starts (strata_control/hipblaslt_tuning.py)
-        else:
-            table = hipblaslt_table(gpu["arch"], lib_dirs, meta.get("hipblaslt_version"), [eng / "tuning"])
+        elif gpu_arch:
+            table = hipblaslt_table(gpu_arch, lib_dirs, meta.get("hipblaslt_version"), [eng / "tuning"])
             if table:
                 cfg.setdefault("env", {})["STRATA_HIPBLASLT_TUNING"] = str(table)
-        if GFX1103_OPT_IN and gfx_arch_is(gpu["arch"], "gfx1103") and not WIN:
+        if GFX1103_OPT_IN and gpu_arch and gfx_arch_is(gpu_arch, "gfx1103") and not WIN:
             # the 780M's KFD queues are evicted (a GPU reset) while transparent huge pages move the pinned expert arena
             cfg.setdefault("env", {})["STRATA_NO_ARENA_THP"] = "1"
             # the exact gfx1151 speed switches measured on this chip (GFX1103_SWITCHES): the engine has no arch defaults
             # for gfx1103, so setup writes them into the config.  They are setup's own (SETUP_ENV), so a re-run refreshes
             # them and turning the opt-in off takes them out again.
             cfg.setdefault("env", {}).update(GFX1103_SWITCHES)
-        if GFX1150_OPT_IN and gfx_arch_is(gpu["arch"], "gfx1150"):
+        if GFX1150_OPT_IN and gpu_arch and gfx_arch_is(gpu_arch, "gfx1150"):
             if not WIN:
                 cfg.setdefault("env", {})["STRATA_NO_ARENA_THP"] = "1"
             # the exact gfx1151 speed switches measured on this chip (GFX1150_SWITCHES): the engine has no arch defaults
@@ -467,14 +489,14 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         # the GDN input projection 6x faster below 1,152 tokens on a 6900 XT).  The ids are valid for one rocBLAS
         # build, which only the engine can read, so setup points it at the directory and the engine picks the file
         # <arch>-rocblas-<version>.txt for its own library, or runs the default kernels and says so in its log.
-        rocblas_tables = sorted(p.name for p in (ROOT / "tools" / "hip").glob(f"{gpu['arch']}-rocblas-*.txt"))
+        rocblas_tables = sorted(p.name for p in (ROOT / "tools" / "hip").glob(f"{gpu_arch}-rocblas-*.txt")) if gpu_arch else []
         if rocblas_tables:
             cfg.setdefault("env", {})["STRATA_ROCBLAS_TUNING"] = str(ROOT / "tools" / "hip")
-            ok(f"rocBLAS tuning tables for {gpu['arch']}: {', '.join(rocblas_tables)} (the engine takes the one of its rocBLAS build)")
+            ok(f"rocBLAS tuning tables for {gpu_arch}: {', '.join(rocblas_tables)} (the engine takes the one of its rocBLAS build)")
         if resident:   # ROCm: large page-locked host allocations can fail or be slow for the CPU; keep the copy pageable
             cfg.setdefault("env", {})["STRATA_RESIDENT_PIN"] = "0"
-    if gpu["count"] > 1 or a.gpu is not None:
-        cfg["gpu"] = gpu["index"]                      # the engine is told this card (issue #51)
+    if (gpu.get("count") or 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu.get("index", 0)               # the engine is told this card (issue #51)
         cfg["gpus_asked"] = True                       # chosen at setup: not asked again at start
     if multi:                                          # a layer split across these cards (the server adds the flag)
         cfg["gpu"] = multi
@@ -491,8 +513,8 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
                 if getattr(a, "replica_profile", False):
                     cfg["replica_profile"] = True
                 lines = replica_profile.apply([{"name": c.get("name"), "vram_gb": c.get("vram_gb"), "vendor": c.get("vendor"),
-                                                "index": c.get("index")} for c in chosen], cfg, float(ram),
-                                              parallel_given=a.parallel is not None)
+                                                "index": c.get("index")} for c in (chosen or []) if isinstance(c, dict)],
+                                              cfg, float(ram or 0.0), parallel_given=a.parallel is not None)
                 replica_done = bool(cfg.get("replicas"))
                 for line in lines:
                     (ok if replica_done else say)(line)
@@ -501,19 +523,22 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         if hip and a.layer_split in (None, "auto") and not replica_done:    # four Radeon AI PRO R9700 cards and Qwen3.8 IQ3_S: the measured serving profile
             try:                                       # (strata_control/amd_four_card.py); what the person chose always wins
                 from strata_control import amd_four_card
-                for line in amd_four_card.apply([{"name": c.get("name"), "vram_gb": c.get("vram_gb"), "vendor": "amd"} for c in chosen],
+                for line in amd_four_card.apply([{"name": c.get("name"), "vram_gb": c.get("vram_gb"),
+                                                  "vendor": c.get("vendor") or "amd"} for c in (chosen or []) if isinstance(c, dict)],
                                                 cfg, parallel_given=a.parallel is not None):
                     ok(line)
             except Exception as e:                     # noqa: BLE001 - a profile is never a reason to stop setup
                 say(f"  (the four-card profile was not applied: {e})")
     if getattr(a, "_roles", None):                     # the roles themselves (strata_control/gpu_roles.py); "gpu" above is their mirror
-        final = cfg["gpu"] if isinstance(cfg.get("gpu"), list) else [cfg["gpu"]]      # what the checks above left (a model that cannot share keeps one card)
-        main = final[-1]
-        cfg["gpu_roles"] = {str(i): ("main" if i == main else "helper" if i in final else "off") for i in sorted(set(a._roles) | set(final))}
-        cfg["gpus_asked"] = True
-        cfg.pop("gpu_none", None)
-        if isinstance(cfg.get("gpu"), list) and len(final) > 1:
-            cfg["gpu_order"] = "as_given"
+        raw_gpu = cfg.get("gpu")
+        final = [x for x in (raw_gpu if isinstance(raw_gpu, list) else ([raw_gpu] if raw_gpu is not None else [])) if x is not None]
+        if final:
+            main = final[-1]
+            cfg["gpu_roles"] = {str(i): ("main" if i == main else "helper" if i in final else "off") for i in sorted(set(a._roles) | set(final))}
+            cfg["gpus_asked"] = True
+            cfg.pop("gpu_none", None)
+            if isinstance(cfg.get("gpu"), list) and len(final) > 1:
+                cfg["gpu_order"] = "as_given"
     if a.replicas is not None and a.replicas >= 2:      # data-parallel replicas (serve/replicas.py), opt-in
         cards = multi if multi else []
         if not cards or len(cards) % a.replicas:
@@ -552,7 +577,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     if a.parallel is not None:
         if a.parallel >= 2:
             cfg["parallel"] = a.parallel
-            for i, line in enumerate(parallel_note(a.parallel, [g.get("vram_gb", 0.0) for g in chosen],
+            for i, line in enumerate(parallel_note(a.parallel, [g.get("vram_gb", 0.0) for g in (chosen or []) if isinstance(g, dict)],
                                                    MODELS[model]["arena_gb"], ctx, kv, streaming, ram)):
                 (ok if i == 0 else warn)(line)
         else:
@@ -576,7 +601,9 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     cfg_path = home() / f"strata-{tag.lower()}.json"
     cal = setup_calibration(cfg, hip)                  # #566: Linux HIP too; the tuning is offered on NVIDIA only
     if cal is not None:
-        sys.path.insert(0, str(ROOT / "tools"))
+        tools_dir = str(ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
         import calibrate as CAL
         cfg["args"] = CAL.apply(cfg["args"], cal.get("settings") or {})
         if "env" in cal:                               # a calibration from before the env step leaves "env" as it is

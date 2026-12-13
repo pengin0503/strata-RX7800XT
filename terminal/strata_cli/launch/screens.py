@@ -7,6 +7,7 @@ of key hints. Esc goes back, Enter goes on, q leaves (and says what is kept). Ch
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import textwrap
@@ -38,6 +39,29 @@ STEPS = (("model", "Model"), ("cards", "Cards"), ("folder", "Folder"), ("context
 
 CUSTOM_BADGE = custom.BADGE
 STEP_LABELS = {**dict(STEPS), "drafting": "Drafting"}
+
+
+def _cell_len(text: str) -> int:
+    from rich.cells import cell_len
+    return cell_len(text or "")
+
+
+def _cell_truncate(text: str, width: int, ellipsis: str = "…") -> str:
+    if width <= 0:
+        return ""
+    if _cell_len(text) <= width:
+        return text
+    ell_w = _cell_len(ellipsis)
+    budget = max(0, width - ell_w)
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        cw = _cell_len(ch)
+        if used + cw > budget:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out) + (ellipsis if ell_w <= width else "")
 
 
 def middle_shorten(text: str, width: int, dots: str = "…") -> str:
@@ -373,15 +397,14 @@ class StartScreen(Base):
         self.query_one("#intro", Static).update(intro)
 
     def explain(self) -> Text:
-        c = self.ctx.computer
         return Text(f"This computer: {self.ctx.computer_line()}.  " + ("Preset: model, context, parallel requests, tuned settings, access. "
                     "Shared with the Strata app." if self.presets else "Choose how to begin."), style=MUTE)
 
     def head_text(self) -> Text:
         out = Text(no_wrap=True, overflow="crop")
         out.append("STRATA  Launch", style=f"bold {ACCENT}")
-        info = self.ctx.computer_line(self.width() - len("STRATA  Launch") - 2)       # (0217 item 11: the card's name gives way, "free" stays)
-        gap = max(2, self.width() - len("STRATA  Launch") - len(info))
+        info = self.ctx.computer_line(self.width() - _cell_len("STRATA  Launch") - 2)       # (0217 item 11: the card's name gives way, "free" stays)
+        gap = max(2, self.width() - _cell_len("STRATA  Launch") - _cell_len(info))
         out.append(" " * gap + info, style=MUTE)
         return out
 
@@ -464,7 +487,8 @@ class ConfirmScreen(ModalScreen):
         self.query_one(Menu).move(step)
 
     def action_pick(self) -> None:
-        self.dismiss(self.query_one(Menu).current.key)
+        cur = self.query_one(Menu).current
+        self.dismiss(cur.key if cur is not None else None)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -497,7 +521,7 @@ class ModelScreen(Base):
 
     def widths(self) -> list[tuple[str, int]]:
         w = self.width()
-        longest = max((len(r.title) for r in getattr(self, "rows", [])), default=0) + 2      # T4: the longest name and a gap, so name and size never touch
+        longest = max((_cell_len(r.title) for r in getattr(self, "rows", [])), default=0) + 2      # T4: the longest name and a gap, so name and size never touch
         if w >= 100:
             return [("Model", min(max(42, longest), 52)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
         return [("Model", min(max(41, longest), 43)), ("Size", 8), ("Needs", 7), ("Fits?", 0)]      # 80 columns: the verdict column keeps room (the long words are below the list)
@@ -525,7 +549,7 @@ class ModelScreen(Base):
                 base = {"fits": "fits", "slower": "may run slower", "tight": "tight", "no": "too big", "disk": "no disk"}[r.verdict]
                 full, short = ((f" [{CUSTOM_BADGE}]", " [cust.]") if r.custom else (" (recommended)", " (rec.)") if r.recommended else (" (installed)", " (inst.)") if r.installed else
                                (" [experimental]", " [exp.]") if r.experimental else ("", ""))
-                verdict = base + (full if len(base + full) <= room else short)      # "no disk (rec.)": the mark stays visible when the long one does not fit
+                verdict = base + (full if _cell_len(base + full) <= room else short)      # "no disk (rec.)": the mark stays visible when the long one does not fit
             items.append(Item([r.title, f"{r.download_gb:.0f} GB", need, Cell(verdict, col)], key=r.key))
             if (r.custom and s.custom_id == r.id) or (not r.custom and not s.custom_id and (s.family, s.model) == (r.family, r.model)):
                 sel = i
@@ -547,8 +571,8 @@ class ModelScreen(Base):
             q.append(f"   your files: {s.model_path}", style=MUTE)
         else:
             info = "This computer: " + self.ctx.computer_line()
-            if len("Which model?") + len(info) + 3 <= self.width():
-                q.append(" " * (self.width() - len("Which model?") - len(info)) + info, style=MUTE)
+            if _cell_len("Which model?") + _cell_len(info) + 3 <= self.width():
+                q.append(" " * (self.width() - _cell_len("Which model?") - _cell_len(info)) + info, style=MUTE)
         self.query_one("#question", Static).update(q)
 
     def explain(self) -> Text:
@@ -620,8 +644,8 @@ class ModelScreen(Base):
                 s.tune = "skip"
                 s.kv = None
                 s.extra = {}
-            r = next(x for x in self.rows if row_key(x) == cur.key)
-            if r.verdict == "no":
+            r = next((x for x in self.rows if row_key(x) == cur.key), None)
+            if r is not None and r.verdict == "no":
                 self.ctx.notes.append(f"{r.title} does not fit this computer; it may be slow or run out of memory.")
 
     def action_next(self) -> None:
@@ -836,7 +860,9 @@ class CardsScreen(Base):
         i = self.current_card()
         if i is None:
             return
-        self.action_role(order[(order.index(self.roles.get(i, "off")) + step) % 3])
+        cur = self.roles.get(i, "off")
+        pos = order.index(cur) if cur in order else 2
+        self.action_role(order[(pos + step) % 3])
 
     def action_recommended(self) -> None:
         self.roles = dict(self.rec["roles"])
@@ -870,8 +896,10 @@ class CardsScreen(Base):
         for w in gpu_roles.warnings(self.roles, self.cardlist, spill_gb=spill, engine_runs_cpu_only=self.is_cpu_engine()):
             fix = ""
             if w["fix"]:
-                n = gpu_roles.gpu_label(next(x for x in self.cardlist if int(x.get("index", 0)) == w["fix"]["card"]))
-                fix = f"   (select {n} and press {w['fix']['role'][0].upper()})"
+                match_card = next((x for x in self.cardlist if int(x.get("index", 0)) == w["fix"]["card"]), None)
+                if match_card is not None:
+                    n = gpu_roles.gpu_label(match_card)
+                    fix = f"   (select {n} and press {w['fix']['role'][0].upper()})"
             lines.append(f"  ! {w['text']}{fix}\n", style=WARN)
         if self.detail:
             for word, text in (("Main", "does the last steps of every answer and keeps the conversation. Only one."),
@@ -879,7 +907,7 @@ class CardsScreen(Base):
                                ("Off", "Strata does not touch the card.")):
                 lines.append(f"  {word}: {text}\n", style=MUTE)
         for g in gpu_fit.for_vendor(c.gpus, c.engine_vendor)[1]:
-            lines.append(f"  Not used: {g.get('name')} (another make of card than this engine drives).\n", style=MUTE)
+            lines.append(f"  Not used: {g.get('name') or 'Unknown GPU'} (another make of card than this engine drives).\n", style=MUTE)
         try:
             self.query_one("#cardnotes", Static).update(lines)
         except Exception:                                    # noqa: BLE001
@@ -1271,7 +1299,10 @@ class PicturesScreen(Base):
         return out
 
     def commit(self) -> None:
-        key = self.menu().current.key
+        cur = self.menu().current
+        if cur is None:
+            return
+        key = cur.key
         if key == "on":                                    # yes: the reader on the card (NVIDIA, AMD) or the CPU, as the default says
             if self.is_native_strata():
                 key = "on"
@@ -1344,7 +1375,10 @@ class DraftingScreen(Base):
         return Text("")
 
     def commit(self) -> None:
-        key = self.menu().current.key
+        cur = self.menu().current
+        if cur is None:
+            return
+        key = cur.key
         if self.ctx.settings.family == "inkling-2-mini":
             self.ctx.settings.drafting = "off" if key == "off" else None
             return
@@ -1392,8 +1426,10 @@ class ParallelScreen(Base):
             each = cat.kv_gb(int(tokens), s.kv or "int8")
         except Exception:                                    # noqa: BLE001 - without the figure the screen says what it always said
             return None
+        if not (math.isfinite(budget) and math.isfinite(need) and math.isfinite(each)) or each <= 0:
+            return None
         left = budget - need - each
-        if each <= 0:
+        if not math.isfinite(left):
             return None
         return {"total": float(c.ram_gb), "model": need, "left": max(left, 0.0), "each": each, "more": max(0, int(left // each)) if left > 0 else 0}
 
@@ -1455,7 +1491,9 @@ class ParallelScreen(Base):
                     "No graphics card was found, so Strata cannot say how many fit. 1 is the safe choice.", style=MUTE)
 
     def commit(self) -> None:
-        self.ctx.settings.parallel = self.menu().current.key
+        cur = self.menu().current
+        if cur is not None:
+            self.ctx.settings.parallel = cur.key
 
 
 # ------------------------------------------------------------------------------------------------ 7 tuning
@@ -1501,7 +1539,10 @@ class TuningScreen(Base):
         self.paint()
 
     def commit(self) -> None:
-        self.ctx.settings.tune = self.menu().current.key
+        cur = self.menu().current
+        if cur is None:
+            return
+        self.ctx.settings.tune = cur.key
         self.ctx.tune_chosen = True
 
 
@@ -1564,7 +1605,6 @@ class AdvancedScreen(Base):
     def fit_box(self) -> None:
         """The command box is as tall as its text (the title, the command, "Same as", a note) while the list keeps at least three rows; it was a third of the body, so "Same as"
         lost its end at 80x24 (0217 item 11)."""
-        import textwrap
         m = self.query_one(Menu)
         body_h = self.query_one("#body").size.height or max(6, (self.size.height or 30) - 8)
         wrap_w = max(20, self.width() - 8)                     # (the box has a scroll bar and the words wrap a little earlier than a plain count says: one spare line below)
@@ -1597,7 +1637,6 @@ class AdvancedScreen(Base):
             extra = "  (optional)" + (f"  filter: {self.filter}" if self.filter else "") + ("  experimental only" if self.only_experimental else "")
         t.append(extra, style=MUTE)
         self.query_one("#advhead", Static).update(t)
-        s = self.ctx.settings
         cmd = self.ctx.command_text()
         out = Text()
         out.append("Command that will run (your choices above are in it)\n", style=f"bold {ACCENT}")
@@ -1640,7 +1679,10 @@ class AdvancedScreen(Base):
             return self.action_add()
         self.mode = "edit"
         self.edit_name = cur.key
-        r = next(x for x in self.rows if x.name == cur.key)
+        r = next((x for x in self.rows if x.name == cur.key), None)
+        if r is None:
+            self.mode = ""
+            return
         self.open_field("edit", r.yours or (r.tuned if r.tuned != "-" else r.default) or "", f"value for {cur.key} (empty = on, 'off' removes it)")
         self.say(f"Type the value for {cur.key} and press Enter. Esc cancels.")
 
@@ -1900,7 +1942,10 @@ class AccessScreen(Base):
         return out
 
     def on_cursor(self) -> None:
-        kind = self.menu().current.key
+        cur = self.menu().current
+        if cur is None:
+            return
+        kind = cur.key
         s = self.ctx.settings
         s.access = kind
         if kind == "address" and s.listen not in acc.local_addresses():
@@ -1954,7 +1999,8 @@ class AccessScreen(Base):
         if self.input_open():
             return
         s = self.ctx.settings
-        found = acc.local_addresses() if self.menu().current.key == "address" else []
+        cur = self.menu().current
+        found = acc.local_addresses() if (cur is not None and cur.key == "address") else []
         if len(found) > 1:                                   # #5917: Enter on "One address only" goes to the next address; n goes on
             s.listen = found[(found.index(s.listen) + 1) % len(found)] if s.listen in found else found[0]
             self.build()
@@ -1969,8 +2015,11 @@ class AccessScreen(Base):
         self.app.advance()           # type: ignore[attr-defined]
 
     def commit(self) -> None:
+        cur = self.menu().current
+        if cur is None:
+            return
         s = self.ctx.settings
-        s.access = self.menu().current.key
+        s.access = cur.key
         if s.access == "address" and not s.listen:
             found = acc.local_addresses()
             s.listen = found[0] if found else None
@@ -2142,7 +2191,7 @@ class SaveScreen(Base):
         """The Download row of the small-window summary: one line (cut at the end where the window is narrow, so it never wraps over the choices)."""
         text = "Download " + ", ".join(self.download_lines(short=True))
         room = max(20, self.width() - 6)
-        return text if len(text) <= room else text[:room - 1] + ("…" if self.g.unicode else ".")
+        return _cell_truncate(text, room, "…" if self.g.unicode else ".")
 
     def refresh_body(self) -> None:
         """The summary, the name and the three choices. When the body is too short for all of it (a small window), the summary shrinks to a
@@ -2211,7 +2260,7 @@ class SaveScreen(Base):
         for k, v in lines:
             if k in ("Your files", "Strata data"):              # one row: a long folder wrapped and pushed the last choice off an 80x24 screen
                 path, sep, note = v.partition(" (")
-                v = middle_shorten(path, max(16, self.width() - col - 4 - (len(note) + 2 if sep else 0)), "…" if self.g.unicode else "...") + (sep + note if sep else "")
+                v = middle_shorten(path, max(16, self.width() - col - 4 - (_cell_len(note) + 2 if sep else 0)), "…" if self.g.unicode else "...") + (sep + note if sep else "")
             parts = textwrap.wrap(v, room, break_long_words=True) or [""]
             out.append((f"  {k:<{col}}{parts[0]}", ""))
             out += [(" " * (col + 2) + p, "") for p in parts[1:]]
@@ -2251,7 +2300,10 @@ class SaveScreen(Base):
 
     def action_next(self) -> None:
         name = self.query_one("#name", Input).value.strip() or self.ctx.default_name()
-        choice = self.menu().current.key
+        cur = self.menu().current
+        if cur is None:
+            return
+        choice = cur.key
         s = self.ctx.settings
         s.name = name
         if choice in ("save", "save_launch"):
@@ -2374,10 +2426,12 @@ class RunScreen(Base):
                 t.append(f"  {g.tick} {label:<10}", style=f"bold {ACCENT}")
                 t.append(past + "\n", style=MUTE)
             t.append(f"  {mark}{label:<10}", style=f"bold {style}")
-            if st["pct"] is not None and st["status"] == "run":
+            pct = st["pct"]
+            if isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(pct) and st["status"] == "run":
                 # the bar gives way so the words after it (the phase: "Downloading the DFlash2 drafter ...") are whole in a small window (item 14: at 80 columns they wrapped under it)
-                own = stage_bar_width(width, self.width(), len(st["text"] or ""))
-                t.append(bar(st["pct"] / 100.0, own, g) + f" {st['pct']:.0f}%  ", style=ACCENT)
+                pct_clamped = max(0.0, min(100.0, float(pct)))
+                own = stage_bar_width(width, self.width(), _cell_len(st["text"] or ""))
+                t.append(bar(pct_clamped / 100.0, own, g) + f" {pct_clamped:.0f}%  ", style=ACCENT)
             t.append((st["text"] or "") + "\n", style=FG if st["status"] == "run" else MUTE)
         for note in getattr(self, "notes", None) or []:       # 0217 item 7: stays under the rows for the whole launch
             t.append("\n")

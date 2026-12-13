@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { tr } from '../lib/i18n';
@@ -18,15 +18,24 @@ export interface ShellState {
     portNotice: { wanted: number; used: number; terminal?: boolean; reserved?: boolean } | null;
 }
 
+const sanitizePort = (value: string) => value.replace(/[\uFF10-\uFF19]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/[^0-9]/g, '').slice(0, 5);
+
 export function useShellState(): [ShellState | null, (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => Promise<string | null>] {
     const [shell, setShell] = useState<ShellState | null>(null);
+    const mounted = useRef(true);
+    const seq = useRef(0);
     useEffect(() => {
-        let alive = true;
-        api.get<ShellState>('/api/shell').then(s => { if (alive) setShell(s); }).catch(() => undefined);
-        return () => { alive = false; };
+        mounted.current = true;
+        api.get<ShellState>('/api/shell').then(s => { if (mounted.current && seq.current === 0) setShell(s); }).catch(() => undefined);
+        return () => { mounted.current = false; };
     }, []);
     const save = async (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => {
-        try { setShell(await api.post<ShellState>('/api/shell/prefs', patch)); return null; }
+        const id = ++seq.current;
+        try {
+            const next = await api.post<ShellState>('/api/shell/prefs', patch);
+            if (mounted.current && seq.current === id) setShell(next);
+            return null;
+        }
         catch (error) { return error instanceof Error ? error.message : 'The choice was not saved.'; }
     };
     return [shell, save];
@@ -80,16 +89,21 @@ export function AutoUpdateCheckSetting() {
 /** Load the last ready model automatically when Strata starts (opt-in, off by default). */
 export function AutoLoadModelSetting() {
     const [enabled, setEnabled] = useState<boolean | null>(null);
+    const mounted = useRef(true);
+    const seq = useRef(0);
     useEffect(() => {
-        let alive = true;
-        api.get<{ enabled: boolean }>('/api/native/auto-load').then(r => { if (alive) setEnabled(r.enabled === true); }).catch(() => { if (alive) setEnabled(false); });
-        return () => { alive = false; };
+        mounted.current = true;
+        api.get<{ enabled: boolean }>('/api/native/auto-load').then(r => { if (mounted.current && seq.current === 0) setEnabled(r.enabled === true); }).catch(() => { if (mounted.current && seq.current === 0) setEnabled(false); });
+        return () => { mounted.current = false; };
     }, []);
     const on = enabled === true;
     return <button className="st-toggle" role="switch" aria-checked={on} disabled={enabled === null} aria-label={tr("Auto-load last used model")} onClick={() => {
         const next = !on;
+        const id = ++seq.current;
         setEnabled(next);
-        void api.post<{ enabled: boolean }>('/api/native/auto-load', { enabled: next }).then(r => setEnabled(r.enabled === true)).catch(() => setEnabled(on));
+        void api.post<{ enabled: boolean }>('/api/native/auto-load', { enabled: next })
+            .then(r => { if (mounted.current && seq.current === id) setEnabled(r.enabled === true); })
+            .catch(() => { if (mounted.current && seq.current === id) setEnabled(on); });
     }}/>;
 }
 
@@ -102,19 +116,32 @@ export function AutoChatTitleSetting() {
 /** The port the app's window and local address use (#3402). Empty lets Strata choose; the choice applies the next time Strata starts. */
 export function PortSetting({ shell, save }: { shell: ShellState; save: (patch: { port: number | null }) => Promise<string | null> }) {
     const [text, setText] = useState(shell.pinnedPort ? String(shell.pinnedPort) : ''), [problem, setProblem] = useState(''), ime = useImeKeys();
+    const mounted = useRef(true);
+    const composing = useRef(false);
+    useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     useEffect(() => { setText(shell.pinnedPort ? String(shell.pinnedPort) : ''); }, [shell.pinnedPort]);
-    const commit = async () => {
-        const trimmed = text.trim();
+    const commit = async (raw = text) => {
+        const trimmed = sanitizePort(raw);
+        if (trimmed !== raw) setText(trimmed);
         if (trimmed === (shell.pinnedPort ? String(shell.pinnedPort) : '')) { setProblem(''); return; }
-        if (trimmed === '') { setProblem((await save({ port: null })) ?? ''); return; }
+        if (trimmed === '') {
+            const err = await save({ port: null });
+            if (mounted.current) setProblem(err ?? '');
+            return;
+        }
         const value = Number(trimmed);
         if (!Number.isInteger(value) || value < 1024 || value > 65535) { setProblem(tr("Choose a port between 1024 and 65535, or leave it empty.")); return; }
-        setProblem((await save({ port: value })) ?? '');
+        const err = await save({ port: value });
+        if (mounted.current) setProblem(err ?? '');
     };
     return <span className="stack">
         <span className="row">
             <input className="st-input" inputMode="numeric" size={7} aria-label={tr("Port (empty = automatic)")} placeholder={String(shell.defaultPort)} value={text}
-                onChange={e => setText(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))} onBlur={() => void commit()} {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter') void commit(); }}/>
+                onChange={e => setText(composing.current ? e.target.value : sanitizePort(e.target.value))}
+                onCompositionStart={() => { composing.current = true; ime.events.onCompositionStart(); }}
+                onCompositionEnd={e => { composing.current = false; ime.events.onCompositionEnd(e); setText(sanitizePort(e.currentTarget.value)); }}
+                onBlur={e => { composing.current = false; void commit(e.currentTarget.value); }}
+                onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter') void commit(e.currentTarget.value); }}/>
         </span>
         <span className="xs muted">{tr("Using port {0} now.", [shell.port])}</span>
         {problem ? <span className="xs" role="alert">{problem}</span> : null}

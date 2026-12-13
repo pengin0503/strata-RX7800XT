@@ -107,6 +107,8 @@ pub fn write_session(s: &Session) {
         let _ = std::fs::create_dir_all(dir);
     }
     let text = serde_json::json!({ "pid": s.pid, "port": s.port, "token": s.token, "mode": s.mode }).to_string();
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "app-session.json".to_string());
+    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -114,9 +116,18 @@ pub fn write_session(s: &Session) {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(&path) {
+    match options.open(&tmp) {
         Ok(mut f) => {
-            let _ = f.write_all(text.as_bytes());
+            if let Err(e) = f.write_all(text.as_bytes()) {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("[strata] could not write {}: {e}", tmp.display());
+                return;
+            }
+            drop(f);
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("[strata] could not install {}: {e}", path.display());
+            }
         }
         Err(e) => eprintln!("[strata] could not write {}: {e}", path.display()),
     }
@@ -125,9 +136,11 @@ pub fn write_session(s: &Session) {
 pub fn read_session() -> Option<Session> {
     let text = std::fs::read_to_string(session_path()).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let pid = u32::try_from(v["pid"].as_u64()?).ok().filter(|&p| p > 0)?;
+    let port = u16::try_from(v["port"].as_u64()?).ok().filter(|&p| p > 0)?;
     Some(Session {
-        pid: v["pid"].as_u64()? as u32,
-        port: v["port"].as_u64()? as u16,
+        pid,
+        port,
         token: v["token"].as_str()?.to_string(),
         mode: v["mode"].as_str().unwrap_or("window").to_string(),
     })
@@ -139,10 +152,22 @@ pub fn remove_session(only_if_pid: u32) {
     }
 }
 
+/// Parse Linux `/proc/<pid>/stat` state byte; zombies (`Z`) and dead tasks (`X`/`x`) are not alive.
+fn proc_stat_is_alive(stat: &str) -> bool {
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) else {
+        return false;
+    };
+    matches!(after_comm.as_bytes().first().copied(), Some(state) if !matches!(state, b'Z' | b'X' | b'x'))
+}
+
 fn pid_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        let stat_path = format!("/proc/{pid}/stat");
+        match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => proc_stat_is_alive(&stat),
+            Err(_) => false,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -537,8 +562,7 @@ pub fn run(opts: &Options) -> i32 {
     });
     if let Err(e) = health {
         say(&log, &e);
-        let _ = host.kill();
-        let _ = host.wait();
+        crate::terminate_child_process_group(&mut host);
         return 1;
     }
     let me = std::process::id();
@@ -552,6 +576,11 @@ pub fn run(opts: &Options) -> i32 {
         let started = std::env::current_exe().and_then(|exe| {
             let mut c = Command::new(exe);
             c.arg("--window-child").env("STRATA_WINDOW_PORT", port.to_string()).env("STRATA_SHUTDOWN_TOKEN", &token).env(SHELL_PID_ENV, me.to_string()).stdin(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                c.process_group(0);
+            }
             spawn_logged(&mut c, "window", &window_ring, &log)
         });
         match started {
@@ -568,8 +597,7 @@ pub fn run(opts: &Options) -> i32 {
         // The host ended (Quit Strata, a crash, someone killed it): nothing is left to show.
         if let Ok(Some(status)) = host.try_wait() {
             if let Some(w) = window.as_mut() {
-                let _ = w.kill();
-                let _ = w.wait();
+                crate::terminate_child_process_group(w);
             }
             if status.success() {
                 log.line("shell", "the host stopped (Quit Strata or the window was closed)");
@@ -703,6 +731,16 @@ mod tests {
     #[test]
     fn the_wait_for_the_old_app_covers_its_host_stop() {
         assert!(old_shell_wait() > Duration::from_secs(crate::HOST_STOP_SECONDS));
+    }
+
+    #[test]
+    fn zombie_and_dead_proc_stat_entries_are_not_treated_as_alive() {
+        assert!(proc_stat_is_alive("1234 (strata-desktop) S 1 1234 1234 0 -1"));
+        assert!(proc_stat_is_alive("1234 (WebKit (2)) R 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive("1234 (strata-desktop) Z 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive("1234 (strata (1)) X 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive(""));
+        assert!(!proc_stat_is_alive("1234 (strata-desktop)"));
     }
 
     #[test]

@@ -122,6 +122,8 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     // the double reference's weights: the GPU dequantizer (iq_parity checks it against gguf-py)
     float* dwf = dalloc<float>((size_t) n_out * n_in);
     k::iq_dequant_f32(t, dw, (int64_t) n_out * n_in, dwf, s);
+    ck(cudaGetLastError(), "iq_dequant_f32");
+    ck(cudaStreamSynchronize(s), "dequant sync");
     std::vector<float> wf((size_t) n_out * n_in);
     ck(cudaMemcpy(wf.data(), dwf, wf.size() * 4, cudaMemcpyDeviceToHost), "wf");
     const int max_cols = 11;
@@ -131,6 +133,8 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     const size_t xq_bytes = (size_t) max_cols * (n_in / 32) * 36;
     uint8_t* dxq = dalloc<uint8_t>(xq_bytes);
     k::quantize_q8_1_rows(dx, max_cols, n_in, dxq, s);
+    ck(cudaGetLastError(), "quantize_q8_1_rows");
+    ck(cudaStreamSynchronize(s), "quantize sync");
     std::vector<uint8_t> xq(xq_bytes);
     ck(cudaMemcpy(xq.data(), dxq, xq_bytes, cudaMemcpyDeviceToHost), "xq");
     const auto xd = dequant_q8_1(xq, (size_t) max_cols * n_in);
@@ -141,12 +145,14 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     int bad = 0;
     double worst = 0.0;
     for (int nc : cols) {
-        ck(cudaMemset(dy_old, 0xFF, y_old.size() * 4), "memset");
-        ck(cudaMemset(dy_new, 0xFF, y_new.size() * 4), "memset");
+        ck(cudaMemsetAsync(dy_old, 0xFF, y_old.size() * 4, s), "memset");
+        ck(cudaMemsetAsync(dy_new, 0xFF, y_new.size() * 4, s), "memset");
         k::iq_set_old_kernels(true);
         k::iq_mmvq(t, dw, dxq, dy_old, n_in, n_out, nc, s);
+        ck(cudaGetLastError(), "iq_mmvq old");
         k::iq_set_old_kernels(false);
         k::iq_mmvq(t, dw, dxq, dy_new, n_in, n_out, nc, s);
+        ck(cudaGetLastError(), "iq_mmvq new");
         ck(cudaStreamSynchronize(s), "sync");
         ck(cudaMemcpy(y_old.data(), dy_old, y_old.size() * 4, cudaMemcpyDeviceToHost), "y_old");
         ck(cudaMemcpy(y_new.data(), dy_new, y_new.size() * 4, cudaMemcpyDeviceToHost), "y_new");
@@ -164,7 +170,7 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
                 den += std::fabs(acc);
             }
         const double rel = num / (den + 1e-30);
-        worst = std::max(worst, rel);
+        if (!(rel <= worst)) worst = rel;
         if (diff != 0 || !finite || !(rel < 1e-2)) {
             std::printf("  %-8s %5d x %5d  ncols %2d: %zu outputs differ from the old kernel, ref rel %.2e%s  FAIL\n",
                         name_of(t), n_out, n_in, nc, diff, rel, finite ? "" : ", non-finite");
@@ -220,7 +226,7 @@ struct Grouped {
         dn = dalloc<int32_t>(1);
         ddst = dalloc<int32_t>(cap_ent);
         dtok = dalloc<int32_t>(cap_ent);
-        ck(cudaMemcpy(dptr, ptr.data(), ptr.size() * 8, cudaMemcpyHostToDevice), "ptr");
+        if (n_groups) ck(cudaMemcpy(dptr, ptr.data(), ptr.size() * 8, cudaMemcpyHostToDevice), "ptr");
         ck(cudaMemcpy(dstart, start.data(), start.size() * 4, cudaMemcpyHostToDevice), "start");
         ck(cudaMemcpy(dn, &n_groups, 4, cudaMemcpyHostToDevice), "n");
         if (n_ent) {
@@ -235,6 +241,8 @@ struct Grouped {
         out_floats = (size_t) cap_ent * H;
         dout = dalloc<float>(out_floats);
     }
+    Grouped(const Grouped&) = delete;
+    Grouped& operator=(const Grouped&) = delete;
     ~Grouped() {
         for (auto* b : blobs) cudaFree(b);
         cudaFree(dptr); cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
@@ -243,12 +251,14 @@ struct Grouped {
     void run(bool old, cudaStream_t s) {
         k::iq_set_old_kernels(old);
         k::quantize_q8_1_rows(dx, n_tok, L.n_embd, dxq, s);
+        ck(cudaGetLastError(), "quantize_q8_1_rows");
         k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap_ent, dxq, dscr, dout, s);
+        ck(cudaGetLastError(), "native_expert_grouped");
         k::iq_set_old_kernels(false);
     }
     std::vector<float> result(bool old, cudaStream_t s) {
-        ck(cudaMemset(dout, 0xFF, out_floats * 4), "memset");      // NaN rows: must stay NaN where nothing writes
-        ck(cudaMemset(dscr, 0, k::native_expert_scratch_bytes(cap_ent, L.n_ff)), "memset");
+        ck(cudaMemsetAsync(dout, 0xFF, out_floats * 4, s), "memset");      // NaN rows: must stay NaN where nothing writes
+        ck(cudaMemsetAsync(dscr, 0, k::native_expert_scratch_bytes(cap_ent, L.n_ff), s), "memset");
         run(old, s);
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<float> o(out_floats);
@@ -293,18 +303,21 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
 
 // ------------------------------------------------------------------------------------------------ --bench
 float time_ms(cudaStream_t s, int it, const auto& fn) {
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    if (it <= 0) return 0.0f;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    ck(cudaEventCreate(&e0), "event create");
+    ck(cudaEventCreate(&e1), "event create");
     fn();
-    cudaEventRecord(e0, s);
+    ck(cudaGetLastError(), "bench warmup");
+    ck(cudaEventRecord(e0, s), "event record");
     for (int i = 0; i < it; ++i) fn();
-    cudaEventRecord(e1, s);
+    ck(cudaGetLastError(), "bench launch");
+    ck(cudaEventRecord(e1, s), "event record");
     ck(cudaEventSynchronize(e1), "bench");
     float ms = 0;
-    cudaEventElapsedTime(&ms, e0, e1);
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
+    ck(cudaEventElapsedTime(&ms, e0, e1), "event elapsed");
+    ck(cudaEventDestroy(e0), "event destroy");
+    ck(cudaEventDestroy(e1), "event destroy");
     return ms / it;
 }
 
@@ -320,6 +333,7 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
         uint8_t* dxq = dalloc<uint8_t>((size_t) 8 * (n_in / 32) * 36);
         k::quantize_q8_1_rows(dx, 8, n_in, dxq, s);
+        ck(cudaGetLastError(), "bench quantize");
         float* dy = dalloc<float>((size_t) 8 * n_out);
         std::printf("%-8s iq_mmvq %d x %d:", name_of(t), n_out, n_in);
         for (int nc = 1; nc <= 8; ++nc) {
@@ -372,6 +386,7 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
         if (path == 0) k::quantize_q8_1_rows(dx, rows, n, dq, s);
         else if (path == 1) k::native_quantize_q8_1(dx, dq, n, rows, s);
         else k::native_swiglu_quantize_q8_1(dg, du, dq, n, rows, s);
+        ck(cudaGetLastError(), "q8_1 finite launch");
         ck(cudaStreamSynchronize(s), "quantize");
         std::vector<uint8_t> got((size_t) rows * nb * 36);
         ck(cudaMemcpy(got.data(), dq, got.size(), cudaMemcpyDeviceToHost), "q");
@@ -379,7 +394,7 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
         for (int b = 0; b < rows * nb; ++b) {
             const float* v = x.data() + (size_t) b * 32;
             float lane[32], amax = 0.0f;
-            for (int i = 0; i < 32; ++i) { lane[i] = v[i]; amax = std::max(amax, std::fabs(v[i])); }
+            for (int i = 0; i < 32; ++i) { lane[i] = v[i]; amax = std::fmax(amax, std::fabs(v[i])); }
             for (int o = 16; o > 0; o >>= 1) {   // the warp's butterfly: every lane ends with the same sum
                 float nx[32];
                 for (int i = 0; i < 32; ++i) nx[i] = lane[i] + lane[i ^ o];
@@ -427,8 +442,13 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    int dev_n = 0;
+    if (cudaGetDeviceCount(&dev_n) != cudaSuccess || dev_n == 0) {
+        std::printf("no GPU device: skipped\n");
+        return 77;
+    }
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
-    cudaStream_t s;
+    cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
     for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13, 7, 8}) {
@@ -450,6 +470,6 @@ int main(int argc, char** argv) {
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
-    cudaStreamDestroy(s);
+    ck(cudaStreamDestroy(s), "stream destroy");
     return g_fail ? 1 : 0;
 }

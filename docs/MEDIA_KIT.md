@@ -6,7 +6,7 @@ Use [AI_REFERENCE.md](AI_REFERENCE.md) for product facts and [README.md](../READ
 ## Short description
 
 Strata runs supported AI models on your own computer. Use its desktop app to chat and work with code and images,
-use its terminal app, or connect a coding tool. One installer per system (Windows, Linux, Mac). Strata's code is free and open source under the MIT license.
+use its terminal app, or connect a coding tool. One installer per system (Windows, Linux, Mac). Strata's code is free and open source under the LGPL-3.0-or-later license (combined work; upstream components remain MIT).
 
 Suggested opening: **“Run powerful AI on your own computer. Chat, code and work with images, locally.”**
 
@@ -49,7 +49,7 @@ establish a current default model or universal performance.
 - For speed comparisons, use a source report with hardware, model, quantization, engine version and workload.
   Keep reasoning tokens, decode speed, prompt speed and time to first answer distinct.
 - Local inference, internet downloads and connected tools are separate. Refer to [SAFETY.md](SAFETY.md) for privacy claims.
-- Strata's MIT license does not replace the licenses of model weights, dependencies or other creators' work.
+- Strata's LGPL-3.0-or-later license does not replace the licenses of model weights, dependencies or other creators' work.
   Use the [credits and licensing guide](HOW_IT_WORKS.md#credits).
 
 ## Links and contact

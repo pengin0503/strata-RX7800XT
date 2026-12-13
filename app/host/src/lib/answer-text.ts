@@ -23,7 +23,7 @@ export function tidyAnswer(text: string): string {
   if (!text) return text;
   let out = text;
   if (out.indexOf('>') !== -1) {
-    out = out.replace(TAG, '');
+    if (out.indexOf('<') !== -1) out = out.replace(TAG, '');
     out = out.replace(LOST_LEAD, '');
   }
   return out;

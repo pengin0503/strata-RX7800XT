@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -68,7 +69,7 @@ void reference_q8_0(const float* x, long long n, std::vector<uint8_t>& blocks, s
     }
 }
 
-int run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
+long long run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
     const long long n = (long long) x.size();
     std::vector<uint8_t> r_blocks, g_blocks((size_t) (n / 32) * 34);
     std::vector<float> r_back, g_back((size_t) n);
@@ -92,7 +93,9 @@ int run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
         if (diff) std::printf("    PROBE: device x differs from host x in %lld of %lld elements\n", diff, n);
     }
     strata::kernels::quantize_q8_0(d_x, d_b, n, nullptr);
+    check(cudaGetLastError(), "quantize_q8_0");
     strata::kernels::dequant_q8_0(d_b, d_back, n, nullptr);
+    check(cudaGetLastError(), "dequant_q8_0");
     check(cudaMemcpy(g_blocks.data(), d_b, g_blocks.size(), cudaMemcpyDeviceToHost), "back blocks");
     check(cudaMemcpy(g_back.data(), d_back, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "back vals");
 
@@ -127,7 +130,7 @@ int run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
     cudaFree(d_x);
     cudaFree(d_b);
     cudaFree(d_back);
-    return (int) (byte_bad + val_bad);
+    return byte_bad + val_bad;
 }
 
 // A host transcription of ggml's `quantize_row_q8_K_ref` (ggml-quants.c L2768), including `nearest_int`.
@@ -175,7 +178,7 @@ void reference_q8_K(const float* x, long long n, std::vector<uint8_t>& blocks, s
     }
 }
 
-int run_case_k(const char* name, const std::vector<float>& x, bool check_bytes, float scale_num = -127.0f) {
+long long run_case_k(const char* name, const std::vector<float>& x, bool check_bytes, float scale_num = -127.0f) {
     const long long n = (long long) x.size();
     std::vector<uint8_t> r_blocks, g_blocks((size_t) (n / 256) * 292);
     std::vector<float> r_back, g_back((size_t) n);
@@ -189,7 +192,9 @@ int run_case_k(const char* name, const std::vector<float>& x, bool check_bytes, 
     check(cudaMalloc(&d_back, (size_t) n * sizeof(float)), "malloc back");
     check(cudaMemcpy(d_x, x.data(), (size_t) n * sizeof(float), cudaMemcpyHostToDevice), "copy x");
     strata::kernels::quantize_q8_K(d_x, d_b, n, nullptr);
+    check(cudaGetLastError(), "quantize_q8_K");
     strata::kernels::dequant_q8_K(d_b, d_back, n, nullptr);
+    check(cudaGetLastError(), "dequant_q8_K");
     check(cudaMemcpy(g_blocks.data(), d_b, g_blocks.size(), cudaMemcpyDeviceToHost), "back blocks");
     check(cudaMemcpy(g_back.data(), d_back, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "back vals");
 
@@ -228,7 +233,7 @@ int run_case_k(const char* name, const std::vector<float>& x, bool check_bytes, 
     cudaFree(d_x);
     cudaFree(d_b);
     cudaFree(d_back);
-    return (int) (byte_bad + val_bad);
+    return byte_bad + val_bad;
 }
 
 }  // namespace
@@ -239,9 +244,14 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
         else { std::fprintf(stderr, "usage: quantize_act_parity [--selftest]\n"); return 2; }
     }
+    int dev_n = 0;
+    if (cudaGetDeviceCount(&dev_n) != cudaSuccess || dev_n == 0) {
+        std::printf("no GPU device: skipped\n");
+        return 77;
+    }
     std::mt19937 rng(7);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
-    int bad = 0;
+    long long bad = 0;
     const long long N = 32 * 4096;
 
     // ---- ordinary activations
@@ -275,7 +285,7 @@ int main(int argc, char** argv) {
     for (long long blk = 0; blk < N / 32; ++blk) e[(size_t) (blk * 32)] = 1000.0f + (float) (blk % 7);
     bad += run_case("one extreme per block", e, true);
 
-    std::printf("\nquantize_q8_0: %d failures over 5 distributions x %lld elements\n", bad, N);
+    std::printf("\nquantize_q8_0: %lld failures over 5 distributions x %lld elements\n", bad, N);
 
     // ============================== Q8_K ==============================
     //
@@ -337,7 +347,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("\nQ8_K  (ggml block_q8_K: 292 bytes / 256 elements, {f32 d; i8 qs[256]; i16 bsums[16]})\n");
-    int bad_k = 0;
+    long long bad_k = 0;
     const long long NK = 256 * 2048;
 
     std::vector<float> ka((size_t) NK);
@@ -395,12 +405,13 @@ int main(int argc, char** argv) {
         // The expected size of the effect is exactly (1 - 127/128) = 0.78% of the magnitude, so the floor is
         // 0.5% - below what the rival constant must produce and far above any noise.  The byte count is the
         // blunter evidence and is reported alongside it: 172,017 bytes differ, i.e. a third of the quants.
+        const double ratio = (m > 0.0) ? (d / m) : 0.0;
         std::printf("  %-26s %-4s (%.3f%% of magnitude, %lld bytes differ)\n", "-127 vs -128 scale observable",
-                    d / m > 0.005 ? "yes" : "*** NO ***", 100.0 * d / m, qdiffer);
-        if (!(d / m > 0.005)) ++bad_k;
+                    ratio > 0.005 ? "yes" : "*** NO ***", 100.0 * ratio, qdiffer);
+        if (!(ratio > 0.005)) ++bad_k;
     }
 
-    std::printf("\nquantize_act: %d failures over 5 Q8_0 + 4 Q8_K distributions\n", bad + bad_k);
+    std::printf("\nquantize_act: %lld failures over 5 Q8_0 + 4 Q8_K distributions\n", bad + bad_k);
     if (bad + bad_k) return 1;
     if (selftest) std::printf("quantize_act_parity OK\n");
     return 0;

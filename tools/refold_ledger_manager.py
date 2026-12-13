@@ -22,10 +22,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -59,7 +61,23 @@ class RefoldSession:
         return cls(**data)
 
     def save(self, path: Path) -> None:
-        path.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(asdict(self), indent=2, ensure_ascii=False)
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as f:
+                tmp_path = f.name
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     def append_turn(self, user: str, assistant: str, thinking: str = "") -> None:
         self.active_turns.append(
@@ -80,16 +98,18 @@ class RefoldSession:
         confirmed_files: List[str],
         rejected_dead_ends: List[str],
     ) -> LedgerEntry:
-        step_id = len(self.ledger) + 1
+        max_ledger = max((int(item.get("step_id") or 0) for item in self.ledger), default=0)
+        max_archive = max((int(k) for k in self.archives if str(k).isdigit()), default=0)
+        step_id = max(max_ledger, max_archive) + 1
         self.archives[str(step_id)] = list(self.active_turns)
         entry = LedgerEntry(
             step_id=step_id,
             subtask=subtask,
             timestamp=datetime.now(timezone.utc).isoformat(),
-            decisions=decisions,
-            invariants=invariants,
-            confirmed_files=confirmed_files,
-            rejected_dead_ends=rejected_dead_ends,
+            decisions=list(decisions),
+            invariants=list(invariants),
+            confirmed_files=list(confirmed_files),
+            rejected_dead_ends=list(rejected_dead_ends),
             archived_turn_count=len(self.active_turns),
         )
         self.ledger.append(asdict(entry))
@@ -102,13 +122,13 @@ class RefoldSession:
         lines = ["## Decision & Invariant Ledger (ReFold Tier 3)"]
         for item in self.ledger:
             lines.append(f"### Step {item['step_id']}: {item['subtask']} [restore {item['step_id']}]")
-            if item["decisions"]:
+            if item.get("decisions"):
                 lines.append("- Decisions: " + "; ".join(item["decisions"]))
-            if item["invariants"]:
+            if item.get("invariants"):
                 lines.append("- Invariants: " + "; ".join(item["invariants"]))
-            if item["confirmed_files"]:
+            if item.get("confirmed_files"):
                 lines.append("- Confirmed files: " + ", ".join(item["confirmed_files"]))
-            if item["rejected_dead_ends"]:
+            if item.get("rejected_dead_ends"):
                 lines.append("- Rejected dead-ends (do not revisit): " + "; ".join(item["rejected_dead_ends"]))
         return "\n".join(lines)
 

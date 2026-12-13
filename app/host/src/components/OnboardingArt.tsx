@@ -2,6 +2,14 @@ import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Brand } from './Brand';
 import { Icon } from './ui';
+function prefersReducedMotion(): boolean {
+    try {
+        return typeof matchMedia === 'function' && !!matchMedia('(prefers-reduced-motion: reduce)')?.matches;
+    }
+    catch {
+        return false;
+    }
+}
 /** Vector artwork stays sharp, interactive and honours reduced motion. */
 export function OnboardingArt({ kind = 'welcome', progress = 0, counter }: {
     kind?: 'welcome' | 'download' | 'tune';
@@ -14,6 +22,7 @@ export function OnboardingArt({ kind = 'welcome', progress = 0, counter }: {
         note?: string;
     };
 }) {
+    const safeProgress = Number.isFinite(progress) ? Math.min(100, Math.max(0, progress)) : 0;
     return <div className={`onboard-art onboard-art--${kind}`} aria-hidden={kind !== 'download'}>
   <div aria-hidden="true" className="onboard-orbit onboard-orbit--one"/><div className="onboard-orbit onboard-orbit--two"/>
   <div className="onboard-art-grid"/>
@@ -24,7 +33,7 @@ export function OnboardingArt({ kind = 'welcome', progress = 0, counter }: {
    <div className="onboard-float onboard-float--spark"><Icon name="bolt" size={20}/></div>
   </> : kind === 'download' ? <>
    <div aria-hidden="true" className="onboard-data-packet packet-one"><Icon name="file" size={18}/></div><div aria-hidden="true" className="onboard-data-packet packet-two"><Icon name="image" size={18}/></div><div aria-hidden="true" className="onboard-data-packet packet-three"><Icon name="file" size={18}/></div>
-   <div aria-hidden="true" className="onboard-download-core"><div className="onboard-download-ring" style={{ '--download-progress': `${Math.min(100, Math.max(0, progress))}%` } as React.CSSProperties}><Icon name="models" size={40}/></div><div className="onboard-download-stack"><i /><i /><i /></div></div>
+   <div aria-hidden="true" className="onboard-download-core"><div className="onboard-download-ring" style={{ '--download-progress': `${safeProgress}%` } as React.CSSProperties}><Icon name="models" size={40}/></div><div className="onboard-download-stack"><i /><i /><i /></div></div>
    {tr(counter ? <DownloadCounter key={counter.key} value={counter.value} label={tr(counter.label)} plain={counter.plain} note={counter.note ? tr(counter.note) : undefined}/> : null)}
   </> : <>
    <div className="onboard-chip"><div className="onboard-chip-pins"/><Icon name="cpu" size={56}/><div className="onboard-chip-light"/></div>
@@ -42,23 +51,35 @@ function DownloadCounter({ value, label, plain, note }: {
     /** One more line under the label. */
     note?: string;
 }) {
+    const finiteValue = typeof value === 'number' && Number.isFinite(value) ? value : undefined;
     // Reset at each shard; animate only from reported download data.
-    const [shown, setShown] = useState(value), previous = useRef(value);
+    const [shown, setShown] = useState(finiteValue), previous = useRef(finiteValue);
     useEffect(() => {
         const from = previous.current;
-        previous.current = value;
-        if (value === undefined || from === undefined || matchMedia('(prefers-reduced-motion: reduce)').matches) {
-            setShown(value);
+        previous.current = finiteValue;
+        if (finiteValue === undefined || from === undefined || prefersReducedMotion()) {
+            setShown(finiteValue);
             return;
         }
         const start = performance.now();
         let frame = 0;
-        const tick = (now: number) => { const t = Math.min(1, (now - start) / 650); setShown(from + (value - from) * (1 - Math.pow(1 - t, 3))); if (t < 1)
-            frame = requestAnimationFrame(tick); };
+        let cancelled = false;
+        const tick = (now: number) => {
+            if (cancelled)
+                return;
+            const t = Math.min(1, Math.max(0, (now - start) / 650));
+            setShown(from + (finiteValue - from) * (1 - Math.pow(1 - t, 3)));
+            if (t < 1 && !cancelled)
+                frame = requestAnimationFrame(tick);
+        };
         frame = requestAnimationFrame(tick);
-        return () => cancelAnimationFrame(frame);
-    }, [value]);
-    return <div className="onboard-download-counter" data-plain={plain || undefined} role="img" aria-label={tr(plain ? label : value === undefined ? label : `${value.toFixed(1)} ${label}${note ? ' · ' + note : ''}`)}><Icon name={plain ? 'check' : 'download'} size={18}/>{plain ? null : <strong aria-hidden="true">{tr(shown === undefined ? '···' : shown.toFixed(1))}</strong>}<span aria-hidden="true">{tr(label)}</span>{note ? <small aria-hidden="true">{note}</small> : null}</div>;
+        return () => {
+            cancelled = true;
+            cancelAnimationFrame(frame);
+        };
+    }, [finiteValue]);
+    const displayValue = typeof shown === 'number' && Number.isFinite(shown) ? shown : undefined;
+    return <div className="onboard-download-counter" data-plain={plain || undefined} role="img" aria-label={tr(plain ? label : finiteValue === undefined ? label : `${finiteValue.toFixed(1)} ${label}${note ? ' · ' + note : ''}`)}><Icon name={plain ? 'check' : 'download'} size={18}/>{plain ? null : <strong aria-hidden="true">{tr(displayValue === undefined ? '···' : displayValue.toFixed(1))}</strong>}<span aria-hidden="true">{tr(label)}</span>{note ? <small aria-hidden="true">{note}</small> : null}</div>;
 }
 const tour = [
     { label: 'Time-skip', command: '/time-skip', prompt: 'Improve this launch plan.', title: 'Keep the stronger idea.', description: 'Type /time-skip and what you want to improve. Strata explores a revision, compares it with the original, and keeps the stronger version.', badge: '', steps: ['Save the original', 'Explore a revision', 'Compare and keep'] },
@@ -71,22 +92,33 @@ export function OnboardingTour({ page, onChange }: {
     onChange: (page: number) => void;
 }) {
     const [phase, setPhase] = useState(0), [replay, setReplay] = useState(0);
-    useEffect(() => { const motion = matchMedia('(prefers-reduced-motion: reduce)'); setPhase(motion.matches ? 2 : 0); if (motion.matches)
-        return; const timer = setInterval(() => setPhase(value => (value + 1) % 3), 2600); return () => clearInterval(timer); }, [page, replay]);
-    const item = tour[page % tour.length];
+    const safePage = Number.isFinite(page) ? ((Math.trunc(page) % tour.length) + tour.length) % tour.length : 0;
+    useEffect(() => {
+        const reduced = prefersReducedMotion();
+        setPhase(reduced ? 2 : 0);
+        if (reduced)
+            return;
+        const timer = setInterval(() => setPhase(value => (value + 1) % 3), 2600);
+        return () => clearInterval(timer);
+    }, [safePage, replay]);
+    const item = tour[safePage];
     return <section className="onboard-tour" aria-label={tr("A quick tour of Strata")}>
-  <div className="onboard-tour-top"><span>{tr("Try this in Strata")}</span><div role="tablist" aria-label={tr("Tour topic")}>{tr(tour.map((t, i) => <button key={t.label} type="button" role="tab" id={`onboard-tour-tab-${i}`} aria-controls="onboard-tour-content" aria-selected={page === i} tabIndex={page === i ? 0 : -1} onClick={() => onChange(i)} onKeyDown={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
-        e.preventDefault();
-        const next = e.key === 'Home' ? 0 : e.key === 'End' ? tour.length - 1 : (page + (e.key === 'ArrowLeft' ? -1 : 1) + tour.length) % tour.length;
-        onChange(next);
-        e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role=tab]')[next]?.focus();
-    } }}>{tr(t.label)}</button>))}</div></div>
-  <div className="onboard-tour-content" role="tabpanel" id="onboard-tour-content" aria-labelledby={`onboard-tour-tab-${page}`} key={`${page}-${replay}`}>
+  <div className="onboard-tour-top"><span>{tr("Try this in Strata")}</span><div role="tablist" aria-label={tr("Tour topic")}>{tr(tour.map((t, i) => <button key={t.label} type="button" role="tab" id={`onboard-tour-tab-${i}`} aria-controls="onboard-tour-content" aria-selected={safePage === i} tabIndex={safePage === i ? 0 : -1} onClick={() => onChange(i)} onKeyDown={e => {
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process')
+            return;
+        if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+            e.preventDefault();
+            const next = e.key === 'Home' ? 0 : e.key === 'End' ? tour.length - 1 : (safePage + (e.key === 'ArrowLeft' ? -1 : 1) + tour.length) % tour.length;
+            onChange(next);
+            e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role=tab]')[next]?.focus();
+        }
+    }}>{tr(t.label)}</button>))}</div></div>
+  <div className="onboard-tour-content" role="tabpanel" id="onboard-tour-content" aria-labelledby={`onboard-tour-tab-${safePage}`} key={`${safePage}-${replay}`}>
    <div className="onboard-tour-demo-label"><span>{tr("Example")}</span>{tr(item.badge ? <span>{tr(item.badge)}</span> : null)}</div>
-   <div className={`onboard-tour-preview preview-${page}`} data-phase={phase} aria-hidden="true">
+   <div className={`onboard-tour-preview preview-${safePage}`} data-phase={phase} aria-hidden="true">
     <div className="tour-prompt"><Icon name="chat" size={15}/><span><strong>{tr(item.command)}</strong>{tr(item.prompt ? ` ${item.prompt}` : '')}</span><Icon name="send" size={14}/></div>
-    {tr(page === 0 ? <><div className="tour-directions"><div data-active={phase === 0}><Icon name="file" size={19}/><strong>{tr("Original")}</strong><small>{tr("Saved safely")}</small><i /><i /></div><div data-active={phase > 0}><Icon name="branch" size={19}/><strong>{tr("Revision")}</strong><small>{tr(phase === 2 ? 'Clearer next steps' : 'Exploring an idea')}</small><i /><i /></div></div><div className="tour-outcome" key={phase}><Icon name={phase === 2 ? 'check' : 'branch'} size={15}/>{tr(['Original saved', 'Trying a new direction', 'Stronger version kept'][phase])}</div></> : page === 1 ? <><div className="tour-goal"><Icon name="gauge" size={22}/><span>{tr("Portfolio ready to publish")}<small>{tr("Clear outcome \u00B7 measurable progress")}</small></span></div><div className="tour-goal-checks">{tr(['Choose the best work', 'Write project stories', 'Check every page'].map((label, i) => <span key={label} data-complete={phase >= i}><Icon name={phase >= i ? 'check' : 'clock'} size={13}/>{tr(label)}</span>))}</div></> : page === 2 ? <><div className="tour-loop"><div><Icon name="clock" size={20}/><strong>{tr("Daily briefing")}</strong><span>08:00</span></div><div className="tour-week">{tr(['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((day, i) => <span key={i} data-selected={i < 5} data-active={i === phase}>{tr(day)}</span>))}</div><small>{tr("Repeats every weekday")}</small></div><div className="tour-outcome" key={phase}><Icon name={phase === 2 ? 'check' : 'clock'} size={15}/>{tr(['Schedule your task', 'Tomorrow is already planned', 'A fresh briefing, every morning'][phase])}</div></> : <><div className="tour-agents">{tr([{ name: 'Research', icon: 'search' }, { name: 'Draft', icon: 'pencil' }, { name: 'Review', icon: 'check' }].map((agent, i) => <div key={agent.name} style={{ '--agent-delay': `${i * .18}s` } as React.CSSProperties}><Icon name={agent.icon as 'search' | 'pencil' | 'check'} size={19}/><strong>{tr(agent.name)}</strong><span>{tr(phase === 2 ? 'Done' : 'Working…')}</span><i /></div>))}</div><div className="tour-outcome" key={phase}><Icon name={phase === 2 ? 'check' : 'experts'} size={15}/>{tr(phase === 2 ? 'One plan, brought together' : 'Three jobs moving together')}</div></>)}
+    {tr(safePage === 0 ? <><div className="tour-directions"><div data-active={phase === 0}><Icon name="file" size={19}/><strong>{tr("Original")}</strong><small>{tr("Saved safely")}</small><i /><i /></div><div data-active={phase > 0}><Icon name="branch" size={19}/><strong>{tr("Revision")}</strong><small>{tr(phase === 2 ? 'Clearer next steps' : 'Exploring an idea')}</small><i /><i /></div></div><div className="tour-outcome" key={phase}><Icon name={phase === 2 ? 'check' : 'branch'} size={15}/>{tr(['Original saved', 'Trying a new direction', 'Stronger version kept'][phase])}</div></> : safePage === 1 ? <><div className="tour-goal"><Icon name="gauge" size={22}/><span>{tr("Portfolio ready to publish")}<small>{tr("Clear outcome \u00B7 measurable progress")}</small></span></div><div className="tour-goal-checks">{tr(['Choose the best work', 'Write project stories', 'Check every page'].map((label, i) => <span key={label} data-complete={phase >= i}><Icon name={phase >= i ? 'check' : 'clock'} size={13}/>{tr(label)}</span>))}</div></> : safePage === 2 ? <><div className="tour-loop"><div><Icon name="clock" size={20}/><strong>{tr("Daily briefing")}</strong><span>08:00</span></div><div className="tour-week">{tr(['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((day, i) => <span key={i} data-selected={i < 5} data-active={i === phase}>{tr(day)}</span>))}</div><small>{tr("Repeats every weekday")}</small></div><div className="tour-outcome" key={phase}><Icon name={phase === 2 ? 'check' : 'clock'} size={15}/>{tr(['Schedule your task', 'Tomorrow is already planned', 'A fresh briefing, every morning'][phase])}</div></> : <><div className="tour-agents">{tr([{ name: 'Research', icon: 'search' }, { name: 'Draft', icon: 'pencil' }, { name: 'Review', icon: 'check' }].map((agent, i) => <div key={agent.name} style={{ '--agent-delay': `${i * .18}s` } as React.CSSProperties}><Icon name={agent.icon as 'search' | 'pencil' | 'check'} size={19}/><strong>{tr(agent.name)}</strong><span>{tr(phase === 2 ? 'Done' : 'Working…')}</span><i /></div>))}</div><div className="tour-outcome" key={phase}><Icon name={phase === 2 ? 'check' : 'experts'} size={15}/>{tr(phase === 2 ? 'One plan, brought together' : 'Three jobs moving together')}</div></>)}
    </div><h3>{tr(item.title)}</h3><p>{tr(item.description)}</p><ol className="onboard-tour-steps">{tr(item.steps.map((text, i) => <li key={text} data-active={phase === i}><span>{tr(i + 1)}</span>{tr(text)}</li>))}</ol>
-  </div><div className="onboard-tour-bottom"><button type="button" aria-label={tr("Replay this tip")} onClick={() => setReplay(value => value + 1)}><Icon name="refresh" size={13}/>{tr("Replay")}</button><span>{tr(page + 1)} / {tr(tour.length)}</span><button type="button" onClick={() => onChange((page + 1) % tour.length)}>{tr(page === tour.length - 1 ? 'Start again' : 'Next tip')}<Icon name="chevron" size={14}/></button></div>
+  </div><div className="onboard-tour-bottom"><button type="button" aria-label={tr("Replay this tip")} onClick={() => setReplay(value => value + 1)}><Icon name="refresh" size={13}/>{tr("Replay")}</button><span>{tr(safePage + 1)} / {tr(tour.length)}</span><button type="button" onClick={() => onChange((safePage + 1) % tour.length)}>{tr(safePage === tour.length - 1 ? 'Start again' : 'Next tip')}<Icon name="chevron" size={14}/></button></div>
  </section>;
 }

@@ -6,6 +6,7 @@ launch-aware extras: a Connect view (key 7) and a quit question (keep serving in
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -107,7 +108,6 @@ class Ctx:
                     on_done()
                 except Exception:                            # noqa: BLE001
                     pass
-        import threading
         threading.Thread(target=run, daemon=True, name="offline-check").start()
 
     def download_plan(self) -> dict | None:
@@ -180,7 +180,6 @@ class Ctx:
                     on_done()
                 except Exception:                            # noqa: BLE001
                     pass
-        import threading
         threading.Thread(target=run, daemon=True, name="feed-check").start()
 
     def refresh_disk(self) -> None:
@@ -501,7 +500,8 @@ class LaunchApp(App):
         self.runner = Runner(s, catalog=self.ctx.catalog, emit=self._emit, cancel=self.cancel, feed=self.ctx.feed, confirm=self._ask_from_run,
                              move_data=self.ctx.move_data, retune=self.ctx.retune, restart=self.ctx.restart,
                              confirm_restart=self._ask_restart, after_check=self._save_pending)
-        gb = getattr(self.runner, "download_gb", lambda: 0.0)() if not confirmed else 0.0
+        raw_gb = getattr(self.runner, "download_gb", lambda: 0.0)() if not confirmed else 0.0
+        gb = float(raw_gb) if isinstance(raw_gb, (int, float)) and not isinstance(raw_gb, bool) and math.isfinite(raw_gb) else 0.0
         if gb >= 1.0:
             free = self.ctx.catalog.disk_free(s.data_dir or self.ctx.catalog.data_dir())
             room = (f" There is {free:,.0f} GB free in the folder." if free is not None else "")
@@ -612,11 +612,13 @@ class LaunchApp(App):
             return
         except LaunchError as e:
             self.running = False
-            self._call(screen.on_failure, f"{e.text} {e.next}".strip())
+            if screen is not None:
+                self._call(screen.on_failure, f"{e.text} {e.next}".strip())
             return
         except Exception as e:                           # noqa: BLE001
             self.running = False
-            self._call(screen.on_failure, f"Something unexpected went wrong: {type(e).__name__}: {e}")
+            if screen is not None:
+                self._call(screen.on_failure, f"Something unexpected went wrong: {type(e).__name__}: {e}")
             return
         self.running = False
         self._save_pending()                         # a runner that never asked (nothing was running) still saves what was chosen
@@ -628,11 +630,13 @@ class LaunchApp(App):
         except Exception:                                # noqa: BLE001
             pass
         self.result = result
-        self._call(screen.on_finished)
+        if screen is not None:
+            self._call(screen.on_finished)
         self._call(self.exit, result)
 
     def _after_cancel(self) -> None:
-        self.run_screen.on_failure("Stopped. Nothing was started.")     # type: ignore[union-attr]
+        if self.run_screen is not None:
+            self.run_screen.on_failure("Stopped. Nothing was started.")
 
     def stop_run(self, screen) -> None:
         if not self.running:
@@ -678,15 +682,18 @@ def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -
     app.run()
     if app.stop_requested:
         from strata_control import runtime
-        try:
-            runtime.stop(info["profile"], timeout=180)
-        except Exception as e:                               # noqa: BLE001
-            print(f"strata: could not stop the server: {e}", file=sys.stderr)
-            return 6
-        acc.stop_tunnel(info["profile"])
+        prof = info.get("profile")
+        if prof:
+            try:
+                runtime.stop(prof, timeout=180)
+            except Exception as e:                               # noqa: BLE001
+                print(f"strata: could not stop the server: {e}", file=sys.stderr)
+                return 6
+            acc.stop_tunnel(prof)
         print("Stopped. The model is unloaded and the graphics memory is free.")
     else:
-        print(f"Still serving at {info['url']}. Watch it again: strata monitor --url {info['url']}   Stop: strata launch --stop")
+        shown_url = info.get("url") or local
+        print(f"Still serving at {shown_url}. Watch it again: strata monitor --url {shown_url}   Stop: strata launch --stop")
     return 0
 
 

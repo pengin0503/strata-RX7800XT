@@ -16,6 +16,7 @@ bit-exact run to run). Only ``exact`` is picked on its own; the others need the 
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -77,7 +78,7 @@ class Arm:
     dynamic: dict[str, str] = field(default_factory=dict)
 
     def requires_flags(self) -> list[str]:
-        return [f for f in self.set_args if self.set_args[f] is not None]
+        return list(dict.fromkeys([f for f in self.set_args if self.set_args[f] is not None] + list(self.dynamic)))
 
 
 ARMS: tuple[Arm, ...] = (
@@ -213,8 +214,15 @@ class Context:
     base_args: list[str] = field(default_factory=list)
 
 
+def _arch_tokens(arch: str | None) -> list[str]:
+    if not arch:
+        return []
+    return [tok.strip().split(":")[0].lower() for tok in str(arch).split(",") if tok.strip()]
+
+
 def condition_holds(name: str, ctx: Context) -> bool:
     f = ctx.facts
+    arches = _arch_tokens(ctx.arch)
     return {
         "resident_ram": bool(f.get("resident_ram")) or "--resident-experts" in ctx.base_args,
         "one_gpu": ctx.gpu_count <= 1,
@@ -222,9 +230,9 @@ def condition_holds(name: str, ctx: Context) -> bool:
         "hybrid_cpu": ctx.hybrid_cpu,
         "hybrid_experts": bool(f.get("hybrid_experts")),
         "vram_ge_24g": ctx.vram_mib >= 24000,
-        "discrete_gpu": not (ctx.arch and ctx.arch.split(":")[0] in ("gfx1151", "gfx1150", "gfx1103")),   # an APU's pool is shared with the expert cache
+        "discrete_gpu": not arches or any(a not in ("gfx1151", "gfx1150", "gfx1103") for a in arches),   # an APU's pool is shared with the expert cache
         "vram_le_8g": 0 < ctx.vram_mib <= 8400,
-        "gfx12": bool(ctx.arch and ctx.arch.startswith("gfx12")),
+        "gfx12": any(a.startswith("gfx12") for a in arches),
         "windows_amd_kv_stream": ctx.backend == "hip" and sys.platform == "win32" and "--kv-resident" in ctx.base_args,
         "pcie_bound": 0 < ctx.vram_mib < 24000,
         "ram_bound": bool(ctx.ram_gib and ctx.model_gib and ctx.ram_gib - ctx.model_gib < 30),
@@ -252,10 +260,13 @@ def machine_classes(ctx: Context) -> list[str]:
 # --------------------------------------------------------------------------- rule checks
 
 def _as_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value)
+        n = float(value)
     except (TypeError, ValueError):
         return None
+    return n if math.isfinite(n) else None
 
 
 def _prefill_below_auto(value: Any) -> bool:
@@ -324,7 +335,8 @@ def check_setting_parts(args: dict[str, Any], env: dict[str, str | None], ctx: C
             hit = "--prefill" not in args and "--prefill" not in _flags_of(ctx.base_args)
         elif test == "zero_or_small":
             n = _as_number(value)
-            hit = n is not None and str(value) != "auto" and n < 0.5 * float(ctx.facts.get("auto_slots") or 0 or 1)
+            auto_slots = _as_number(ctx.facts.get("auto_slots")) or 1.0
+            hit = n is not None and str(value) != "auto" and n < 0.5 * max(1.0, auto_slots)
         elif test == "mtp_extreme":
             n = _as_number(value)
             hit = n is not None and (n == 0 or n >= 4)
@@ -353,7 +365,7 @@ def keep_warnings(bound_problems: Sequence[str]) -> list[str]:
 
 
 def _flags_of(argv: Sequence[str]) -> set[str]:
-    return {a for a in argv if isinstance(a, str) and a.startswith("--")}
+    return {a.split("=", 1)[0] for a in argv if isinstance(a, str) and a.startswith("--")}
 
 
 def answer_class(args: dict[str, Any], env: dict[str, str | None] | None = None,
@@ -381,13 +393,19 @@ def allowed(answer: str, ctx: Context) -> bool:
 # --------------------------------------------------------------------------- planning
 
 def dynamic_value(spec: str, ctx: Context) -> Any:
-    f = ctx.facts
-    workers = f.get("workers")
+    workers = _as_number(ctx.facts.get("workers"))
+    if workers is None or workers <= 0:
+        return None
+    w = int(workers)
     if spec == "workers":
-        return int(workers) if workers else None
-    if spec.startswith("workers-") and workers:
-        value = int(workers) - int(spec[len("workers-"):])
-        floor = max(2, int(workers) - 1)            # one step down at most (6.2 F); never two below (6.2 C)
+        return w
+    if spec.startswith("workers-"):
+        try:
+            step = int(spec[len("workers-"):])
+        except ValueError:
+            return None
+        value = w - step
+        floor = max(2, w - 1)                       # one step down at most (6.2 F); never two below (6.2 C)
         return value if value >= floor else None
     return None
 
@@ -418,7 +436,6 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
     Order: the machine's classes in order (6.2), each class's arms in the table order. Quick keeps the first ones the
     time budget allows; thorough keeps all of them, flat knobs last."""
     classes = machine_classes(ctx)
-    base_flags = _flags_of(ctx.base_args)
     chosen: list[PlannedArm] = []
     skipped: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -488,11 +505,14 @@ def _norm(value: Any) -> str | None:
 
 def _current(argv: Sequence[str], flag: str) -> str | None:
     """The value a flag has in an argv list: '' for a bare flag, None when absent (several values joined by a space)."""
+    prefix = flag + "="
     for i, a in enumerate(argv):
         if a == flag:
             if flag in BOOL_FLAGS or i + 1 >= len(argv) or str(argv[i + 1]).startswith("--"):
                 return ""
             return " ".join(str(x) for x in argv[i + 1:i + 1 + _value_count(argv, i)])
+        if isinstance(a, str) and a.startswith(prefix):
+            return "" if flag in BOOL_FLAGS else a[len(prefix):]
     return None
 
 
@@ -519,9 +539,12 @@ def apply_to_argv(argv: Sequence[str], args: dict[str, Any], bool_flags: frozens
     out = list(argv)
     for flag, value in args.items():
         i = 0
+        prefix = flag + "="
         while i < len(out):
             if out[i] == flag:
                 del out[i:i + 1 + _value_count(out, i, bool_flags)]
+            elif isinstance(out[i], str) and out[i].startswith(prefix):
+                del out[i]
             else:
                 i += 1
         if value is None or value is False:

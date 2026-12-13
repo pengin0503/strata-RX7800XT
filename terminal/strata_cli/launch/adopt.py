@@ -12,13 +12,16 @@ a qwen4exp model laid out like Unsloth's sets, or a model of its own shape on th
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
+import tempfile
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
 FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
-UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
+_DRM_CARD = re.compile(r"card\d+")
 
 
 def setup_cannot_handle_this_card(message: str) -> bool:
@@ -30,12 +33,16 @@ def setup_cannot_handle_this_card(message: str) -> bool:
 def intel_driver() -> str:
     """The kernel driver of the first Intel graphics card: "i915" (an A-series Arc) or "xe" (a B-series Arc), "" when it cannot be read."""
     import glob
-    import os
-    for card in sorted(glob.glob("/sys/class/drm/card[0-9]/device")):
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+        if not _DRM_CARD.fullmatch(os.path.basename(os.path.dirname(card))):
+            continue
         try:
-            if Path(card, "vendor").read_text().strip() != "0x8086":
+            if Path(card, "vendor").read_text(encoding="utf-8", errors="replace").strip() != "0x8086":
                 continue
-            return os.path.basename(os.path.realpath(os.path.join(card, "driver")))
+            driver_link = os.path.join(card, "driver")
+            if not os.path.exists(driver_link):
+                continue
+            return os.path.basename(os.path.realpath(driver_link))
         except OSError:
             continue
     return ""
@@ -44,7 +51,11 @@ def intel_driver() -> str:
 def find_shards(folder: Path) -> list[Path]:
     """The shards of one GGUF set in `folder` (-00001-of-0000N ... -0000N-of-0000N), sorted; [] if the set is incomplete."""
     found: dict[tuple[str, int], dict[int, Path]] = {}
-    for p in sorted(Path(folder).glob("*.gguf")):
+    try:
+        entries = sorted(Path(folder).glob("*.gguf"))
+    except OSError:
+        return []
+    for p in entries:
         m = SHARD.match(p.name)
         if m:
             found.setdefault((m.group("stem"), int(m.group("n"))), {})[int(m.group("i"))] = p
@@ -56,15 +67,21 @@ def find_shards(folder: Path) -> list[Path]:
 
 def find_single(folder: Path) -> list[Path]:
     """The one model file of a Gyro folder (a single GGUF, not a picture reader); [] when there is none or several."""
-    files = [p for p in sorted(Path(folder).glob("*.gguf")) if not p.name.lower().startswith("mmproj")]
+    try:
+        files = [p for p in sorted(Path(folder).glob("*.gguf")) if not p.name.lower().startswith("mmproj")]
+    except OSError:
+        return []
     return files if len(files) == 1 else []
 
 
 def _is_safetensors_dir(target: Path) -> bool:
     """True when `target` is a Hugging Face safetensors model directory (config.json + *.safetensors)."""
-    return target.is_dir() and (target / "config.json").is_file() and any(
-        p.is_file() and p.name.lower() != "mtp.safetensors" for p in target.glob("*.safetensors")
-    )
+    try:
+        return target.is_dir() and (target / "config.json").is_file() and any(
+            p.is_file() and p.name.lower() != "mtp.safetensors" for p in target.glob("*.safetensors")
+        )
+    except OSError:
+        return False
 
 
 def _ensure_inkling_tokenizer(native: Path, folder: Path, data_dir: Path, src: Path, tokenizer: Path) -> bool:
@@ -231,7 +248,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if backend:
             cfg["backend"] = backend
         return cfg, []
-    feed = bool((family_def or {}).get("feed"))     # a model of the signed feed (Qwen4 day): the Unsloth layout, its own shape's engine when it has one
+    family_def = family_def or {}
+    feed = bool(family_def.get("feed"))     # a model of the signed feed (Qwen4 day): the Unsloth layout, its own shape's engine when it has one
     if family not in FAMILIES and not feed:
         # no full stop: the caller joins the problems with "; " and ends the sentence (a "gyro.." came out of the old text, round 8, N11)
         return None, [f"Strata can write the settings itself only for the Qwen3.8-Flash-Next, Swift, Coder, Gyro, Inkling-2-Mini and Hy4-Flash files, not for {family}"]
@@ -278,7 +296,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             # an Intel Arc, as sycl/setup_intel.py writes it: an A-series card on i915 loads the experts into a RAM arena and the CPU computes the misses
             # (--ple-io ram); every other Arc (xe: the B70) streams the experts from the GGUF into VRAM (--stream-experts); both keep a VRAM reserve
             reserve = "1024" if context <= 32768 else "2048"
-            if vram_gb:                                  # 0.2.2: a card a few hundred MiB short gets a smaller context / reserve (vram_fit)
+            if isinstance(vram_gb, (int, float)) and not isinstance(vram_gb, bool) and math.isfinite(vram_gb) and vram_gb > 0:  # 0.2.2: a card a few hundred MiB short gets a smaller context / reserve (vram_fit)
                 from strata_control import vram_fit
                 fr = vram_fit.plan(model, vram_gb, context, kv or "int8", int(reserve), "auto", "intel", title=model, ctx_fixed=True)   # the context was settled by max_context or the person
                 if fr.changed:
@@ -312,12 +330,33 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
 
 def write(path: Path, cfg: dict) -> None:
     # Adopting the same model again rebuilds its engine settings, but its MCP servers and limits are user settings.
+    target = Path(path)
     try:
-        old = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (FileNotFoundError, ValueError):
+        old = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
         old = None
     if isinstance(old, dict):
         saved_mcp = {key: old[key] for key in ("mcp_servers", "mcpServers", "mcp") if key in old}
         cfg = {**saved_mcp, **cfg}
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(cfg, indent=1, allow_nan=False) + "\n").encode("utf-8")
+    fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}-", suffix=".tmp")
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            fd_owned = False
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, target)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise

@@ -39,5 +39,8 @@ void ple_gate(const float* key_n, const float* q_n, const float* value, int N, i
 // h[t][ch] += gv[t][ch] + silu( sum_j w[ch][j] * x[t - (K-1-j)*dil][ch] ), x = gvn (the group-normed gv) with the history before the call hist [hc*D][(K-1)*dil]
 // (oldest first; zeros at the start of a sequence); hist is advanced to the last (K-1)*dil inputs.  scratch: hc*D*(K-1)*dil floats.
 void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s);
+// Advance PLE conv history by N tokens directly from a pre-window snapshot hist_in -> hist_out (distinct pointers),
+// skipping discarded convolution/SiLU/residual compute and redundant D2D restore memcpy in spec_commit.
+void ple_hist_advance(const float* gvn, const float* hist_in, float* hist_out, int N, int ch, int K, int dil, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu

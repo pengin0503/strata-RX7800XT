@@ -116,14 +116,15 @@ export function isInside(target: string | undefined | null, folder: string | und
 
 /** Can this waiting card be answered from the board? A file read or write inside the chat's folder; shell commands and connected tools open the chat. */
 export function canApproveOnBoard(tool: Pick<ToolCall, 'scope' | 'target'>, folder: string | undefined | null): boolean {
-  return (tool.scope === 'read' || tool.scope === 'write') && isInside(tool.target, folder);
+  return !!tool && (tool.scope === 'read' || tool.scope === 'write') && isInside(tool.target, folder);
 }
 
 /** One plain line from an answer: markdown off, first sentence (or two when the first is tiny), cut at 160 characters. */
 export function plainLine(text: string | undefined | null, max = 160): string {
   const raw = String(text ?? '');
   if (!raw) return '';
-  const cap = Math.max(max * 8, 1600);
+  const safeMax = Number.isFinite(max) && max > 0 ? Math.floor(max) : 160;
+  const cap = Math.max(safeMax * 8, 1600);
   // Skip complete code fences up front via O(1) indexOf instead of running backtracking [\s\S]*? regexes over 50 KB+ streaming messages.
   let slice = '';
   let cursor = 0;
@@ -149,40 +150,54 @@ export function plainLine(text: string | undefined | null, max = 160): string {
   const sentence = /^.*?[.!?](?=\s|$)/.exec(body)?.[0] ?? body;
   const two = /^.*?[.!?](?=\s|$)\s*.*?[.!?](?=\s|$)/.exec(body)?.[0] ?? body;
   const pick = sentence.length < 24 && body.length > sentence.length ? two : sentence;
-  return pick.length > max ? `${pick.slice(0, max - 1).trimEnd()}…` : pick;
+  return pick.length > safeMax ? `${pick.slice(0, safeMax - 1).trimEnd()}…` : pick;
+}
+
+function findProposedTool(messages: readonly Session['messages'][number][], pending: readonly BoardPending[] | null, held: BoardPending | undefined): { messageId: string; tool: ToolCall } | undefined {
+  const callIds = Array.isArray(held?.callIds) ? held.callIds : null;
+  for (const m of messages) {
+    if (!m || !Array.isArray(m.tools)) continue;
+    for (const tool of m.tools) {
+      if (tool && tool.live && tool.state === 'proposed' && (pending === null || !!callIds?.includes(tool.id))) {
+        return { messageId: m.id, tool };
+      }
+    }
+  }
+  return undefined;
+}
+
+function pendingMap(pending: readonly BoardPending[] | null): Map<string, BoardPending> {
+  const map = new Map<string, BoardPending>();
+  for (const p of pending ?? []) {
+    if (p && typeof p.chatId === 'string') map.set(p.chatId, p);
+  }
+  return map;
 }
 
 /** Fast O(N) badge count (Waiting for you + Needs attention) for the sidebar without running plainLine() or building BoardCard objects. */
 export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'liveChats' | 'loopChats' | 'pending' | 'now' | 'days'>): number {
-  const { now } = input, window = (input.days ?? BOARD_DAYS) * DAY;
-  const live = new Set(input.liveChats), loops = new Set(input.loopChats);
+  const now = Number.isFinite(input.now) ? input.now : Date.now();
+  const safeDays = typeof input.days === 'number' && Number.isFinite(input.days) && input.days >= 0 ? input.days : BOARD_DAYS;
+  const window = safeDays * DAY;
+  const live = new Set(input.liveChats ?? []), loops = new Set(input.loopChats ?? []);
   let need = 0;
-  for (const t of input.tasks) {
-    if (t.archived || !t.id || t.status === 'running') continue;
+  for (const t of input.tasks ?? []) {
+    if (!t || t.archived || !t.id || t.status === 'running') continue;
     const ran = time(t.lastRunAt), fin = time(t.finishedAt) || ran;
     if (dismissed(t.ackedAt, fin)) continue;
     if (t.status === 'error' || t.status === 'cancelled' || t.status === 'interrupted' || t.attention) need++;
   }
-  const pendingBy = new Map((input.pending ?? []).map(p => [p.chatId, p]));
-  for (const s of input.sessions) {
-    if (s.archived || s.showcase) continue;
+  const pendingBy = pendingMap(input.pending);
+  for (const s of input.sessions ?? []) {
+    if (!s || s.archived || s.showcase) continue;
     const held = pendingBy.get(s.id);
-    let hasProposed = false;
-    for (const m of s.messages) {
-      for (const tool of m.tools ?? []) {
-        if (tool.live && tool.state === 'proposed' && (input.pending === null || held?.callIds.includes(tool.id))) {
-          hasProposed = true;
-          break;
-        }
-      }
-      if (hasProposed) break;
-    }
-    if (hasProposed) { need++; continue; }
+    const messages = Array.isArray(s.messages) ? s.messages : [];
+    if (findProposedTool(messages, input.pending, held)) { need++; continue; }
     if ((loops.has(s.id) && s.loop) || live.has(s.id)) continue;
     if (s.loop) {
       const l = s.loop;
       const why = l.state === 'running' ? 'closed' : l.endedWhy ?? 'closed';
-      const when = l.endedAt ?? time(s.updatedAt);
+      const when = (typeof l.endedAt === 'number' && Number.isFinite(l.endedAt) ? l.endedAt : 0) || time(s.updatedAt);
       if (dismissed(s.ackedAt, when) || now - when > window) continue;
       if (why === 'failures') need++;
       continue;
@@ -196,7 +211,8 @@ export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'l
 }
 
 function lastAssistant(s: Session) {
-  for (let i = s.messages.length - 1; i >= 0; i--) { const m = s.messages[i]; if (m.role === 'assistant' && !(m as { local?: boolean }).local) return m; }
+  const messages = Array.isArray(s?.messages) ? s.messages : [];
+  for (let i = messages.length - 1; i >= 0; i--) { const m = messages[i]; if (m?.role === 'assistant' && !(m as { local?: boolean }).local) return m; }
   return undefined;
 }
 
@@ -205,9 +221,9 @@ const dismissed = (ackedAt: string | null | undefined, since: number) => !!acked
 
 const nextUpcomingAt = (t: Task, now: number): number => {
   let at = time(t.nextRunAt);
-  if (!at || at >= now || t.status === 'running') return at;
+  if (!at || !Number.isFinite(now) || at >= now || t.status === 'running') return at;
   const step = t.frequency === 'hourly' ? 3_600_000 : t.frequency === 'weekly' ? 7 * DAY : DAY;
-  if (at < now) at += Math.ceil((now - at) / step) * step;
+  at += Math.ceil((now - at) / step) * step;
   if (t.frequency === 'weekdays') {
     while ([0, 6].includes(new Date(at).getUTCDay())) at += DAY;
   }
@@ -215,18 +231,23 @@ const nextUpcomingAt = (t: Task, now: number): number => {
 };
 
 export function boardCards(input: BoardInput): BoardResult {
-  const { now } = input, window = (input.days ?? BOARD_DAYS) * DAY;
-  const live = new Set(input.liveChats), loops = new Set(input.loopChats);
+  const now = Number.isFinite(input.now) ? input.now : Date.now();
+  const safeDays = typeof input.days === 'number' && Number.isFinite(input.days) && input.days >= 0 ? input.days : BOARD_DAYS;
+  const window = safeDays * DAY;
+  const live = new Set(input.liveChats ?? []), loops = new Set(input.loopChats ?? []);
   const columns: Record<BoardColumn, BoardCard[]> = { running: [], waiting: [], attention: [], done: [] };
   const problemTasks: string[] = [];
   const upcoming: BoardResult['upcoming'] = [];
 
   /* ---- scheduled tasks ---- */
-  for (const t of input.tasks) {
-    if (t.archived || !t.id) continue;
+  for (const t of input.tasks ?? []) {
+    if (!t || t.archived || !t.id) continue;
     const base = { key: `task:${t.id}`, source: 'task' as const, id: t.id, title: t.title };
     const ran = time(t.lastRunAt), fin = time(t.finishedAt) || ran;
-    if (t.enabled && t.nextRunAt) upcoming.push({ id: t.id, title: t.title, at: nextUpcomingAt(t, now) });
+    if (t.enabled && t.nextRunAt) {
+      const nextAt = nextUpcomingAt(t, now);
+      if (nextAt > 0) upcoming.push({ id: t.id, title: t.title, at: nextAt });
+    }
     if (t.status === 'running') { columns.running.push({ ...base, column: 'running', at: ran, timeKind: 'started', line: plainLine(t.lastLine ?? '') || undefined, busy: true, primary: 'stop-task', menu: ['open-task'] }); continue; }
     if (dismissed(t.ackedAt, fin)) continue;
     const failed = t.status === 'error' || t.status === 'cancelled' || t.status === 'interrupted';
@@ -244,21 +265,22 @@ export function boardCards(input: BoardInput): BoardResult {
   }
 
   /* ---- chats and loops ---- */
-  const pendingBy = new Map((input.pending ?? []).map(p => [p.chatId, p]));
-  for (const s of input.sessions) {
-    if (s.archived || s.showcase) continue;
+  const pendingBy = pendingMap(input.pending);
+  for (const s of input.sessions ?? []) {
+    if (!s || s.archived || s.showcase) continue;
+    const messages = Array.isArray(s.messages) ? s.messages : [];
     const base = { id: s.id, title: s.title, folder: folderName(s.workspace) };
     const answer = lastAssistant(s);
 
     // Waiting for you: a card the host still holds.
     const held = pendingBy.get(s.id);
-    let proposed: { messageId: string; tool: ToolCall } | undefined;
-    for (const m of s.messages) for (const tool of m.tools ?? []) if (tool.live && tool.state === 'proposed' && (input.pending === null || held?.callIds.includes(tool.id))) { proposed = { messageId: m.id, tool }; break; }
+    const proposed = findProposedTool(messages, input.pending, held);
     if (proposed) {
       const { tool, messageId } = proposed;
       const folder = held?.folder ?? s.workspace;
       const ok = canApproveOnBoard(tool, folder);
-      columns.waiting.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'waiting', at: held?.at || time(s.updatedAt), timeKind: 'waiting',
+      const heldAt = typeof held?.at === 'number' && Number.isFinite(held.at) ? held.at : 0;
+      columns.waiting.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'waiting', at: heldAt || time(s.updatedAt), timeKind: 'waiting',
         reason: { tone: 'ask', kind: 'ask', ...(tool.ask ? { ask: tool.ask } : {}), fallback: tool.effect || tool.preview || tool.name },
         primary: ok ? 'approve' : 'open-chat', menu: ok ? ['deny', 'open-chat'] : [], ...(ok ? { approve: { messageId, toolId: tool.id } } : {}) });
       continue;
@@ -267,13 +289,15 @@ export function boardCards(input: BoardInput): BoardResult {
     // Running: a loop that is going, or a turn that is.
     if (loops.has(s.id) && s.loop) {
       const l = s.loop;
-      columns.running.push({ ...base, key: `loop:${s.id}`, source: 'loop', column: 'running', at: l.startedAt, timeKind: 'next', nextAt: live.has(s.id) ? undefined : l.nextAt, everyMs: l.everyMs, title: l.prompt || s.title,
-        meta: { text: l.maxRuns ? 'answer {0} of {1}' : 'answer {0}', params: l.maxRuns ? [l.answers + 1, l.maxRuns] : [l.answers + 1] }, line: plainLine(l.lastText) || undefined, busy: live.has(s.id), primary: 'stop-loop', menu: ['open-chat'] });
+      const answers = Number.isFinite(l.answers) ? l.answers : 0;
+      columns.running.push({ ...base, key: `loop:${s.id}`, source: 'loop', column: 'running', at: Number.isFinite(l.startedAt) ? l.startedAt : time(s.updatedAt), timeKind: 'next', nextAt: live.has(s.id) ? undefined : l.nextAt, everyMs: l.everyMs, title: l.prompt || s.title,
+        meta: { text: l.maxRuns ? 'answer {0} of {1}' : 'answer {0}', params: l.maxRuns ? [answers + 1, l.maxRuns] : [answers + 1] }, line: plainLine(l.lastText) || undefined, busy: live.has(s.id), primary: 'stop-loop', menu: ['open-chat'] });
       continue;
     }
     if (live.has(s.id)) {
-      const helpers = (s.agents ?? []).filter(a => a.status === 'working').length;
-      const lastUser = [...s.messages].reverse().find(m => m.role === 'user');
+      const helpers = (Array.isArray(s.agents) ? s.agents : []).filter(a => a?.status === 'working').length;
+      let lastUser: Session['messages'][number] | undefined;
+      for (let i = messages.length - 1; i >= 0; i--) { if (messages[i]?.role === 'user') { lastUser = messages[i]; break; } }
       columns.running.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'running', at: time(lastUser?.at) || time(s.updatedAt), timeKind: 'started', busy: true,
         ...(helpers ? { meta: { text: helpers === 1 ? '1 helper working' : '{0} helpers working', params: [helpers] } } : {}), line: plainLine(answer?.content) || undefined, primary: 'open-chat', menu: ['stop-chat'] });
       continue;
@@ -283,7 +307,7 @@ export function boardCards(input: BoardInput): BoardResult {
     if (s.loop) {
       const l = s.loop;
       const why = l.state === 'running' ? 'closed' : l.endedWhy ?? 'closed';
-      const when = l.endedAt ?? time(s.updatedAt);
+      const when = (typeof l.endedAt === 'number' && Number.isFinite(l.endedAt) ? l.endedAt : 0) || time(s.updatedAt);
       if (dismissed(s.ackedAt, when) || now - when > window) continue;
       const common = { ...base, key: `loop:${s.id}`, source: 'loop' as const, at: when, timeKind: 'stopped' as const, everyMs: l.everyMs, title: l.prompt || s.title, line: plainLine(l.lastText) || undefined };
       if (why === 'failures') columns.attention.push({ ...common, column: 'attention', reason: { tone: 'bad', kind: 'loop-failed' }, primary: 'open-chat', menu: ['continue', 'dismiss'] });
@@ -298,13 +322,13 @@ export function boardCards(input: BoardInput): BoardResult {
       columns.attention.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'attention', at: when, timeKind: 'plain', reason: { tone: 'bad', kind: 'chat-failed', detail: answer.error }, primary: 'open-chat', menu: ['continue', 'dismiss'] });
       continue;
     }
-    const unread = s.id !== input.activeSession && (s.lastReadAt ? s.updatedAt > s.lastReadAt : s.messages.length > 0);
-    if (unread && answer.content?.trim() && s.messages[s.messages.length - 1] === answer) {
+    const unread = s.id !== input.activeSession && (s.lastReadAt ? s.updatedAt > s.lastReadAt : messages.length > 0);
+    if (unread && answer.content?.trim() && messages[messages.length - 1] === answer) {
       columns.done.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'done', at: when, timeKind: 'plain', line: plainLine(answer.content) || undefined, chip: { text: 'Finished', tone: 'good' }, primary: 'open-chat', menu: ['dismiss'] });
     }
   }
 
-  for (const list of Object.values(columns)) list.sort((a, b) => b.at - a.at);
-  upcoming.sort((a, b) => a.at - b.at);
+  for (const list of Object.values(columns)) list.sort((a, b) => (Number.isFinite(b.at) ? b.at : 0) - (Number.isFinite(a.at) ? a.at : 0));
+  upcoming.sort((a, b) => (Number.isFinite(a.at) ? a.at : 0) - (Number.isFinite(b.at) ? b.at : 0));
   return { columns, need: columns.waiting.length + columns.attention.length, upcoming: upcoming.slice(0, 5), problemTasks };
 }

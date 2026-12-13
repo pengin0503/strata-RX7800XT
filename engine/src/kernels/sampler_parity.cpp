@@ -9,6 +9,7 @@
 // DIFFER - then requires the kernel to agree with the specified one.  Without the first half, the test would
 // pass against either order.
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/slot_sample_runs.hpp"
 
 #include <cuda_runtime.h>
 
@@ -103,6 +104,7 @@ int reference_cut(const std::vector<float>& l, const strata::kernels::SamplerPar
 
 int run(const char* name, const std::vector<float>& logits, int n_tokens, const strata::kernels::SamplerParams& p,
         const std::vector<int>& want, const std::vector<int>& hist = {}, int hist_len = 0) {
+    if (n_tokens <= 0 || logits.empty()) return 1;
     float* d_l = nullptr;
     int* d_o = nullptr;
     check(cudaMalloc(&d_l, logits.size() * sizeof(float)), "malloc logits");
@@ -461,9 +463,70 @@ void bench_sampled() {
     cudaStreamDestroy(s);
 }
 
+#if defined(STRATA_USE_HIP)
+// Focused hardware check; never silently compare the one-row fallback with itself.
+int check_slot_runs() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) {
+        std::fprintf(stderr, "slot runs: UNMEASURED (no HIP device)\n");
+        return 2;
+    }
+    using namespace strata::kernels;
+    cudaStream_t cs = nullptr;
+    check(cudaStreamCreate(&cs), "slot stream");
+    int checked = 0, bad = 0;
+    for (int nv : {4097, 248320}) {
+        const int T = kWindowMaxT, H = 37;
+        std::vector<float> logits((size_t) T * nv);
+        std::vector<int> history(T * H);
+        for (int t = 0; t < T; ++t) {
+            for (int v = 0; v < nv; ++v)
+                logits[(size_t) t * nv + v] = float((v * 101 + t * 13) % 1021) / 64;
+            for (int j = 0; j < H; ++j) history[t * H + j] = (j % 3 + t) % nv;
+            logits[(size_t) t * nv + t] = 18.0f;
+        }
+        DeviceRows rows(logits, T, history, H);
+        for (bool gumbel : {false, true}) for (int h : {0, H}) {
+            SamplerParams p;
+            p.gumbel = gumbel;
+            p.counter = 4294967294ULL;
+            p.seed = 53;
+            p.penalty_last_n = h;
+            p.penalty_freq = 0.125f;
+            std::vector<int> scalar(T), grouped(T);
+            for (int t = 0; t < T; ++t) {
+                auto one = p;
+                one.counter += t;
+                sample_tokens(rows.l + (size_t) t * nv, 1, nv, h ? rows.h + t * h : nullptr, h, one, rows.o + t, cs);
+            }
+            check(cudaStreamSynchronize(cs), "slot scalar sync");
+            check(cudaMemcpy(scalar.data(), rows.o, T * sizeof(int), cudaMemcpyDeviceToHost), "slot scalar read");
+            check(cudaMemsetAsync(rows.o, 0xff, T * sizeof(int), cs), "slot clear");
+            if (!try_sample_slot_run(rows.l, T, nv, h ? rows.h : nullptr, h, p, rows.o, cs)) {
+                std::fprintf(stderr, "slot runs: UNMEASURED (split unavailable)\n");
+                check(cudaStreamDestroy(cs), "slot stream destroy");
+                return 2;
+            }
+            check(cudaStreamSynchronize(cs), "slot grouped sync");
+            check(cudaMemcpy(grouped.data(), rows.o, T * sizeof(int), cudaMemcpyDeviceToHost), "slot grouped read");
+            for (int t = 0; t < T; ++t) {
+                ++checked;
+                if (scalar[t] != grouped[t] || grouped[t] < 0 || grouped[t] >= nv) ++bad;
+            }
+        }
+    }
+    check(cudaStreamDestroy(cs), "slot stream destroy");
+    std::printf("slot runs: %d IDs checked, %d mismatches\n", checked, bad);
+    return bad ? 1 : 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(STRATA_USE_HIP)
+    if (argc == 2 && std::string(argv[1]) == "--slot-runs") return check_slot_runs();
+#endif
     bool selftest = false, bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
@@ -554,11 +617,10 @@ int main(int argc, char** argv) {
             l[(size_t) t * NV + 0] = 3.0f;
             for (int v = 1; v < 8; ++v) l[(size_t) t * NV + v] = 2.6f - 0.05f * (float) v;
         }
-        std::vector<int> want((size_t) NT), other((size_t) NT);
+        std::vector<int> want((size_t) NT);
         for (int t = 0; t < NT; ++t) {
             const std::vector<float> row(l.begin() + (size_t) t * NV, l.begin() + (size_t) (t + 1) * NV);
             want[(size_t) t] = reference_pick(row, p, false);      // the SPECIFIED order
-            other[(size_t) t] = reference_pick(row, p, true);      // temperature first
         }
         // If the two orders agree on this fixture the test cannot see the order, and saying "the kernel
         // matches the spec" would be vacuous.
@@ -1042,9 +1104,9 @@ int main(int argc, char** argv) {
     // equal to the single row the engine staged before 0.1.19.
     {
         int wrong = 0, cases = 0;
-        for (int n_tail : {0, 1, 5, 63, 64, 65, 300}) {
-            for (int T : {1, 3, 8}) {
-                for (int h : {1, 4, 64, 100}) {
+        for (int n_tail : {0, 1, 5, 63, 64, 65, 300, 4097}) {
+            for (int T : {1, 3, 8, 16}) {
+                for (int h : {1, 4, 64, 100, 4096}) {
                     std::vector<int32_t> tail((size_t) n_tail), window((size_t) T);
                     for (int i = 0; i < n_tail; ++i) tail[(size_t) i] = 1000 + i;
                     for (int i = 0; i < T; ++i) window[(size_t) i] = 5000 + i;
@@ -1269,7 +1331,7 @@ int main(int argc, char** argv) {
                             }
             }
         }
-        cudaStreamDestroy(cs);
+        check(cudaStreamDestroy(cs), "fixture 17 stream destroy");
         std::printf("  %-34s %s (%d of %d draws differ; %d picks tie with another kept token)\n",
                     "sampled draws under ties", wrong || !tied ? "*** WRONG ***" : "matches", wrong, draws, tied);
         bad += wrong + (tied == 0);
@@ -1332,10 +1394,10 @@ int main(int argc, char** argv) {
                 check(cudaMemcpy(got.data(), rows.o, got.size() * sizeof(int), cudaMemcpyDeviceToHost), "back");
                 compare("captured graph", got, lists, k, p);
             }
-            cudaGraphExecDestroy(exec);
-            cudaGraphDestroy(graph);
+            check(cudaGraphExecDestroy(exec), "graph exec destroy");
+            check(cudaGraphDestroy(graph), "graph destroy");
             compare("same stream, uncaptured", rows.sample(p, cs), lists, k, p);
-            cudaStreamDestroy(cs);
+            check(cudaStreamDestroy(cs), "fixture 18 stream destroy");
         }
         for (int T : {64, 70}) {
             const int nv = 512;
@@ -1403,7 +1465,7 @@ int main(int argc, char** argv) {
         for (float v : row) z += std::exp((double) v);
         for (int i = 0; i < nv2; ++i) tv += std::fabs(freq[(size_t) i] / (R * launches) - std::exp((double) row[(size_t) i]) / z);
         tv *= 0.5;
-        const bool freq_bad = tv > 0.02;                     // 10,240 draws: total variation ~0.01 by chance
+        const bool freq_bad = !(tv <= 0.02);                 // 10,240 draws: total variation ~0.01 by chance (NaN-safe)
         std::printf("  %-34s %s (total variation %.4f over %d draws)\n", "gumbel: frequencies = softmax",
                     freq_bad ? "*** WRONG ***" : "matches", tv, R * launches);
         bad += freq_bad;

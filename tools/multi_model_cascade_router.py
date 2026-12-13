@@ -18,6 +18,7 @@ import argparse
 import json
 import math
 import re
+import sys
 from dataclasses import dataclass
 from typing import Dict, List, Sequence, Tuple
 
@@ -60,8 +61,17 @@ HARD_DOMAIN_PATTERNS = re.compile(
 )
 
 
-def route_query(prompt: str, context_tokens: int = 0, allow_cold_27b: bool = False) -> Dict[str, object]:
-    """RouterDC-style multi-tier complexity router for RX 7800 XT + 32 GB RAM."""
+def route_query(
+    prompt: str,
+    context_tokens: int = 0,
+    allow_cold_27b: bool = False,
+    secondary_gpu_vram_gib: float = 0.0,
+) -> Dict[str, object]:
+    """RouterDC-style multi-tier complexity router for RX 7800 XT + 32 GB RAM (+ optional secondary CUDA GPU)."""
+    if isinstance(context_tokens, bool) or context_tokens < 0:
+        raise ValueError(f"context_tokens must be >= 0, got {context_tokens!r}")
+    if isinstance(secondary_gpu_vram_gib, bool) or not math.isfinite(secondary_gpu_vram_gib) or secondary_gpu_vram_gib < 0.0:
+        raise ValueError(f"secondary_gpu_vram_gib must be finite and >= 0, got {secondary_gpu_vram_gib!r}")
     char_len = len(prompt)
     has_code_block = "```" in prompt or "def " in prompt or "class " in prompt or "#include" in prompt
     has_hard_domain = bool(HARD_DOMAIN_PATTERNS.search(prompt))
@@ -92,20 +102,33 @@ def route_query(prompt: str, context_tokens: int = 0, allow_cold_27b: bool = Fal
         reasoning_effort = "high"
         strategy = "deep_reasoning_with_prm_and_factored_cove"
 
-    return {
+    result: Dict[str, object] = {
         "target_tier": tier,
         "complexity_score": round(min(score, 1.0), 3),
         "reasoning_effort": reasoning_effort,
         "strategy": strategy,
     }
+    if secondary_gpu_vram_gib > 0.0:
+        if tier == "qwen4-4b":
+            placement = "secondary_cuda_gpu"
+        elif secondary_gpu_vram_gib >= 10.0 and tier == "qwen4-27b":
+            placement = "primary_rocm_rx7800xt_plus_secondary_cuda_kv_or_verifier"
+        else:
+            placement = "primary_rocm_rx7800xt_draft_on_secondary_cuda"
+        result["gpu_placement"] = placement
+        result["secondary_gpu_vram_gib"] = round(float(secondary_gpu_vram_gib), 2)
+    return result
 
 
 def shannon_entropy(probs: Sequence[float]) -> float:
     h = 0.0
     for p in probs:
-        if p > 1e-12:
-            h -= p * math.log2(p)
-    return h
+        if isinstance(p, bool) or not isinstance(p, (int, float)):
+            continue
+        fp = float(p)
+        if math.isfinite(fp) and 1e-12 < fp <= 1.0:
+            h -= fp * math.log2(fp)
+    return max(0.0, h)
 
 
 def should_intervene_speculative_thinking(
@@ -118,6 +141,8 @@ def should_intervene_speculative_thinking(
     Combines Speculative Thinking (arXiv:2504.12329) structural/reflective cue detection
     with EASD (arXiv:2512.23765) high-entropy uncertain-agreement intervention.
     """
+    if isinstance(entropy_threshold, bool) or not math.isfinite(entropy_threshold):
+        raise ValueError(f"entropy_threshold must be finite, got {entropy_threshold!r}")
     tail = recent_text[-160:].lower()
     if "\n\n" in tail:
         after_break = tail.rsplit("\n\n", 1)[-1].strip()
@@ -159,11 +184,14 @@ def build_factored_cove_prompts(claims: Sequence[str], context_snippet: str = ""
 
 def parse_thinking_block(text: str, family: str = "qwen4") -> Tuple[str, str]:
     """Extracts (thinking, answer) using declarative channel profiles (Qwen4 or Gemma 4/5)."""
+    if family not in CHANNEL_PROFILES:
+        raise ValueError(f"Unsupported channel family {family!r}; expected one of {sorted(CHANNEL_PROFILES)}")
     prof = CHANNEL_PROFILES[family]
-    if prof.think_open in text and prof.think_close in text:
+    if prof.think_open in text:
         pre, rest = text.split(prof.think_open, 1)
-        thought, post = rest.split(prof.think_close, 1)
-        return thought.strip(), (pre + post).strip()
+        if prof.think_close in rest:
+            thought, post = rest.split(prof.think_close, 1)
+            return thought.strip(), (pre + post).strip()
     return "", text.strip()
 
 
@@ -171,8 +199,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Multi-Model Cascade & Speculative Thinking Router")
     parser.add_argument("--prompt", default="")
     parser.add_argument("--ctx", type=int, default=0)
+    parser.add_argument("--allow-cold-27b", action="store_true")
+    parser.add_argument(
+        "--secondary-gpu-vram-gib",
+        type=float,
+        default=0.0,
+        help="Optional secondary CUDA GPU VRAM in GiB (e.g. 12.0 for RTX 3060 sm_86)",
+    )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
+
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
     if args.self_test:
         r_easy = route_query("今日の夕飯におすすめの和食を3つ教えて。")
@@ -190,7 +233,19 @@ def main() -> None:
         print("multi_model_cascade_router: SELF-TEST PASSED")
         return
 
-    print(json.dumps(route_query(args.prompt, args.ctx), indent=2, ensure_ascii=False))
+    print(
+        json.dumps(
+            route_query(
+                args.prompt,
+                args.ctx,
+                allow_cold_27b=args.allow_cold_27b,
+                secondary_gpu_vram_gib=args.secondary_gpu_vram_gib,
+            ),
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    )
 
 
 if __name__ == "__main__":

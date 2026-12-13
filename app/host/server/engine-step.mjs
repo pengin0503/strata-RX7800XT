@@ -13,7 +13,7 @@
 import { plainUpdateError, PHASE_TEXT } from './update-messages.mjs';
 
 const GB = 1e9;
-const round = (value, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits;
+const round = (value, digits = 2) => (Number.isFinite(value) ? Math.round(value * 10 ** digits) / 10 ** digits : 0);
 
 export const RETRY = 'Update engine';
 
@@ -27,7 +27,7 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
     try {
       set({ state: 'checking', message: 'Checking the engine for this PC…' });
       let usable = false;
-      try { usable = !!(await control.engine()).usable; } catch { /* treated as not usable */ }
+      try { usable = !!(await control.engine())?.usable; } catch { /* treated as not usable */ }
       let report = null;
       try {
         report = await control.updateCheck();
@@ -35,7 +35,7 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
         if (usable) { set({ state: 'skipped', message: 'The engine for this PC is installed.' }); return { ...part }; }
         throw error;
       }
-      const engine = report.engine ?? {};
+      const engine = report?.engine ?? {};
       /* #6830: an engine the person chose or went back to (`strata components rollback`, Settings > Engine, `components use`) is pinned. A model's install or a change
          of its settings never switches it: the job used to run the updater for the newer engine still on disk, which dropped the pin and the skipped list and put the
          broken release back. The newer one stays offered in Settings > Engine and by `strata update`. */
@@ -54,12 +54,16 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
       // An engine already works here: say what is about to change and that it can be undone (#4823), not only "downloading".
       const before = engine.installed?.version ?? null;
       const change = before && version && before !== version ? `Updating the engine from ${before} to ${version}. The engine you have now is kept, and Settings can go back to it.` : null;
-      set({ state: 'downloading', version, name: `Engine ${version ?? ''}`.trim(), total_gb: round((engine.download_bytes ?? 0) / GB), message: change ?? 'Downloading the engine for this PC…' });
+      set({ state: 'downloading', version, name: `Engine ${version ?? ''}`.trim(), total_gb: round((Number(engine.download_bytes) || 0) / GB), message: change ?? 'Downloading the engine for this PC…' });
       const result = await control.update({
         engine: true, control: false, signal,
         onEvent: event => {
+          if (!event || typeof event !== 'object') return;
           if (event.event === 'progress') {
-            set({ state: 'downloading', percent: event.percent ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), message: `${change ? `Updating the engine from ${before} to ${version}` : 'Downloading the engine for this PC'}: ${event.percent ?? 0}%` });
+            const pct = Number.isFinite(event.percent) ? Math.max(0, Math.min(100, event.percent)) : 0;
+            const totalBytes = Number(event.total);
+            const totalGb = Number.isFinite(totalBytes) && totalBytes > 0 ? round(totalBytes / GB) : part.total_gb;
+            set({ state: 'downloading', percent: pct, done_gb: round((Number(event.done) || 0) / GB), total_gb: totalGb, message: `${change ? `Updating the engine from ${before} to ${version}` : 'Downloading the engine for this PC'}: ${pct}%` });
           } else if (event.event === 'phase') {
             const state = { verify: 'verifying', test: 'testing', switch: 'switching' }[event.phase];
             if (state) set({ state, message: PHASE_TEXT[event.phase] ?? part.message });
@@ -68,7 +72,7 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
           }
         },
       });
-      const done = (result.results ?? []).find(r => r.component === 'engine');
+      const done = (result?.results ?? []).find(r => r?.component === 'engine');
       set({ state: 'done', percent: 100, done_gb: part.total_gb, version: done?.installed_after?.version ?? version, message: change ? `The engine was updated from ${before} to ${version}. Settings can go back to the one you had.` : 'The engine for this PC is ready.' });
     } catch (error) {
       const plain = plainUpdateError(error, 'engine');
@@ -85,7 +89,7 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
     const modelDone = Number.isFinite(model?.done_gb) ? model.done_gb : null;
     const modelRemaining = Number.isFinite(model?.remaining_gb) ? model.remaining_gb : null;
     const active = !['done', 'current', 'skipped', 'failed'].includes(part.state);
-    const engineRemaining = active || part.state === 'done' ? Math.max(0, part.total_gb - part.done_gb) : 0;
+    const engineRemaining = active ? Math.max(0, part.total_gb - part.done_gb) : 0;
     /* The install knows its files (strata_mcp files_progress): the model's parts and the picture reader, each counted. Without that, one
        model part from the combined figures. The engine is added either way. */
     const own = Array.isArray(install.parts) && install.parts.some(p => p?.kind === 'model') ? install.parts.filter(p => p?.kind !== 'engine') : null;
@@ -96,10 +100,10 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
     const merged = { ...install, engine: { ...part }, parts };
     // setup checking files that are all on disk: its figure is the check's, the engine's bytes are not part of it (DL99)
     if (model && model.file !== 'checking files') {
-      const done =round((modelDone ?? 0) + (part.state === 'pending' || part.state === 'checking' ? 0 : part.done_gb));
+      const done = round((modelDone ?? 0) + (part.state === 'pending' || part.state === 'checking' ? 0 : part.done_gb));
       const remaining = round((modelRemaining ?? 0) + (part.state === 'pending' || part.state === 'checking' ? 0 : engineRemaining));
       const total = done + remaining;
-      merged.download = { ...model, done_gb: done, remaining_gb: remaining, percent: total > 0 ? Math.min(100, Math.round(100 * done / total)) : model.percent,
+      merged.download = { ...model, done_gb: done, remaining_gb: remaining, percent: total > 0 ? Math.max(0, Math.min(100, Math.round(100 * done / total))) : model.percent,
         file: active && part.state === 'downloading' && (modelRemaining ?? 0) <= 0 ? part.name : model.file };
     }
     return merged;

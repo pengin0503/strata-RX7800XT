@@ -2,12 +2,14 @@
  * GPU energy since the host started, in Wh (#3628): the power reading held for the time since the last tick, added up.
  * A long gap (the PC slept, the host was paused) counts for at most 5 s, so a sleep never adds a made-up hour of use.
  */
-const meter = { wh: 0, at: 0 };
+const validWatts = v => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const meter = { wh: 0, at: null };
 
-export function addEnergy(powerW, at) {
-  const dt = meter.at ? Math.min((at - meter.at) / 1000, 5) : 0;
+export function addEnergy(powerW, at = Date.now()) {
+  if (typeof at !== 'number' || !Number.isFinite(at)) return meter.wh;
+  const dt = meter.at !== null ? Math.min((at - meter.at) / 1000, 5) : 0;
   meter.at = at;
-  if (typeof powerW === 'number' && Number.isFinite(powerW) && powerW >= 0 && dt > 0) meter.wh += powerW * dt / 3600;
+  if (validWatts(powerW) && dt > 0) meter.wh += powerW * dt / 3600;
   return meter.wh;
 }
 
@@ -23,12 +25,14 @@ const enginePower = new Map();
 
 /** Note what one engine instance reports (a number of watts, or null when it reports none). */
 export function noteEnginePower(instanceId, powerW, at = Date.now()) {
-  if (typeof powerW === 'number' && Number.isFinite(powerW) && powerW >= 0) enginePower.set(instanceId, { powerW, at });
+  if (instanceId === null || instanceId === undefined || instanceId === '') return;
+  if (validWatts(powerW) && typeof at === 'number' && Number.isFinite(at)) enginePower.set(instanceId, { powerW, at });
   else enginePower.delete(instanceId);
 }
 
 /** The sum of the engines' fresh readings, or null when no engine reports one. */
 export function enginePowerW(at = Date.now()) {
+  if (typeof at !== 'number' || !Number.isFinite(at)) return null;
   let sum = null;
   for (const [id, r] of enginePower) {
     if (at - r.at > ENGINE_POWER_MAX_AGE_MS) { enginePower.delete(id); continue; }
@@ -42,7 +46,7 @@ export function enginePowerW(at = Date.now()) {
  * some cards; the same card in both is not added twice).
  */
 export function meteredPowerW(hostW, at = Date.now()) {
-  const host = typeof hostW === 'number' && Number.isFinite(hostW) && hostW >= 0 ? hostW : null;
+  const host = validWatts(hostW) ? hostW : null;
   const engines = enginePowerW(at);
   return host === null ? engines : engines === null ? host : Math.max(host, engines);
 }
@@ -50,10 +54,10 @@ export function meteredPowerW(hostW, at = Date.now()) {
 /** The watts in an engine's /metrics answer: the sum of `hardware.gpus[].power`, else the top-level `hardware.gpu_power`; null when it has none. */
 export function metricsPowerW(metrics) {
   const hardware = metrics?.hardware;
-  const values = (Array.isArray(hardware?.gpus) ? hardware.gpus : []).map(g => g?.power).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  const values = (Array.isArray(hardware?.gpus) ? hardware.gpus : []).map(g => g?.power).filter(validWatts);
   if (values.length) return values.reduce((n, v) => n + v, 0);
   const total = hardware?.gpu_power;
-  return typeof total === 'number' && Number.isFinite(total) && total >= 0 ? total : null;
+  return validWatts(total) ? total : null;
 }
 
 /**
@@ -62,6 +66,7 @@ export function metricsPowerW(metrics) {
  * PR #4430: the Monitor's total power and power limit are summed the same way (the `key` argument), so the tile shows what the meter counts.
  */
 export function reportedPowerW(readings, key = 'powerW') {
-  const values = (readings ?? []).map(g => g?.[key]).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (!Array.isArray(readings)) return null;
+  const values = readings.map(g => g?.[key]).filter(validWatts);
   return values.length ? values.reduce((n, v) => n + v, 0) : null;
 }

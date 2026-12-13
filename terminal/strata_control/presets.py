@@ -20,6 +20,7 @@ starts an engine or changes anything but its own folder.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -54,14 +55,26 @@ def _atomic(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "wb") as fh:
+        fh = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        with fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         _atomic_mod.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
-            os.unlink(tmp)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _write_json(path: Path, obj: Any) -> None:
@@ -111,7 +124,7 @@ def choices_from_config(cfg: dict[str, Any], *, use: str = "chat") -> dict[str, 
         "kv": val("--kv") or "int8",
         "vision": bool(cfg.get("ui_vision_enabled")) or "--vision" in args,
         "goal": "room" if room else "speed",
-        "reserve_mib": int(reserve) if isinstance(reserve, (int, float)) else 0,
+        "reserve_mib": int(reserve) if isinstance(reserve, (int, float)) and not isinstance(reserve, bool) and math.isfinite(reserve) else 0,
         "use": use,
         "family": "qwen36" if (val("--mtp") or "").isdigit() else "flash-next",
     }
@@ -182,6 +195,18 @@ def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str |
             "memory_policy": memory_policy(cfg)}
 
 
+def normalize_gpu_signature(gpus: Any) -> Any:
+    """Canonicalize a GPU list for order-independent comparison on heterogeneous multi-GPU rigs.
+
+    Preserves single-GPU values unchanged and sorts multi-GPU entries deterministically so
+    ROCm + CUDA enumeration order changes (e.g., RX 7800 XT + RTX 3060) do not trigger false
+    hard-staleness rejections.
+    """
+    if not isinstance(gpus, list) or len(gpus) <= 1:
+        return gpus
+    return sorted(gpus, key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False))
+
+
 def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | None = None) -> dict[str, Any]:
     """Compare a preset's identity with the current one: ``state`` is fresh, soft (re-check offered) or hard (settings
     are not applied on their own; re-tune offered). ``reasons`` are plain words."""
@@ -190,12 +215,16 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
     soft: list[str] = []
     oh, nh = (old.get("hardware") or {}).get("hard") or {}, (now.get("hardware") or {}).get("hard") or {}
     if oh and nh:
-        if oh.get("gpus") != nh.get("gpus"):
+        if normalize_gpu_signature(oh.get("gpus")) != normalize_gpu_signature(nh.get("gpus")):
             hard.append("the graphics card changed")
         if oh.get("cpu") != nh.get("cpu") or oh.get("logical") != nh.get("logical"):
             hard.append("the processor changed")
         a, b = oh.get("ram_gib"), nh.get("ram_gib")
-        if a and b and abs(a - b) / max(a, b) > 0.10:
+        if (
+            isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a) and a > 0
+            and isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(b) and b > 0
+            and abs(a - b) / max(a, b) > 0.10
+        ):
             hard.append("the amount of memory changed")
         if oh.get("pcie") and nh.get("pcie") and oh["pcie"] != nh["pcie"]:
             hard.append("the PCIe link changed")
@@ -213,7 +242,8 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
     if os_.get("driver") and ns.get("driver") and os_["driver"] != ns["driver"]:
         soft.append("the graphics driver changed")
     last_ok = ((preset.get("recheck") or {}).get("last_ok_epoch")) or preset.get("created_epoch")
-    if last_ok and (today or time.time()) - last_ok > DEFAULT_LAST_OK_DAYS * 86400:
+    now_ts = today if today is not None else time.time()
+    if isinstance(last_ok, (int, float)) and not isinstance(last_ok, bool) and math.isfinite(last_ok) and now_ts - last_ok > DEFAULT_LAST_OK_DAYS * 86400:
         soft.append("it has not been checked for a while")
     if hard:
         return {"state": "hard", "reasons": hard + soft}
@@ -371,7 +401,7 @@ def undo(slot_or_ref: str) -> dict[str, Any] | None:
     if slot is None:
         slot = find(slot_or_ref)["slot"]
     entry = idx.get(slot)
-    if not isinstance(entry, dict) or not entry.get("history") and entry.get("active") is None:
+    if not isinstance(entry, dict) or (not entry.get("history") and entry.get("active") is None):
         raise PresetError("there is nothing to undo")
     hist = entry.get("history") or []
     if not hist:
@@ -380,7 +410,7 @@ def undo(slot_or_ref: str) -> dict[str, Any] | None:
         return None
     prev = hist.pop()
     entry["history"] = hist
-    entry["active"] = prev if _path(prev).exists() else None
+    entry["active"] = prev if (isinstance(prev, str) and re.fullmatch(r"[0-9a-f]{32}", prev) and _path(prev).exists()) else None
     _save_index(idx)
     return load(entry["active"]) if entry["active"] else None
 
@@ -450,8 +480,13 @@ def record_recheck(ref: str, outcome: dict[str, Any]) -> dict[str, Any]:
         if outcome.get("identity"):
             p["identity"] = outcome["identity"]
         better = outcome.get("measured")
-        if better and p.get("measured", {}).get("decode_tok_s") and better.get("decode_tok_s") and \
-                better["decode_tok_s"] > 1.03 * p["measured"]["decode_tok_s"]:
+        old_dec = p.get("measured", {}).get("decode_tok_s")
+        new_dec = better.get("decode_tok_s") if isinstance(better, dict) else None
+        if (
+            isinstance(old_dec, (int, float)) and not isinstance(old_dec, bool) and math.isfinite(old_dec) and old_dec > 0
+            and isinstance(new_dec, (int, float)) and not isinstance(new_dec, bool) and math.isfinite(new_dec)
+            and new_dec > 1.03 * old_dec
+        ):
             p["measured"].update({k: v for k, v in better.items() if v is not None})
     p["recheck"] = rc
     _write_json(_path(p["id"]), p)
@@ -555,7 +590,6 @@ def history_path() -> Path:
 def record_trials(trials: list[dict[str, Any]], *, hw_hash: str, model_digest: str | None, engine_sha: str | None) -> None:
     rows = []
     for t in trials:
-        args = {}
         a = t.get("args") or []
         rows.append({"at": t.get("at"), "hw": hw_hash, "model": model_digest, "engine": engine_sha, "label": t.get("label"),
                      "sig": " ".join(str(x) for x in a) + "|" + json.dumps(t.get("env") or {}, sort_keys=True),
@@ -577,13 +611,19 @@ def bad_signatures(*, hw_hash: str, model_digest: str | None, engine_sha: str | 
     bad: set[str] = set()
     passed: set[str] = set()
     try:
-        for line in history_path().read_text(encoding="utf-8").splitlines():
+        lines = history_path().read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return set()
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
             r = json.loads(line)
-            if r.get("hw") == hw_hash and r.get("model") == model_digest and r.get("engine") == engine_sha:
-                if r.get("status") in ("UNSUPPORTED", "OOM"):
-                    bad.add(r.get("label") or "")
-                elif r.get("status") == "PASS":
-                    passed.add(r.get("label") or "")
-    except (OSError, ValueError):
-        pass
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("hw") == hw_hash and r.get("model") == model_digest and r.get("engine") == engine_sha:
+            if r.get("status") in ("UNSUPPORTED", "OOM"):
+                bad.add(r.get("label") or "")
+            elif r.get("status") == "PASS":
+                passed.add(r.get("label") or "")
     return bad - passed

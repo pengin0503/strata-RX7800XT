@@ -147,15 +147,27 @@ parse_args() {
         STRATA_HOST="$2"
         shift 2
         ;;
+      --host=*)
+        STRATA_HOST="${1#*=}"
+        shift
+        ;;
       --port)
         require_arg "$1" "$#"
         STRATA_PORT="$2"
         shift 2
         ;;
+      --port=*)
+        STRATA_PORT="${1#*=}"
+        shift
+        ;;
       --repo-root)
         require_arg "$1" "$#"
         REPO_ROOT="$2"
         shift 2
+        ;;
+      --repo-root=*)
+        REPO_ROOT="${1#*=}"
+        shift
         ;;
       --mock-rocminfo)
         require_arg "$1" "$#"
@@ -180,20 +192,36 @@ parse_args() {
         MOCK_KFD_ROOT="$2"
         shift 2
         ;;
+      --mock-kfd-root=*)
+        MOCK_KFD_ROOT="${1#*=}"
+        shift
+        ;;
       --mock-swappiness-file)
         require_arg "$1" "$#"
         MOCK_SWAPPINESS_FILE="$2"
         shift 2
+        ;;
+      --mock-swappiness-file=*)
+        MOCK_SWAPPINESS_FILE="${1#*=}"
+        shift
         ;;
       --mock-proc-mounts)
         require_arg "$1" "$#"
         MOCK_PROC_MOUNTS="$2"
         shift 2
         ;;
+      --mock-proc-mounts=*)
+        MOCK_PROC_MOUNTS="${1#*=}"
+        shift
+        ;;
       --mock-memlock)
         require_arg "$1" "$#"
         MOCK_MEMLOCK="$2"
         shift 2
+        ;;
+      --mock-memlock=*)
+        MOCK_MEMLOCK="${1#*=}"
+        shift
         ;;
       -h|--help)
         usage
@@ -211,6 +239,10 @@ parse_args() {
       die "Invalid --mode '${MODE}'. Expected 'desktop' or 'cli'."
       ;;
   esac
+
+  if [[ ! "${STRATA_PORT}" =~ ^[0-9]+$ ]] || (( STRATA_PORT < 1 || STRATA_PORT > 65535 )); then
+    die "Invalid --port '${STRATA_PORT}'. Expected an integer between 1 and 65535."
+  fi
 }
 
 # 1. Enforce forbidden environment variable unsets and hard invariants
@@ -515,6 +547,7 @@ check_models_mount() {
     BEGIN { best_len = -1; best_opts = ""; best_mp = "" }
     {
       mp = $2
+      gsub(/\\040/, " ", mp)
       opts = $4
       if (target == mp || (mp == "/" && substr(target, 1, 1) == "/") || index(target, mp "/") == 1) {
         if (length(mp) > best_len) {
@@ -621,27 +654,43 @@ run_preflight_audit() {
 
 build_launch_command() {
   if [[ "${MODE}" == "desktop" ]]; then
+    export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
     if [[ -n "${STRATA_DESKTOP_CMD:-}" ]]; then
-      # Split custom command string safely on whitespace for override/testing
-      # shellcheck disable=SC2206
-      LAUNCH_CMD=(${STRATA_DESKTOP_CMD} "${ELECTRON_FLAGS[@]}")
+      if [[ -x "${STRATA_DESKTOP_CMD}" ]]; then
+        LAUNCH_CMD=("${STRATA_DESKTOP_CMD}" "${ELECTRON_FLAGS[@]}")
+      else
+        local -a _desktop_parts=()
+        read -r -a _desktop_parts <<< "${STRATA_DESKTOP_CMD}"
+        LAUNCH_CMD=("${_desktop_parts[@]}" "${ELECTRON_FLAGS[@]}")
+      fi
+    elif [[ -x "${REPO_ROOT}/app/desktop/src-tauri/target/release/strata-desktop" ]]; then
+      LAUNCH_CMD=("${REPO_ROOT}/app/desktop/src-tauri/target/release/strata-desktop")
     elif [[ -x "${REPO_ROOT}/desktop/node_modules/.bin/electron" ]]; then
       LAUNCH_CMD=("${REPO_ROOT}/desktop/node_modules/.bin/electron" "${REPO_ROOT}/desktop" "${ELECTRON_FLAGS[@]}")
     elif [[ -f "${REPO_ROOT}/desktop/package.json" ]]; then
       LAUNCH_CMD=(npm --prefix "${REPO_ROOT}/desktop" run start -- "${ELECTRON_FLAGS[@]}")
+    elif [[ -f "${REPO_ROOT}/tools/LAUNCH-TAURI-DESKTOP-LINUX.sh" && -d "${REPO_ROOT}/app/desktop/src-tauri" ]]; then
+      LAUNCH_CMD=(bash "${REPO_ROOT}/tools/LAUNCH-TAURI-DESKTOP-LINUX.sh")
     else
       LAUNCH_CMD=(electron "${REPO_ROOT}/desktop" "${ELECTRON_FLAGS[@]}")
     fi
   else
     if [[ -n "${STRATA_CLI_CMD:-}" ]]; then
-      # shellcheck disable=SC2206
-      LAUNCH_CMD=(${STRATA_CLI_CMD} --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
-    elif [[ -x "${REPO_ROOT}/build/bin/strata-server" ]]; then
-      LAUNCH_CMD=("${REPO_ROOT}/build/bin/strata-server" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
-    elif [[ -x "${REPO_ROOT}/engine/build/bin/strata-server" ]]; then
-      LAUNCH_CMD=("${REPO_ROOT}/engine/build/bin/strata-server" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+      if [[ -x "${STRATA_CLI_CMD}" ]]; then
+        LAUNCH_CMD=("${STRATA_CLI_CMD}" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+      else
+        local -a _cli_parts=()
+        read -r -a _cli_parts <<< "${STRATA_CLI_CMD}"
+        LAUNCH_CMD=("${_cli_parts[@]}" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+      fi
+    elif [[ -x "${REPO_ROOT}/build-rocm102-gfx1101/strata" ]]; then
+      LAUNCH_CMD=("${REPO_ROOT}/build-rocm102-gfx1101/strata" serve --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+    elif [[ -x "${REPO_ROOT}/build/bin/strata" ]]; then
+      LAUNCH_CMD=("${REPO_ROOT}/build/bin/strata" serve --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+    elif [[ -x "${REPO_ROOT}/engine/build/bin/strata" ]]; then
+      LAUNCH_CMD=("${REPO_ROOT}/engine/build/bin/strata" serve --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
     else
-      LAUNCH_CMD=("${REPO_ROOT}/build/bin/strata-server" --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
+      LAUNCH_CMD=("${REPO_ROOT}/build-rocm102-gfx1101/strata" serve --host "${STRATA_HOST}" --port "${STRATA_PORT}" --models-dir "${MODELS_DIR}")
     fi
   fi
 }

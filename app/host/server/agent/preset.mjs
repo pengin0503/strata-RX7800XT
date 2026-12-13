@@ -77,6 +77,7 @@ export function agentPromptFor(platform = process.platform, { modelNames = false
  */
 export function standardPreset({ platform = process.platform, search = false, off = new Set(), skillsDir = null, skillTool = true, compaction = [], compactionLimits = {}, modelNames = false } = {}) {
   const windows = platform === 'win32';
+  const disabled = off instanceof Set ? off : new Set(Array.isArray(off) ? off : []);
   const plugins = [
     { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: agentPromptFor(platform, { modelNames }), complete: true, includeRuntimeContext: false } },
     { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
@@ -95,8 +96,8 @@ export function standardPreset({ platform = process.platform, search = false, of
     {
       id: 'compaction', name: 'cordis:group', group: true, isolate: { compaction: true, toolResultPruner: true },
       config: [
-        { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', ...(compaction.length ? { config: { modelPolicies: compaction } } : {}) },
-        { id: 'strata-compaction', name: COMPACTION_PLUGIN, config: { limits: compactionLimits } },
+        { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', ...(Array.isArray(compaction) && compaction.length ? { config: { modelPolicies: compaction } } : {}) },
+        { id: 'strata-compaction', name: COMPACTION_PLUGIN, config: { limits: compactionLimits ?? {} } },
         { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
         { id: 'tool-result-pruner', name: '@deepseek-ai/dsh-compaction-tool-result-pruner', config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 } },
       ],
@@ -114,11 +115,11 @@ export function standardPreset({ platform = process.platform, search = false, of
     },
     { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
     { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
-    { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: !off.has('fetch'), search: search && !off.has('search'), searchTimeoutMs: 60000 } },
+    { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: !disabled.has('fetch'), search: Boolean(search) && !disabled.has('search'), searchTimeoutMs: 60000 } },
     { id: 'present', name: '@deepseek-ai/dsh-tool-present' },
     { id: 'tool-plugin-manager', name: '@deepseek-ai/dsh-plugin-manager/tools', disabled: true },
   ];
   // The groups the person switched off in Settings -> Tools; a web plugin with both halves off is not loaded at all.
-  const kept = withoutDisabled(plugins, off).filter(p => p.id !== 'tool-web' || p.config.fetch || p.config.search);
+  const kept = withoutDisabled(plugins, disabled).filter(p => p.id !== 'tool-web' || p.config.fetch || p.config.search);
   return { id: 'standard', order: 1, plugins: kept };
 }

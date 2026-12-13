@@ -51,19 +51,21 @@ function autoStageBucket(name: string): { key: string; title: string } | null {
  * or automatically groups multi-step tool sequences (>= 3 calls) into clean stages.
  */
 export function deriveStages(tools: readonly ToolCall[] | undefined, streaming: boolean): StageSummary | null {
-  const list = tools ?? [];
-  const todoCalls = list.filter(t => t.name === 'todo_write' && Array.isArray(t.args?.todos) && (t.args.todos as unknown[]).length > 0);
+  const list = Array.isArray(tools) ? tools : [];
+  const todoCalls = list.filter(t => t && t.name === 'todo_write' && Array.isArray(t.args?.todos) && (t.args.todos as unknown[]).length > 0);
 
   if (todoCalls.length > 0) {
     const latest = todoCalls.at(-1)!;
-    const rawTodos = latest.args!.todos as Record<string, unknown>[];
+    const rawTodos = latest.args!.todos as unknown[];
     const items: StageItem[] = rawTodos
-      .map((item, idx) => {
-        const title = String(item?.content ?? item?.title ?? '').trim();
+      .map((raw, idx) => {
+        if (!raw || typeof raw !== 'object') return null;
+        const item = raw as Record<string, unknown>;
+        const title = String(item.content ?? item.title ?? '').trim();
         if (!title) return null;
-        let state = normalizeTodoState(item?.status ?? item?.state);
+        let state = normalizeTodoState(item.status ?? item.state);
         if (!streaming && state === 'active') state = 'done';
-        return { id: String(item?.id ?? `todo-${idx}`), title, state };
+        return { id: String(item.id ?? `todo-${idx}`), title, state };
       })
       .filter((x): x is StageItem => x !== null)
       .slice(0, 8);
@@ -83,7 +85,7 @@ export function deriveStages(tools: readonly ToolCall[] | undefined, streaming: 
     };
   }
 
-  const realTools = list.filter(t => t.name !== 'todo_write' && !t.superseded);
+  const realTools = list.filter(t => t && typeof t.name === 'string' && t.name !== 'todo_write' && !t.superseded);
   if (realTools.length < 3) return null;
 
   const groups: { key: string; title: string; durationMs: number; hasRunning: boolean }[] = [];
@@ -91,7 +93,7 @@ export function deriveStages(tools: readonly ToolCall[] | undefined, streaming: 
     const bucket = autoStageBucket(t.name);
     if (!bucket) continue;
     const prev = groups.at(-1);
-    const dur = typeof t.durationMs === 'number' && t.durationMs > 0 ? t.durationMs : 0;
+    const dur = typeof t.durationMs === 'number' && Number.isFinite(t.durationMs) && t.durationMs > 0 ? t.durationMs : 0;
     const running = t.state === 'running' || t.state === 'proposed';
     if (prev && prev.key === bucket.key) {
       prev.durationMs += dur;
@@ -106,9 +108,10 @@ export function deriveStages(tools: readonly ToolCall[] | undefined, streaming: 
 
   if (groups.length < 2) return null;
 
+  const anyRunning = groups.some(x => x.hasRunning);
   const items: StageItem[] = groups.map((g, idx) => {
     const isLast = idx === groups.length - 1;
-    const active = streaming && (g.hasRunning || (isLast && !groups.some(x => x.hasRunning)));
+    const active = streaming && (g.hasRunning || (isLast && !anyRunning));
     return {
       id: `auto-${idx}-${g.key}`,
       title: tr(g.title),
@@ -127,6 +130,7 @@ export function deriveStages(tools: readonly ToolCall[] | undefined, streaming: 
 }
 
 export function formatStageDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
   const sec = Math.max(0, Math.round(ms / 1000));
   if (sec < 60) return `${sec}s`;
   if (sec < 3600) return `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, '0')}s`;

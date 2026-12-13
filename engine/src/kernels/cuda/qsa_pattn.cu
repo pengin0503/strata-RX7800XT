@@ -20,6 +20,7 @@
 #define STRATA_HIP_LDS_BARRIER() __syncthreads()
 #endif
 
+#include <atomic>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -37,21 +38,23 @@ namespace strata::kernels {
 
 // STRATA_PATTN_SM60=1 turns it on (a tester switch, read once).  In a build without the sm_6x kernels it says so and stays off.
 int pattn_mode() {
-    static const int m = [] {
-        const char* v = std::getenv("STRATA_PATTN_SM60");
-        const int x = v != nullptr && *v != '\0' ? std::atoi(v) : 0;
-        if (x == 0) return 0;
+    const char* v = std::getenv("STRATA_PATTN_SM60");
+    const int x = (v != nullptr && *v != '\0') ? std::atoi(v) : 0;
+    if (x == 0) return 0;
+    static std::atomic<bool> logged{false};
 #if STRATA_PATTN_BUILT
-        std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60=%d: the prompt path's QSA attention on the sm_6x score / "
-                             "value kernels (bit for bit qsa_decode_attn_batch; int8 K/V)\n", x);
-        return 1;
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60=%d: the prompt path's QSA attention on the sm_6x / Wave32 "
+                             "score / value kernels (bit for bit qsa_decode_attn_batch; int8 K/V)\n", x);
+    }
+    return 1;
 #else
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60 is set, but this build has no sm_6x kernels "
                              "(CUDA with STRATA_EXPERIMENTAL_SM60 only); the usual attention runs\n");
-        return 0;
+    }
+    return 0;
 #endif
-    }();
-    return m;
 }
 
 #if STRATA_PATTN_BUILT
@@ -64,6 +67,7 @@ static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
               "qsa_pattn is compiled for core/geometry.hpp");
 constexpr bool kPattnSupportedG = (G == 8 || G == 12);
 constexpr int CHUNK = 64;
+constexpr int SP_STRIDE = CHUNK + 1;  // +1 pad eliminates 8/12-way LDS bank conflicts on sp[h][c1] writes
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int NSC = HD / KV_Q8_GROUP;   // scales per row (4)
@@ -72,16 +76,39 @@ __device__ __forceinline__ float safe_expf_fast(float diff) {
     return isfinite(diff) ? __expf(diff) : (diff > 0.0f ? FLT_MAX : 0.0f);
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_PATTN_DPP_W32 1
+#else
+#define STRATA_PATTN_DPP_W32 0
+#endif
+
+template <int O>
+__device__ __forceinline__ float shfl_xor_f32(float v) {
+#if STRATA_PATTN_DPP_W32
+    const int x = __float_as_int(v);
+    if constexpr (O == 16) {
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    } else {
+        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
+    }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum_x(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 16); v += __shfl_xor_sync(0xffffffffu, v, 8);
-    v += __shfl_xor_sync(0xffffffffu, v, 4); v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += shfl_xor_f32<16>(v); v += shfl_xor_f32<8>(v);
+    v += shfl_xor_f32<4>(v); v += shfl_xor_f32<2>(v);
+    v += shfl_xor_f32<1>(v);
     return v;
 }
 __device__ __forceinline__ float warp_max_x(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16)); v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4)); v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmaxf(v, shfl_xor_f32<16>(v)); v = fmaxf(v, shfl_xor_f32<8>(v));
+    v = fmaxf(v, shfl_xor_f32<4>(v)); v = fmaxf(v, shfl_xor_f32<2>(v));
+    v = fmaxf(v, shfl_xor_f32<1>(v));
     return v;
 }
 
@@ -179,7 +206,7 @@ __device__ __forceinline__ float dot8(const float (&k8)[8], const float4& qa, co
 }
 template <int UNR = 1, bool W32_BUTTERFLY = false>
 __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float4 (&qb)[G], const int8_t (*sk)[HD],
-                                              const float (*sks)[NSC], const long long* srow, float (*sp)[CHUNK],
+                                              const float (*sks)[NSC], const long long* srow, float (*sp)[SP_STRIDE],
                                               int n_here, float scale, int warp, int lane) {
     const bool h16 = (lane & 16) != 0, even = (lane & 1) == 0;
 #pragma unroll UNR
@@ -200,17 +227,17 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
             for (int s = 0; s < G; ++s) p2[s] = dot8(k8, qa[s], qb[s]);
             dequant8(sk[c1], sks[c1][lane >> 3], lane, k8);
 #pragma unroll
-            for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
+            for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + shfl_xor_f32<16>(p2[s]);
         }
         const bool vmine = h16 ? vb : va;
         if constexpr (G == 8) {
             float r4[4], r2[2];
 #pragma unroll
-            for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
+            for (int s = 0; s < 4; ++s) r4[s] = r[s] + shfl_xor_f32<8>(r[s + 4]);
 #pragma unroll
-            for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
-            const float x = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
-            const float score = x + __shfl_xor_sync(0xffffffffu, x, 1);
+            for (int s = 0; s < 2; ++s) r2[s] = r4[s] + shfl_xor_f32<4>(r4[s + 2]);
+            const float x = r2[0] + shfl_xor_f32<2>(r2[1]);
+            const float score = x + shfl_xor_f32<1>(x);
             if constexpr (W32_BUTTERFLY) {
                 if (even && vmine) sp[px_head<true>(0, lane)][c1] = score * scale;
             } else {
@@ -222,14 +249,14 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
             const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;
             float r6[6];
 #pragma unroll
-            for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
+            for (int s = 0; s < 6; ++s) r6[s] = r[s] + shfl_xor_f32<8>(r[s + 6]);
             float r3[3];
 #pragma unroll
-            for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
-            const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
-            const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
-            const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
-            const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
+            for (int s = 0; s < 3; ++s) r3[s] = r6[s] + shfl_xor_f32<4>(r6[s + 3]);
+            const float x0 = (h2 ? r3[2] : r3[0]) + shfl_xor_f32<2>(h2 ? r3[0] : r3[2]);
+            const float x1 = r3[1] + shfl_xor_f32<2>(r3[1]);
+            const float o0 = x0 + shfl_xor_f32<1>(x0);
+            const float o1 = x1 + shfl_xor_f32<1>(x1);
             if (even && vmine) {
                 sp[h0][c1] = o0 * scale;
                 if (!h2) sp[h1][c1] = o1 * scale;
@@ -256,7 +283,7 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
     float* const blk = blocks + (((size_t) blockIdx.z * n_kv_heads + kvh) * n_chunks + chunk) * PS_BLK;
     __shared__ __align__(16) int8_t sk[CHUNK][HD];
     __shared__ __align__(16) float sks[CHUNK][NSC];
-    __shared__ float sp[G][CHUNK];
+    __shared__ float sp[G][SP_STRIDE];
     __shared__ long long srow[CHUNK];
     const int n_ids = __ldg(step + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -297,7 +324,7 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
 // codes are one 32-bit load (a warp reads 128 contiguous bytes), its 12 weights three broadcast float4 reads for 48
 // fmaf.  V loads run four cells ahead.  Per (dim, head) the fold and the merge are ps_value_kernel's.
 template <bool W32_BUTTERFLY = false>
-__global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
+__global__ void __launch_bounds__(64, 4) ps_value_d4_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
                                                          const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
                                                          float* __restrict__ attn) {
     constexpr int NT = 64;
@@ -310,7 +337,6 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
     __shared__ float sL[G];
     __shared__ __align__(16) float spt[CHUNK][G];
     __shared__ long long srow[CHUNK];
-    __shared__ int s_masked;
     const int width = __ldg(steps + (size_t) z * kStepCount + kStepWidth);
     const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
     for (int i = t; i < n_act * G; i += NT) {
@@ -332,6 +358,7 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         }
         sL[t] = L;
     }
+    STRATA_HIP_LDS_BARRIER();
     const int d0 = 4 * t, g = d0 / KV_Q8_GROUP;
     float acc[4][G];
 #pragma unroll
@@ -341,66 +368,37 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
     for (int c = 0; c < n_act; ++c) {
         const float* blk = blk0 + (size_t) c * PS_BLK;
         const int n_here = min(CHUNK, width - c * CHUNK);
-        STRATA_HIP_LDS_BARRIER();
-        bool masked = false;
-        if constexpr (W32_BUTTERFLY) {
-            const long long row = __ldg(reinterpret_cast<const long long*>(blk + G * CHUNK) + t);
-            srow[t] = row;
+        if (c > 0) STRATA_HIP_LDS_BARRIER();
+        const long long row = __ldg(reinterpret_cast<const long long*>(blk + G * CHUNK) + t);
+        srow[t] = row;
 #pragma unroll
-            for (int j = 0; j < G * CHUNK / NT; ++j) {
-                const int idx = t + NT * j, h = idx / CHUNK, cell = idx % CHUNK;
-                spt[cell][h] = __ldg(blk + idx);
-            }
-            STRATA_HIP_LDS_BARRIER();
-            masked = __syncthreads_or(t < n_here && row < 0) != 0;
-        } else {
-            if (t == 0) s_masked = 0;
-            STRATA_HIP_LDS_BARRIER();
-            {
-                const long long r = __ldg(reinterpret_cast<const long long*>(blk + G * CHUNK) + t);
-                srow[t] = r;
-                if (t < n_here && r < 0) s_masked = 1;
-            }
-#pragma unroll
-            for (int j = 0; j < G * CHUNK / NT; ++j) {
-                const int idx = t + NT * j, h = idx / CHUNK, cell = idx % CHUNK;
-                spt[cell][h] = __ldg(blk + idx);
-            }
-            STRATA_HIP_LDS_BARRIER();
-            masked = s_masked != 0;
+        for (int j = 0; j < G * CHUNK / NT; ++j) {
+            const int idx = t + NT * j, h = idx / CHUNK, cell = idx % CHUNK;
+            spt[cell][h] = __ldg(blk + idx);
         }
+        const bool masked = __syncthreads_or(t < n_here && row < 0) != 0;
         float a[4][G];
 #pragma unroll
         for (int h = 0; h < G; ++h)
 #pragma unroll
             for (int d = 0; d < 4; ++d) a[d][h] = 0.0f;
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
-            const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
-            const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
-            if constexpr (W32_BUTTERFLY) {
-                const float v[4] = {v0, v1, v2, v3};
-                const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
+            const float v[4] = {
+                (float) (int8_t) (codes & 0xFF) * sc,
+                (float) (int8_t) ((codes >> 8) & 0xFF) * sc,
+                (float) (int8_t) ((codes >> 16) & 0xFF) * sc,
+                (float) (int8_t) (codes >> 24) * sc
+            };
+            const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
 #pragma unroll
-                for (int h = 0; h < G; h += 4) {
-                    const float4 w = w4[h / 4];
+            for (int h = 0; h < G; h += 4) {
+                const float4 w = w4[h >> 2];
 #pragma unroll
-                    for (int d = 0; d < 4; ++d) {
-                        a[d][h]     = fmaf(w.x, v[d], a[d][h]);
-                        a[d][h + 1] = fmaf(w.y, v[d], a[d][h + 1]);
-                        a[d][h + 2] = fmaf(w.z, v[d], a[d][h + 2]);
-                        a[d][h + 3] = fmaf(w.w, v[d], a[d][h + 3]);
-                    }
-                }
-            } else {
-                float ww[G];
-#pragma unroll
-                for (int h = 0; h < G; ++h) ww[h] = spt[cl][h];
-#pragma unroll
-                for (int h = 0; h < G; ++h) {
-                    a[0][h] = fmaf(ww[h], v0, a[0][h]);
-                    a[1][h] = fmaf(ww[h], v1, a[1][h]);
-                    a[2][h] = fmaf(ww[h], v2, a[2][h]);
-                    a[3][h] = fmaf(ww[h], v3, a[3][h]);
+                for (int d = 0; d < 4; ++d) {
+                    a[d][h]     = fmaf(w.x, v[d], a[d][h]);
+                    a[d][h + 1] = fmaf(w.y, v[d], a[d][h + 1]);
+                    a[d][h + 2] = fmaf(w.z, v[d], a[d][h + 2]);
+                    a[d][h + 3] = fmaf(w.w, v[d], a[d][h + 3]);
                 }
             }
         };
@@ -447,7 +445,6 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
             }
         }
     }
-    STRATA_HIP_LDS_BARRIER();
     float* out = attn + ((size_t) z * n_kv_heads + kvh) * G * HD;
 #pragma unroll
     for (int h = 0; h < G; ++h) {
@@ -461,28 +458,28 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
 
 bool sm6x_device() {
 #if defined(__HIPCC__)
-    static int ws[64] = {};
+    static std::atomic<int> ws[64] = {};
     int hdev = 0;
     if (cudaGetDevice(&hdev) != cudaSuccess || hdev < 0 || hdev >= 64) { cudaGetLastError(); return false; }
-    if (ws[hdev] == 0) {
-        int w = 0;
+    int w = ws[hdev].load(std::memory_order_relaxed);
+    if (w == 0) {
         if (cudaDeviceGetAttribute(&w, hipDeviceAttributeWarpSize, hdev) != cudaSuccess) { cudaGetLastError(); return false; }
-        ws[hdev] = w;
+        ws[hdev].store(w, std::memory_order_relaxed);
     }
-    return ws[hdev] == 32;
+    return w == 32;
 #else
-    static int cc[64] = {};
+    static std::atomic<int> cc[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (cc[dev] == 0) {
-        int major = 0;
+    int major = cc[dev].load(std::memory_order_relaxed);
+    if (major == 0) {
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        cc[dev] = major;
+        cc[dev].store(major, std::memory_order_relaxed);
     }
-    return cc[dev] == 6;
+    return major == 6;
 #endif
 }
 
@@ -513,6 +510,8 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     if (max_batch < 1) return false;
     const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
     const int64_t batch = (n_q + n_batches - 1) / n_batches;
+    const char* w32_env = std::getenv("STRATA_QSA_PATTN_W32");
+    const bool w32_butterfly = (w32_env != nullptr && w32_env[0] == '1' && w32_env[1] == '\0');
     for (int64_t t0 = 0; t0 < n_q; t0 += batch) {
         const int64_t nb = n_q - t0 < batch ? n_q - t0 : batch;
         const dim3 g1((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) nb);
@@ -520,10 +519,6 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         const float* qb = q + (size_t) t0 * s.n_head * HD;
         const int32_t* ib = ids + (size_t) t0 * cap;
         const int32_t* sb = steps + (size_t) t0 * kStepCount;
-        static const bool w32_butterfly = [] {
-            const char* v = std::getenv("STRATA_QSA_PATTN_W32");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
-        }();
         if (w32_butterfly) {
             ps_score_x_kernel<1, true><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
                                                                scratch, n_chunks, (int) cap);
@@ -539,9 +534,8 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         // a launch that did not start: say so once, and let the caller run the usual attention over the whole chunk
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed)) {
             std::fprintf(stderr, "strata pattn: launch failed (%s); the usual attention runs instead\n", cudaGetErrorString(e));
         }
         return false;

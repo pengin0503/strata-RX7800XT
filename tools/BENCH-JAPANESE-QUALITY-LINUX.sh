@@ -156,6 +156,43 @@ if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
   exit 1
 fi
 
+resolve_rocm_path() {
+  local cand pkg_dir
+  for cand in "${ROCM_PATH:-}" "/opt/rocm" /opt/rocm-10.2* /opt/rocm-*; do
+    [[ -n "${cand}" && -d "${cand}" ]] || continue
+    if [[ -x "${cand}/bin/rocminfo" || -d "${cand}/lib" ]]; then
+      export ROCM_PATH="${cand}"
+      export PATH="${ROCM_PATH}/bin:${PATH}"
+      export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+      return 0
+    fi
+  done
+  if command -v dpkg-query >/dev/null 2>&1; then
+    pkg_dir="$(dpkg-query -L amdrocm10.2-gfx1101 2>/dev/null | awk '/^\/opt\/rocm[^\/]*\// { split($0, a, "/"); print "/" a[2] "/" a[3]; exit }' || true)"
+    if [[ -n "${pkg_dir}" && -d "${pkg_dir}" ]]; then
+      export ROCM_PATH="${pkg_dir}"
+      export PATH="${ROCM_PATH}/bin:${PATH}"
+      export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+      return 0
+    fi
+  fi
+  return 0
+}
+resolve_rocm_path
+
+cleanup_ja_bench() {
+  local rc=$?
+  local pids
+  pids="$(jobs -pr 2>/dev/null || true)"
+  if [[ -n "${pids}" ]]; then
+    kill -TERM ${pids} 2>/dev/null || true
+  fi
+  return "${rc}"
+}
+trap cleanup_ja_bench EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 MODE="run"
 if [[ "${SELF_TEST}" -eq 1 ]]; then
   MODE="self-test"
@@ -192,6 +229,7 @@ import argparse
 import ast
 import datetime
 import json
+import math
 import os
 import re
 import sys
@@ -624,8 +662,8 @@ def extract_mtp_timings(data: Dict[str, Any]) -> Dict[str, Any]:
     timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
     raw_draft_n = timings.get("draft_n")
     raw_accepted = timings.get("draft_n_accepted")
-    draft_n = int(raw_draft_n) if isinstance(raw_draft_n, (int, float)) else None
-    draft_n_accepted = int(raw_accepted) if isinstance(raw_accepted, (int, float)) else None
+    draft_n = int(raw_draft_n) if (isinstance(raw_draft_n, (int, float)) and not isinstance(raw_draft_n, bool) and math.isfinite(raw_draft_n)) else None
+    draft_n_accepted = int(raw_accepted) if (isinstance(raw_accepted, (int, float)) and not isinstance(raw_accepted, bool) and math.isfinite(raw_accepted)) else None
     accept_rate: Optional[float] = None
     if draft_n is not None and draft_n > 0 and draft_n_accepted is not None:
         accept_rate = round(draft_n_accepted / float(draft_n), 4)
@@ -687,7 +725,7 @@ def call_chat_completion(
     req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
     t0 = time.perf_counter()
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+        raw = resp.read(8 * 1024 * 1024).decode("utf-8", errors="replace")
         http_status = resp.status
     elapsed_s = time.perf_counter() - t0
     data = json.loads(raw)
@@ -704,7 +742,7 @@ def call_chat_completion(
     completion_tokens = usage.get("completion_tokens")
     tok_per_s = (
         round(completion_tokens / elapsed_s, 2)
-        if isinstance(completion_tokens, (int, float)) and elapsed_s > 0
+        if isinstance(completion_tokens, (int, float)) and not isinstance(completion_tokens, bool) and math.isfinite(completion_tokens) and math.isfinite(elapsed_s) and elapsed_s > 0
         else None
     )
 
@@ -759,7 +797,7 @@ def write_reports(report: Dict[str, Any], out_dir: Path) -> Tuple[Path, Path]:
         f"- **MTP Draft Acceptance (`timings.draft_n_accepted / timings.draft_n`)**: "
         + (
             f"`{summary.get('total_draft_n_accepted', 0)}/{summary.get('total_draft_n', 0)}` "
-            f"({summary.get('overall_draft_accept_rate', 0.0) * 100.0:.1f}%)"
+            f"({((summary.get('overall_draft_accept_rate') if summary.get('overall_draft_accept_rate') is not None else 0.0) * 100.0):.1f}%)"
             + (" — **WARNING: 0% MTP acceptance detected (PolyStrata #433)!**" if summary.get("mtp_zero_accept_detected") else "")
             if summary.get("total_draft_n")
             else "not reported by server"
@@ -999,7 +1037,8 @@ def run_self_test() -> int:
     print("  [PASS] fixture 7: unbalanced-fence negative check")
 
     # Fixture 8: Verify JSON + Markdown report writer in temp dir
-    with tempfile.TemporaryDirectory(prefix="bench_ja_selftest_") as tmpdir:
+    tmp_base = "/dev/shm" if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None
+    with tempfile.TemporaryDirectory(prefix="bench_ja_selftest_", dir=tmp_base) as tmpdir:
         dummy_report = {
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "server_url": "http://127.0.0.1:8080/v1",
@@ -1228,16 +1267,29 @@ def main() -> int:
     parser.add_argument("--dry-base", type=float, default=1.75)
     parser.add_argument("--dry-allowed-length", type=int, default=2)
     args = parser.parse_args()
+    for _st in (sys.stdout, sys.stderr):
+        _rcf = getattr(_st, "reconfigure", None)
+        if callable(_rcf):
+            try:
+                _rcf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     if args.dry_multiplier == "":
         args.dry_multiplier = None
     else:
-        args.dry_multiplier = float(args.dry_multiplier)
+        val = float(args.dry_multiplier)
+        if not math.isfinite(val) or val < 0:
+            raise SystemExit(f"Error: invalid --dry-multiplier: {args.dry_multiplier}")
+        args.dry_multiplier = val
 
-    if args.mode == "self-test":
-        return run_self_test()
-    if args.mode == "dry-run":
-        return run_dry_run(args)
-    return run_live_benchmark(args)
+    try:
+        if args.mode == "self-test":
+            return run_self_test()
+        if args.mode == "dry-run":
+            return run_dry_run(args)
+        return run_live_benchmark(args)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

@@ -94,7 +94,8 @@ pub fn holder_from(attempt: Option<std::io::ErrorKind>) -> Holder {
 /// Windows (about 2 s, measured on the owner PC: an 800 ms limit gave TimedOut), so the limit is 4 s; it is paid only when the wanted port could not be bound.
 pub fn holder_of(port: u16) -> Holder {
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    holder_from(match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(4000)) {
+    let timeout_ms = if cfg!(windows) { 4000 } else { 800 };
+    holder_from(match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(timeout_ms)) {
         Ok(_) => None,
         Err(e) => Some(e.kind()),
     })
@@ -129,7 +130,12 @@ pub fn write_fallback(wanted: u16, port: u16) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, fallback_text(wanted, port));
+    let tmp = path.with_file_name(format!("shell-fallback-port.json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, fallback_text(wanted, port)).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// `%41%20b` -> "A b" (a query value from the host). Bad escapes are kept as typed.
@@ -309,13 +315,37 @@ pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {
 }
 
 pub fn macos_launchagent_plist(exe: &str) -> String {
+    let mut escaped = String::with_capacity(exe.len());
+    for ch in exe.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>io.strata.desktop</string>\n  <key>ProgramArguments</key><array><string>{exe}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>io.strata.desktop</string>\n  <key>ProgramArguments</key><array><string>{escaped}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
     )
 }
 
 pub fn linux_desktop_entry(exe: &str) -> String {
-    format!("[Desktop Entry]\nType=Application\nName=Strata\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n")
+    let mut escaped = String::with_capacity(exe.len());
+    for ch in exe.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    format!("[Desktop Entry]\nType=Application\nName=Strata\nExec=\"{escaped}\"\nX-GNOME-Autostart-enabled=true\n")
 }
 
 /// Register or unregister Strata to start when the user logs in.
@@ -353,13 +383,18 @@ pub fn apply_autostart(enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))
             .ok_or_else(|| "HOME is not set".to_string())?;
+        let launch_exe = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_else(|| exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str).to_string());
         let path = base.join("autostart/strata.desktop");
         if enabled {
             if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
-            std::fs::write(&path, linux_desktop_entry(&exe_str)).map_err(|e| e.to_string())
+            std::fs::write(&path, linux_desktop_entry(&launch_exe)).map_err(|e| e.to_string())
         } else {
             let _ = std::fs::remove_file(&path);
             Ok(())
@@ -458,6 +493,9 @@ mod tests {
         assert_eq!(del[0], "delete");
         let plist = macos_launchagent_plist("/Applications/Strata.app/Contents/MacOS/Strata");
         assert!(plist.contains("io.strata.desktop") && plist.contains("<true/>"));
+        let escaped_plist = macos_launchagent_plist("/Users/a&b/<Strata>\n/app");
+        assert!(escaped_plist.contains("/Users/a&amp;b/&lt;Strata&gt;/app"));
+        assert!(!escaped_plist.contains("<Strata>"));
         let desktop = linux_desktop_entry("/usr/bin/strata");
         assert!(desktop.contains("Exec=\"/usr/bin/strata\"") && desktop.contains("X-GNOME-Autostart-enabled=true"));
     }

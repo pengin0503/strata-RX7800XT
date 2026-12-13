@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { currentLanguage, tr } from '../lib/i18n';
+import { currentLanguage, localeTag, tr } from '../lib/i18n';
 import { deliveryFolder, dirOf, fileAction, fileSize, fileTypeLabel, previewOf, rawUrlOf, rootOf, type ActivityGroup, type Deliverable } from '../lib/deliverables';
 import { useChatFolder } from '../lib/chat-folder';
 import type { PreviewArtifact } from '../lib/artifacts';
@@ -14,10 +14,17 @@ import { Icon } from './ui';
 import { groupSentence } from '../lib/group-line';
 
 const problem = (title: string, e: unknown) => pushToast('error', tr(title), plainFailureText(e instanceof Error ? e.message : String(e)).message);
+const safeCount = (n: number) => (Number.isFinite(n) ? n : 0);
+const safeLocaleCount = (n: number) => {
+  const v = safeCount(n);
+  try { return v.toLocaleString(localeTag()); } catch { return String(v); }
+};
 
 /** A line's numbers ("+225 −0") shown as a pair of small figures; the sentence itself stays plain grey. */
 export function Plusminus({ added, removed }: { added: number; removed: number }) {
-  return <span className="pm" aria-label={tr('{0} lines added, {1} removed', [added, removed])}><span className="pm__a">+{added}</span><span className="pm__d">−{removed}</span></span>;
+  const a = safeCount(added);
+  const r = safeCount(removed);
+  return <span className="pm" aria-label={tr('{0} lines added, {1} removed', [a, r])}><span className="pm__a">+{a}</span><span className="pm__d">−{r}</span></span>;
 }
 
 const showOf = (file: { path: string; name: string }, sessionId: string, onPreview: (a: PreviewArtifact) => void, kind?: string) =>
@@ -30,9 +37,14 @@ const showOf = (file: { path: string; name: string }, sessionId: string, onPrevi
 /** One file the assistant made or changed: its type, name and size, and Open (in the file's own app or the browser) with a menu for the other things to do with it, among them Open in sidebar. */
 export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   const more = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [menu, setMenu] = useState(false), [busy, setBusy] = useState(false);
   const run = async (fn: () => Promise<unknown>, failed: string) => { setMenu(false); try { await fn(); } catch (e) { problem(failed, e); } };
-  const openInApp = () => { if (busy) return; setBusy(true); void fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err)).finally(() => setBusy(false)); };
+  const openInApp = () => { if (busy) return; setBusy(true); void fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err)).finally(() => { if (mounted.current) setBusy(false); }); };
   const dir = dirOf(file.path);
   return <div className="fcard" data-kind={file.kind}>
     <span className="fcard__type">{fileTypeLabel(file)}</span>
@@ -54,10 +66,11 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
 /** "Edited N files": each with its lines added and removed, and the total under See all. */
 export function EditedFiles({ files, sessionId, onPreview }: { files: Deliverable[]; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   const [all, setAll] = useState(false);
-  const textual = files.filter(f => f.lines !== null);
-  if (textual.length < 2 || textual.every(f => f.added === 0 && f.removed === 0)) return null;
+  const safeFiles = Array.isArray(files) ? files : [];
+  const textual = safeFiles.filter(f => f.lines !== null);
+  if (textual.length < 2 || textual.every(f => safeCount(f.added) === 0 && safeCount(f.removed) === 0)) return null;
   const shown = all ? textual : textual.slice(0, 3);
-  const added = textual.reduce((n, f) => n + f.added, 0), removed = textual.reduce((n, f) => n + f.removed, 0);
+  const added = textual.reduce((n, f) => n + safeCount(f.added), 0), removed = textual.reduce((n, f) => n + safeCount(f.removed), 0);
   return <div className="edited">
     <div className="edited__head"><b>{tr('Edited {0} files', [textual.length])}</b></div>
     {shown.map(f => { const dir = dirOf(f.path); return <button type="button" className="edited__row" key={f.path} title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={16}/><span className="edited__fname">{f.name}</span>{dir ? <span className="edited__fdir">{dir}</span> : null}<Plusminus added={f.added} removed={f.removed}/></button>; })}
@@ -71,9 +84,10 @@ export function EditedFiles({ files, sessionId, onPreview }: { files: Deliverabl
  */
 export function FilesSummary({ files, answer, sessionId, onPreview }: { files: Deliverable[]; answer: string; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   const [open, setOpen] = useState(false), id = useId(), folder = useChatFolder(sessionId);
-  const delivery = deliveryFolder(files, answer);
-  const rootPath = folder?.path ?? rootOf(files[0]), rootName = folder?.name ?? (rootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? '');
-  const added = files.reduce((n, f) => n + f.added, 0), removed = files.reduce((n, f) => n + f.removed, 0);
+  const safeFiles = Array.isArray(files) ? files : [];
+  const delivery = deliveryFolder(safeFiles, answer ?? '');
+  const rootPath = folder?.path ?? (safeFiles[0] ? rootOf(safeFiles[0]) : ''), rootName = folder?.name ?? (rootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? '');
+  const added = safeFiles.reduce((n, f) => n + safeCount(f.added), 0), removed = safeFiles.reduce((n, f) => n + safeCount(f.removed), 0);
   const openFolder = (path: string) => void fileAction.open(sessionId, path, 'app').catch(err => problem('The folder was not opened', err));
   const places: { key: string; label: string; name: string; full: string; open: string }[] = [];
   if (delivery) places.push({ key: 'delivered', label: 'Delivered to', name: delivery, full: rootPath ? `${rootPath}/${delivery}` : delivery, open: delivery });
@@ -84,9 +98,9 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
       <button type="button" className="fsum__open" aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{tr("Open")}</button>
     </li>)}</ul> : null}
     <button type="button" className="fsum__toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(v => !v)}>
-      <Icon name="chevron" size={14} className="fsum__chev"/><span>{tr('{0} files', [files.length.toLocaleString()])}</span>{added || removed ? <Plusminus added={added} removed={removed}/> : null}
+      <Icon name="chevron" size={14} className="fsum__chev"/><span>{tr('{0} files', [safeLocaleCount(safeFiles.length)])}</span>{added || removed ? <Plusminus added={added} removed={removed}/> : null}
     </button>
-    {open ? <ul className="fsum__list" id={id}>{files.map(f => { const dir = dirOf(f.path); return <li key={f.path}>
+    {open ? <ul className="fsum__list" id={id}>{safeFiles.map(f => { const dir = dirOf(f.path); return <li key={f.path}>
       <button type="button" className="fsum__file" title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}>
         <span className="fsum__type">{fileTypeLabel(f)}</span><span className="fsum__fname">{f.name}</span>{dir ? <span className="fsum__dir">{dir}</span> : null}<span className="fsum__size">{fileSize(f.size)}</span>
       </button>
@@ -100,7 +114,7 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
  */
 export function SkillsUsed({ skills }: { skills: { name: string; description: string }[] }) {
   const [open, setOpen] = useState(false);
-  if (!skills.length) return null;
+  if (!Array.isArray(skills) || !skills.length) return null;
   const names = skills.map(s => s.name).join(', ');
   return <div className="act" data-open={open || undefined}>
     <button type="button" className="act__line" aria-expanded={open} onClick={() => setOpen(v => !v)}>
@@ -132,8 +146,8 @@ export function polishEnglishActivity(text: string, uniqueFileCount = 0): string
 
 /** Compact live strip of files created or updated while a multi-step turn is still running, so the person can preview immediately. */
 export function WorkingFiles({ files, sessionId, onPreview }: { files: Deliverable[]; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
-  if (!files.length) return null;
-  const recent = [...files].sort((a, b) => (b.order ?? 0) - (a.order ?? 0)).slice(0, 3);
+  if (!Array.isArray(files) || !files.length) return null;
+  const recent = [...files].sort((a, b) => safeCount(b.order ?? 0) - safeCount(a.order ?? 0)).slice(0, 3);
   return (
     <div className="working-files" role="region" aria-label={tr("Files")}>
       {recent.map(f => (
@@ -158,26 +172,35 @@ export function WorkingFiles({ files, sessionId, onPreview }: { files: Deliverab
 /** A run of tool use between two pieces of text, as one quiet line: "Ran 2 commands, read monitor.png", with a thumbnail when it touched a picture or browser. */
 export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityGroup; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   const [open, setOpen] = useState(false);
-  const picture = group.files.find(f => f.kind === 'image');
-  const isBrowserGroup = /\bbrowser\b/i.test(group.line);
+  const groupFiles = Array.isArray(group?.files) ? group.files : [];
+  const groupLine = typeof group?.line === 'string' ? group.line : '';
+  const picture = groupFiles.find(f => f.kind === 'image');
+  const isBrowserGroup = /\bbrowser\b/i.test(groupLine);
   const browserView = useBrowserView(isBrowserGroup && sessionId ? sessionId : undefined);
   const liveBrowserFrame = isBrowserGroup && browserView?.frame ? (browserView.frame.startsWith('data:') ? browserView.frame : `data:image/jpeg;base64,${browserView.frame}`) : null;
   const pinnedFrameRef = useRef<string | null>(null);
+  const pinnedSessionRef = useRef(sessionId);
+  if (pinnedSessionRef.current !== sessionId) {
+    pinnedSessionRef.current = sessionId;
+    pinnedFrameRef.current = null;
+  }
   if (liveBrowserFrame && (!group.closed || !pinnedFrameRef.current)) {
     pinnedFrameRef.current = liveBrowserFrame;
   }
   const browserFrame = isBrowserGroup ? (group.closed ? (pinnedFrameRef.current ?? liveBrowserFrame) : liveBrowserFrame) : null;
   // The host's sentence may end with the numbers ("… +225 −0"): they are drawn as figures instead.
-  const sentence = polishEnglishActivity(groupSentence(group.line.replace(/\s*\+\d+\s*[−-]\s*\d+\s*$/, '')), group.files.length);
+  const sentence = polishEnglishActivity(groupSentence(groupLine.replace(/\s*\+\d+\s*[−-]\s*\d+\s*$/, '')), groupFiles.length);
   // While the run is open this is the live step: the host's own words for it when it sends them, else the line it already had.
   const live = !group.closed;
-  const singleFile = group.files.length === 1 ? group.files[0] : null;
+  const singleFile = groupFiles.length === 1 ? groupFiles[0] : null;
+  const liveBytes = typeof group.live?.bytes === 'number' && Number.isFinite(group.live.bytes) && group.live.bytes > 0 ? group.live.bytes : 0;
+  const liveLines = typeof group.live?.lines === 'number' && Number.isFinite(group.live.lines) && group.live.lines > 1 ? group.live.lines : 0;
   return <><div className="act" data-open={(open && !singleFile) || undefined} data-live={live || undefined}>
     <button
       type="button"
       className="act__line"
       aria-expanded={singleFile ? undefined : open}
-      disabled={!group.files.length}
+      disabled={!groupFiles.length}
       onClick={() => {
         if (singleFile) void showOf(singleFile, sessionId, onPreview, singleFile.kind);
         else setOpen(v => !v);
@@ -190,28 +213,39 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
           <span className="act__fname">{singleFile.name}</span>
         </span>
       ) : null}
-      {live && group.live?.bytes ? <span className="act__meta">{draftSize(group.live.bytes)}{group.live.lines && group.live.lines > 1 ? <> {"\u00B7"} {tr("{0} lines", [group.live.lines])}</> : null}</span> : null}
+      {live && liveBytes ? <span className="act__meta">{draftSize(liveBytes)}{liveLines ? <> {"\u00B7"} {tr("{0} lines", [liveLines])}</> : null}</span> : null}
       {group.added || group.removed ? <Plusminus added={group.added} removed={group.removed}/> : null}
-      {group.files.length > 1 ? <Icon name="chevron" size={14} className="act__chev"/> : null}
+      {groupFiles.length > 1 ? <Icon name="chevron" size={14} className="act__chev"/> : null}
       {!group.closed ? <span className="act__live" aria-hidden="true"/> : null}
     </button>
     {picture ? <img className="act__thumb" src={rawUrlOf(sessionId, picture.path)} alt="" loading="lazy" onClick={() => void showOf(picture, sessionId, onPreview)}/> : null}
     {!picture && browserFrame ? <img className="act__thumb" src={browserFrame} alt="" loading="lazy" onClick={() => onPreview({ id: browserTabId(sessionId), kind: 'image', title: browserView?.title || tr('Live Browser'), url: browserFrame, at: Date.now() })}/> : null}
-    {open && !singleFile ? <ul className="act__files">{group.files.map(f => { const dir = dirOf(f.path); return <li key={f.path}><button type="button" title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={14}/><span className="act__fname">{f.name}</span>{dir ? <span className="act__fdir">{dir}</span> : null}{f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}</button></li>; })}</ul> : null}
+    {open && !singleFile ? <ul className="act__files">{groupFiles.map(f => { const dir = dirOf(f.path); return <li key={f.path}><button type="button" title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={14}/><span className="act__fname">{f.name}</span>{dir ? <span className="act__fdir">{dir}</span> : null}{f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}</button></li>; })}</ul> : null}
   </div>
     {live && group.live?.output ? <p className="act__output" title={group.live.output}>{group.live.output}</p> : null}
-    {live && group.live?.tail !== undefined ? <div className="act__tail" aria-hidden="true">{group.live.tail.split('\n').filter(Boolean).map((line, i) => <span key={i}>{line}</span>)}</div> : null}
+    {live && typeof group.live?.tail === 'string' ? <div className="act__tail" aria-hidden="true">{group.live.tail.split('\n').filter(Boolean).map((line, i) => <span key={i}>{line}</span>)}</div> : null}
   </>;
 }
 
 /** The value, at most every `ms` (a file arrives about five times a second; the eye needs two). A cleared value is shown at once. */
 function useThrottled<T>(value: T, ms: number, cleared: (v: T) => boolean): T {
   const [shown, setShown] = useState(value), last = useRef(0), timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mounted = useRef(true);
+  const clearedRef = useRef(cleared);
+  clearedRef.current = cleared;
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(timer.current);
+    };
+  }, []);
   useEffect(() => {
     clearTimeout(timer.current);
-    if (cleared(value)) { setShown(value); return; }
-    const wait = Math.max(0, last.current + ms - Date.now());
-    timer.current = setTimeout(() => { last.current = Date.now(); setShown(value); }, wait);
+    if (clearedRef.current(value)) { last.current = 0; setShown(value); return; }
+    const safeMs = Number.isFinite(ms) && ms >= 0 ? ms : 0;
+    const wait = Math.max(0, last.current + safeMs - Date.now());
+    timer.current = setTimeout(() => { last.current = Date.now(); if (mounted.current) setShown(value); }, wait);
     return () => clearTimeout(timer.current);
   }, [value, ms]);
   return shown;

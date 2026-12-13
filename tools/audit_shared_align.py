@@ -140,7 +140,10 @@ def collect_target_files(paths: Sequence[Path], *, tier0_only: bool = False) -> 
         for f in candidates:
             if tier0_only and f.name not in tier0_set:
                 continue
-            rp = f.resolve()
+            try:
+                rp = f.resolve()
+            except OSError:
+                rp = f
             if rp not in seen:
                 seen.add(rp)
                 collected.append(f)
@@ -151,7 +154,10 @@ def audit_paths(paths: Sequence[Path], *, tier0_only: bool = False) -> dict[str,
     files = collect_target_files(paths, tier0_only=tier0_only)
     all_findings: list[SharedAlignFinding] = []
     for f in files:
-        text = f.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
         all_findings.extend(audit_source_text(text, filename=str(f)))
     counts = {"P0": 0, "P1": 0, "P2": 0}
     for item in all_findings:
@@ -174,7 +180,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     report = audit_paths(args.paths, tier0_only=args.tier0)
     if args.as_json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(f"Scanned {report['files_scanned']} files | P0={report['counts']['P0']} P1={report['counts']['P1']} P2={report['counts']['P2']}")
         for item in report["findings"]:

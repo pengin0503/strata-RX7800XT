@@ -10,6 +10,10 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__F16C__) || (defined(_MSC_VER) && (defined(__AVX2__) || defined(__AVX512F__)))
+#include <immintrin.h>
+#endif
+
 namespace strata::kernels::cpu::tq_detail {
 
 inline constexpr uint32_t kTqStateMask = 0x7fffu;
@@ -98,6 +102,9 @@ inline void tq_states_tqp_fast(const uint8_t* qs, uint32_t* st) {
 
 /// fp16 bits -> float, exact (the block scales and the Q8_0 activation scales).
 inline float tq_half_to_float(uint16_t h) {
+#if defined(__F16C__) || (defined(_MSC_VER) && (defined(__AVX2__) || defined(__AVX512F__)))
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
+#else
     const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1fu, man = h & 0x3ffu, bits;
     if (exp == 0x1fu) {
@@ -113,6 +120,7 @@ inline float tq_half_to_float(uint16_t h) {
     float f;
     std::memcpy(&f, &bits, 4);
     return f;
+#endif
 }
 
 inline uint16_t tq_ld16(const uint8_t* p) {

@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import struct
+import tempfile
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -61,7 +63,7 @@ def _is_jis_x0213(ch: str) -> bool:
     try:
         ch.encode("euc_jis_2004")
         return True
-    except UnicodeEncodeError:
+    except (UnicodeEncodeError, LookupError):
         return False
 
 
@@ -89,10 +91,10 @@ def load_tokens_and_banned(tokenizer_path: Path, keep_hangul: bool = False) -> T
     tok_data = json.loads(tokenizer_path.read_text(encoding="utf-8"))
     tokens = [""] * N_VOCAB
     for tok, tid in tok_data["model"]["vocab"].items():
-        if tid < N_VOCAB:
+        if 0 <= tid < N_VOCAB:
             tokens[tid] = tok
     for t in tok_data.get("added_tokens", []):
-        if t["id"] < N_VOCAB:
+        if 0 <= t["id"] < N_VOCAB:
             tokens[t["id"]] = t["content"]
 
     u2b = _gpt2_byte_decoder()
@@ -137,10 +139,17 @@ def quantize_chunk_q8_0(bf16_u16: np.ndarray) -> bytes:
     """Exact GGML Q8_0 quantization: (rows, n_embd) BF16 uint16 -> [fp16 d, int8 qs[32]] blocks."""
     f32 = (bf16_u16.astype(np.uint32) << 16).view(np.float32)
     rows, cols = f32.shape
+    if cols % BLK_EL != 0:
+        raise ValueError(f"Column count ({cols}) must be a multiple of {BLK_EL}")
+    if not np.isfinite(f32).all():
+        raise ValueError("Non-finite (NaN/Inf) BF16 weight values detected in chunk")
     blocks = f32.reshape(rows, cols // BLK_EL, BLK_EL)
     amax = np.max(np.abs(blocks), axis=-1)
     d_f32 = amax / 127.0
-    d_f16 = d_f32.astype(np.float16)
+    with np.errstate(over="ignore", invalid="ignore"):
+        d_f16 = d_f32.astype(np.float16)
+    if not np.isfinite(d_f16).all():
+        raise ValueError("BF16 weight scale overflows FP16 range in Q8_0 block")
     inv_d = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 != 0.0)
     qs = np.clip(np.rint(blocks * inv_d[..., None]), -127, 127).astype(np.int8)
 
@@ -202,8 +211,8 @@ def main() -> None:
         return
 
     tokens, banned = load_tokens_and_banned(a.tokenizer, keep_hangul=a.keep_hangul)
-    if not a.keep_hangul:
-        assert len(banned) == 28428, f"Expected 28428 banned IDs, got {len(banned)}"
+    if not a.keep_hangul and len(banned) != 28428:
+        raise ValueError(f"Expected 28428 banned IDs, got {len(banned)}")
     print(f"Suppressed rows: {len(banned)} / {N_VOCAB} (kept: {N_VOCAB - len(banned)})")
 
     kvs = [
@@ -234,23 +243,41 @@ def main() -> None:
 
     zero_row = bytes(ROW_BYTES)
     chunk_rows = 4096
-    with a.bf16.open("rb") as fin, a.out.open("wb") as fout:
-        fout.write(header)
-        for start in range(0, N_VOCAB, chunk_rows):
-            n = min(chunk_rows, N_VOCAB - start)
-            raw = fin.read(n * N_EMBD * 2)
-            assert len(raw) == n * N_EMBD * 2, "Truncated BF16 input"
-            arr = np.frombuffer(raw, dtype="<u2").reshape(n, N_EMBD)
-            qbytes = bytearray(quantize_chunk_q8_0(arr))
-            for local_i in range(n):
-                if (start + local_i) in banned:
-                    off = local_i * ROW_BYTES
-                    qbytes[off : off + ROW_BYTES] = zero_row
-            fout.write(qbytes)
-
     expected_size = data_start + N_VOCAB * ROW_BYTES
-    actual_size = a.out.stat().st_size
-    assert actual_size == expected_size, f"Size mismatch: {actual_size} != {expected_size}"
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with a.bf16.open("rb") as fin, tempfile.NamedTemporaryFile(
+            "wb", dir=str(a.out.parent), prefix=".ja_head_", suffix=".gguf.tmp", delete=False
+        ) as fout:
+            tmp_path = fout.name
+            fout.write(header)
+            for start in range(0, N_VOCAB, chunk_rows):
+                n = min(chunk_rows, N_VOCAB - start)
+                raw = fin.read(n * N_EMBD * 2)
+                if len(raw) != n * N_EMBD * 2:
+                    raise ValueError(f"Truncated BF16 input at row {start}: expected {n * N_EMBD * 2} bytes, got {len(raw)}")
+                arr = np.frombuffer(raw, dtype="<u2").reshape(n, N_EMBD)
+                qbytes = bytearray(quantize_chunk_q8_0(arr))
+                for local_i in range(n):
+                    if (start + local_i) in banned:
+                        off = local_i * ROW_BYTES
+                        qbytes[off : off + ROW_BYTES] = zero_row
+                fout.write(qbytes)
+            fout.flush()
+            os.fsync(fout.fileno())
+        actual_size = os.stat(tmp_path).st_size
+        if actual_size != expected_size:
+            raise RuntimeError(f"Size mismatch: {actual_size} != {expected_size}")
+        os.replace(tmp_path, a.out)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
     print(f"Built & verified: {a.out} ({actual_size:,} bytes = {actual_size / (1024**2):.2f} MiB)")
 
 

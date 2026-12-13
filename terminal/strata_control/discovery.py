@@ -23,7 +23,9 @@ The data folder (models, packs, mtp) is found the same way: the person's own set
 from __future__ import annotations
 
 import json
+import math
 import os
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -197,15 +199,16 @@ def places(*, here: Path | None = None, explicit: str | os.PathLike | None = Non
     seen: set[str] = set()
     for path, source in cands:
         try:
-            key = os.path.normcase(str(path.resolve()))
+            resolved = path.resolve()
         except OSError:
-            key = os.path.normcase(str(path))
+            resolved = path
+        key = os.path.normcase(str(resolved))
         if key in seen:
             continue
         seen.add(key)
         n = len(config_files(path))
         if n:
-            out.append(Place(path if source == "here" else (path.resolve() if path.exists() else path), source, n))
+            out.append(Place(path if source == "here" else (resolved if path.exists() else path), source, n))
     return out
 
 
@@ -229,7 +232,7 @@ def _data_dir_entry(file: Path) -> tuple[str, float] | None:
     if not isinstance(folder, str) or not folder:
         return None
     at = data.get("data_dir_at")
-    if isinstance(at, bool) or not isinstance(at, (int, float)) or at <= 0:
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at) or at <= 0:
         try:
             at = file.stat().st_mtime
         except OSError:
@@ -243,15 +246,26 @@ def _same(a: str, b: str) -> bool:
 
 def _write_data_dir(file: Path, folder: str, at: float) -> bool:
     """Merge the data folder and its time into a settings file (atomic). False when the disk refuses; never raises."""
+    temp: Path | None = None
     try:
         current = _read_json(file)
         current["data_dir"], current["data_dir_at"] = folder, at
         file.parent.mkdir(parents=True, exist_ok=True)
-        temp = file.with_name(f"{file.name}.{os.getpid()}.tmp")
-        temp.write_text(json.dumps(current, indent=1), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=file.parent,
+                                         prefix=f".{file.name}.", suffix=".tmp", delete=False) as fh:
+            temp = Path(fh.name)
+            fh.write(json.dumps(current, indent=1))
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(temp, file)
+        temp = None
         return True
     except OSError:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
 
 
@@ -359,15 +373,18 @@ class Missing:
 
 def _mtp_ready(path: Path) -> bool:
     """--mtp names the ``rt`` folder; it is usable when its experts file is there."""
-    return (path / "experts.bin").exists() or (path.is_file() and path.exists())
+    try:
+        return (path / "experts.bin").exists() or path.is_file()
+    except OSError:
+        return False
 
 
 def footprint(cfg: dict, config: Path | None = None) -> Footprint:
     args = [str(a) for a in cfg.get("args") or []]
     fp = Footprint(config=config)
-    for flag in ("--native", "--model", "--gguf", "--ple-gguf"):
+    for flag in ("--native", "--model", "--gguf"):
         v = _flag_value(args, flag)
-        if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights and flag != "--ple-gguf":
+        if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights:
             fp.weights.append(Path(v))
     if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop"):
         for flag in ("--native", "--engram"):
@@ -545,13 +562,44 @@ def prepared_beside(gguf: Path, data_dirs: Iterable[str | os.PathLike[str] | Non
     return out
 
 
+def config_backends(cfg: dict) -> tuple[str, ...]:
+    """Compute backend(s) referenced by a run config ("hip", "cuda", "sycl", "metal"), for heterogeneous multi-GPU awareness."""
+    if not isinstance(cfg, dict):
+        return ()
+    found: list[str] = []
+    def _add(raw: str | None) -> None:
+        low = str(raw or "").strip().lower()
+        mapped = ("hip" if low.startswith(("hip", "rocm", "amd")) else
+                  "cuda" if low.startswith(("cuda", "nvidia")) else
+                  "sycl" if low.startswith(("sycl", "intel")) else
+                  "metal" if low.startswith(("metal", "apple")) else None)
+        if mapped and mapped not in found:
+            found.append(mapped)
+    def _env_active(mapping: dict, key: str) -> bool:
+        if key not in mapping or mapping[key] is None:
+            return False
+        val = str(mapping[key]).strip().lower()
+        return val not in ("", "-1", "none", "nodevfiles")
+    _add(cfg.get("backend"))
+    _add(cfg.get("engine_backend"))
+    args = [str(a) for a in cfg.get("args") or []]
+    _add(_flag_value(args, "--backend"))
+    env = cfg.get("env")
+    if isinstance(env, dict):
+        if any(_env_active(env, k) for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION")):
+            _add("hip")
+        if _env_active(env, "CUDA_VISIBLE_DEVICES"):
+            _add("cuda")
+    return tuple(found)
+
+
 def run_config_for(gguf: Path, install_places: list[Place]) -> Path | None:
-    """The run config in any known install folder that names this GGUF file (the model is already set up, with its own choices)."""
+    """The run config in any known install folder that names this GGUF or .strata model file (already set up, with its own choices)."""
     want = os.path.normcase(str(Path(gguf)))
     for place in install_places:
         for cfg_path in config_files(place.path):
             data = _read_json(cfg_path)
             args = [str(a) for a in data.get("args") or []]
-            if any(os.path.normcase(a) == want for a in args if a.lower().endswith(".gguf")):
+            if any(os.path.normcase(a) == want for a in args if a.lower().endswith((".gguf", ".strata"))):
                 return cfg_path
     return None

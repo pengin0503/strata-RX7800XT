@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { tr, localeTag } from '../lib/i18n';
 import { api } from '../lib/client';
 import { go, answerChatTool, continueChatInNewChat, continueTaskInNewChat, dismissChat, selectSession, stopChat, stopLoop } from '../lib/store';
@@ -42,35 +42,54 @@ const ACTION: Record<BoardAction, { label: string; icon?: IconName }> = {
 /* ------------------------------------------------------------------ words */
 
 /** "every 10 min": short enough for a card; whole hours keep the loop's own words ("every hour"). */
-const everyShort = (ms: number) => (ms % 3_600_000 === 0 || ms < 60_000 ? loopEvery(ms) : tr('every {0} min', [Math.round(ms / 60_000)]));
+const everyShort = (ms: number) => (!Number.isFinite(ms) || ms <= 0 ? loopEvery(0) : ms % 3_600_000 === 0 || ms < 60_000 ? loopEvery(ms) : tr('every {0} min', [Math.round(ms / 60_000)]));
 
 const span = (ms: number) => {
+  if (!Number.isFinite(ms)) return tr('under 1 min');
   const min = Math.floor(ms / 60_000);
   if (min < 1) return tr('under 1 min');
   if (min < 60) return tr('{0} min', [min]);
   if (min < 48 * 60) return tr('{0} h', [Math.floor(min / 60)]);
   return tr('{0} d', [Math.floor(min / 1440)]);
 };
-const ago = (ms: number) => (ms < 60_000 ? tr('just now') : tr('{0} ago', [span(ms)]));
-const clock = (at: number) => new Date(at).toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' });
+const ago = (ms: number) => (!Number.isFinite(ms) || ms < 60_000 ? tr('just now') : tr('{0} ago', [span(ms)]));
+const clock = (at: number) => {
+  if (!Number.isFinite(at)) return '';
+  const d = new Date(at);
+  if (!Number.isFinite(d.getTime())) return '';
+  try {
+    return d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+};
 /** "today 07:00", "yesterday", "Mon 07:00" for a day that has a time on it. */
 function day(at: number, now: number) {
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return '';
   const d = new Date(at), n = new Date(now);
+  if (!Number.isFinite(d.getTime()) || !Number.isFinite(n.getTime())) return '';
   const midnight = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((midnight(n) - midnight(d)) / 86_400_000);
   if (days === 0) return tr('today {0}', [clock(at)]);
-  if (days < 0) return `${d.toLocaleDateString(localeTag(), { weekday: 'short', day: 'numeric', month: 'short' })} · ${clock(at)}`;
-  if (days === 1) return tr('yesterday');
-  return d.toLocaleDateString(localeTag(), { weekday: 'short', day: 'numeric', month: 'short' });
+  try {
+    if (days < 0) return `${d.toLocaleDateString(localeTag(), { weekday: 'short', day: 'numeric', month: 'short' })} · ${clock(at)}`;
+    if (days === 1) return tr('yesterday');
+    return d.toLocaleDateString(localeTag(), { weekday: 'short', day: 'numeric', month: 'short' });
+  } catch {
+    return days === 1 ? tr('yesterday') : '';
+  }
 }
 
 export function cardTime(card: BoardCard, now: number): string {
+  const safeNow = Number.isFinite(now) ? now : Date.now();
+  const safeAt = Number.isFinite(card.at) ? card.at : NaN;
+  const elapsedMs = Number.isFinite(safeAt) ? Math.max(0, safeNow - safeAt) : NaN;
   switch (card.timeKind) {
-    case 'started': return tr('started {0}', [ago(now - card.at)]);
-    case 'waiting': return tr('waiting {0}', [span(now - card.at)]);
-    case 'next': return card.nextAt && card.nextAt > now ? tr('next in {0}', [span(card.nextAt - now)]) : tr('answering now');
-    case 'stopped': return tr('stopped {0}', [now - card.at < 86_400_000 ? clock(card.at) : day(card.at, now)]);
-    default: return card.source === 'task' ? day(card.at, now) : now - card.at < 86_400_000 ? ago(now - card.at) : day(card.at, now);
+    case 'started': return tr('started {0}', [ago(elapsedMs)]);
+    case 'waiting': return tr('waiting {0}', [span(elapsedMs)]);
+    case 'next': return typeof card.nextAt === 'number' && Number.isFinite(card.nextAt) && card.nextAt > safeNow ? tr('next in {0}', [span(card.nextAt - safeNow)]) : tr('answering now');
+    case 'stopped': return Number.isFinite(safeAt) ? tr('stopped {0}', [elapsedMs < 86_400_000 ? clock(safeAt) : day(safeAt, safeNow)]) : '';
+    default: return !Number.isFinite(safeAt) ? '' : card.source === 'task' ? day(safeAt, safeNow) : elapsedMs < 86_400_000 ? ago(elapsedMs) : day(safeAt, safeNow);
   }
 }
 
@@ -78,7 +97,8 @@ function unwrapJsonError(detail: string): string {
   const trimmed = detail.trim();
   if (!trimmed.startsWith('{')) return detail;
   try {
-    const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
+    const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return detail;
     if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
     if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
   } catch { }
@@ -110,7 +130,8 @@ function ReasonText({ reason }: { reason: BoardReason }) {
 /* ------------------------------------------------------------------- card */
 
 function Card({ card, now, busy, canRun, run, openMenu, onDeleteTask }: { card: BoardCard; now: number; busy: boolean; canRun: boolean; run: (card: BoardCard, action: BoardAction) => void; openMenu: (card: BoardCard, anchor: HTMLElement) => void; onDeleteTask?: (taskId: string) => void }) {
-  const titleId = `bcard-${card.key.replace(/[^a-z0-9]+/gi, '-')}`;
+  const titleId = `bcard-${(card.key ?? '').replace(/[^a-z0-9]+/gi, '-')}`;
+  const menuItems = card.menu ?? [];
   const source = card.source === 'task' ? <><Icon name="clock" size={14}/>{tr('Scheduled task')}</> : card.source === 'chat' ? <><Icon name="chat" size={14}/>{tr('Chat')}</> : <><Icon name="refresh" size={14}/>{tr('Loop · {0}', [everyShort(card.everyMs ?? 0)])}</>;
   const where = card.folder || card.meta ? <div className="bcard__where">{card.folder ? <><Icon name="folder" size={14}/>{card.folder}</> : null}{card.folder && card.meta ? ' · ' : ''}{card.meta ? tr(card.meta.text, card.meta.params) : null}</div> : null;
   const button = (action: BoardAction, variant: 'primary' | 'secondary' | 'ghost') => {
@@ -132,11 +153,11 @@ function Card({ card, now, busy, canRun, run, openMenu, onDeleteTask }: { card: 
       : iconFor('dismiss')}</>;
   } else {
     const variant = card.column === 'attention' ? 'primary' : 'secondary';
-    const hasMenu = card.menu.length > 1 || (canDeleteTask && card.menu.length >= 1);
+    const hasMenu = menuItems.length > 1 || (canDeleteTask && menuItems.length >= 1);
     actions = <>{button(card.primary, variant)}<span className="spacer"/>
       {hasMenu
         ? <button type="button" className="st-btn st-btn--icon" aria-haspopup="menu" aria-label={tr('More actions for {0}', [card.title])} title={tr('More actions')} disabled={busy} onClick={e => openMenu(card, e.currentTarget)}><Icon name="ellipsis" size={19}/></button>
-        : card.menu.length === 1 ? iconFor(card.menu[0]) : canDeleteTask ? <IconBtn name="trash" title={tr('Delete {0}', [card.title])} disabled={busy} onClick={() => onDeleteTask(card.id)}/> : null}</>;
+        : menuItems.length === 1 ? iconFor(menuItems[0]) : canDeleteTask ? <IconBtn name="trash" title={tr('Delete {0}', [card.title])} disabled={busy} onClick={() => onDeleteTask(card.id)}/> : null}</>;
   }
 
   return <article className="bcard" aria-labelledby={titleId} data-source={card.source}>
@@ -156,14 +177,19 @@ export function TaskBoard({ query, canRun, onViewResult, onDeleteTask }: { query
   const { board, ready, tasks } = useBoard();
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<{ card: BoardCard; anchor: HTMLElement } | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const now = Date.now();
-  const q = query.trim().toLowerCase();
-  const shown = (list: BoardCard[]) => (q ? list.filter(c => `${c.title} ${c.line ?? ''} ${c.folder ?? ''}`.toLowerCase().includes(q)) : list);
+  const q = (query ?? '').trim().toLowerCase();
+  const shown = (list: BoardCard[]) => (q ? list.filter(c => `${c.title ?? ''} ${c.line ?? ''} ${c.folder ?? ''}`.toLowerCase().includes(q)) : list);
   const guard = useRef(new Set<string>());
 
   async function run(card: BoardCard, action: BoardAction) {
     if (guard.current.has(card.key)) return;
-    const task = card.source === 'task' ? tasks.find(t => t.id === card.id) : undefined;
+    const task = card.source === 'task' ? (tasks ?? []).find(t => t.id === card.id) : undefined;
     const local = () => {
       if (action === 'open-chat') { selectSession(card.id); go('chat', card.id); }
       else if (action === 'open-task') go('tasks', card.id);
@@ -188,19 +214,19 @@ export function TaskBoard({ query, canRun, onViewResult, onDeleteTask }: { query
       pushToast('error', 'That did not work', e instanceof Error ? e.message : String(e));
     } finally {
       guard.current.delete(card.key);
-      setBusy(b => ({ ...b, [card.key]: false }));
+      if (mountedRef.current) setBusy(b => ({ ...b, [card.key]: false }));
       refreshBoard();
     }
   }
 
   const openMenu = (card: BoardCard, anchor: HTMLElement) => setMenu(m => (m?.card.key === card.key ? null : { card, anchor }));
-  const total = Object.values(board.columns).reduce((n, c) => n + c.length, 0);
+  const total = Object.values(board?.columns ?? {}).reduce((n, c) => n + (Array.isArray(c) ? c.length : 0), 0);
 
   return <div className="board-wrap">
-    <p className="sr-only" role="status" aria-live="polite">{board.need ? tr('{0} need your attention', [board.need]) : tr('Nothing needs you right now.')}</p>
+    <p className="sr-only" role="status" aria-live="polite">{board?.need ? tr('{0} need your attention', [board.need]) : tr('Nothing needs you right now.')}</p>
     <div className="board">
       {COLUMNS.map(col => {
-        const cards = shown(board.columns[col.id]);
+        const cards = shown(board?.columns?.[col.id] ?? []);
         const headId = `bcol-${col.id}`;
         return <section key={col.id} className={`bcol bcol--${col.id}`} data-tone={col.tone} aria-labelledby={headId}>
           <div className="bcol__head"><span className="bcol__dot" aria-hidden="true"/><h2 className="bcol__name" id={headId}>{tr(col.name)}</h2><span className="bcol__count" aria-label={tr('{0} cards', [cards.length])}>{cards.length}</span></div>
@@ -211,7 +237,7 @@ export function TaskBoard({ query, canRun, onViewResult, onDeleteTask }: { query
       })}
     </div>
     {menu ? <FloatingMenu anchor={menu.anchor} title={tr('More actions for {0}', [menu.card.title])} width={230} onClose={() => setMenu(null)}>
-      {menu.card.menu.map(action => <div key={action}>{action === 'dismiss' && menu.card.menu.length > 1 ? <hr className="board-menu-sep"/> : null}<button type="button" role="menuitem" className="menu__item" onClick={() => { const card = menu.card; setMenu(null); void run(card, action); }}><Icon name={ACTION[action].icon ?? 'x'}/>{tr(ACTION[action].label)}</button></div>)}
+      {(menu.card.menu ?? []).map(action => <div key={action}>{action === 'dismiss' && (menu.card.menu ?? []).length > 1 ? <hr className="board-menu-sep"/> : null}<button type="button" role="menuitem" className="menu__item" onClick={() => { const card = menu.card; setMenu(null); void run(card, action); }}><Icon name={ACTION[action].icon ?? 'x'}/>{tr(ACTION[action].label)}</button></div>)}
       {menu.card.source === 'task' && !menu.card.busy && onDeleteTask ? <><hr className="board-menu-sep"/><button type="button" role="menuitem" className="menu__item menu__item--danger" onClick={() => { const id = menu.card.id; setMenu(null); onDeleteTask(id); }}><Icon name="trash"/>{tr('Remove task')}</button></> : null}
     </FloatingMenu> : null}
   </div>;

@@ -8,15 +8,15 @@
  *
  * Writes carry the revision the editor read: a save over a file another window changed since is refused (409), never merged silently.
  */
-import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 /** The Harness plugin's own limit (preset.mjs: agent-instructions maxBytes 65536); the editor keeps to it so agent mode reads all of it. */
 export const RULES_MAX_BYTES = 65536;
 
 export class RulesError extends Error {
-  constructor(message, status, code) { super(message); this.status = status; this.code = code; }
+  constructor(message, status, code) { super(message); this.name = 'RulesError'; this.status = status; this.code = code; }
 }
 
 const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
@@ -24,16 +24,17 @@ const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex
 export function rulesFile(dataDir) { return join(dataDir, 'agent', 'home', 'AGENTS.md'); }
 
 export function createUserRules({ file }) {
-  let cache = null; // { mtimeMs, size, text }
+  let cache = null; // { mtimeMs, ctimeMs, size, ino, text }
 
   function current() {
     let st;
     try { st = statSync(file); } catch { cache = null; return ''; }
-    if (cache && cache.mtimeMs === st.mtimeMs && cache.size === st.size) return cache.text;
+    if (!st.isFile()) { cache = null; return ''; }
+    if (cache && cache.mtimeMs === st.mtimeMs && cache.ctimeMs === st.ctimeMs && cache.size === st.size && cache.ino === st.ino) return cache.text;
     let text = '';
-    try { text = readFileSync(file, 'utf8'); } catch { text = ''; }
+    try { text = readFileSync(file, 'utf8'); } catch { cache = null; return ''; }
     if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    cache = { mtimeMs: st.mtimeMs, size: st.size, text };
+    cache = { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, text };
     return text;
   }
 
@@ -49,10 +50,16 @@ export function createUserRules({ file }) {
     const normalized = text.replace(/\r\n?/g, '\n');
     if (Buffer.byteLength(normalized, 'utf8') > RULES_MAX_BYTES) throw new RulesError('These rules are too long. Make them shorter than 64 KB, then save again.', 413, 'too-long');
     if (revision !== revisionOf(current())) throw new RulesError('The rules were changed in another window. Close this and open them again to see the newest version.', 409, 'changed');
-    mkdirSync(dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, normalized, 'utf8');
-    renameSync(tmp, file);
+    const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(tmp, normalized, 'utf8');
+      renameSync(tmp, file);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* best effort cleanup */ }
+      if (err?.code === 'EROFS') throw new RulesError('Cannot save rules because the storage location is read-only.', 503, 'read-only');
+      throw err;
+    }
     cache = null;
     return read();
   }

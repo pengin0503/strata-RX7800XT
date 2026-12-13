@@ -62,32 +62,51 @@ export interface Experience {
 }
 export const DEFAULT_EXECUTION: Execution = { context: 32768, batch: 2048, kv: 'INT8', placement: 'Automatic', threads: 8 };
 export const RECOMMENDED_CONTEXT_TOKENS = 128 * 1024;
-export function contextTokens(value: string) { return value === 'recommended' ? RECOMMENDED_CONTEXT_TOKENS : Number.parseInt(value, 10) * 1024; }
-export function execution(values: Record<string, unknown> = {}, context = 32768): Execution {
-    return { context, batch: Number(values['perf.batch'] ?? 2048), kv: String(values['ctx.kvMode'] ?? 'INT8'), placement: String(values['gpu.layers'] ?? 'Automatic'), threads: Number(values['perf.threads'] ?? 8) };
+export function contextTokens(value: string) {
+    if (value === 'recommended')
+        return RECOMMENDED_CONTEXT_TOKENS;
+    const parsed = Number.parseInt(String(value ?? ''), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed * 1024 : DEFAULT_EXECUTION.context;
 }
-export function hardwareKey(hw: Hardware | null) { return hw ? `${hw.cpu.model}|${hw.gpus.map(g => g.name).join('+')}|${hw.memory.totalGb}` : 'unknown'; }
+export function execution(values: Record<string, unknown> = {}, context = 32768): Execution {
+    const rawBatch = Number(values['perf.batch'] ?? 2048);
+    const rawThreads = Number(values['perf.threads'] ?? 8);
+    return {
+        context: Number.isFinite(context) && context > 0 ? context : DEFAULT_EXECUTION.context,
+        batch: Number.isFinite(rawBatch) && rawBatch > 0 ? rawBatch : DEFAULT_EXECUTION.batch,
+        kv: String(values['ctx.kvMode'] ?? 'INT8'),
+        placement: String(values['gpu.layers'] ?? 'Automatic'),
+        threads: Number.isFinite(rawThreads) && rawThreads > 0 ? rawThreads : DEFAULT_EXECUTION.threads,
+    };
+}
+export function hardwareKey(hw: Hardware | null) { return hw ? `${hw.cpu?.model ?? ''}|${(hw.gpus ?? []).map(g => g?.name ?? '').join('+')}|${hw.memory?.totalGb ?? 0}` : 'unknown'; }
 export function configKey(v: ModelVariant, c: Execution) { return `${v.id}|${c.context}|${c.batch}|${c.kv}|${c.placement}|${c.threads}`; }
 export function metadata(v: ModelVariant) {
-    return v.catalog ?? { family: v.family.split('-')[0], version: v.family, purpose: v.blurb, capabilities: ['Text'], agentApproved: false, balancedRank: 999, review: 'Not reviewed for agent tasks' };
+    const family = v.family ?? '';
+    return v.catalog ?? { family: family.split('-')[0], version: family, purpose: v.blurb, capabilities: ['Text'], agentApproved: false, balancedRank: 999, review: 'Not reviewed for agent tasks' };
 }
-function validRange(value: Range) { return Number.isFinite(value.low) && Number.isFinite(value.high) && value.low > 0 && value.high >= value.low; }
+function validRange(value: Range | null | undefined) { return !!value && Number.isFinite(value.low) && Number.isFinite(value.high) && value.low > 0 && value.high >= value.low; }
 export function estimate(v: ModelVariant | undefined, hw: Hardware | null, config: Execution, workload: Workload = 'document', demo = false): Experience {
-    const needed = WORKLOADS.find(w => w.id === workload)!.tokens + OUTPUT_TOKENS;
-    const result: Experience = { config, workload, identity: v ? configKey(v, config) : 'none', reading: null, answer: null, source: 'unavailable', provenance: 'No comparable speed evidence for this configuration.', memory: null, fit: 'unknown', fitsWorkload: needed <= config.context };
+    const needed = (WORKLOADS.find(w => w.id === workload)?.tokens ?? WORKLOADS[1].tokens) + OUTPUT_TOKENS;
+    const result: Experience = { config, workload, identity: v ? configKey(v, config) : 'none', reading: null, answer: null, source: 'unavailable', provenance: 'No comparable speed evidence for this configuration.', memory: null, fit: 'unknown', fitsWorkload: Number.isFinite(config.context) && needed <= config.context };
     if (!v || !Number.isFinite(config.context) || config.context <= 0 || !Number.isFinite(config.batch) || config.batch <= 0)
         return result;
-    if (config.context > v.contextMax)
+    if (Number.isFinite(v.contextMax) && v.contextMax > 0 && config.context > v.contextMax)
         result.fit = 'unsupported';
-    if (v.kvKbPerToken !== undefined && Number.isFinite(config.context) && config.context > 0) {
-        const cpu = hw?.accelerator.backend === 'cpu' || config.placement === 'CPU only';
-        const unified = !!hw?.accelerator.unified;
+    if (v.kvKbPerToken !== undefined && Number.isFinite(v.kvKbPerToken) && v.kvKbPerToken >= 0 && Number.isFinite(config.context) && config.context > 0) {
+        const cpu = hw?.accelerator?.backend === 'cpu' || config.placement === 'CPU only';
+        const unified = !!hw?.accelerator?.unified;
         const placementKnown = cpu || unified || ['Automatic', 'All layers'].includes(config.placement);
-        const budget = !hw ? null : cpu || unified ? hw.memory.totalGb * .72 : hw.accelerator.usableVramGb;
+        const totalRamGb = hw?.memory?.totalGb;
+        const usableVramGb = hw?.accelerator?.usableVramGb;
+        const rawBudget = !hw ? null : cpu || unified ? (typeof totalRamGb === 'number' && Number.isFinite(totalRamGb) ? totalRamGb * .72 : null) : (typeof usableVramGb === 'number' && Number.isFinite(usableVramGb) ? usableVramGb : null);
+        const budget = rawBudget !== null && Number.isFinite(rawBudget) && rawBudget > 0 ? rawBudget : null;
+        const diskGb = Number.isFinite(v.diskGb) && v.diskGb >= 0 ? v.diskGb : 0;
         const cache = v.kvKbPerToken * config.context / 1024 ** 2 * (config.kv === 'FP16' ? 2 : config.kv === 'Q4_0' ? .5 : 1);
         const runtime = v.experts > 0 ? 2.5 : 1.2;
-        const total = v.diskGb + cache + runtime;
-        result.memory = { weights: v.diskGb, cache, runtime, total, budget: placementKnown ? budget : null, remaining: budget !== null && placementKnown ? budget - total : null, unified, systemBudget: hw && !unified && !cpu ? hw.memory.totalGb * .72 : null, pool: cpu ? 'System memory' : unified ? 'Unified memory' : 'GPU memory', placementKnown };
+        const total = diskGb + cache + runtime;
+        const systemBudget = hw && !unified && !cpu && typeof totalRamGb === 'number' && Number.isFinite(totalRamGb) ? totalRamGb * .72 : null;
+        result.memory = { weights: diskGb, cache, runtime, total, budget: placementKnown ? budget : null, remaining: budget !== null && placementKnown ? budget - total : null, unified, systemBudget, pool: cpu ? 'System memory' : unified ? 'Unified memory' : 'GPU memory', placementKnown };
         if (result.fit !== 'unsupported')
             result.fit = budget === null || !placementKnown ? 'unknown' : total > budget ? 'too-large' : total > budget * .85 ? 'tight' : 'comfortable';
     }
@@ -95,7 +114,7 @@ export function estimate(v: ModelVariant | undefined, hw: Hardware | null, confi
         result.provenance = 'The sample or context is not supported by this setup.';
         return result;
     }
-    const evidence = v.performance?.find(e => e.hardware === hardwareKey(hw) && e.backend === hw?.accelerator.backend && e.config === result.identity && e.workload === workload && e.cache === 'cold-prompt' && validRange(e.reading) && validRange(e.answer));
+    const evidence = v.performance?.find(e => e.hardware === hardwareKey(hw) && e.backend === hw?.accelerator?.backend && e.config === result.identity && e.workload === workload && e.cache === 'cold-prompt' && validRange(e.reading) && validRange(e.answer));
     if (evidence) {
         result.reading = evidence.reading;
         result.answer = evidence.answer;
@@ -104,7 +123,7 @@ export function estimate(v: ModelVariant | undefined, hw: Hardware | null, confi
     }
     else if (demo && hw) {
         // Illustrative curves only: deliberately isolated from real evidence.
-        const weight = Math.max(.5, v.diskGb);
+        const weight = Math.max(.5, Number.isFinite(v.diskGb) && v.diskGb >= 0 ? v.diskGb : 0);
         const batchEffect = Math.max(.65, 1 - Math.abs(Math.log2(Math.max(1, config.batch) / 2048)) * .08);
         const contextEffect = 1 / (1 + Math.max(0, config.context - 8192) / 262144);
         const reading = 1100 / Math.sqrt(weight + 1) * batchEffect * contextEffect;
@@ -117,8 +136,8 @@ export function estimate(v: ModelVariant | undefined, hw: Hardware | null, confi
     return result;
 }
 export const FIT_TEXT = { comfortable: 'Comfortable fit · estimated', tight: 'Memory may be tight', 'too-large': 'Exceeds memory budget', unknown: 'Fit unknown', unsupported: 'Context not supported' };
-export function speedText(range: Range | null) { return range ? `${Math.round(range.low).toLocaleString(localeTag())}–${Math.round(range.high).toLocaleString(localeTag())}` : 'Not estimated'; }
-export function durationText(tokens: number, range: Range | null) { return range ? `${(tokens / range.high).toFixed(1)}–${(tokens / range.low).toFixed(1)} s` : 'Not estimated'; }
+export function speedText(range: Range | null) { return range && Number.isFinite(range.low) && Number.isFinite(range.high) ? `${Math.round(range.low).toLocaleString(localeTag())}–${Math.round(range.high).toLocaleString(localeTag())}` : 'Not estimated'; }
+export function durationText(tokens: number, range: Range | null) { return range && Number.isFinite(tokens) && tokens >= 0 && Number.isFinite(range.low) && Number.isFinite(range.high) && range.low > 0 && range.high > 0 ? `${(tokens / range.high).toFixed(1)}–${(tokens / range.low).toFixed(1)} s` : 'Not estimated'; }
 export function sourceText(e: Experience) { return e.source === 'demo' ? 'Illustrative estimate' : e.source === 'estimated' ? 'Estimated' : e.source === 'measured' ? 'Measured' : 'Unavailable'; }
 export interface Recommendation {
     unavailableReason?: 'hardware' | 'fit';
@@ -129,7 +148,7 @@ export interface Recommendation {
     explanation: string;
 }
 export function recommend(variants: ModelVariant[], hw: Hardware | null, config: Execution, workload: Workload, demo: boolean): Recommendation[] {
-    const all = variants.map(variant => ({ variant, experience: estimate(variant, hw, config, workload, demo) }));
+    const all = (variants ?? []).map(variant => ({ variant, experience: estimate(variant, hw, config, workload, demo) }));
     const viable = all.filter(x => ['comfortable', 'tight'].includes(x.experience.fit) && x.experience.fitsWorkload);
     return PROFILES.map(({ id }) => {
         const candidates = viable.filter(x => id !== 'agentic' || metadata(x.variant).agentApproved || (demo && x.variant.experts > 0));
@@ -142,14 +161,14 @@ export function recommend(variants: ModelVariant[], hw: Hardware | null, config:
         const chosen = ranked[0];
         if (!chosen)
             return { profile: id, unavailableReason: !hw ? 'hardware' : 'fit', provisional: true, explanation: !hw ? 'Check your computer to assess model fit.' : id === 'agentic' ? 'No approved agent candidate fits this setup. Try Balanced or review a shorter context.' : 'No compatible model fits this context and memory budget. Review a shorter context.' };
-        const provisional = chosen.experience.source !== 'measured' || id === 'balanced' && !chosen.variant.catalog?.review.startsWith('Reviewed');
+        const provisional = chosen.experience.source !== 'measured' || id === 'balanced' && !chosen.variant.catalog?.review?.startsWith('Reviewed');
         const explanation = demo ? 'Example selection using illustrative speeds and catalog preferences. Agent approval is simulated; this is not a production recommendation.' : id === 'balanced' ? `Catalog preference among fitting models. ${metadata(chosen.variant).review}.` : chosen.experience.source === 'unavailable' ? 'Provisional fit-based option; speed has not been established. No fastest-model claim.' : `Highest supported ${id === 'agentic' ? 'prompt-reading' : 'answer-speed'} lower bound among comparable, fitting candidates. ${metadata(chosen.variant).review}.`;
         return { profile: id, ...chosen, provisional, explanation };
     });
 }
 export function groupVariants(variants: ModelVariant[]) {
     const families = new Map<string, Map<string, ModelVariant[]>>();
-    for (const v of variants) {
+    for (const v of variants ?? []) {
         const meta = metadata(v);
         const versions = families.get(meta.family) ?? new Map<string, ModelVariant[]>();
         versions.set(meta.version, [...(versions.get(meta.version) ?? []), v]);
@@ -160,7 +179,7 @@ export function groupVariants(variants: ModelVariant[]) {
 /** Merge recommendations only when their exact execution identities match. */
 export function groupRecommendations(items: Recommendation[]) {
     const groups = new Map<string, Recommendation[]>();
-    for (const item of items) {
+    for (const item of items ?? []) {
         const key = item.variant && item.experience ? configKey(item.variant, item.experience.config) : `missing:${item.profile}`;
         groups.set(key, [...(groups.get(key) ?? []), item]);
     }

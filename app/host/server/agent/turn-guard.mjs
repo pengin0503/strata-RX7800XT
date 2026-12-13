@@ -25,6 +25,8 @@ export const GUARD_LIMITS = Object.freeze({
 
 const SEARCH_TOOLS = new Set(['web_search']);
 const SEARCH_FAILED = /web search is limited|search could not reach|could not reach the internet|WEB_RATE_LIMITED|WEB_PROVIDER_ERROR|did not accept the key|too many searches/i;
+const MAX_GOAL_SEEN = 10_000;
+const MAX_GOAL_BY_CALL = 5_000;
 
 /** The plain sentences, keyed by reason. `values` are the slots the page fills in. */
 const NOTES = {
@@ -43,7 +45,7 @@ export const GUARD_NOTES = Object.freeze({ ...NOTES });
 
 /** A `delta` frame the page shows as ordinary assistant text and translates (`key` is the English sentence). */
 export function guardNote(reason) {
-  const text = NOTES[reason];
+  const text = Object.prototype.hasOwnProperty.call(NOTES, reason) ? NOTES[reason] : null;
   return text ? { type: 'delta', own: true, text: `\n\n${text}`, key: text, noteReason: reason } : null;
 }
 
@@ -66,8 +68,9 @@ export class TurnGuard {
   card(tool) {
     if (this.reason || !tool || !SEARCH_TOOLS.has(tool.name)) return this.reason;
     const done = tool.state === 'done' || tool.state === 'error' || tool.state === 'denied';
-    if (!done || this.seen.has(tool.id)) return this.reason;
-    this.seen.add(tool.id);
+    const id = tool.id ?? tool.callId;
+    if (!done || id === undefined || this.seen.has(id)) return this.reason;
+    this.seen.add(id);
     this.searches += 1;
     const failed = tool.state === 'error' || SEARCH_FAILED.test(String(tool.result ?? ''));
     if (failed) { this.failedInARow += 1; this.failedTotal += 1; } else this.failedInARow = 0;
@@ -91,7 +94,7 @@ export class TurnGuard {
    * The turn is over. If the person has seen no words from it, which sentence do they get? `ended` is the Harness's turn end reason,
    * `wrote` whether any answer text was shown and `acted` whether tool cards were shown. Returns a reason or null.
    */
-  silent({ ended, wrote, acted = false, stoppedByPerson = false }) {
+  silent({ ended, wrote, acted = false, stoppedByPerson = false } = {}) {
     if (this.reason) return this.reason;
     if (stoppedByPerson || wrote) return null;
     const kind = ended?.kind;
@@ -124,6 +127,7 @@ export class GoalGuard {
     const done = tool.state === 'done' || tool.state === 'error' || tool.state === 'denied';
     const id = tool.id ?? tool.callId;
     if (!done || id === undefined || this.seen.has(id)) return this.reason;
+    if (this.seen.size >= MAX_GOAL_SEEN) this.seen.delete(this.seen.values().next().value);
     this.seen.add(id);
     if (tool.state === 'denied') return this.reason;
     if (tool.state !== 'error') { this.failedInARow = 0; return this.reason; }
@@ -131,6 +135,7 @@ export class GoalGuard {
     let key;
     try { key = `${tool.name}\u0000${JSON.stringify(tool.args ?? null)}`; } catch { key = `${tool.name}\u0000?`; }
     const same = (this.byCall.get(key) ?? 0) + 1;
+    if (!this.byCall.has(key) && this.byCall.size >= MAX_GOAL_BY_CALL) this.byCall.delete(this.byCall.keys().next().value);
     this.byCall.set(key, same);
     if (this.failedInARow >= this.limits.goalFailedInARow || same >= this.limits.goalSameFailure) return this.#fire('goal-failures');
     return this.reason;

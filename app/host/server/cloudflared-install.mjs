@@ -1,8 +1,7 @@
 /** Install the official connector into Strata's own data folder, without sudo. */
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, lstat, rename, rm, chmod, writeFile, access } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { mkdir, mkdtemp, lstat, rename, rm, chmod, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { require as requireAcquisition } from './acquisition.mjs';
@@ -14,14 +13,19 @@ const LIMIT = 128 * 1024 * 1024;
 
 export function connectorAsset(platform, arch) {
   const cpu = { x64: 'amd64', arm64: 'arm64', ia32: '386', arm: 'arm' }[arch];
-  if (!cpu || !['darwin', 'linux', 'win32'].includes(platform) || platform === 'win32' && arch === 'arm64') {
+  if (!cpu || !['darwin', 'linux', 'win32'].includes(platform) || (platform === 'win32' && arch === 'arm64')) {
     throw new Error('Automatic connector setup is not available for this operating system and processor.');
   }
   return `cloudflared-${platform === 'win32' ? 'windows' : platform}-${cpu}${platform === 'darwin' ? '.tgz' : platform === 'win32' ? '.exe' : ''}`;
 }
 
 export function verifyConnector(bytes, digest) {
-  if (!/^sha256:[a-f0-9]{64}$/.test(digest ?? '') || `sha256:${createHash('sha256').update(bytes).digest('hex')}` !== digest) {
+  if (
+    !(bytes instanceof Uint8Array) ||
+    bytes.byteLength === 0 ||
+    !/^sha256:[a-f0-9]{64}$/.test(digest ?? '') ||
+    `sha256:${createHash('sha256').update(bytes).digest('hex')}` !== digest
+  ) {
     throw new Error('The connector download could not be verified. Retry the automatic setup.');
   }
 }
@@ -49,7 +53,7 @@ export function createConnectorInstaller({ directory, componentDirectory = null,
     const unusable = skippedMessage(last.skipped);
     if (unusable) throw new Error(unusable);
     requireAcquisition('The Cloudflare connector (cloudflared)', 'the optional connector component');
-    const name = connectorAsset(platform, arch);
+    const assetName = connectorAsset(platform, arch);
     await mkdir(directory, { recursive: true });
     const stage = await mkdtemp(join(directory, '.install-'));
     const request = url => fetchImpl(url, { signal: AbortSignal.timeout(120000), headers: { 'user-agent': 'Strata-connector-setup', accept: 'application/vnd.github+json' } });
@@ -57,20 +61,28 @@ export function createConnectorInstaller({ directory, componentDirectory = null,
       const metadata = await request(RELEASES);
       if (!metadata.ok) throw new Error('Cloudflare’s download service is unavailable. Try again in a moment.');
       const release = await metadata.json();
-      const asset = release.assets?.find(a => a.name === name);
-      if (!asset || !asset.browser_download_url?.startsWith('https://github.com/cloudflare/cloudflared/releases/download/')) throw new Error('No official connector download was found for this computer.');
-      if (asset.size > LIMIT) throw new Error('The connector download is unexpectedly large.');
+      const asset = release.assets?.find(a => a.name === assetName);
+      if (!asset || !asset.browser_download_url?.startsWith('https://github.com/cloudflare/cloudflared/releases/download/')) {
+        throw new Error('No official connector download was found for this computer.');
+      }
+      if (typeof asset.size === 'number' && (!Number.isFinite(asset.size) || asset.size < 0 || asset.size > LIMIT)) {
+        throw new Error('The connector download is unexpectedly large.');
+      }
       const response = await request(asset.browser_download_url);
       if (!response.ok || !response.body) throw new Error('The connector could not be downloaded. Check your connection and retry.');
-      const chunks = []; let size = 0;
+      const chunks = [];
+      let size = 0;
       for await (const chunk of response.body) {
         size += chunk.byteLength;
-        if (size > LIMIT) throw new Error('The connector download is unexpectedly large.');
+        if (size > LIMIT) {
+          await response.body.cancel?.().catch?.(() => {});
+          throw new Error('The connector download is unexpectedly large.');
+        }
         chunks.push(chunk);
       }
       const bytes = Buffer.concat(chunks);
       verifyConnector(bytes, asset.digest);
-      const download = join(stage, name);
+      const download = join(stage, assetName);
       await writeFile(download, bytes, { mode: 0o600 });
       let candidate = download;
       if (platform === 'darwin') {
@@ -85,10 +97,17 @@ export function createConnectorInstaller({ directory, componentDirectory = null,
       await run(candidate, ['--version'], { timeout: 10000, windowsHide: true });
       await rename(candidate, binary);
       return binary;
-    } finally { await rm(stage, { recursive: true, force: true }); }
+    } finally {
+      await rm(stage, { recursive: true, force: true }).catch(() => {});
+    }
   }
-  return { locate, connector, async inspect() { await look(); return last; }, ensure() {
-    if (!installing) installing = install().finally(() => { installing = null; });
-    return installing;
-  } };
+  return {
+    locate,
+    connector,
+    async inspect() { await look(); return last; },
+    ensure() {
+      if (!installing) installing = install().finally(() => { installing = null; });
+      return installing;
+    },
+  };
 }

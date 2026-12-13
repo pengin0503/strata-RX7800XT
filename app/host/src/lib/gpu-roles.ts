@@ -37,8 +37,9 @@ const SPLIT_CARD_OVERHEAD_GB = 2;
 export const CPU_ONLY_LINE = 'Performance is degraded on CPU only.';
 export const NO_CARD_LINE = 'This engine needs a graphics card to start. Turn one on.';
 
-const mem = (c: RoleCard) => Number(c.vram_gb) || 0;
-const speed = (c: RoleCard) => (typeof c.speed === 'number' && c.speed > 0 ? c.speed : 0);
+const posNum = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+const mem = (c: RoleCard) => posNum(c.vram_gb);
+const speed = (c: RoleCard) => (typeof c.speed === 'number' && Number.isFinite(c.speed) && c.speed > 0 ? c.speed : 0);
 const shares = (c: RoleCard) => !!(c.integrated || c.uma || c.unified_gb || c.vendor === 'apple');
 const canRun = (c: RoleCard) => c.usable !== false;
 const rnd = (n: number) => Math.round(n);
@@ -46,30 +47,48 @@ const rnd = (n: number) => Math.round(n);
 /** High-memory unified-memory APU (e.g. Strix Halo 8060S / gfx1151 with 64-128 GB UMA): eligible as Main beside a discrete card (#6619). */
 export function isBigUma(c: RoleCard): boolean {
   if (!shares(c)) return false;
-  const m = Math.max(mem(c), Number(c.unified_gb) || 0);
+  const m = Math.max(mem(c), posNum(c.unified_gb));
   if (m >= 48) return true;
   return /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(`${c.name ?? ''} ${c.arch ?? ''}`) && m >= 32;
 }
 
 export function shortName(c: RoleCard): string {
-  let n = String(c.name || `GPU ${c.index + 1}`);
+  const idx = Number.isFinite(c.index) ? c.index + 1 : 1;
+  let n = String(c.name || `GPU ${idx}`);
   for (const junk of ['NVIDIA GeForce ', 'NVIDIA ', 'GeForce ', 'AMD Radeon ', 'AMD ', 'Intel(R) ', 'Intel ']) if (n.startsWith(junk)) { n = n.slice(junk.length); break; }
   return n.trim();
 }
 /** The number the screens show: GPU 1 is card 0. */
 export const gpuLabel = (c: RoleCard) => `GPU ${c.index + 1}`;
 
-/** The cards shown as rows: every card the engine's make can name, in card order. */
+const isMultiVendor = (v?: string | null) => !!v && /^(multi|all|heterogeneous)$/i.test(v.trim());
+/** The cards shown as rows: every card the engine's make can name, in card order. Heterogeneous discrete cards with distinct indices coexist without vendor-only exclusion. */
 export function rows<T extends RoleCard>(cards: T[] | null | undefined, vendor?: string | null): T[] {
-  const list = cards ?? [];
-  const make = vendor || pickVendor(list);
-  const mine = make ? list.filter(c => !c.vendor || c.vendor === make) : list;
+  const list = (cards ?? []).filter((c): c is T => !!c && Number.isInteger(c.index) && c.index >= 0);
+  const make = isMultiVendor(vendor) ? null : (vendor ? vendor.toLowerCase() : pickVendor(list));
+  const mine = make ? list.filter(c => !c.vendor || c.vendor.toLowerCase() === make) : list;
   return [...mine].sort((a, b) => a.index - b.index);
 }
 function pickVendor(cards: RoleCard[]): string | null {
-  const makes = new Set(cards.filter(c => canRun(c) && c.vendor).map(c => c.vendor as string));
+  const usable = cards.filter(c => canRun(c) && c.vendor);
+  const makes = new Set(usable.map(c => (c.vendor as string).toLowerCase()));
   if (makes.size <= 1) return [...makes][0] ?? null;
-  return makes.has('nvidia') ? 'nvidia' : cards[0]?.vendor ?? null;
+  // Heterogeneous multi-GPU (e.g. AMD RX 7800 XT + NVIDIA RTX 3060): keep all vendors when card indices do not collide.
+  const seenIndices = new Set<number>();
+  let hasIndexCollision = false;
+  for (const c of usable) {
+    if (seenIndices.has(c.index)) { hasIndexCollision = true; break; }
+    seenIndices.add(c.index);
+  }
+  if (!hasIndexCollision) return null;
+  // On per-vendor 0-based index collision, pick the vendor with the largest usable discrete VRAM pool.
+  let bestMake: string | null = null;
+  let bestVram = -1;
+  for (const m of makes) {
+    const vram = usable.filter(c => (c.vendor as string).toLowerCase() === m && !shares(c)).reduce((sum, c) => sum + mem(c), 0);
+    if (vram > bestVram) { bestVram = vram; bestMake = m; }
+  }
+  return bestMake ?? (cards[0]?.vendor ? cards[0].vendor.toLowerCase() : null);
 }
 
 function eligible(cs: RoleCard[]): RoleCard[] {
@@ -83,7 +102,8 @@ export interface RecommendOpts { modelMemoryGb?: number | null }
 function pickMainFromPool(pool: RoleCard[]): { main: RoleCard | null; why: MainWhy } {
   if (!pool.length) return { main: null, why: 'none' };
   if (pool.length === 1) return { main: pool[0], why: 'only' };
-  const top = Math.max(...pool.map(speed));
+  const allHaveSpeed = pool.every(c => speed(c) > 0);
+  const top = allHaveSpeed ? Math.max(...pool.map(speed)) : 0;
   const group = top > 0 ? pool.filter(c => speed(c) * SAME_SPEED >= top) : [...pool];
   const byMem = (a: RoleCard, b: RoleCard) => rnd(mem(b)) - rnd(mem(a)) || a.index - b.index;
   let main = [...group].sort(byMem)[0];
@@ -100,12 +120,12 @@ export function pickMain(cs: RoleCard[], opts?: RecommendOpts): { main: RoleCard
   const bigUmas = cs.filter(c => canRun(c) && isBigUma(c));
   if (discretes.length && bigUmas.length) {
     const discPick = pickMainFromPool(discretes);
-    const umaMemOf = (c: RoleCard) => Math.max(mem(c), Number(c.unified_gb) || 0);
+    const umaMemOf = (c: RoleCard) => Math.max(mem(c), posNum(c.unified_gb));
     const bestUma = [...bigUmas].sort((a, b) => rnd(umaMemOf(b)) - rnd(umaMemOf(a)) || a.index - b.index)[0];
     const discMain = discPick.main!;
     const umaMem = umaMemOf(bestUma);
     const discMem = mem(discMain);
-    const modelMem = typeof opts?.modelMemoryGb === 'number' && opts.modelMemoryGb > 0 ? opts.modelMemoryGb : null;
+    const modelMem = typeof opts?.modelMemoryGb === 'number' && Number.isFinite(opts.modelMemoryGb) && opts.modelMemoryGb > 0 ? opts.modelMemoryGb : null;
     if (modelMem !== null) {
       if (modelMem <= discMem) return { main: discMain, why: discretes.length > 1 ? discPick.why : 'faster' };
       if (umaMem > discMem) return { main: bestUma, why: 'memory' };
@@ -141,8 +161,8 @@ export function recommend(cards: RoleCard[] | null | undefined, vendor?: string 
   return { roles, main: main ? main.index : null, why, reasons };
 }
 
-const on = (roles: Roles) => Object.keys(roles).map(Number).filter(i => roles[i] !== 'off');
-const byNumber = (roles: Roles) => Object.keys(roles).map(Number).sort((a, b) => a - b);
+const on = (roles: Roles) => Object.keys(roles).map(Number).filter(i => Number.isInteger(i) && i >= 0 && roles[i] !== 'off');
+const byNumber = (roles: Roles) => Object.keys(roles).map(Number).filter(i => Number.isInteger(i) && i >= 0).sort((a, b) => a - b);
 
 /** Exactly one Main among the cards that are on; a lone card that is on is Main. */
 export function normalize(roles: Roles, cards: RoleCard[]): Roles {
@@ -215,7 +235,7 @@ export function mirror(roles: Roles, cards: RoleCard[]): RoleMirror {
 export function fromLegacy(gpu: unknown, cards: RoleCard[], gpuOrder?: string | null): Roles {
   const cs = new Map(cards.map(c => [c.index, c]));
   let items: number[] = Array.isArray(gpu) ? gpu.map(Number) : gpu === null || gpu === undefined || gpu === '' ? [] : String(gpu).split(',').filter(x => x.trim() !== '').map(Number);
-  items = items.filter(i => cs.has(i));
+  items = [...new Set(items.filter(i => Number.isInteger(i) && cs.has(i)))];
   if (!items.length) return { ...recommend(cards).roles };
   if (items.length > 1 && gpuOrder !== 'as_given') {
     const sp = items.map(i => speed(cs.get(i)!));
@@ -262,13 +282,20 @@ export function warnings(roles: Roles, cards: RoleCard[], opts: { spillGb?: numb
     }
   }
   if (!on(roles).length) out.push({ code: 'cpu_only', card: null, text: opts.engineRunsCpuOnly ? CPU_ONLY_LINE : NO_CARD_LINE, fix: null });
-  else if ((opts.spillGb ?? 0) >= 1) out.push({ code: 'low_memory', card: null, text: `Not enough memory for this setup: about ${Math.round(opts.spillGb!)} GB is read from the drive.`, fix: null });
+  else if (typeof opts.spillGb === 'number' && Number.isFinite(opts.spillGb) && opts.spillGb >= 1) out.push({ code: 'low_memory', card: null, text: `Not enough memory for this setup: about ${Math.round(opts.spillGb)} GB is read from the drive.`, fix: null });
   return out;
+}
+
+/** Raw combined discrete VRAM pool (GiB) across all active cards (e.g. 16 GiB RX 7800 XT + 12 GiB RTX 3060 = 28 GiB). */
+export function rawVramOn(roles: Roles, cards: RoleCard[]): number {
+  const cs = new Map((cards ?? []).filter(Boolean).map(c => [c.index, c]));
+  const onCards = on(roles).map(i => cs.get(i)).filter((c): c is RoleCard => !!c && !shares(c));
+  return onCards.reduce((n, c) => n + mem(c), 0);
 }
 
 /** The graphics memory the cards that are on give for the model (an extra card costs its own dense layers); 0 when all are off. */
 export function vramOn(roles: Roles, cards: RoleCard[]): number {
-  const cs = new Map(cards.map(c => [c.index, c]));
+  const cs = new Map((cards ?? []).filter(Boolean).map(c => [c.index, c]));
   const onCards = on(roles).map(i => cs.get(i)).filter((c): c is RoleCard => !!c && !shares(c));
   return Math.max(0, onCards.reduce((n, c) => n + mem(c), 0) - SPLIT_CARD_OVERHEAD_GB * Math.max(0, onCards.length - 1));
 }
@@ -289,7 +316,8 @@ export function sentence(cards: RoleCard[] | null | undefined, vendor?: string |
   const cs = rows(cards, vendor), rec = recommend(cards, vendor, opts);
   if (rec.main === null) return 'No graphics card that Strata can use was found.';
   const byi = new Map(cs.map(c => [c.index, c]));
-  const m = byi.get(rec.main)!;
+  const m = byi.get(rec.main);
+  if (!m) return 'No graphics card that Strata can use was found.';
   if (cs.length === 1) return `Strata will use your ${shortName(m)}.`;
   const why = { same: 'the cards are alike', memory: 'it has more memory', faster: 'it is faster', only: 'it is the only card', none: '' }[rec.why];
   const helpers = byNumber(rec.roles).filter(i => rec.roles[i] === 'helper').map(i => shortName(byi.get(i)!));

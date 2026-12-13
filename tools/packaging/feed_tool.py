@@ -36,8 +36,10 @@ import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import zipfile
 import zlib
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -53,6 +55,52 @@ def _inside_git(path: Path) -> bool:
         if (parent / ".git").exists():
             return True
     return False
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: Path, text: str, *, newline: str | None = None) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline=newline,
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _sha256(path: Path) -> str:
@@ -84,8 +132,12 @@ def keygen(out: Path, *, allow_git: bool = False) -> dict:
         json.dump(key, stream, indent=1)
         stream.write("\n")
     from strata_control import private_files
-    private_files.restrict_to_current_user(secret, directory=False)          # 0600, or a protected ACL on Windows
-    public.write_text(json.dumps({"keys": [signing.public_part(key)]}, indent=1) + "\n", encoding="utf-8")
+    try:
+        private_files.restrict_to_current_user(secret, directory=False)          # 0600, or a protected ACL on Windows
+        _atomic_write_text(public, json.dumps({"keys": [signing.public_part(key)]}, indent=1) + "\n")
+    except BaseException:
+        secret.unlink(missing_ok=True)
+        raise
     return signing.public_part(key)
 
 
@@ -96,7 +148,7 @@ def sign_package(folder: Path, key: dict) -> str:
     manifest["signature"] = None
     payload = ec.signing_payload(manifest)
     manifest["signature"] = signing.sign_bytes(key, payload)
-    path.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_text(path, json.dumps(manifest, indent=1) + "\n")
     ec.read_manifest_any(Path(folder))                      # still a valid manifest
     signing.verify_bytes({key["key_id"]: __import__("base64").b64decode(key["public"])}, payload, manifest["signature"])
     return _sha256(path)
@@ -154,33 +206,45 @@ def _parallel_gzip(src: Path, dst: Path, threads: int, level: int = 9) -> None:
                     return
                 yield block
 
+    wrote_any = False
     with dst.open("wb") as out, ThreadPoolExecutor(max_workers=threads) as pool:
-        pending = []
+        pending: deque = deque()
         for block in blocks():                               # at most 2 x threads blocks in memory
+            wrote_any = True
             pending.append(pool.submit(one, block))
             if len(pending) >= 2 * threads:
-                out.write(pending.pop(0).result())
+                out.write(pending.popleft().result())
         for fut in pending:
             out.write(fut.result())
+        if not wrote_any:
+            out.write(one(b""))
 
 
 def _write_archive(files: list[tuple[str, Path]], archive: Path, fmt: str, entrypoint: str | None) -> None:
     archive.parent.mkdir(parents=True, exist_ok=True)
-    if fmt == "zip":
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-            for rel, path in files:
-                zf.write(path, rel)
-        return
-    threads = gzip_threads() if fmt == "tar.gz" else 1
-    if threads > 1:                                          # the tar first (uncompressed, beside the archive), then the parallel gzip
-        plain = archive.with_name(archive.name + ".tar-part")
-        try:
-            _write_tar(files, plain, "w", entrypoint)
-            _parallel_gzip(plain, archive, threads)
-        finally:
-            plain.unlink(missing_ok=True)
-        return
-    _write_tar(files, archive, {"tar.gz": "w:gz", "tar.xz": "w:xz"}[fmt], entrypoint)
+    tmp_fd, tmp_name = tempfile.mkstemp(dir=archive.parent, prefix=f".{archive.name}.", suffix=".tmp")
+    os.close(tmp_fd)
+    tmp_archive = Path(tmp_name)
+    try:
+        if fmt == "zip":
+            with zipfile.ZipFile(tmp_archive, "w", zipfile.ZIP_DEFLATED) as zf:
+                for rel, path in files:
+                    zf.write(path, rel)
+        else:
+            threads = gzip_threads() if fmt == "tar.gz" else 1
+            if threads > 1:                                  # the tar first (uncompressed, beside the archive), then the parallel gzip
+                plain = archive.with_name(archive.name + ".tar-part")
+                try:
+                    _write_tar(files, plain, "w", entrypoint)
+                    _parallel_gzip(plain, tmp_archive, threads)
+                finally:
+                    plain.unlink(missing_ok=True)
+            else:
+                _write_tar(files, tmp_archive, {"tar.gz": "w:gz", "tar.xz": "w:xz"}[fmt], entrypoint)
+        os.replace(tmp_archive, archive)
+    except BaseException:
+        tmp_archive.unlink(missing_ok=True)
+        raise
 
 
 def _write_tar(files: list[tuple[str, Path]], archive: Path, mode: str, entrypoint: str | None) -> None:
@@ -234,7 +298,7 @@ def pack_engine(folder: Path, out: Path, fmt: str = "tar.gz", *, url_prefix: str
              "manifest_sha256": _sha256(folder / ec.MANIFEST), "installed_bytes": installed, "notes": component.notes}
     if component.shape:
         entry["shape"] = component.shape
-    (Path(out) / (name + ".entry.json")).write_text(json.dumps(entry, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_text(Path(out) / (name + ".entry.json"), json.dumps(entry, indent=1) + "\n")
     return entry
 
 
@@ -248,7 +312,7 @@ def pack_control(folder: Path, out: Path, *, version: str, platform: str, fmt: s
     _write_archive(files, archive, fmt, entry_file)
     entry = {"platform": platform, "format": fmt, "url": f"{url_prefix}{name}", "size": archive.stat().st_size,
              "sha256": _sha256(archive), "installed_bytes": installed, "entry": entry_file, "version": version}
-    (Path(out) / (name + ".entry.json")).write_text(json.dumps(entry, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_text(Path(out) / (name + ".entry.json"), json.dumps(entry, indent=1) + "\n")
     return entry
 
 
@@ -259,10 +323,18 @@ def pack_drafter(pack: Path, out: Path, *, version: str, backends: list[str], ur
     Path(out).mkdir(parents=True, exist_ok=True)
     target = Path(out) / pack.name
     if pack.resolve() != target.resolve():
-        shutil.copy2(pack, target)
+        tmp_fd, tmp_name = tempfile.mkstemp(dir=Path(out), prefix=f".{pack.name}.", suffix=".tmp")
+        os.close(tmp_fd)
+        tmp_target = Path(tmp_name)
+        try:
+            shutil.copy2(pack, tmp_target)
+            os.replace(tmp_target, target)
+        except BaseException:
+            tmp_target.unlink(missing_ok=True)
+            raise
     entry = {"name": pack.name, "version": version, "url": f"{url_prefix}{pack.name}", "size": target.stat().st_size, "sha256": _sha256(target),
              "backends": list(backends), "base": base, "licence": licence, "notes": notes}
-    (Path(out) / (pack.name + ".entry.json")).write_text(json.dumps(entry, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_text(Path(out) / (pack.name + ".entry.json"), json.dumps(entry, indent=1) + "\n")
     return entry
 
 
@@ -367,21 +439,21 @@ def build_feed(out: Path, *, key: dict, sequence: int, channel: str = "stable", 
         document["app"] = json.loads(Path(app_json).read_text(encoding="utf-8"))
     payload = (json.dumps(document, indent=1, sort_keys=True) + "\n").encode("utf-8")
     Path(out).mkdir(parents=True, exist_ok=True)
-    (Path(out) / feedmod.FEED_NAME).write_bytes(payload)
+    _atomic_write_bytes(Path(out) / feedmod.FEED_NAME, payload)
     signature = signing.sign_bytes(key, payload)
-    (Path(out) / (feedmod.FEED_NAME + feedmod.SIGNATURE_SUFFIX)).write_text(json.dumps(signature) + "\n", encoding="utf-8")
+    sig_text = json.dumps(signature) + "\n"
+    _atomic_write_text(Path(out) / (feedmod.FEED_NAME + feedmod.SIGNATURE_SUFFIX), sig_text)
     arm = Path(out) / feedmod.AARCH64_FEED_NAME
     if arm.exists():                            # a feed folder that already carries its Linux ARM64 copy (make_local_feed.py writes one after its own pass): a later pass
-        arm.write_bytes(payload)                # (the shape engines, say) must not leave that copy behind, or the ARM64 Terminal finds a feed without the engines
-        (Path(out) / (feedmod.AARCH64_FEED_NAME + feedmod.SIGNATURE_SUFFIX)).write_text(json.dumps(signature) + "\n", encoding="utf-8")
+        _atomic_write_bytes(arm, payload)       # (the shape engines, say) must not leave that copy behind, or the ARM64 Terminal finds a feed without the engines
+        _atomic_write_text(Path(out) / (feedmod.AARCH64_FEED_NAME + feedmod.SIGNATURE_SUFFIX), sig_text)
     if install_manifest:                        # what install.sh / install.ps1 read: platform version url sha256 size, one line per Terminal (Control) package
-        (Path(out) / "install-manifest.txt").write_text(install_manifest, encoding="utf-8", newline="\n")
+        _atomic_write_text(Path(out) / "install-manifest.txt", install_manifest, newline="\n")
     if "app" in document:                       # the file the Tauri updater plugin reads
         latest = Path(out) / "app" / "latest.json"
-        latest.parent.mkdir(parents=True, exist_ok=True)
-        latest.write_text(json.dumps({k: v for k, v in document["app"].items()}, indent=1) + "\n", encoding="utf-8")
+        _atomic_write_text(latest, json.dumps({k: v for k, v in document["app"].items()}, indent=1) + "\n")
     # a parse of what was written is the last check: a feed this tool makes must be a feed Control accepts
-    checked = feedmod.verify_and_parse(payload, json.dumps(signature).encode(), source=str(Path(out) / feedmod.FEED_NAME),
+    checked = feedmod.verify_and_parse(payload, json.dumps(signature).encode("utf-8"), source=str(Path(out) / feedmod.FEED_NAME),
                                        trusted={key["key_id"]: __import__("base64").b64decode(key["public"])}, now=now)
     if checked.models_dropped or len(checked.models) != len((document.get("models") or {}).get("packages", [])):
         raise SystemExit("the feed was written, but Control would leave out a model: " + " ".join(checked.models_dropped))
@@ -446,7 +518,7 @@ def set_app_platform(app_json: Path, *, target: str, archive: Path, signature_fi
     document["pub_date"] = pub_date or document.get("pub_date") or (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     document.setdefault("platforms", {})[target] = {"url": url, "signature": signature, "sha256": _sha256(archive),
                                                     "size": archive.stat().st_size}
-    Path(app_json).write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_text(Path(app_json), json.dumps(document, indent=1) + "\n")
     return document["platforms"][target]
 
 

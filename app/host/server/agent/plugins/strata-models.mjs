@@ -28,7 +28,7 @@ export const inject = ['tools', 'systemPrompt'];
  * model it is, the assistant had nothing to go on and said "Claude". Found by the agent's provider route and model id; the id when no route fits.
  */
 export function modelNameOf(routes, options) {
-  const route = (Array.isArray(routes) ? routes : []).find(r => r.provider === options?.provider && r.model === options?.model);
+  const route = (Array.isArray(routes) ? routes : []).find(r => r?.provider === options?.provider && r?.model === options?.model);
   return String(route?.name || options?.model || 'an AI model');
 }
 
@@ -64,21 +64,22 @@ const wrapped = new WeakSet();
 
 /** The two wrappers' behaviour, apart from the Harness objects (the tests call these directly). */
 export function subagentArgs(routes, args) {
-  const result = resolveModel(routes, args ?? {});
+  const input = args && typeof args === 'object' ? args : {};
+  const result = resolveModel(routes, input);
   if (result.status !== 'exact') return { ok: result.status === 'inherit', args };
   const { provider, model } = result.route;
-  return { ok: true, args: { ...args, provider, model } };
+  return { ok: true, args: { ...input, provider, model } };
 }
 
 export function apply(ctx, config = {}) {
-  const routes = Array.isArray(config.routes) ? config.routes : [];
+  const routes = Array.isArray(config?.routes) ? config.routes : [];
   ctx.systemPrompt.variable('model_name', context => modelNameOf(routes, currentRoute(context?.agent)));
 
   const wrapSubagent = def => {
-    if (wrapped.has(def)) return;
+    if (!def || typeof def.execute !== 'function' || wrapped.has(def)) return;
     wrapped.add(def);
     const original = def.execute;
-    def.description = `${def.description}${SUBAGENT_GUIDANCE}`;
+    def.description = `${def.description ?? ''}${SUBAGENT_GUIDANCE}`;
     const props = def.parameters?.properties;
     if (props?.model) props.model = { ...props.model, description: MODEL_WORDS };
     if (props?.provider) props.provider = { ...props.provider, description: PROVIDER_WORDS };
@@ -92,7 +93,7 @@ export function apply(ctx, config = {}) {
   };
 
   const wrapList = def => {
-    if (wrapped.has(def)) return;
+    if (!def || wrapped.has(def)) return;
     wrapped.add(def);
     def.description = 'List the models a helper agent can be started on, by the names the person knows. Call it with no arguments, then give `model` (a name or id from the list, or "local") to the subagent tool.';
     def.execute = function execute() {
@@ -109,6 +110,8 @@ export function apply(ctx, config = {}) {
       try {
         const sub = ctx.tools.get('subagent', agent);
         if (sub) wrapSubagent(sub);
+      } catch { /* a tool that is not there yet is wrapped at the next change */ }
+      try {
         const list = ctx.tools.get('list_subagent_models', agent);
         if (list) wrapList(list);
       } catch { /* a tool that is not there yet is wrapped at the next change */ }

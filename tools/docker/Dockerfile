@@ -122,7 +122,7 @@ LABEL org.opencontainers.image.title="Strata" \
       org.opencontainers.image.documentation="https://github.com/Niko1221/Strata/blob/main/docs/DOCKER.md" \
       org.opencontainers.image.description="Strata local LLM server (Terminal + engine package), flavor ${FLAVOR}" \
       org.opencontainers.image.version="${STRATA_VERSION}" \
-      org.opencontainers.image.licenses="see LICENSE" \
+      org.opencontainers.image.licenses="LGPL-3.0-or-later (see COPYING.LESSER); upstream MIT (see LICENSES/MIT.txt)" \
       com.strata.flavor="${FLAVOR}" \
       com.strata.engine="${ENGINE_LABEL}"
 

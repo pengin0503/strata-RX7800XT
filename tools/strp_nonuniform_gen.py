@@ -17,6 +17,8 @@ For Qwen4-35B-A3B (L=40, E=256, N=10,240):
 from __future__ import annotations
 
 import argparse
+import math
+import os
 import statistics
 import struct
 import sys
@@ -79,9 +81,13 @@ def read_strp(path: Path) -> Tuple[dict, List[Tuple[int, int]], List[int]]:
     return meta, ranked, table
 
 
-def validate_strp(path: Path, expect_layers: Optional[int] = None, expect_experts: Optional[int] = None) -> dict:
-    """Full structural & inverse-table bijection validation (exact C++ parity)."""
-    meta, ranked, table = read_strp(path)
+def _validate_loaded_strp(
+    meta: dict,
+    ranked: Sequence[Tuple[int, int]],
+    table: Sequence[int],
+    expect_layers: Optional[int] = None,
+    expect_experts: Optional[int] = None,
+) -> dict:
     nl, ne = meta["n_layers"], meta["n_expert"]
     if expect_layers is not None and nl != expect_layers:
         raise ValueError(f"Expected n_layers={expect_layers}, got {nl}")
@@ -107,6 +113,12 @@ def validate_strp(path: Path, expect_layers: Optional[int] = None, expect_expert
     return meta
 
 
+def validate_strp(path: Path, expect_layers: Optional[int] = None, expect_experts: Optional[int] = None) -> dict:
+    """Full structural & inverse-table bijection validation (exact C++ parity)."""
+    meta, ranked, table = read_strp(path)
+    return _validate_loaded_strp(meta, ranked, table, expect_layers=expect_layers, expect_experts=expect_experts)
+
+
 def write_strp(path: Path, ranked: Sequence[Tuple[int, int]], n_layers: int, n_expert: int) -> int:
     """Write STRP v1 atomically (matching write_expert_profile in expert_cache.cpp:275-315)."""
     if not (0 < n_layers <= 65535 and 0 < n_expert <= 65535):
@@ -125,12 +137,20 @@ def write_strp(path: Path, ranked: Sequence[Tuple[int, int]], n_layers: int, n_e
 
     header = MAGIC + struct.pack("<5I", VERSION, n_layers, n_expert, len(ranked), len(ranked))
     table_buf = struct.pack(f"<{n_layers * n_expert}i", *table)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(header)
-        f.write(pairs_buf)
-        f.write(table_buf)
-    tmp.replace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(header)
+            f.write(pairs_buf)
+            f.write(table_buf)
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return len(header) + len(pairs_buf) + len(table_buf)
 
 
@@ -148,16 +168,17 @@ def read_routing_trace(
         rec_bytes = 8 * k
         if k < 0 or off + rec_bytes > n_bytes:
             break
-        ids = struct.unpack_from(f"<{k}i", blob, off)
-        if use_weights:
-            weights = struct.unpack_from(f"<{k}f", blob, off + 4 * k)
-            for e, w in zip(ids, weights):
-                if 0 <= layer < n_layers and 0 <= e < n_expert:
-                    scores[(layer, e)] += float(w)
-        else:
-            for e in ids:
-                if 0 <= layer < n_layers and 0 <= e < n_expert:
-                    scores[(layer, e)] += 1.0
+        if 0 <= layer < n_layers and k > 0:
+            ids = struct.unpack_from(f"<{k}i", blob, off)
+            if use_weights:
+                weights = struct.unpack_from(f"<{k}f", blob, off + 4 * k)
+                for e, w in zip(ids, weights):
+                    if 0 <= e < n_expert and math.isfinite(w):
+                        scores[(layer, e)] += float(w)
+            else:
+                for e in ids:
+                    if 0 <= e < n_expert:
+                        scores[(layer, e)] += 1.0
         off += rec_bytes
     return scores
 
@@ -170,6 +191,8 @@ def layer_importance_weights(
     layer_scores: Optional[List[List[float]]] = None,
 ) -> List[float]:
     """Compute per-layer multiplicative priority weight w[layer] > 0."""
+    if n_layers <= 0:
+        return []
     if curve == "uniform":
         return [1.0] * n_layers
     if curve in ("power-law", "zipf"):
@@ -197,6 +220,8 @@ def layer_importance_weights(
         raise ValueError(f"Unknown curve: {curve}")
 
     mean_w = sum(raw) / max(len(raw), 1)
+    if not math.isfinite(mean_w) or mean_w <= 0.0:
+        return [1.0] * n_layers
     return [w / mean_w for w in raw]
 
 
@@ -251,8 +276,8 @@ def build_nonuniform_ranking(
 
 
 def inspect_strp(path: Path, cutoffs: Sequence[int] = (5000, 6153, 7007)) -> None:
-    meta = validate_strp(path)
-    _, ranked, _ = read_strp(path)
+    meta, ranked, table = read_strp(path)
+    meta = _validate_loaded_strp(meta, ranked, table)
     nl, ne = meta["n_layers"], meta["n_expert"]
     print(f"File       : {path}")
     print(f"Size       : {meta['size_bytes']:,} bytes (valid={meta['valid']}, complete={meta['complete_bijection']})")
@@ -261,7 +286,7 @@ def inspect_strp(path: Path, cutoffs: Sequence[int] = (5000, 6153, 7007)) -> Non
         f"slots={meta['slots']} n_ranked={meta['n_ranked']}"
     )
     for k in cutoffs:
-        if k > len(ranked):
+        if k <= 0 or k > len(ranked):
             continue
         counts = [0] * nl
         for l, _ in ranked[:k]:
@@ -344,11 +369,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         nl, ne = args.n_layers, args.n_expert
         if not args.base and not args.traces:
             ap.error("Provide at least one of --base or --traces")
-        scores = [[0.0] * ne for _ in range(nl)]
         if args.base:
             meta, base_ranked, _ = read_strp(args.base)
             nl, ne = meta["n_layers"], meta["n_expert"]
             scores = scores_from_existing_strp(base_ranked, nl, ne, rank_decay=args.rank_decay)
+        else:
+            scores = [[0.0] * ne for _ in range(nl)]
         if args.traces:
             trace_freq: Dict[Tuple[int, int], float] = defaultdict(float)
             for tp in args.traces:

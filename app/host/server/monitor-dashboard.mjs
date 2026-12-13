@@ -5,7 +5,12 @@ const MEASURE_SET = new Set(['temperatureC', 'utilizationPct', 'memoryUsedGb', '
 
 const isFiniteNum = n => typeof n === 'number' && Number.isFinite(n);
 const toGb = n => (isFiniteNum(n) ? n / GIB : null);
-const maxPct = (used, total) => (total ? Math.min(100, (used / total) * 100) : 0);
+const maxPct = (used, total) => (isFiniteNum(used) && isFiniteNum(total) && total > 0 ? Math.max(0, Math.min(100, (used / total) * 100)) : 0);
+const toIsoFromEpochSec = (sec, fallbackIso) => {
+  if (!isFiniteNum(sec)) return fallbackIso;
+  const d = new Date(sec * 1000);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : fallbackIso;
+};
 
 /** The engine's numbers win; a number the engine leaves out comes from the host's own reading of the same card. */
 export function mergeOwnReading(engine, own) {
@@ -15,8 +20,11 @@ export function mergeOwnReading(engine, own) {
   for (const k in engine) {
     const v = engine[k];
     if (v !== null && v !== undefined) {
+      if (MEASURE_SET.has(k) && typeof v === 'number') {
+        if (!Number.isFinite(v)) continue;
+        engineGave = true;
+      }
       merged[k] = v;
-      if (!engineGave && MEASURE_SET.has(k) && typeof v === 'number') engineGave = true;
     }
   }
   merged.source = engineGave ? 'engine' : own.source;
@@ -62,7 +70,7 @@ export function originalDashboard(raw, hardware, fallback) {
   const used = live.state !== 'idle' && live.state !== 'unloaded'
     ? (live.prompt_tokens ?? 0) + (live.generated ?? 0)
     : (last?.prompt_tokens ?? 0) + (last?.output_tokens ?? 0);
-  const maximum = engine.max_context ?? fallback.context.maxTokens;
+  const maximum = engine.max_context ?? fallback.context?.maxTokens ?? 0;
 
   let sampleCount = 0;
   for (const k in history) {
@@ -89,7 +97,7 @@ export function originalDashboard(raw, hardware, fallback) {
 
   const requests = (raw.requests ?? []).map((r, i) => ({
     id: r.id ?? `engine-${r.time}-${i}`,
-    at: new Date(r.time * 1000).toISOString(),
+    at: toIsoFromEpochSec(r.time, nowIso),
     client: 'Local engine',
     endpoint: '/chat/completions',
     state: r.finish === 'error' ? 'error' : 'done',
@@ -97,7 +105,7 @@ export function originalDashboard(raw, hardware, fallback) {
     tokensOut: r.output_tokens ?? null,
     cachedTokens: r.reused ?? null,
     tps: r.decode_tok_s ?? null,
-    promptTps: r.prompt_ms > 0 ? Math.max(0, (r.prompt_tokens ?? 0) - (r.reused ?? 0)) / (r.prompt_ms / 1000) : null,
+    promptTps: isFiniteNum(r.prompt_ms) && r.prompt_ms > 0 ? Math.max(0, (r.prompt_tokens ?? 0) - (r.reused ?? 0)) / (r.prompt_ms / 1000) : null,
     hitRate: r.hit_rate ?? null,
     pcieShare: r.pcie_share ?? null,
     durationMs: isFiniteNum(r.duration_s) ? r.duration_s * 1000 : 0,
@@ -107,7 +115,12 @@ export function originalDashboard(raw, hardware, fallback) {
   }));
 
   const vramUsedGb = toGb(hw.gpu_mem_used) ?? fallback.hardware?.vramUsedGb ?? null;
-  const safeHipCap = rx7800XtHeadroom(devices, vramUsedGb);
+  const rxDevice = devices.find(isRx7800Xt) ?? null;
+  const rxReading = rxDevice ? (readings.find(r => r.id === rxDevice.id) ?? own.get(rxDevice.id)) : null;
+  const rxVramUsedGb = devices.length > 1
+    ? (rxReading?.memoryUsedGb ?? null)
+    : (rxReading?.memoryUsedGb ?? vramUsedGb);
+  const safeHipCap = rx7800XtHeadroom(devices, rxVramUsedGb);
 
   return {
     ...fallback,
@@ -122,17 +135,17 @@ export function originalDashboard(raw, hardware, fallback) {
     expertCache: { used: engine.expert_slots ?? 0, total: engine.experts ?? 0, memoryGb: isFiniteNum(engine.expert_cache_mib) ? engine.expert_cache_mib / 1024 : null, source: isFiniteNum(engine.expert_slots) ? 'engine' : 'none' },
     hardware: {
       ...fallback.hardware,
-      gpus: readings.length ? readings : fallback.hardware.gpus,
+      gpus: readings.length ? readings : fallback.hardware?.gpus,
       gpuLoad: hw.gpu_util ?? fallback.hardware?.gpuLoad ?? null,
       vramUsedGb,
-      vramTotalGb: toGb(hw.gpu_mem_total) ?? fallback.hardware.vramTotalGb,
+      vramTotalGb: toGb(hw.gpu_mem_total) ?? fallback.hardware?.vramTotalGb,
       gpuTempC: hw.gpu_temp ?? fallback.hardware?.gpuTempC ?? null,
       powerW: hw.gpu_power ?? fallback.hardware?.powerW ?? null,
       powerLimitW: hw.gpu_power_limit ?? fallback.hardware?.powerLimitW ?? null,
       pcieRxMbs: hw.gpu_pcie_rx_mb ?? fallback.hardware?.pcieRxMbs ?? null,
-      cpuLoad: hw.cpu ?? fallback.hardware.cpuLoad,
-      ramUsedGb: toGb(hw.ram_used) ?? fallback.hardware.ramUsedGb,
-      ramTotalGb: toGb(hw.ram_total) ?? fallback.hardware.ramTotalGb,
+      cpuLoad: hw.cpu ?? fallback.hardware?.cpuLoad,
+      ramUsedGb: toGb(hw.ram_used) ?? fallback.hardware?.ramUsedGb,
+      ramTotalGb: toGb(hw.ram_total) ?? fallback.hardware?.ramTotalGb,
       diskReadGbs: isFiniteNum(hw.disk_read_mb) ? hw.disk_read_mb / 1024 : null,
       diskWriteMbs: hw.disk_write_mb ?? null,
       ...(safeHipCap ? { safeHipCap } : {}),
@@ -140,7 +153,7 @@ export function originalDashboard(raw, hardware, fallback) {
     history: samples.length ? samples : fallback.history,
     requests,
     totals: totals
-      ? { ...fallback.totals, requests: totals.requests ?? 0, tokensIn: totals.prompt_tokens ?? 0, tokensOut: totals.output_tokens ?? 0, cachedTokens: totals.reused ?? 0, uncachedTokens: (totals.prompt_tokens ?? 0) - (totals.reused ?? 0), promptMs: totals.prompt_ms, decodeMs: totals.decode_ms, since: totals.since ? new Date(totals.since * 1000).toISOString() : fallback.totals.since }
+      ? { ...fallback.totals, requests: totals.requests ?? 0, tokensIn: totals.prompt_tokens ?? 0, tokensOut: totals.output_tokens ?? 0, cachedTokens: totals.reused ?? 0, uncachedTokens: Math.max(0, (totals.prompt_tokens ?? 0) - (totals.reused ?? 0)), promptMs: totals.prompt_ms, decodeMs: totals.decode_ms, since: totals.since != null ? toIsoFromEpochSec(totals.since, fallback.totals?.since) : fallback.totals?.since }
       : fallback.totals,
     conversationCache: cache
       ? { source: 'engine', enabled: cache.enabled, parked: cache.parked, slots: cache.slots, memoryGb: toGb(cache.bytes), budgetGb: isFiniteNum(cache.budget_mib) ? cache.budget_mib / 1024 : null, parks: cache.parks, restores: cache.restores, evictions: cache.evictions, lastEvent: cache.last_event, lastAt: cache.last_at, lastTokens: cache.last_tokens, requests: cache.requests, requestsReused: cache.requests_reused, lastPrompt: cache.last_prompt, lastReused: cache.last_reused }

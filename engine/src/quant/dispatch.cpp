@@ -1,6 +1,5 @@
 // src/quant/dispatch.cpp - kernel lookup: the best kernel of an arithmetic contract that this CPU can run.
-// PR #19 Lane 03: hardened Zen 5 AVX-512 selection, safe ISA/contract fallback, null/cap guards.
-#include <algorithm>
+// PR #19 Lane 03 / Pack 4 Lane 9: zero-allocation Zen 5 AVX-512 selection, safe ISA/contract fallback, null/cap guards.
 #include <cstdlib>
 #include <cstring>
 
@@ -14,20 +13,20 @@ namespace {
 constexpr int kMaxK = 32;
 
 // Strictly opt-in environment switches (default OFF -> exact baseline behavior, Delta-KLD = 0).
-bool env_flag_enabled(const char* name) noexcept {
+inline bool env_flag_enabled(const char* name) noexcept {
     const char* raw = std::getenv(name);
-    return raw != nullptr && std::strcmp(raw, "1") == 0;
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 }
 
-bool strict_zen5_avx512_enabled() noexcept {
+inline bool strict_zen5_avx512_enabled() noexcept {
     return env_flag_enabled("STRATA_QUANT_AVX512_STRICT_VNNI");
 }
 
-bool safe_fallback_enabled() noexcept {
+inline bool safe_fallback_enabled() noexcept {
     return env_flag_enabled("STRATA_QUANT_SAFE_FALLBACK");
 }
 
-bool dot_x4_disabled() noexcept {
+inline bool dot_x4_disabled() noexcept {
     return env_flag_enabled("STRATA_QUANT_NO_DOT_X4");
 }
 
@@ -35,10 +34,10 @@ bool dot_x4_disabled() noexcept {
 // On Zen 5 (Ryzen 7 9700X) with strict VNNI mode opted in, requires the full
 // AVX-512F/DQ/BW/VL + AVX-512 VNNI + AVX2 + BMI2 bundle before selecting Avx512,
 // otherwise cleanly falling back to Avx2 -> Avx1 -> Scalar.
-bool isa_runnable(Isa isa, Isa max_isa) noexcept {
-    if ((int) isa > (int) max_isa) return false;
+inline bool isa_runnable(Isa isa, Isa max_isa, bool strict_vnni) noexcept {
+    if (static_cast<int>(isa) > static_cast<int>(max_isa)) return false;
     if (!isa_ok(isa)) return false;
-    if (isa == Isa::Avx512 && strict_zen5_avx512_enabled()) {
+    if (isa == Isa::Avx512 && strict_vnni) {
         const Caps& c = caps();
         return c.avx512 && c.avx512_vnni && c.avx2 && c.bmi2;
     }
@@ -47,10 +46,10 @@ bool isa_runnable(Isa isa, Isa max_isa) noexcept {
 
 template <typename K, typename T, int N>
 int gather(const T (&tables)[N], Type t, Arith a, const K** out, int cap, Type K::*field) noexcept {
-    if (out == nullptr || cap <= 0) return 0;
+    if (out == nullptr || cap <= 0) [[unlikely]] return 0;
 
-    // Collect into a full scratch buffer first, sort best-ISA-first, and only then
-    // truncate to `cap` so small caller buffers never drop higher-ISA (AVX-512) kernels.
+    // Collect into a stack scratch buffer first, stable-sort best-ISA-first (zero heap allocation;
+    // std::stable_sort allocates a temp buffer in libstdc++), then truncate to `cap`.
     const K* scratch[kMaxK];
     int found = 0;
     for (const T& tb : tables) {
@@ -64,14 +63,41 @@ int gather(const T (&tables)[N], Type t, Arith a, const K** out, int cap, Type K
         }
     }
 
-    // Best (widest hardware) first; preserve deterministic table order on ties.
-    std::stable_sort(scratch, scratch + found, [](const K* x, const K* y) {
-        return (int) x->isa > (int) y->isa;
-    });
+    // Inherently stable insertion sort (descending ISA; preserves deterministic table order on ties).
+    for (int i = 1; i < found; ++i) {
+        const K* key = scratch[i];
+        const int key_isa = static_cast<int>(key->isa);
+        int j = i - 1;
+        while (j >= 0 && static_cast<int>(scratch[j]->isa) < key_isa) {
+            scratch[j + 1] = scratch[j];
+            --j;
+        }
+        scratch[j + 1] = key;
+    }
 
     const int n = found < cap ? found : cap;
     for (int i = 0; i < n; ++i) out[i] = scratch[i];
     return n;
+}
+
+template <typename K, typename T, int N>
+const K* select_best(const T (&tables)[N], Type t, Arith a, Isa max_isa, Type K::*field) noexcept {
+    const bool strict_vnni = (max_isa == Isa::Avx512) && strict_zen5_avx512_enabled();
+    const K* best = nullptr;
+    for (const T& tb : tables) {
+        if (tb.v == nullptr || tb.n <= 0) continue;
+        for (int i = 0; i < tb.n; ++i) {
+            const K& k = tb.v[i];
+            if (k.fn == nullptr) continue;
+            if (k.*field == t && k.arith == a && isa_runnable(k.isa, max_isa, strict_vnni)) {
+                if (best == nullptr || static_cast<int>(k.isa) > static_cast<int>(best->isa)) {
+                    best = &k;
+                    if (k.isa == max_isa) return best;   // cannot beat max_isa; early exit
+                }
+            }
+        }
+    }
+    return best;
 }
 
 int collect_dots(Type w, Arith a, const DotKernel** out, int cap) noexcept {
@@ -88,7 +114,20 @@ int collect_dots(Type w, Arith a, const DotKernel** out, int cap) noexcept {
     return gather(tables, w, a, out, cap, &DotKernel::weight);
 }
 
-int collect_acts(Type act, Arith a, const ActKernel** out, int cap) noexcept {
+const DotKernel* select_dot_for_arith(Type w, Arith a, Isa max_isa) noexcept {
+    const DotTable tables[] = {
+#ifdef STRATA_QUANT_X86_TIERS
+        avx512_dot_table(), avx2_dot_table(), avx_dot_table(),
+#endif
+#ifdef STRATA_QUANT_ARM_TIERS
+        neon_dot_table(),
+#endif
+        generic_dot_table(),
+    };
+    return select_best(tables, w, a, max_isa, &DotKernel::weight);
+}
+
+const ActKernel* select_act_for_arith(Type act, Arith a, Isa max_isa) noexcept {
     const ActTable tables[] = {
 #ifdef STRATA_QUANT_X86_TIERS
         avx512_act_table(), avx2_act_table(), avx_act_table(),
@@ -98,29 +137,7 @@ int collect_acts(Type act, Arith a, const ActKernel** out, int cap) noexcept {
 #endif
         generic_act_table(),
     };
-    return gather(tables, act, a, out, cap, &ActKernel::act);
-}
-
-const DotKernel* select_dot_for_arith(Type w, Arith a, Isa max_isa) noexcept {
-    const DotKernel* v[kMaxK];
-    const int n = collect_dots(w, a, v, kMaxK);
-    for (int i = 0; i < n; ++i) {
-        if (v[i] != nullptr && v[i]->fn != nullptr && isa_runnable(v[i]->isa, max_isa)) {
-            return v[i];
-        }
-    }
-    return nullptr;
-}
-
-const ActKernel* select_act_for_arith(Type act, Arith a, Isa max_isa) noexcept {
-    const ActKernel* v[kMaxK];
-    const int n = collect_acts(act, a, v, kMaxK);
-    for (int i = 0; i < n; ++i) {
-        if (v[i] != nullptr && v[i]->fn != nullptr && isa_runnable(v[i]->isa, max_isa)) {
-            return v[i];
-        }
-    }
-    return nullptr;
+    return select_best(tables, act, a, max_isa, &ActKernel::act);
 }
 
 }  // namespace
@@ -143,18 +160,7 @@ const DotX4Kernel* dot_x4_kernel(Type w, Arith a, Isa max_isa) noexcept {
     if (dot_x4_disabled()) return nullptr;
 #ifdef STRATA_QUANT_X86_TIERS
     const DotX4Table tables[] = {avx512_dot_x4_table(), avx2_dot_x4_table()};
-    const DotX4Kernel* best = nullptr;
-    for (const DotX4Table& tb : tables) {
-        if (tb.v == nullptr || tb.n <= 0) continue;
-        for (int i = 0; i < tb.n; ++i) {
-            const DotX4Kernel& k = tb.v[i];
-            if (k.fn == nullptr) continue;
-            if (k.weight == w && k.arith == a && isa_runnable(k.isa, max_isa)) {
-                if (!best || (int) k.isa > (int) best->isa) best = &k;
-            }
-        }
-    }
-    return best;
+    return select_best(tables, w, a, max_isa, &DotX4Kernel::weight);
 #else
     (void) w;
     (void) a;

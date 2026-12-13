@@ -14,6 +14,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
@@ -66,13 +67,18 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rdna_mmvq requires Wave32 on RDNA3
 #endif
 
 __device__ __forceinline__ float wsum32(float v) {
-#define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
+#define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
     v += STRATA_DPP6(v, 0x161);
     v += STRATA_DPP6(v, 0x162);
     v += STRATA_DPP6(v, 0x164);
     v += STRATA_DPP6(v, 0x168);
-    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
 #undef STRATA_DPP6
+#else
+#pragma unroll
+    for (int off = 1; off <= 16; off <<= 1) v += __shfl_xor(v, off, 32);
+#endif
     return v;
 }
 
@@ -104,11 +110,7 @@ __device__ __forceinline__ uint4 ld128u(const uint8_t* p) {
 // falls back to __builtin_memcpy (ld32u/ld64u/ld128u) for unaligned 210B Q6_K offsets and when NT=false (default OFF, Delta-KLD=0.0).
 template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ uint32_t ld32w(const uint8_t* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)) && defined(STRATA_RDNA3_NT_MOE_LOAD) && STRATA_RDNA3_NT_MOE_LOAD
-    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
-        return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
-    }
-#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
     if constexpr (NT) {
         if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
             return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
@@ -120,11 +122,7 @@ __device__ __forceinline__ uint32_t ld32w(const uint8_t* p) {
 
 template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ uint64_t ld64w(const uint8_t* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)) && defined(STRATA_RDNA3_NT_MOE_LOAD) && STRATA_RDNA3_NT_MOE_LOAD
-    if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) {
-        return __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
-    }
-#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
     if constexpr (NT) {
         if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) {
             return __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
@@ -136,12 +134,7 @@ __device__ __forceinline__ uint64_t ld64w(const uint8_t* p) {
 
 template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ uint4 ld128w(const uint8_t* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)) && defined(STRATA_RDNA3_NT_MOE_LOAD) && STRATA_RDNA3_NT_MOE_LOAD
-    if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
-        const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
-        return make_uint4(v[0], v[1], v[2], v[3]);
-    }
-#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
     if constexpr (NT) {
         if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
             const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
@@ -153,18 +146,25 @@ __device__ __forceinline__ uint4 ld128w(const uint8_t* p) {
 }
 
 __device__ __forceinline__ float wsum32_shfl(float v) {
-    v += __shfl_down_sync(0xffffffffu, v, 16, 32);
-    v += __shfl_down_sync(0xffffffffu, v, 8, 32);
-    v += __shfl_down_sync(0xffffffffu, v, 4, 32);
-    v += __shfl_down_sync(0xffffffffu, v, 2, 32);
-    v += __shfl_down_sync(0xffffffffu, v, 1, 32);
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
+#define STRATA_DPP_DN(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += STRATA_DPP_DN(v, 0x168);
+    v += STRATA_DPP_DN(v, 0x164);
+    v += STRATA_DPP_DN(v, 0x162);
+    v += STRATA_DPP_DN(v, 0x161);
+#undef STRATA_DPP_DN
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+#endif
     return v;
 }
 
 __device__ __forceinline__ int q6k_unpack4(uint32_t ql_w, uint32_t qh_w, int ql_shift, int qh_shift) {
     const uint32_t lo = (ql_w >> ql_shift) & 0x0f0f0f0fu;
     const uint32_t hi = ((qh_w >> qh_shift) & 0x03030303u) << 4;
-    return (int) ((((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+    return (int) (((lo | hi) + 0x60606060u) ^ 0x80808080u);
 }
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
@@ -212,17 +212,14 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kerne
         const uint32_t h0 = ld32w<NT>(b + qh_off), h1 = ld32w<NT>(b + qh_off + 4);
         const int sc = (int) (int8_t) b[sc_off];
         const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
-        const uint32_t lo0 = (l0 >> ns) & 0x0f0f0f0fu, lo1 = (l1 >> ns) & 0x0f0f0f0fu;
-        const uint32_t hi0 = ((h0 >> hs) & 0x03030303u) << 4, hi1 = ((h1 >> hs) & 0x03030303u) << 4;
-        const int w0 = (int) ((((lo0 | hi0) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-        const int w1 = (int) ((((lo1 | hi1) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int w0 = q6k_unpack4(l0, h0, ns, hs);
+        const int w1 = q6k_unpack4(l1, h1, ns, hs);
         const float ds = d * (float) sc;
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const Q81* xb8 = x + (size_t) c * xs + sb * 8 + xb;
             const int* q = reinterpret_cast<const int*>(xb8->qs) + xi;
-            int s = dot4_s8(w0, q[0], 0);
-            s = dot4_s8(w1, q[1], s);
+            const int s = dot2(w0, w1, q, 0);
             acc[c] = fmaf(ds * __low2float(xb8->ds), (float) s, acc[c]);
         }
     }
@@ -269,14 +266,10 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_ke
         const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
         const float ds0 = d * (float) (int8_t) b[sc_off0];
         const float ds2 = d * (float) (int8_t) b[sc_off0 + 4];
-        const uint32_t lo00 = l0 & 0x0f0f0f0fu, lo01 = l1 & 0x0f0f0f0fu;
-        const uint32_t hi00 = ((h0 >> hs0) & 0x03030303u) << 4, hi01 = ((h1 >> hs0) & 0x03030303u) << 4;
-        const int w00 = (int) ((((lo00 | hi00) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-        const int w01 = (int) ((((lo01 | hi01) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-        const uint32_t lo20 = (l0 >> 4) & 0x0f0f0f0fu, lo21 = (l1 >> 4) & 0x0f0f0f0fu;
-        const uint32_t hi20 = ((h0 >> (hs0 + 4)) & 0x03030303u) << 4, hi21 = ((h1 >> (hs0 + 4)) & 0x03030303u) << 4;
-        const int w20 = (int) ((((lo20 | hi20) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-        const int w21 = (int) ((((lo21 | hi21) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int w00 = q6k_unpack4(l0, h0, 0, hs0);
+        const int w01 = q6k_unpack4(l1, h1, 0, hs0);
+        const int w20 = q6k_unpack4(l0, h0, 4, hs0 + 4);
+        const int w21 = q6k_unpack4(l1, h1, 4, hs0 + 4);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const Q81* xb8_0 = x + (size_t) c * xs + sb * 8 + xb0;
@@ -383,16 +376,9 @@ __device__ __forceinline__ uint32_t iq4_lut4(uint32_t idx) {
 }
 
 __device__ __forceinline__ int neg_by_signbits4(uint32_t g, uint32_t mask4) {
-    // mask4 bits 0..3 negate bytes 0..3 of g (each byte in g is small positive magnitude 1..15)
-    const uint32_t m0 = (mask4 & 1u) ? 0x000000FFu : 0u;
-    const uint32_t m1 = (mask4 & 2u) ? 0x0000FF00u : 0u;
-    const uint32_t m2 = (mask4 & 4u) ? 0x00FF0000u : 0u;
-    const uint32_t m3 = (mask4 & 8u) ? 0xFF000000u : 0u;
-    const uint32_t sg = m0 | m1 | m2 | m3;
-    // two's complement per byte without cross-byte borrow (no byte is 0x80)
-    const uint32_t a = g ^ sg;
-    const uint32_t b = (sg & 0x01010101u);
-    return (int) (a + b);
+    // Branchless 3-op bytewise two's complement (each byte in g is strictly positive 1..15)
+    const uint32_t t = ((mask4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    return static_cast<int>((g ^ (t * 0xFFu)) + t);
 }
 
 template <int FMT> struct KFmt;
@@ -412,7 +398,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
     static_assert(sizeof(s_grid) <= kGfx1101MaxLdsBytes, "rdna_kq_kernel LDS exceeds gfx1101 64 KB/CU");
     if constexpr (FMT == 21) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = iq3s_grid[i];
-        __syncthreads();
+        strata::kernels::hip_unsloth::hip_lds_barrier();
     }
     if (w2 != nullptr && row >= n_out) {
         row -= n_out;
@@ -561,7 +547,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
             s_x[sc][si] = 0;
             if (si == 0) s_xd[sc] = 0.0f;
         }
-        __syncthreads();
+        strata::kernels::hip_unsloth::hip_lds_barrier();
 
         // Load 16 rows x 32 int8 weights for this wave: lane (half, r16) loads row (row0 + r16)
         const int row = row0 + r16;
@@ -585,12 +571,15 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
         // Output layout on Wave32 WMMA: lane (half, col=r16) holds rows (2*k + half) for k=0..7 at column r16!
         // Fetch wd for row (row0 + 2*k + half) via lane shuffle from lane (2*k + half)
         const float xd = s_xd[r16];
+        const int wd_bits = __float_as_int(wd);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const float wdk = __shfl_sync(0xffffffffu, wd, 2 * k + half);
+            const float wd0 = __int_as_float(__builtin_amdgcn_readlane(wd_bits, 2 * k));
+            const float wd1 = __int_as_float(__builtin_amdgcn_readlane(wd_bits, 2 * k + 1));
+            const float wdk = half ? wd1 : wd0;
             acc[k] = fmaf(wdk * xd, (float) ci[k], acc[k]);
         }
-        __syncthreads();
+        if (blk + 1 < nb) strata::kernels::hip_unsloth::hip_lds_barrier();
     }
 
     if (r16 < ncols) {
@@ -605,27 +594,29 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
 #endif
 }
 
-bool arch_is_rdna3_or_4() {
-    static int ok[64] = {};
+uint8_t query_arch_flags() {
+    static std::atomic<uint8_t> cache[64]{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (ok[dev] == 0) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0u;
+    uint8_t flags = cache[dev].load(std::memory_order_acquire);
+    if ((flags & 1u) == 0u) {
         cudaDeviceProp p{};
-        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                   (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+        flags = 1u;
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            if (gfx_arch_is_gfx11_wmma(p.gcnArchName)) flags |= 2u;
+            if (gfx_arch_is_gfx12(p.gcnArchName)) flags |= 4u;
+        }
+        cache[dev].store(flags, std::memory_order_release);
     }
-    return ok[dev] == 2;
+    return flags;
+}
+
+bool arch_is_rdna3_or_4() {
+    return (query_arch_flags() & 6u) != 0u;
 }
 
 bool arch_is_gfx11_wmma() {
-    static int ok[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (ok[dev] == 0) {
-        cudaDeviceProp p{};
-        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && gfx_arch_is_gfx11_wmma(p.gcnArchName)) ? 2 : 1;
-    }
-    return ok[dev] == 2;
+    return (query_arch_flags() & 2u) != 0u;
 }
 
 bool rdna3_q6k_head_w32_enabled() {
@@ -700,14 +691,15 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
-    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
-    if (w2v != nullptr && n_out % 8 != 0) return false;
+    if (!rdna_q6k_enabled() || !w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    if (w2v != nullptr && (!y2 || n_out2 <= 0 || n_out % 8 != 0)) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
     const auto* x = static_cast<const Q81*>(xq);
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
-    if ((type == 12 || type == 13) && ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+    static const bool kq_all = (std::getenv("STRATA_RDNA_KQ_ALL") != nullptr);
+    if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
     const bool use_nt = rdna3_nt_moe_load_enabled();
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
@@ -748,8 +740,8 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
     const bool use_head_w32 = rdna3_q6k_head_w32_enabled();
-    if ((!use_head_w32 && !rdna_q6k_enabled()) || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
-    if (w2v != nullptr && n_out % 8 != 0) return false;
+    if ((!use_head_w32 && !rdna_q6k_enabled()) || !w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    if (w2v != nullptr && (!y2 || n_out2 <= 0 || n_out % 8 != 0)) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
     const auto* x = static_cast<const Q81*>(xq);
@@ -779,7 +771,7 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
         return v != nullptr && v[0] == '0';
     }();
     if (wmma_dec_off) return false;
-    if (ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
+    if (!w || !xq || !y || n_in <= 0 || ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
     if (!arch_is_gfx11_wmma()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
     }

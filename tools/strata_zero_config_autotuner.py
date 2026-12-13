@@ -17,8 +17,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 OS_VRAM_CAPS_MIB: dict[str, int] = {
@@ -90,6 +94,129 @@ _REASONING_RE = re.compile(r"(比較|設計|アーキテクチャ|分析|なぜ|
 _FACTUAL_RE = re.compile(r"(とは何|意味|定義|いつ|誰|どこ|手順|コマンド|what\s+is|who\s+is|when\s+did|how\s+to)", re.IGNORECASE)
 
 
+def _run_probe_cmd(cmd: list[str], timeout_s: float = 5.0) -> str | None:
+    """Run a read-only GPU probe command with timeout and UTF-8 decoding."""
+    if not cmd or shutil.which(cmd[0]) is None:
+        return None
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
+def probe_gpu_devices(timeout_s: float = 5.0) -> dict[str, Any]:
+    """Probe AMD ROCm and optional NVIDIA CUDA GPUs safely for heterogeneous coexistence."""
+    rocm_devices: list[dict[str, Any]] = []
+    cuda_devices: list[dict[str, Any]] = []
+
+    # 1. AMD ROCm probe: prefer rocm-smi JSON, fall back to Linux DRM sysfs
+    rocm_out = _run_probe_cmd(["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--json"], timeout_s=timeout_s)
+    if rocm_out:
+        try:
+            payload = json.loads(rocm_out)
+            if isinstance(payload, dict):
+                for card_key, info in sorted(payload.items()):
+                    if not isinstance(info, dict):
+                        continue
+                    name = (
+                        info.get("Card Series")
+                        or info.get("Card Model")
+                        or info.get("Product Name")
+                        or card_key
+                    )
+                    total_bytes = info.get("VRAM Total Memory (B)")
+                    vram_mib: int | None = None
+                    if total_bytes is not None:
+                        try:
+                            vram_mib = int(int(str(total_bytes).strip()) // (1024 * 1024))
+                        except ValueError:
+                            vram_mib = None
+                    rocm_devices.append({"id": card_key, "backend": "rocm", "name": str(name), "vram_mib": vram_mib})
+        except json.JSONDecodeError:
+            pass
+
+    if not rocm_devices:
+        amd_out = _run_probe_cmd(["amd-smi", "static", "--asic", "--vram", "--json"], timeout_s=timeout_s)
+        if amd_out:
+            try:
+                payload = json.loads(amd_out)
+                gpu_list = payload.get("gpu_data") if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
+                if isinstance(gpu_list, list):
+                    for idx, item in enumerate(gpu_list):
+                        if not isinstance(item, dict):
+                            continue
+                        asic = item.get("asic") if isinstance(item.get("asic"), dict) else {}
+                        vram = item.get("vram") if isinstance(item.get("vram"), dict) else {}
+                        name = asic.get("market_name") or asic.get("asic_name") or f"AMD GPU ({idx})"
+                        vram_mib: int | None = None
+                        raw_size = vram.get("size")
+                        if isinstance(raw_size, dict):
+                            raw_val = raw_size.get("value")
+                            unit = str(raw_size.get("unit") or "").upper()
+                            try:
+                                num = float(raw_val)
+                                if math.isfinite(num) and num >= 0:
+                                    vram_mib = int(num // (1024 * 1024)) if unit == "B" else (int(num * 1024) if unit in ("GB", "GIB") else int(num))
+                            except (TypeError, ValueError):
+                                vram_mib = None
+                        gpu_id = item.get("gpu", idx)
+                        rocm_devices.append({"id": f"card{gpu_id}", "backend": "rocm", "name": str(name), "vram_mib": vram_mib})
+            except json.JSONDecodeError:
+                pass
+
+    if not rocm_devices and sys.platform.startswith("linux"):
+        drm_root = Path("/sys/class/drm")
+        if drm_root.is_dir():
+            for card in sorted(drm_root.glob("card[0-9]*")):
+                if not re.fullmatch(r"card\d+", card.name):
+                    continue
+                dev_dir = card / "device"
+                vendor_file = dev_dir / "vendor"
+                vram_file = dev_dir / "mem_info_vram_total"
+                try:
+                    if not vendor_file.is_file() or vendor_file.read_text(encoding="utf-8").strip().lower() != "0x1002":
+                        continue
+                    vram_mib = None
+                    if vram_file.is_file():
+                        vram_mib = int(vram_file.read_text(encoding="utf-8").strip()) // (1024 * 1024)
+                    rocm_devices.append({"id": card.name, "backend": "rocm", "name": f"AMD GPU ({card.name})", "vram_mib": vram_mib})
+                except (OSError, ValueError):
+                    continue
+
+    # 2. Optional NVIDIA CUDA coexistence probe (e.g. RTX 3060 sm_86 alongside RX 7800 XT)
+    cuda_out = _run_probe_cmd(
+        ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+        timeout_s=timeout_s,
+    )
+    if cuda_out:
+        for line in cuda_out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3:
+                continue
+            try:
+                vram_mib = int(float(parts[2]))
+            except ValueError:
+                vram_mib = None
+            cuda_devices.append({"id": f"cuda:{parts[0]}", "backend": "cuda", "name": parts[1], "vram_mib": vram_mib})
+
+    return {
+        "rocm_devices": rocm_devices,
+        "cuda_devices": cuda_devices,
+        "coexistence": bool(rocm_devices and cuda_devices),
+    }
+
+
 def classify_prompt_intent(prompt: str) -> str:
     text = (prompt or "").strip()
     if not text:
@@ -114,8 +241,10 @@ def select_context_size(
     headroom_ratio: float = 0.75,
 ) -> dict[str, Any]:
     """Automatically grow context window in 0-SSD-safe tiers as conversation lengthens."""
+    if not isinstance(headroom_ratio, (int, float)) or isinstance(headroom_ratio, bool) or not math.isfinite(headroom_ratio) or not (0.0 < headroom_ratio <= 1.0):
+        raise ValueError(f"headroom_ratio must be finite and in (0, 1], got {headroom_ratio!r}")
     max_ctx = MAX_CONTEXT_BY_OS.get(os_profile, 196608)
-    required = max(conversation_tokens + expected_output_tokens, 1)
+    required = max(max(int(conversation_tokens), 0) + max(int(expected_output_tokens), 0), 1)
     chosen = max_ctx
     for tier in CONTEXT_TIERS:
         if tier > max_ctx:
@@ -134,7 +263,7 @@ def select_context_size(
 
 def select_batch_sizes(prompt_tokens: int) -> dict[str, int]:
     """Scale n_batch & n_ubatch with prompt length for RX 7800 XT 64 MiB MALL efficiency."""
-    pt = max(prompt_tokens, 1)
+    pt = max(int(prompt_tokens), 1)
     if pt <= 512:
         return {"n_batch": 512, "n_ubatch": 256}
     if pt <= 4096:
@@ -147,8 +276,11 @@ def select_batch_sizes(prompt_tokens: int) -> dict[str, int]:
 def select_drafter_n(acceptance_rate: float | None, current_n: int = 3) -> dict[str, Any]:
     """Dynamically adjust speculative/MTP draft length n (0..6) from EWMA acceptance rate."""
     if acceptance_rate is None:
-        return {"draft_n": max(1, min(current_n, 4)), "enabled": True, "mode": "cold-start-default"}
-    alpha = max(0.0, min(1.0, float(acceptance_rate)))
+        return {"draft_n": max(1, min(int(current_n), 4)), "enabled": True, "mode": "cold-start-default"}
+    val = float(acceptance_rate)
+    if not math.isfinite(val):
+        return {"draft_n": max(1, min(int(current_n), 4)), "enabled": True, "mode": "cold-start-default"}
+    alpha = max(0.0, min(1.0, val))
     if alpha < 0.25:
         return {"draft_n": 0, "enabled": False, "mode": "auto-paused-low-accept"}
     if alpha < 0.45:
@@ -170,6 +302,7 @@ def recommend_config(
     conversation_tokens: int,
     acceptance_rate: float | None = None,
     os_profile: str = "linux-headless",
+    probe_hardware: bool = False,
 ) -> dict[str, Any]:
     if os_profile not in OS_VRAM_CAPS_MIB:
         raise ValueError(f"Unsupported os_profile: {os_profile}")
@@ -179,7 +312,7 @@ def recommend_config(
     batch = select_batch_sizes(prompt_tokens=prompt_tokens)
     drafter = select_drafter_n(acceptance_rate=acceptance_rate)
 
-    return {
+    cfg: dict[str, Any] = {
         "os_profile": os_profile,
         "vram_cap_mib": OS_VRAM_CAPS_MIB[os_profile],
         "invariants": {"zero_ssd": True, "STRATA_HC_Q8": 0, "STRATA_KV_FP8": 0},
@@ -195,6 +328,9 @@ def recommend_config(
         "batch": batch,
         "drafter": drafter,
     }
+    if probe_hardware:
+        cfg["hardware"] = probe_gpu_devices()
+    return cfg
 
 
 def render_markdown(cfg: dict[str, Any]) -> str:
@@ -211,10 +347,17 @@ def render_markdown(cfg: dict[str, Any]) -> str:
         f"- **Batch Size (Auto)**: `n_batch={b['n_batch']}`, `n_ubatch={b['n_ubatch']}`",
         f"- **Drafter n (Auto)**: `draft_n={d['draft_n']}` (`enabled={d['enabled']}`, mode=`{d['mode']}`)",
     ]
+    hw = cfg.get("hardware")
+    if isinstance(hw, dict):
+        rocm_n = len(hw.get("rocm_devices", []))
+        cuda_n = len(hw.get("cuda_devices", []))
+        lines.append(f"- **Detected GPUs**: `ROCm={rocm_n}`, `CUDA={cuda_n}`, `coexistence={hw.get('coexistence', False)}`")
     return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description="Strata Zero-Config Auto-Tuner (5-pillar automatic inference tuning).")
     p.add_argument("--prompt", default="", help="Current user prompt text for intent classification")
     p.add_argument("--prompt-tokens", type=int, default=256, help="Current prompt token count")
@@ -222,6 +365,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--accept-rate", type=float, default=None, help="EWMA speculative/MTP acceptance rate (0.0-1.0)")
     p.add_argument("--os-profile", choices=tuple(OS_VRAM_CAPS_MIB.keys()), default="linux-headless")
     p.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    p.add_argument("--probe-gpu", action="store_true", help="Probe local ROCm and optional CUDA GPU devices")
     args = p.parse_args(argv)
 
     cfg = recommend_config(
@@ -230,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         conversation_tokens=args.conversation_tokens,
         acceptance_rate=args.accept_rate,
         os_profile=args.os_profile,
+        probe_hardware=args.probe_gpu,
     )
     if args.format == "json":
         sys.stdout.write(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")

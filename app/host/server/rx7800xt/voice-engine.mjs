@@ -33,10 +33,7 @@ function splitLongSegment(segment, minChars, maxChars) {
   const result = [];
   const chars = Array.from(segment.trim());
   let start = 0;
-  let end = chars.length;
-
-  while (start < end && (chars[start] === ' ' || chars[start] === '　')) start += 1;
-  while (end > start && (chars[end - 1] === ' ' || chars[end - 1] === '　')) end -= 1;
+  const end = chars.length;
 
   while (end - start > maxChars) {
     let splitIdx = -1;
@@ -74,11 +71,13 @@ export function splitJapaneseUtteranceChunks(text, options = {}) {
   const { minChars = 12, maxChars = 48 } = options && typeof options === 'object' ? options : {};
   const normalized = text.replace(/\r\n?/g, '\n').replace(/[ \t\f\v]+/g, ' ').trim();
   if (normalized.length === 0) return [];
-  const boundedChars = Array.from(normalized);
-  const bounded =
-    boundedChars.length > MAX_VOICE_TEXT_CHARS
-      ? boundedChars.slice(0, MAX_VOICE_TEXT_CHARS).join('')
-      : normalized;
+  let bounded = normalized;
+  if (normalized.length > MAX_VOICE_TEXT_CHARS) {
+    const boundedChars = Array.from(normalized);
+    if (boundedChars.length > MAX_VOICE_TEXT_CHARS) {
+      bounded = boundedChars.slice(0, MAX_VOICE_TEXT_CHARS).join('');
+    }
+  }
 
   const safeMax = Number.isFinite(maxChars) && maxChars >= 1 ? Math.min(MAX_CHUNK_CHARS, Math.floor(maxChars)) : 48;
   const safeMin = Number.isFinite(minChars) && minChars >= 1 ? Math.min(Math.floor(minChars), safeMax) : Math.min(12, safeMax);
@@ -92,26 +91,40 @@ export function splitJapaneseUtteranceChunks(text, options = {}) {
     for (const seg of matches) {
       const cleaned = seg.trim();
       if (!cleaned) continue;
-      if (charLength(cleaned) > safeMax) rawSegments.push(...splitLongSegment(cleaned, safeMin, safeMax));
-      else rawSegments.push(cleaned);
+      if (cleaned.length > safeMax && charLength(cleaned) > safeMax) {
+        rawSegments.push(...splitLongSegment(cleaned, safeMin, safeMax));
+      } else {
+        rawSegments.push(cleaned);
+      }
     }
   }
   if (rawSegments.length <= 1) return rawSegments;
 
   const merged = [];
+  const mergedLens = [];
   let buffer = '';
+  let bufferLen = 0;
   for (const seg of rawSegments) {
-    if (!buffer) { buffer = seg; continue; }
-    if (charLength(buffer) < safeMin && charLength(buffer) + charLength(seg) <= safeMax) {
+    const segLen = charLength(seg);
+    if (!buffer) {
+      buffer = seg;
+      bufferLen = segLen;
+      continue;
+    }
+    if (bufferLen < safeMin && bufferLen + segLen <= safeMax) {
       buffer += seg;
+      bufferLen += segLen;
     } else {
       merged.push(buffer);
+      mergedLens.push(bufferLen);
       buffer = seg;
+      bufferLen = segLen;
     }
   }
   if (buffer) {
-    if (merged.length > 0 && charLength(buffer) < safeMin && charLength(merged[merged.length - 1]) + charLength(buffer) <= safeMax) {
-      merged[merged.length - 1] += buffer;
+    const lastIdx = merged.length - 1;
+    if (lastIdx >= 0 && bufferLen < safeMin && mergedLens[lastIdx] + bufferLen <= safeMax) {
+      merged[lastIdx] += buffer;
     } else {
       merged.push(buffer);
     }
@@ -138,9 +151,15 @@ function normalizeGuardDecision(decision) {
   return { allowed, reason, raw: decision };
 }
 
-export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, nowFn = Date.now, onStateChange = null } = {}) {
+export function createVoiceEngine(options = {}) {
+  const { ramGuard = null, idleUnloadMs = 120_000, nowFn = Date.now, onStateChange = null } =
+    options && typeof options === 'object' ? options : {};
   if (typeof nowFn !== 'function') throw new TypeError('nowFn must be a function');
   const safeIdleUnloadMs = Number.isFinite(idleUnloadMs) && idleUnloadMs >= 0 ? idleUnloadMs : 120_000;
+  function safeNow() {
+    const ts = nowFn();
+    return typeof ts === 'number' && Number.isFinite(ts) ? ts : Date.now();
+  }
   let state = 'unloaded';
   let loadedAt = null;
   let lastActiveAt = null;
@@ -171,7 +190,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
 
   function acquire(opts = {}) {
     const { ctxTokens = 0, workloads = [], ramUsedGiB } = opts && typeof opts === 'object' ? opts : {};
-    const now = nowFn();
+    const now = safeNow();
     if (ramGuard && typeof ramGuard.evaluate === 'function') {
       const rawDecision = ramGuard.evaluate({ reqGiB: VOICE_RAM_ESTIMATE_GIB, requestModality: 'voice', ctxTokens, workloads, ramUsedGiB });
       const normalized = normalizeGuardDecision(rawDecision);
@@ -194,7 +213,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function startListening() {
-    const now = nowFn();
+    const now = safeNow();
     if (state === 'unloaded') return { ok: false, state, reason: 'engine_unloaded', timestamp: now };
     if (state === 'speaking') cancelActiveSpeech('start_listening');
     lastActiveAt = now;
@@ -203,9 +222,9 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function startSpeaking(text, chunkOptions) {
-    const now = nowFn();
+    const now = safeNow();
     if (state === 'unloaded') return { ok: false, state, reason: 'engine_unloaded', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
-    if (typeof text === 'string' && charLength(text) > MAX_VOICE_TEXT_CHARS) {
+    if (typeof text === 'string' && (text.length > MAX_VOICE_TEXT_CHARS * 2 || (text.length > MAX_VOICE_TEXT_CHARS && charLength(text) > MAX_VOICE_TEXT_CHARS))) {
       return { ok: false, state, reason: 'utterance_too_long', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
     }
     const chunks = splitJapaneseUtteranceChunks(text, chunkOptions);
@@ -220,7 +239,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function finishSpeaking(utteranceId) {
-    const now = nowFn();
+    const now = safeNow();
     if (state !== 'speaking' || !activeSpeech) return { ok: false, state, reason: 'not_speaking', timestamp: now };
     if (utteranceId !== undefined && activeSpeech.id !== utteranceId) return { ok: false, state, reason: 'utterance_id_mismatch', timestamp: now };
     activeSpeech = null;
@@ -230,7 +249,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function bargeIn() {
-    const now = nowFn();
+    const now = safeNow();
     if (state === 'unloaded') return { ok: false, state, previousState: 'unloaded', intermediateState: null, canceled: false, canceledUtteranceId: null, reason: 'engine_unloaded', timestamp: now };
     const previousState = state;
     const { canceled, canceledUtteranceId } = cancelActiveSpeech('barge_in');
@@ -243,7 +262,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function unload(reason = 'manual') {
-    const now = nowFn();
+    const now = safeNow();
     const { canceled, canceledUtteranceId } = cancelActiveSpeech(`unload:${reason}`);
     loadedAt = null;
     lastUnloadedAt = now;
@@ -253,7 +272,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function checkIdleTimeout() {
-    const now = nowFn();
+    const now = safeNow();
     if (state === 'idle' && safeIdleUnloadMs > 0 && lastActiveAt !== null && now - lastActiveAt >= safeIdleUnloadMs) {
       const res = unload('idle_timeout');
       return { unloaded: true, state: res.state, reason: 'idle_timeout', timestamp: now };
@@ -262,7 +281,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function status() {
-    const now = nowFn();
+    const now = safeNow();
     const idleElapsedMs = state === 'idle' && lastActiveAt !== null ? Math.max(0, now - lastActiveAt) : 0;
     return Object.freeze({
       state,

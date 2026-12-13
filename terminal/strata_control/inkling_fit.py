@@ -22,6 +22,8 @@ Multi-request parallelism (`--parallel 1|4|8|32|64`):
 
 from __future__ import annotations
 
+import math
+
 GIB_TO_GB = 1.073741824
 VRAM_DRIVER_GB = 1.30            # CUDA context + runtime + the engine's working buffers beside the weights, measured: 1.54 GB of non-expert use on a 12 GiB card (was 1.60 with the margin inside; the margin is now VRAM_SAFETY_GB)
 VRAM_HYBRID_WORKSPACE_GB = 0.85  # hybrid ping-pong DMA ring + staging buffers + desktop margin (#6587, #6613)
@@ -147,17 +149,53 @@ def dspark_gb(ctx: int | None = None, enabled: bool = True, parallel: int = 1, b
     """DSpark drafter KV + scratch footprint in GB for `ctx` tokens (0 when drafting is disabled)."""
     if not enabled:
         return 0.0
-    n = DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx))
+    n = _safe_ctx(ctx)
     if _full_ctx_slots(backend):
-        slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+        slots = _safe_slots(parallel)
         return round(DSPARK_BASE_GB + slots * n * DSPARK_KV_BYTES_PER_TOK_SYCL / 1e9, 3)
     return round(DSPARK_BASE_GB + n * DSPARK_KV_BYTES_PER_TOK / 1e9, 3)
 
 
+def _finite_nonneg(value: float | int | None, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v) or v < 0.0:
+        return default
+    return v
+
+
+def _safe_ctx(ctx: int | None) -> int:
+    if ctx is None or isinstance(ctx, bool):
+        return DEFAULT_CONTEXT
+    try:
+        v = float(ctx)
+    except (TypeError, ValueError):
+        return DEFAULT_CONTEXT
+    if not math.isfinite(v):
+        return DEFAULT_CONTEXT
+    return max(1024, int(v))
+
+
+def _safe_slots(parallel: int | None) -> int:
+    if parallel is None or isinstance(parallel, bool):
+        return 1
+    try:
+        v = float(parallel)
+    except (TypeError, ValueError):
+        return 1
+    if not math.isfinite(v):
+        return 1
+    return max(1, min(MAX_PARALLEL, int(v or 1)))
+
+
 def kv_cache_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False, backend: str | None = None) -> float:
     """KV + SWA-1024 + ShortConv state in GB for `ctx` context tokens across `parallel` concurrent request slots."""
-    n = DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx))
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    n = _safe_ctx(ctx)
+    slots = _safe_slots(parallel)
     if _full_ctx_slots(backend):
         return round(slots * (n * GLOBAL_KV_BYTES_PER_TOK_FP16 / 1e9 + SWA_AND_SCONV_GB_FP16), 3)
     if fp8_kv or slots >= 16:
@@ -172,21 +210,34 @@ def kv_cache_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False,
     return round(slots * (active_ctx * per_tok + fixed), 3)
 
 
+def _norm_backend(backend: str | None) -> str:
+    low = str(backend or "").strip().lower()
+    if low.startswith(("hip", "rocm", "amd")):
+        return "hip"
+    if low.startswith(("cuda", "nvidia")):
+        return "cuda"
+    if low.startswith(("sycl", "intel")):
+        return "sycl"
+    if low.startswith(("metal", "apple")):
+        return "metal"
+    return low
+
+
 def auto_fp8_kv(vram_gib: float | None, ctx: int | None = None, parallel: int = 1, kv_offload: str = "auto",
                 backend: str | None = None) -> bool:
     """Whether `--kv auto` is FP8: the plan sizes the K/V the way the engine starts (engine/include/strata/core/ink_kv_rule.hpp, 0.2.24).
     CUDA (and an unnamed backend): FP8 on every card and slot count. HIP (AMD): the 0.2.23 rule, unchanged: FP16, FP8 from 16 slots, and (the planner's own reading of the
     card-size switch) FP8 on a card of 13 GiB or less that has no host K/V offload. Metal (Mac): FP16. SYCL: FP16 (its K/V is planned at the full context in FP16).
     K8V8 / K8V4 are only ever asked for (`--kv`)."""
-    b = str(backend or "").strip().lower()
+    b = _norm_backend(backend)
     if _full_ctx_slots(b) or b == "metal":
         return False
     if b == "hip":
-        slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+        slots = _safe_slots(parallel)
         if slots >= 16:
             return True
         if str(kv_offload or "auto").lower() == "off":
-            v = float(vram_gib or 0.0)
+            v = _finite_nonneg(vram_gib, 0.0)
             return 0.0 < v <= 13.0
         return False
     return True
@@ -194,8 +245,8 @@ def auto_fp8_kv(vram_gib: float | None, ctx: int | None = None, parallel: int = 
 
 def global_kv_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False, backend: str | None = None) -> float:
     """Global KV cache size in GB across the 8 global visits (spillable to mapped pinned host RAM via --kv-offload)."""
-    n = DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx))
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    n = _safe_ctx(ctx)
+    slots = _safe_slots(parallel)
     if _full_ctx_slots(backend):
         return round(slots * n * GLOBAL_KV_BYTES_PER_TOK_FP16 / 1e9, 3)
     if fp8_kv or slots >= 16:
@@ -210,15 +261,15 @@ def global_kv_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False
 def global_kv_total_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False) -> float:
     """All the global K/V of `parallel` slots at `ctx` tokens: what the mapped host K/V holds when the engine offloads it. Measured (strata-inkling, RTX 3060,
     SQ-10, ctx 32768): the host share is slots x (ctx - the on-device window) x bytes per token, 3.4 GiB at 4 slots (FP16) ... 31.7 GiB at 64 slots (FP8)."""
-    n = DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx))
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    n = _safe_ctx(ctx)
+    slots = _safe_slots(parallel)
     per_tok = (GLOBAL_KV_BYTES_PER_TOK_FP8 if (fp8_kv or slots >= 16) else GLOBAL_KV_BYTES_PER_TOK_FP16) / 1e9
     return round(slots * n * per_tok, 3)
 
 
 def swa_sconv_gb(parallel: int = 1, fp8_kv: bool = False, backend: str | None = None) -> float:
     """VRAM-resident 40x SWA-1024 + ShortConv state in GB."""
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    slots = _safe_slots(parallel)
     fixed = SWA_AND_SCONV_GB_FP16 if _full_ctx_slots(backend) else (SWA_AND_SCONV_GB_FP8 if (fp8_kv or slots >= 16) else SWA_AND_SCONV_GB_FP16)
     return round(slots * fixed, 3)
 
@@ -227,10 +278,10 @@ def non_expert_gb(ctx: int | None = None, parallel: int = 1, vision: bool = Fals
                   dspark: bool = True, fp8_kv: bool = False, hybrid: bool = False,
                   host_offload_global_kv: bool = False, backend: str | None = None) -> float:
     """Video memory kept free of expert bodies: driver/desktop + hybrid workspace + DSpark KV + KV/SWA/ShortConv (+ peak KV growth margin + Vision shard)."""
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
-    kv_ctx = ctx
-    if str(backend or "").strip().lower() == "hip":      # HIP (a card of its own): room for the K/V window; the pool grows on demand and spills to the host when the card is full
-        kv_ctx = min(DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx)), HIP_KV_WINDOW_TOKENS)
+    slots = _safe_slots(parallel)
+    kv_ctx = _safe_ctx(ctx)
+    if _norm_backend(backend) == "hip":      # HIP (a card of its own): room for the K/V window; the pool grows on demand and spills to the host when the card is full
+        kv_ctx = min(kv_ctx, HIP_KV_WINDOW_TOKENS)
     if host_offload_global_kv:
         kv_vram = swa_sconv_gb(parallel, fp8_kv=fp8_kv, backend=backend)
     else:
@@ -276,10 +327,22 @@ N_EXPERTS_TOTAL = 3072
 Q8_DENSE_SMS = (86,)
 
 
-def dense_gb_for(build: str, backend: str | None = None, sm: int | None = None, split: bool = False) -> float:
+def _parse_sm(sm: int | str | None) -> int | None:
+    if sm is None or isinstance(sm, bool):
+        return None
+    if isinstance(sm, int):
+        return sm
+    text = str(sm).strip().lower()
+    if text.startswith("sm_"):
+        text = text[3:]
+    return int(text) if text.isdigit() else None
+
+
+def dense_gb_for(build: str, backend: str | None = None, sm: int | str | None = None, split: bool = False) -> float:
     info = BUILDS[build]
-    if (info.get("format") == "gguf" and "dense_gb_q8" in info and str(backend or "").strip().lower() == "cuda"
-            and sm is not None and int(sm) in Q8_DENSE_SMS and not split):
+    sm_num = _parse_sm(sm)
+    if (info.get("format") == "gguf" and "dense_gb_q8" in info and _norm_backend(backend) == "cuda"
+            and sm_num is not None and sm_num in Q8_DENSE_SMS and not split):
         return float(info["dense_gb_q8"])
     return float(info["dense_gb"])
 
@@ -300,10 +363,14 @@ def bodies_gb_for(build: str, backend: str | None = None) -> float:
     info = BUILDS[build]
     native = float(info["bodies_gb"])
     elems = info.get("expert_elems_e9")
-    if info.get("format") != "gguf" or not elems or str(backend or "").strip().lower() not in TRANSCODE_BACKENDS:
+    if info.get("format") != "gguf" or not elems or _norm_backend(backend) not in TRANSCODE_BACKENDS:
+        return native
+    if not all(t in GGUF_TYPE_ELEMS_BYTES and GGUF_TYPE_ELEMS_BYTES[t][0] > 0 for t in elems):
         return native
     src = sum(e9 * 1e9 * GGUF_TYPE_ELEMS_BYTES[t][1] / GGUF_TYPE_ELEMS_BYTES[t][0] for t, e9 in elems.items())
     dst = sum(e9 * 1e9 * converted_expert_bytes_per_element(t) for t, e9 in elems.items()) + N_EXPERTS_TOTAL * EXPERT_BODY_OVERHEAD_BYTES
+    if not (math.isfinite(src) and src > 0.0 and math.isfinite(dst) and math.isfinite(native)):
+        return native
     return round(native * dst / src, 2)
 
 
@@ -320,18 +387,18 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
     vram_gib is the card's FREE memory (what is left after the desktop and other programs), ram_free_gib the free RAM
     (None: not known, the total in ram_gib counts); desktop says the card drives a display (a larger reserve) (#6662 #6739).
     """
+    v_primary = _finite_nonneg(vram_gib, 0.0)
+    v_extra = _finite_nonneg(extra_vram_gib, 0.0)
     info = dict(BUILDS[build])
     info["bodies_gb"] = bodies_gb_for(build, backend)      # GGUF experts a backend converts at load take their converted size
-    info["dense_gb"] = dense_gb_for(build, backend, sm, split=bool(extra_vram_gib and extra_vram_gib > 0))
-    v_primary = float(vram_gib or 0.0)
-    v_extra = max(0.0, float(extra_vram_gib or 0.0))
+    info["dense_gb"] = dense_gb_for(build, backend, sm, split=v_extra > 0.0)
     v_gib = v_primary + v_extra
     split_overhead = SPLIT_GPU_OVERHEAD_GB if v_extra > 0.0 else 0.0
     vram_gb = max(0.0, v_gib * GIB_TO_GB - split_overhead - (VRAM_SAFETY_GB if v_gib > 0.0 else 0.0)
                   - (DESKTOP_RESERVE_GB if (desktop and v_gib > 0.0) else 0.0))
-    ram_gb = float(ram_gib or 0.0) * GIB_TO_GB
+    ram_gb = _finite_nonneg(ram_gib, 0.0) * GIB_TO_GB
     offload_mode = str(kv_offload or "auto").lower()
-    backend_low = str(backend or "").strip().lower()
+    backend_low = _norm_backend(backend)
     # Only CUDA implements mapped pinned-host global KV offload (and auto-enables it on <= 13 GiB cards);
     # HIP and SYCL keep global KV in VRAM (#6613).
     supports_host_kv = backend_low not in ("hip", "sycl")
@@ -351,8 +418,10 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
     glob_kv = global_kv_total_gb(ctx, parallel, fp8_kv=fp8_kv) if supports_host_kv else global_kv_gb(ctx, parallel, fp8_kv=fp8_kv, backend=backend_low)
     ram_avail_for_model = max(0.0, ram_gb - OS_RESERVE_GB - (VISION_GB if vision else 0.0))
     if ram_free_gib is not None:        # the free RAM, not the installed RAM: what other programs hold is not there to give
-        ram_avail_for_model = max(0.0, min(ram_avail_for_model,
-                                           float(ram_free_gib) * GIB_TO_GB - FREE_RAM_MARGIN_GB - (VISION_GB if vision else 0.0)))
+        rf = _finite_nonneg(ram_free_gib, -1.0)
+        if rf >= 0.0:
+            ram_avail_for_model = max(0.0, min(ram_avail_for_model,
+                                               rf * GIB_TO_GB - FREE_RAM_MARGIN_GB - (VISION_GB if vision else 0.0)))
 
     # 1. Try 100%-VRAM expert residency with VRAM-resident global KV first
     full_need = dense_total + info["bodies_gb"] + non_expert_gb(
@@ -441,7 +510,7 @@ def compute_unified(build: str, pool_gib: float, ctx: int | None = None, vision:
         fp8_kv = False
     room = max(
         0.0,
-        float(pool_gib or 0.0) * GIB_TO_GB
+        _finite_nonneg(pool_gib, 0.0) * GIB_TO_GB
         - UMA_RESERVE_GB
         - dspark_gb(ctx, enabled=dspark, parallel=parallel, backend=backend)
         - kv_cache_gb(ctx, parallel, fp8_kv=fp8_kv, backend=backend)
@@ -473,13 +542,13 @@ def place(build: str, vram_gib: float | None, ram_gib: float, unified: bool = Fa
 def mode(placed: dict | float) -> str:
     """Placement verdict: full_vram (100% GPU/UMA), hybrid_ram_vram (zero SSD spill), near_resident_ssd, or cross_tier_ssd."""
     if isinstance(placed, dict):
-        ssd_gb = float(placed.get("ssd_gb", 0.0))
+        ssd_gb = _finite_nonneg(placed.get("ssd_gb", 0.0), 0.0)
         if ssd_gb <= 0.05:
             return "full_vram" if placed.get("full_vram") else "ram_vram_zero_ssd"
         if ssd_gb <= SSD_NEAR_RESIDENT_GB:
             return "near_resident_ssd"
         return "cross_tier_ssd"
-    ssd_gb = float(placed)
+    ssd_gb = _finite_nonneg(placed, 0.0)
     if ssd_gb <= 0.05:
         return "ram_vram_zero_ssd"
     if ssd_gb <= SSD_NEAR_RESIDENT_GB:
@@ -506,8 +575,8 @@ def recommend(vram_gib: float | None, ram_gib: float, unified: bool = False, ctx
       - 12 GiB discrete GPU (11..15 GiB): SQ-15 in quality mode (with >= 24 GiB RAM) or SQ-10 in speed mode / < 24 GiB RAM
       - 8 GiB discrete GPU (< 11 GiB) OR <= 16 GiB UMA -> SQ-10
     """
-    v = float(vram_gib or 0.0) + max(0.0, float(extra_vram_gib or 0.0))
-    r = float(ram_gib or 0.0)
+    v = _finite_nonneg(vram_gib, 0.0) + _finite_nonneg(extra_vram_gib, 0.0)
+    r = _finite_nonneg(ram_gib, 0.0)
     is_small_igpu = bool(igpu or is_igpu_arch(arch))
     if is_small_igpu:
         best = "SQ-10"
@@ -556,11 +625,11 @@ def recommend(vram_gib: float | None, ram_gib: float, unified: bool = False, ctx
 
 
 def rows(vram_gib: float | None, ram_gib: float, unified: bool = False, ctx: int | None = None,
-         vision: bool = False, parallel: int = 1, *, desktop: bool = False, ram_free_gib: float | None = None,
+         vision: bool = False, parallel: int = 1, *, extra_vram_gib: float = 0.0, desktop: bool = False, ram_free_gib: float | None = None,
          backend: str | None = None, sm: int | None = None) -> list[dict]:
     out = []
     for b in ORDER:
-        placed = place(b, vram_gib, ram_gib, unified, ctx, vision, parallel, desktop=desktop, ram_free_gib=ram_free_gib, backend=backend, sm=sm)
+        placed = place(b, vram_gib, ram_gib, unified, ctx, vision, parallel, extra_vram_gib=extra_vram_gib, desktop=desktop, ram_free_gib=ram_free_gib, backend=backend, sm=sm)
         dl = BUILDS[b]["file_gb"] + DFLASH2_GB
         out.append({
             "build": b,
@@ -575,14 +644,14 @@ def rows(vram_gib: float | None, ram_gib: float, unified: bool = False, ctx: int
 
 
 def max_context(build: str, vram_gib: float | None, ram_gib: float, unified: bool = False, *, vision: bool = False,
-                parallel: int = 1, dspark: bool = True, backend: str | None = None, desktop: bool = False,
+                parallel: int = 1, dspark: bool = True, extra_vram_gib: float = 0.0, backend: str | None = None, desktop: bool = False,
                 ram_free_gib: float | None = None, sm: int | None = None) -> int:
     """The largest context (tokens) at which the build still starts with no expert on SSD, the experts that do not fit the card going to RAM
     (never refused, never a smaller build): 0 when even the smallest context needs the SSD.  The K/V of a longer context goes to RAM
     first (Host KV Offload), then the experts' share of the card shrinks."""
     best = 0
     for c in sorted({*CONTEXTS, 393216, 524288, MAX_CONTEXT}):
-        placed = place(build, vram_gib, ram_gib, unified, c, vision, parallel, dspark, backend=backend, desktop=desktop,
+        placed = place(build, vram_gib, ram_gib, unified, c, vision, parallel, dspark, extra_vram_gib=extra_vram_gib, backend=backend, desktop=desktop,
                        ram_free_gib=ram_free_gib, sm=sm)
         if placed["ssd_gb"] > 0.05 or not placed.get("kv_fits", True):
             break
@@ -608,8 +677,8 @@ def ssd_mode_flags(build: str, vram_gib: float | None, ram_gib: float, unified: 
                    ctx: int | None = None, vision: bool = False, parallel: int = 1) -> dict:
     """First-class GPU+SSD Only / CPU+SSD Only runner flags for Inkling-2-Mini (never blocks or overcommits RAM)."""
     placed = place(build, vram_gib, ram_gib, unified, ctx, vision, parallel)
-    v = float(vram_gib or 0.0)
-    r = float(ram_gib or 0.0)
+    v = _finite_nonneg(vram_gib, 0.0)
+    r = _finite_nonneg(ram_gib, 0.0)
     ssd = placed["ssd_gb"]
     if ssd <= 0.05:
         if not unified and v < 4.0:
@@ -633,10 +702,72 @@ def ssd_mode_flags(build: str, vram_gib: float | None, ram_gib: float, unified: 
     }
 
 
-def multi_gpu_flags(gpus: list[dict], *, windows: bool = False) -> list[str]:
-    """Automatic multi-GPU flags for 2..4 discrete CUDA GPUs: uses --layer-split auto across 2..4 GPUs
-    so both experts AND global/SWA KV span the full combined VRAM without duplicating trunk/KV (#6592, #6631)."""
-    n = min(4, len(gpus or []))
+def gpu_backend_of(gpu: dict | None) -> str | None:
+    """Identify the compute backend of a GPU descriptor ("hip", "cuda", "sycl", "metal", or None)."""
+    if not isinstance(gpu, dict):
+        return None
+    norm = _norm_backend(gpu.get("backend") or gpu.get("vendor"))
+    if norm in ("hip", "cuda", "sycl", "metal"):
+        return norm
+    arch = str(gpu.get("arch") or "").strip().lower()
+    if arch.startswith("gfx"):
+        return "hip"
+    if arch.startswith("sm_") or arch.isdigit():
+        return "cuda"
+    name = str(gpu.get("name") or "").lower()
+    if any(k in name for k in ("radeon", "amd", "instinct")):
+        return "hip"
+    if any(k in name for k in ("geforce", "nvidia", "rtx", "gtx", "quadro", "tesla")):
+        return "cuda"
+    if "arc " in name or "intel" in name:
+        return "sycl"
+    if "apple" in name:
+        return "metal"
+    return None
+
+
+def group_gpus_by_backend(gpus: list[dict] | None) -> dict[str, list[dict]]:
+    """Group GPU descriptors by compute backend; preserves heterogeneous AMD ROCm + NVIDIA CUDA separation."""
+    groups: dict[str, list[dict]] = {}
+    for gpu in gpus or []:
+        if isinstance(gpu, dict):
+            key = gpu_backend_of(gpu) or "unknown"
+            groups.setdefault(key, []).append(gpu)
+    return groups
+
+
+def effective_extra_vram_gib(gpus: list[dict] | None, *, backend: str | None = None) -> float:
+    """Combined secondary-GPU VRAM (GiB) reachable within one runtime backend (never mixes ROCm + CUDA VRAM)."""
+    groups = group_gpus_by_backend(gpus)
+    if not groups:
+        return 0.0
+    want = _norm_backend(backend)
+    if want:
+        pool = groups.get(want, [])
+    elif len(groups) == 1:
+        pool = next(iter(groups.values()))
+    else:
+        first = next((g for g in (gpus or []) if isinstance(g, dict)), None)
+        pool = groups.get(gpu_backend_of(first) or "unknown", [])
+    if len(pool) < 2:
+        return 0.0
+    return round(sum(_finite_nonneg(g.get("vram_gib") if g.get("vram_gib") is not None else g.get("vram_gb"), 0.0) for g in pool[1:4]), 2)
+
+
+def multi_gpu_flags(gpus: list[dict], *, windows: bool = False, backend: str | None = None) -> list[str]:
+    """Automatic multi-GPU flags for 2..4 same-backend discrete GPUs: uses --layer-split auto across 2..4 GPUs
+    so both experts AND global/SWA KV span the full combined VRAM without duplicating trunk/KV (#6592, #6631).
+    On heterogeneous AMD ROCm + NVIDIA CUDA hosts, only same-backend cards are combined."""
+    groups = group_gpus_by_backend(gpus)
+    want = _norm_backend(backend)
+    if want:
+        same = groups.get(want, [])
+    elif len(groups) <= 1:
+        same = next(iter(groups.values()), [])
+    else:
+        first = next((g for g in (gpus or []) if isinstance(g, dict)), None)
+        same = groups.get(gpu_backend_of(first) or "unknown", [])
+    n = min(4, len(same))
     if n < 2:
         return []
     return ["--gpus", str(n), "--layer-split", "auto"]
@@ -662,7 +793,7 @@ def max_parallel(build: str, vram_gib: float | None, ram_gib: float, unified: bo
 
     {"max_parallel": N (0: not even one slot fits at this context), "requested": R, "fits": R <= N, "context": ctx,
      "max_context_at_requested": the largest context at which R slots fit (0: none), "message": one sentence for the user}"""
-    n_ctx = DEFAULT_CONTEXT if ctx is None else int(ctx)
+    n_ctx = _safe_ctx(ctx)
     kw = dict(vision=vision, dspark=dspark, backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, extra_vram_gib=extra_vram_gib, sm=sm)
     best = 0
     for n in range(1, MAX_PARALLEL + 1):
@@ -670,7 +801,7 @@ def max_parallel(build: str, vram_gib: float | None, ram_gib: float, unified: bo
             best = n
         else:
             break                              # the cost only grows with the slots
-    want = None if requested is None else max(1, min(MAX_PARALLEL, int(requested)))
+    want = None if requested is None else _safe_slots(requested)
     ctx_at_want = 0
     if want is not None and want > best:
         for c in sorted(set(CONTEXTS + [1024, 2048, 4096]), reverse=True):
@@ -696,11 +827,11 @@ def resident_parallel(build: str, vram_gib: float | None, ram_gib: float, ctx: i
     (kv_offload off) and gives the experts the same share of the card as for one slot. More slots than that spill their K/V to host RAM: the engine keeps
     a window of every slot's positions on the card and reads the rest over PCIe (Olares, RTX 5090 Laptop 24 GB, UD-Q4_K_XL, 32K, 3 slots: 11,008 of
     21,760 + 11,008 positions on the host, decode 86 tok/s after a short prompt, 82 after 4K, 44 after 30K).  Never below 1."""
-    kw = dict(vision=vision, dspark=dspark, backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, sm=sm, extra_vram_gib=extra_vram_gib, fp8_kv=fp8_kv)
-    base = place(build, vram_gib, ram_gib, False, ctx, vision, 1, dspark, **{k: v for k, v in kw.items() if k not in ("vision", "dspark")})
+    kw = dict(backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, sm=sm, extra_vram_gib=extra_vram_gib, fp8_kv=fp8_kv)
+    base = place(build, vram_gib, ram_gib, False, ctx, vision, 1, dspark, **kw)
     best = 1
-    for n in range(2, max(1, int(cap)) + 1):
-        p = place(build, vram_gib, ram_gib, False, ctx, vision, n, dspark, **{k: v for k, v in kw.items() if k not in ("vision", "dspark")})
+    for n in range(2, _safe_slots(cap) + 1):
+        p = place(build, vram_gib, ram_gib, False, ctx, vision, n, dspark, **kw)
         if (p.get("kv_offload") != "off" or float(p["vram_gb"]) < float(base["vram_gb"]) - 0.05
                 or float(p["ssd_gb"]) > float(base["ssd_gb"]) + 0.05):
             break

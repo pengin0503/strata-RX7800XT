@@ -95,6 +95,22 @@ function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: stri
       {info.loc ? <span className="md-file__loc">{info.loc}</span> : null}
     </code>);
 }
+function safeLinkHref(raw: string): { href: string; external: boolean } | null {
+    const trimmed = raw.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+    if (trimmed.startsWith('#')) return { href: trimmed, external: false };
+    if (/^mailto:/i.test(trimmed)) return { href: trimmed, external: false };
+    if (/^https?:\/\//i.test(trimmed)) {
+        try {
+            const u = new URL(trimmed);
+            if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname)
+                return { href: u.href, external: true };
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
 function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g).map((part, i) => {
         const image = part.match(/^!\[([^\]]*)\]\(([^\s)]+)\)$/);
@@ -102,11 +118,14 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
             const plan = imagePlan(image[2], imageSession);
             if (plan.kind === 'img')
                 return <img key={i} src={plan.src} alt={image[1]} className="md-image" loading="lazy" referrerPolicy="no-referrer"/>;
-            if (plan.kind === 'link')
-                return <a key={i} href={plan.href} target="_blank" rel="noreferrer" onClick={e => { if (onOpenLink) {
-                    e.preventDefault();
-                    onOpenLink(plan.href);
-                } }}>{image[1] || plan.href}</a>;
+            if (plan.kind === 'link') {
+                const safe = safeLinkHref(plan.href);
+                if (safe && safe.external)
+                    return <a key={i} href={safe.href} target="_blank" rel="noopener noreferrer" onClick={e => { if (onOpenLink) {
+                        e.preventDefault();
+                        onOpenLink(safe.href);
+                    } }}>{image[1] || safe.href}</a>;
+            }
             return <Fragment key={i}>{image[1] || part}</Fragment>;
         }
         if (part.startsWith('`') && part.endsWith('`')) {
@@ -131,18 +150,25 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
             }
             return <code key={i} className="md-code md-code--file" title={decoded}><Icon name="file" size={13} className="md-file__icon"/><span className="md-file__name">{link[1]}</span></code>;
         }
-        if (link && /^(https?:\/\/|mailto:|#)/i.test(link[2]))
-            return <a key={i} href={link[2]} target="_blank" rel="noreferrer" onClick={e => { if (onOpenLink && /^https?:/i.test(link[2])) {
-                e.preventDefault();
-                onOpenLink(link[2]);
-            } }}>{link[1]}</a>;
+        if (link) {
+            const safe = safeLinkHref(link[2]);
+            if (safe)
+                return <a key={i} href={safe.href} target={safe.external ? '_blank' : undefined} rel={safe.external ? 'noopener noreferrer' : undefined} onClick={e => { if (onOpenLink && safe.external) {
+                    e.preventDefault();
+                    onOpenLink(safe.href);
+                } }}>{link[1]}</a>;
+            return <Fragment key={i}>{link[1]}</Fragment>;
+        }
         // #6000: a web address written as plain text is a link too (lib/autolink.ts), opened the same way
-        return <Fragment key={i}>{splitLinks(part).map((piece, j) => piece.href
-            ? <a key={j} href={piece.href} target="_blank" rel="noreferrer" onClick={e => { if (onOpenLink) {
-                e.preventDefault();
-                onOpenLink(piece.href!);
-            } }}>{piece.text}</a>
-            : <Fragment key={j}>{piece.text}</Fragment>)}</Fragment>;
+        return <Fragment key={i}>{splitLinks(part).map((piece, j) => {
+            const safe = piece.href ? safeLinkHref(piece.href) : null;
+            return safe && safe.external
+                ? <a key={j} href={safe.href} target="_blank" rel="noopener noreferrer" onClick={e => { if (onOpenLink) {
+                    e.preventDefault();
+                    onOpenLink(safe.href);
+                } }}>{piece.text}</a>
+                : <Fragment key={j}>{piece.text}</Fragment>;
+        })}</Fragment>;
     });
 }
 /** Text with its inline marks and, outside code spans, its math (#3268). Math is cut out first: a * or _ inside a formula is not emphasis. */
@@ -286,7 +312,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
 }
 /** Split long Markdown into immutable completed top-level segments + active streaming tail so streaming renders in O(L) instead of O(L^2). */
 export function splitMarkdownSegments(text: string): string[] {
-    const lines = text.split(/\r\n|\r|\n/);
+    const lines = (typeof text === 'string' ? text : '').split(/\r\n|\r|\n/);
     if (lines.length < 16)
         return [lines.join('\n')];
     let mathHoldFrom = lines.length;
@@ -379,7 +405,7 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
     const nodes: ReactNode[] = [];
     // A file written on Windows has \r\n: the \r stays at the end of every line, where `.` does not match it, so a list line was never taken and the
     // list loop below never moved on (an endless loop that filled the page's memory, found in the sidebar preview). Line ends are read as one.
-    const lines = text.split(/\r\n|\r|\n/);
+    const lines = (typeof text === 'string' ? text : '').split(/\r\n|\r|\n/);
     for (let i = 0; i < lines.length;) {
         const line = lines[i];
         if (!line.trim()) {

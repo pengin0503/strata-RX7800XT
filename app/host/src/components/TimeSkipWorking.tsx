@@ -1,11 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
 import { isForkJob, type ForkLane, type TimeSkipJob, type TimeSkipRun } from '../lib/time-skip';
 import { activityWords, phaseFraction } from '../lib/time-skip-activity';
 import { stopTimeSkip } from '../lib/store';
 import { Btn } from './ui';
 
-const clock = (ms: number) => { const t = Math.max(0, Math.round(ms / 1000)); return t < 60 ? `${t}s` : `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, '0')}s`; };
+const clock = (ms: number) => {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  const t = Math.max(0, Math.round(ms / 1000));
+  return t < 60 ? `${t}s` : `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, '0')}s`;
+};
 
 /**
  * While a Time-skip run works, in the chat: the saved version (A) and the one being written (B) with a stream of light between them, what
@@ -14,8 +18,16 @@ const clock = (ms: number) => { const t = Math.max(0, Math.round(ms / 1000)); re
 export function TimeSkipWorking({ run, sessionId }: { run: TimeSkipRun; sessionId: string }) {
   const [now, setNow] = useState(() => Date.now());
   const [stopping, setStopping] = useState(false);
-  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
-  const fraction = phaseFraction(run.job?.phase);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    const t = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) setNow(Date.now());
+    }, 1000);
+    return () => { mounted.current = false; clearInterval(t); };
+  }, []);
+  const rawFraction = phaseFraction(run.job?.phase);
+  const fraction = Number.isFinite(rawFraction) ? Math.min(1, Math.max(0, rawFraction)) : 0;
   const fork = isForkJob(run.job);
   return <section className="tsw" aria-label={tr("Time-skip is working")}>
     <div className="tsw__stage" aria-hidden="true">
@@ -26,13 +38,17 @@ export function TimeSkipWorking({ run, sessionId }: { run: TimeSkipRun; sessionI
     {fork ? <ForkProgress job={run.job!}/> : null}
     <div className="tsw__bar">
       <div className="tsw__step" role="status"><strong>{activityWords(run.job)}</strong><span className="small muted">{clock(now - run.startedAt)}</span>
-        {fork ? null : <div className="tsw__prog" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(fraction * 100)}><i style={{ transform: `scaleX(${Math.min(1, Math.max(0, fraction))})` }}/></div>}</div>
-      <Btn size="sm" icon="stop" disabled={stopping || !run.job?.id} onClick={() => { setStopping(true); void stopTimeSkip(sessionId, run.id).finally(() => setStopping(false)); }}>{tr("Stop")}</Btn>
+        {fork ? null : <div className="tsw__prog" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(fraction * 100)}><i style={{ transform: `scaleX(${fraction})` }}/></div>}</div>
+      <Btn size="sm" icon="stop" disabled={stopping || !run.job?.id} onClick={() => { if (stopping) return; setStopping(true); void stopTimeSkip(sessionId, run.id).catch(() => {}).finally(() => { if (mounted.current) setStopping(false); }); }}>{tr("Stop")}</Btn>
     </div>
   </section>;
 }
 
-const laneFraction = (l: ForkLane | null | undefined) => (l && l.total > 0 ? Math.min(1, (l.state === 'done' ? l.total : Math.max(0, l.step - 1)) / l.total) : 0);
+const laneFraction = (l: ForkLane | null | undefined) => (
+  l && Number.isFinite(l.total) && l.total > 0
+    ? Math.min(1, Math.max(0, (l.state === 'done' ? l.total : Math.max(0, (Number.isFinite(l.step) ? l.step : 0) - 1)) / l.total))
+    : 0
+);
 
 function Lane({ name, lane, waitingText }: { name: string; lane: ForkLane | null | undefined; waitingText: string }) {
   const pct = Math.round(laneFraction(lane) * 100);

@@ -1,5 +1,5 @@
 /** The Copy controls of the app, with one shared behaviour: the control itself shows that the copy worked (#4748). */
-import { createContext, useContext } from 'react';
+import { createContext, useContext, useEffect, useRef } from 'react';
 import { tr } from '../lib/i18n';
 import { cx } from '../lib/format';
 import { COPIED_MENU_MS, useCopy } from '../lib/use-copy';
@@ -24,9 +24,19 @@ export const MenuCloseContext = createContext<() => void>(() => {});
 export function CopyMenuItem({ text, label, children, disabled, onClose }: { text: Source; label: string; children: string; disabled?: boolean; onClose?: () => void }) {
     const { copied, copy } = useCopy(COPIED_MENU_MS);
     const close = useContext(MenuCloseContext);
+    const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const mounted = useRef(true);
+    useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; if (timer.current !== null) clearTimeout(timer.current); };
+    }, []);
     return <button role="menuitem" className="menu__item" data-copied={copied || undefined} disabled={disabled} onClick={e => {
         // The menu would close on this click before the person sees that it worked.
         e.stopPropagation();
-        void copy(text, label).then(ok => { setTimeout(onClose ?? close, ok ? COPIED_MENU_MS : 0); });
+        void copy(text, label).then(ok => {
+            if (!mounted.current) return;
+            if (timer.current !== null) clearTimeout(timer.current);
+            timer.current = setTimeout(() => { timer.current = null; if (mounted.current) (onClose ?? close)(); }, ok ? COPIED_MENU_MS : 0);
+        });
     }}><Icon name={copied ? 'check' : 'copy'}/>{tr(copied ? 'Copied' : children)}</button>;
 }

@@ -53,7 +53,7 @@ inline bool try_enable_lock_memory_privilege() noexcept {
     }
     LUID luid{};
     bool ok = false;
-    if (LookupPrivilegeValueW(nullptr, SE_LOCK_MEMORY_NAME, &luid)) {
+    if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &luid)) {
         TOKEN_PRIVILEGES tp{};
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Luid = luid;

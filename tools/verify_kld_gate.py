@@ -294,12 +294,39 @@ def compute_row_metrics(
     return kl, top1_match, top5_overlap, max_abs_diff
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def grade_kld(
     kl: float,
     gold_max: float = DEFAULT_GOLD_MAX_KL,
     silver_max: float = DEFAULT_SILVER_MAX_KL,
 ) -> str:
     """Grade a KL divergence value against Fixed-Baseline thresholds."""
+    if not math.isfinite(gold_max) or not math.isfinite(silver_max):
+        raise ValueError(f"Thresholds must be finite: gold_max={gold_max}, silver_max={silver_max}")
     if not math.isfinite(kl):
         return GRADE_REJECT
     if kl <= gold_max:
@@ -333,6 +360,8 @@ def compare_dumps(
 
     rows = base_dump.rows
     vocab = base_dump.vocab_size
+    if rows <= 0 or vocab <= 0:
+        raise ValueError(f"Invalid dump shape for {arm_name}/{case_name}: ({rows}, {vocab})")
     byte_exact = base_dump.raw_bytes == cand_dump.raw_bytes
 
     if byte_exact:
@@ -549,6 +578,8 @@ def evaluate_arms(
 
 def _aggregate_arm(arm_name: str, cases: List[CaseResult]) -> ArmResult:
     n = len(cases)
+    if n == 0:
+        raise ValueError(f"Cannot aggregate arm '{arm_name}' with zero cases")
     kl_mean = math.fsum(c.kl_mean for c in cases) / float(n)
     kl_max = max(c.kl_max for c in cases)
     top1_agree = math.fsum(c.top1_agreement for c in cases) / float(n)
@@ -958,8 +989,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.baseline is None:
         parser.error("--baseline is required unless --self-test is specified.")
 
-    if args.gold_threshold < 0 or args.silver_threshold < args.gold_threshold:
-        parser.error("Thresholds must satisfy 0 <= --gold-threshold <= --silver-threshold.")
+    if (
+        not math.isfinite(args.gold_threshold)
+        or not math.isfinite(args.silver_threshold)
+        or args.gold_threshold < 0
+        or args.silver_threshold < args.gold_threshold
+    ):
+        parser.error("Thresholds must be finite and satisfy 0 <= --gold-threshold <= --silver-threshold.")
 
     candidate_specs: List[Tuple[str, Path]] = [
         parse_candidate_spec(spec) for spec in args.candidate
@@ -1007,12 +1043,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
 
     if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json_text, encoding="utf-8")
+        _atomic_write_text(args.out_json, json_text)
 
     if args.out_md is not None:
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md_text, encoding="utf-8")
+        _atomic_write_text(args.out_md, md_text)
 
     if not args.quiet:
         sys.stdout.write(json_text if args.json else md_text)

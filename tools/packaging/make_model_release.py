@@ -27,8 +27,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -58,8 +61,36 @@ BOX_NOTE = {"l620": "jobq; the CUDA build with its packaging takes about 15 min"
             "the Spark (dgxspark)": "off limits unless the coordinator says"}
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def gib(n: int | None) -> str:
-    return "?" if n is None else ("%.2f GiB" % (n / 2**30) if n >= 2**30 else "%.1f MiB" % (n / 2**20))
+    if n is None or isinstance(n, bool) or not math.isfinite(n) or n < 0:
+        return "?"
+    return "%.2f GiB" % (n / 2**30) if n >= 2**30 else "%.1f MiB" % (n / 2**20)
 
 
 def box_for(plat: str) -> str:
@@ -73,6 +104,8 @@ def scan_upload(folder: Path | None) -> dict:
     out = {"engine": [], "control": [], "app": [], "feed": [], "small": [], "other": []}
     if folder is None:
         return out
+    if not folder.is_dir():
+        raise SystemExit("--prev-upload: not a directory: %s" % folder)
     for p in sorted(folder.iterdir()):
         if not p.is_file():
             continue
@@ -93,7 +126,7 @@ def renamed(name: str, old: str, new: str) -> str:
 
 def upload_minutes(nbytes: int) -> str:
     """The 0.2.10 table: 8.7 GiB took 12 to 70 minutes between 200 and 20 Mbit/s."""
-    if not nbytes:
+    if not nbytes or isinstance(nbytes, bool) or not math.isfinite(nbytes) or nbytes < 0:
         return "-"
     lo, hi = nbytes * 8 / 200e6 / 60, nbytes * 8 / 20e6 / 60
     return "%d to %d min (200 to 20 Mbit/s)" % (max(1, round(lo)), max(1, round(hi)))
@@ -116,7 +149,9 @@ def plan(report: dict, set_index: int, a, prev: dict) -> dict:
                       "owner_only": owner, "note": note})
 
     warn: list[str] = []
-    files = s["files"]
+    files = s.get("files") or []
+    if not files:
+        raise SystemExit("report set %d has no files" % set_index)
     if any(not f.get("sha256") for f in files):
         warn.append("some files in the report have no sha256: run the intake with --sha256 (local files) or on the Hugging Face repository (the LFS hash) before the entry is final")
     if not a.revision:
@@ -284,7 +319,8 @@ def builtin_sizes() -> set | None:
     """The built-in size names (setup.py MODELS), which a feed size may not take: None when setup.py cannot be read here."""
     import contextlib
     import io
-    sys.path.insert(0, str(ROOT))
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
     try:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             import setup as setup_mod
@@ -355,8 +391,11 @@ def template_values(s: dict, p: dict, a) -> dict:
     g = s.get("general", {})
     rows = "\n".join("| %s | %s | %s |" % (f["name"], ("%.1f GB" % (f["size"] / 1e9)), (f.get("sha256") or "[FILL: sha256]")[:16] + ("..." if f.get("sha256") else ""))
                      for f in s["files"])
+    total_bytes = s.get("size_bytes")
+    if total_bytes is None:
+        total_bytes = sum(int(f.get("size") or 0) for f in s["files"])
     return {"model_title": a.title or g.get("name") or s["files"][0]["name"], "app_version": a.app_version, "engine_version": a.engine_version or "[FILL: engine version]",
-            "sequence": a.sequence, "case": p["case"], "file_rows": rows, "total_gb": "%.1f" % (s["size_bytes"] / 1e9),
+            "sequence": a.sequence, "case": p["case"], "file_rows": rows, "total_gb": "%.1f" % (total_bytes / 1e9),
             "n_files": len(s["files"]), "licence": g.get("license") or "[FILL: licence]", "licence_url": g.get("license.link") or "[FILL: licence URL]",
             "family": s.get("architecture"), "repo": a.hf_repo or "[FILL: repository]", "revision": a.revision or "[FILL: pinned commit]",
             "drafter": "MTP (in the file)" if s.get("mtp", {}).get("in_file") else "none", "id": a.id,
@@ -400,11 +439,21 @@ def main(argv=None) -> int:
     if a.execute:
         print("REFUSED: make_model_release.py is a dry run. It signs, builds and uploads nothing; the steps that need the release key are printed for the owner.")
         return 2
+    if "/" in a.id or "\\" in a.id or a.id in (".", "..") or ".." in a.id:
+        raise SystemExit("--id must be a safe identifier without path separators: %r" % a.id)
+    if a.ram_gb is not None and (not math.isfinite(a.ram_gb) or a.ram_gb <= 0):
+        raise SystemExit("--ram-gb must be a finite positive number, got %r" % a.ram_gb)
     if a.checklist is not None and not a.checklist.is_file():
         raise SystemExit("--checklist: no file %s" % a.checklist)
-    report = json.loads(a.intake.read_text(encoding="utf-8"))
-    if not 0 <= a.set < len(report["sets"]):
-        raise SystemExit("the report has %d set(s)" % len(report["sets"]))
+    if not a.intake.is_file():
+        raise SystemExit("--intake: no file %s" % a.intake)
+    try:
+        report = json.loads(a.intake.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit("--intake: failed to read JSON %s: %s" % (a.intake, exc))
+    sets = report.get("sets") if isinstance(report, dict) else None
+    if not isinstance(sets, list) or not 0 <= a.set < len(sets):
+        raise SystemExit("the report has %d set(s)" % (len(sets) if isinstance(sets, list) else 0))
     s = report["sets"][a.set]
     case = a.case or s.get("verdict", {}).get("case")
     if case == "B" and not a.engine_version:
@@ -423,24 +472,24 @@ def main(argv=None) -> int:
     p = plan(report, a.set, a, prev)
     p["launch"] = launch_lines(feed_entry(s, a), builtin_sizes())
     if a.json:
-        print(json.dumps(p, indent=1))
+        print(json.dumps(p, indent=1, allow_nan=False))
     else:
         print(render_md(p, a))
     if a.write:
         if a.write.exists() and any(a.write.iterdir()):
             raise SystemExit("--write needs a new or empty folder: %s" % a.write)
         (a.write / "models").mkdir(parents=True, exist_ok=True)
-        (a.write / "PLAN.md").write_text(render_md(p, a), encoding="utf-8")
-        (a.write / "plan.json").write_text(json.dumps(p, indent=1), encoding="utf-8")
-        (a.write / "models" / ("%s.model.json" % a.id)).write_text(json.dumps(p["entry"], indent=1), encoding="utf-8")
-        (a.write / "models" / ("%s.entry.json" % a.id)).write_text(json.dumps(feed_entry(s, a), indent=1) + "\n", encoding="utf-8")
+        _atomic_write_text(a.write / "PLAN.md", render_md(p, a))
+        _atomic_write_text(a.write / "plan.json", json.dumps(p, indent=1, allow_nan=False))
+        _atomic_write_text(a.write / "models" / ("%s.model.json" % a.id), json.dumps(p["entry"], indent=1, allow_nan=False))
+        _atomic_write_text(a.write / "models" / ("%s.entry.json" % a.id), json.dumps(feed_entry(s, a), indent=1, allow_nan=False) + "\n")
         vals = template_values(s, p, a)
         for name in TEMPLATE_NAMES:
             t = a.templates / name if a.templates else None
             if name == "CHECKLIST.md" and a.checklist is not None:
                 t = a.checklist
             if t is not None and t.is_file():
-                (a.write / name).write_text(fill(t.read_text(encoding="utf-8"), vals), encoding="utf-8")
+                _atomic_write_text(a.write / name, fill(t.read_text(encoding="utf-8"), vals))
             else:
                 print("note: no template %s in %s (give --templates)" % (name, a.templates), file=sys.stderr)
         print("written to %s" % a.write, file=sys.stderr)

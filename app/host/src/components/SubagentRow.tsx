@@ -19,19 +19,27 @@ export interface HelperThreadItem {
   delivery?: 'queue' | 'steer';
 }
 
+function formatItemClock(at: string): string {
+  try {
+    return new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
 /** Merge user-sent messages and helper replies into chronological order for the work view (#6516). */
 export function buildHelperThread(
   messages: HelperMessage[],
   replies?: SessionAgentReply[],
   steps?: Agent['steps'],
 ): HelperThreadItem[] {
-  const userItems = messages.map((m, idx) => ({
+  const userItems = (messages ?? []).map((m, idx) => ({
     id: `u:${m.id}`,
     role: 'user' as const,
     text: m.text,
     at: m.at,
     delivery: m.delivery,
-    ts: Date.parse(m.at) || 0,
+    ts: m.at ? (Date.parse(m.at) || 0) : 0,
     order: idx,
   }));
   const assistantSource = replies?.length
@@ -40,10 +48,10 @@ export function buildHelperThread(
       role: 'assistant' as const,
       text: r.text,
       at: r.at,
-      ts: Date.parse(r.at) || 0,
+      ts: r.at ? (Date.parse(r.at) || 0) : 0,
       order: idx,
     }))
-    : (steps ?? []).filter(s => typeof s.said === 'string' && s.said.trim()).map((s, idx) => ({
+    : (steps ?? []).filter(s => typeof s?.said === 'string' && s.said.trim()).map((s, idx) => ({
       id: `s:${idx}`,
       role: 'assistant' as const,
       text: s.said!,
@@ -89,6 +97,11 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
   const logRef = useRef<HTMLOListElement>(null);
   const followLog = useRef(true);
   const seenLog = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   // A working helper gets it at its next step (steer); one that has finished or waits gets a new turn with it (queue).
   async function send() {
@@ -98,15 +111,19 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
     try {
       const delivery = a.status === 'working' ? 'steer' : 'queue';
       const result = await api.post<{ message?: HelperMessage; historySaved?: boolean }>('/api/chat/helper', { sessionId, helperId: a.id, message, delivery });
-      const item = result.message ?? { id: crypto.randomUUID(), text: message, at: new Date().toISOString(), delivery };
+      if (!mountedRef.current) return;
+      const fallbackId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const item = result?.message ?? { id: fallbackId, text: message, at: new Date().toISOString(), delivery };
       setSentMessages(previous => [...previous, item]);
       setDraft(''); setSent(true);
-      if (result.historySaved === false) setProblem(tr('The message was sent, but its history could not be saved.'));
+      if (result?.historySaved === false) setProblem(tr('The message was sent, but its history could not be saved.'));
       helperRecordsChanged(sessionId);
     } catch (e) {
-      setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message);
+      if (mountedRef.current) setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   }
 
@@ -116,21 +133,24 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
     try {
       await api.post('/api/chat/helper/stop', { sessionId, helperId: a.id });
     } catch (e) {
-      setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message);
-      setStopping(false);
+      if (mountedRef.current) {
+        setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message);
+        setStopping(false);
+      }
     }
   }
 
   async function openNativeWindow() {
     if (!sessionId) { showLog(); return; }
     try {
-      const { opened } = await api.post<{ opened: boolean }>('/api/chat/helper/window', { sessionId, helperId: a.id, name: a.name });
-      if (!opened) {
+      const res = await api.post<{ opened: boolean }>('/api/chat/helper/window', { sessionId, helperId: a.id, name: a.name });
+      if (!mountedRef.current) return;
+      if (!res?.opened) {
         setNotice(tr('Opened helper log here (separate windows require the desktop app).'));
         showLog();
       }
     } catch (e) {
-      setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message);
+      if (mountedRef.current) setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message);
     }
   }
 
@@ -138,12 +158,16 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
     if (!sessionId || updating) return;
     setUpdating(true); setProblem('');
     try { await updateHelperRecords(sessionId, action, [a.id]); }
-    catch (e) { setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message); }
-    finally { setUpdating(false); }
+    catch (e) { if (mountedRef.current) setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message); }
+    finally { if (mountedRef.current) setUpdating(false); }
   }
 
   const observedAt = useRef(Date.now());
-  const duration = a.durationMs + (a.status === 'working' ? Math.max(0, now - (a.updatedAt ?? observedAt.current)) : 0);
+  const baseDuration = typeof a.durationMs === 'number' && Number.isFinite(a.durationMs) && a.durationMs >= 0 ? a.durationMs : 0;
+  const updatedAt = typeof a.updatedAt === 'number' && Number.isFinite(a.updatedAt) ? a.updatedAt : observedAt.current;
+  const safeNow = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+  const duration = baseDuration + (a.status === 'working' ? Math.max(0, safeNow - updatedAt) : 0);
+  const safeTokens = typeof a.tokens === 'number' && Number.isFinite(a.tokens) && a.tokens >= 0 ? a.tokens : 0;
   const state = states[a.status] ?? states.queued;
   const canStop = a.status === 'working' || a.status === 'queued';
   useEffect(() => { if (!canStop) setStopping(false); }, [canStop]);
@@ -158,7 +182,7 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
       <div className="subagent-thread__meta">
         <strong>{item.role === 'user' ? tr('You') : a.name}</strong>
         {item.delivery && <span className="subagent-thread__badge">{tr(item.delivery === 'steer' ? 'Live steer' : 'Follow-up')}</span>}
-        {item.at && <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>}
+        {item.at && Number.isFinite(Date.parse(item.at)) && <time dateTime={item.at}>{formatItemClock(item.at)}</time>}
       </div>
       <div className="subagent-thread__text">{item.text}</div>
     </li>)}</ol>
@@ -168,13 +192,22 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
       aria-label={tr('Message to {0}', [a.name])} placeholder={tr('Write to {0}…', [a.name])}
       disabled={busy || updating} onChange={e => { setDraft(e.target.value); setSent(false); }}
       {...ime.events}
-      onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }}/>
+      onKeyDown={e => {
+        if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+          if (e.key === 'Enter' || e.key === 'Escape') e.stopPropagation();
+          return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); }
+      }}/>
     <Btn size="sm" variant="primary" type="submit" disabled={busy || updating || !draft.trim()}>{tr('Send')}</Btn>
   </form> : null;
   // ChildProjector merges consecutive text chunks into one step. Its count can
   // stay unchanged while the visible log grows, so follow the rendered content,
   // not merely the number of list items.
-  const logRevision = JSON.stringify(a.steps ?? []);
+  const logRevision = (() => {
+    try { return JSON.stringify(a.steps ?? []); }
+    catch { return String(a.steps?.length ?? 0); }
+  })();
   function showLog() {
     followLog.current = true;
     seenLog.current = null;
@@ -231,10 +264,10 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
       {tr(notice ? <p className="small muted subagent-row__note" role="status">{notice}</p> : null)}
       {tr(problem ? <p className="small inline-error subagent-row__note" role="alert">{problem}</p> : null)}
     </div>
-    <div className="subagent-row__metrics"><span>{tr(compactTokens(a.tokens))}{tr(' tok')}</span><span>{tr(elapsed(duration))}</span></div>
+    <div className="subagent-row__metrics"><span>{tr(compactTokens(safeTokens))}{tr(' tok')}</span><span>{tr(elapsed(duration))}</span></div>
     {panel ? <>{threadHistory}{logEntries}<div className="subagent-work__composer">{replyForm}</div></> : !onOpenWork && <Dialog open={log} title={tr('{0} · log', [a.name])} wide onClose={() => setLog(false)} actions={<>{sessionId && canStop && <Btn size="sm" variant="danger" disabled={stopping} onClick={() => void stop()}>{tr(stopping ? 'Stopping…' : 'Stop helper')}</Btn>}<Btn onClick={() => setLog(false)}>{tr('Done')}</Btn></>}>
       <p>{tr(a.description)}</p>
-      <p className="small muted">{tr('Status: ')}{tr(state.label)} · {tr(elapsed(duration))} · {tr(compactTokens(a.tokens))}{tr(' tokens')}</p>
+      <p className="small muted">{tr('Status: ')}{tr(state.label)} · {tr(elapsed(duration))} · {tr(compactTokens(safeTokens))}{tr(' tokens')}</p>
       {threadHistory}
       {logEntries}
       {replyForm}

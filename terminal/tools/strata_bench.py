@@ -39,13 +39,13 @@ import datetime
 import getpass
 import hashlib
 import json
+import math
 import os
 import platform
 import re
 import socket
 import statistics
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -149,7 +149,7 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
     if not think:
         body["reasoning_effort"] = "none"
         body["chat_template_kwargs"] = {"enable_thinking": False}
-    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           **({"Authorization": "Bearer " + key} if key else {})})
     t0 = time.perf_counter()
@@ -182,7 +182,13 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
                 if j.get("timings"):
                     timings = j["timings"]
     except urllib.error.HTTPError as e:
-        err = f"HTTP {e.code}: {e.read()[:200]!r}"
+        try:
+            err = f"HTTP {e.code}: {e.read()[:200]!r}"
+        finally:
+            try:
+                e.close()
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as e:                              # noqa: BLE001
         err = repr(e)[:300]
     total = time.perf_counter() - t0
@@ -218,7 +224,7 @@ def digest(r: dict) -> dict:
 
 # ----------------------------------------------------------------------------------------------------- statistics
 def stat(values) -> dict | None:
-    v = [x for x in values if isinstance(x, (int, float))]
+    v = [x for x in values if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
     if not v:
         return None
     return {"median": round(statistics.median(v), 3), "min": round(min(v), 3), "max": round(max(v), 3), "n": len(v)}
@@ -424,13 +430,14 @@ class Suite:
                 th.append(t)
             for t in th:
                 t.join()
-            wall = time.perf_counter() - t0
+            wall = max(time.perf_counter() - t0, 1e-9)
             toks = sum(r["tokens"] for r in res.values())
             errs = [r["err"] for r in res.values() if r["err"]]
-            rows.append({"round": rd, "wall_s": round(wall, 2), "tokens": toks, "total_tps": round(toks / wall, 2),
+            tps = toks / wall
+            rows.append({"round": rd, "wall_s": round(wall, 2), "tokens": toks, "total_tps": round(tps, 2),
                          "first_s": [r["first"] for r in res.values() if r["first"] is not None],
                          "latency_s": [r["total"] for r in res.values()], "errors": errs[:3], "error_count": len(errs)})
-            self.log(f"  round {rd + 1}: {toks} tokens in {wall:.1f} s = {toks / wall:.1f} tok/s total"
+            self.log(f"  round {rd + 1}: {toks} tokens in {wall:.1f} s = {tps:.1f} tok/s total"
                      + (f"  ERRORS {errs[:1]}" if errs else ""))
         firsts = [x for r in rows for x in r["first_s"]]
         lats = [x for r in rows for x in r["latency_s"]]
@@ -488,7 +495,7 @@ def total_ram_gib() -> float | None:
     except Exception:                                   # noqa: BLE001
         pass
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("MemTotal:"):
                 return round(int(line.split()[1]) / 2 ** 20, 1)
     except OSError:
@@ -511,7 +518,7 @@ def total_ram_gib() -> float | None:
 
 def cpu_name() -> str | None:
     try:
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.lower().startswith("model name"):
                 return line.split(":", 1)[1].strip()
     except OSError:
@@ -523,38 +530,50 @@ def cpu_name() -> str | None:
     return platform.processor() or None
 
 
+def _parse_mib(text: str) -> int | None:
+    try:
+        v = float(text)
+        return int(v) if math.isfinite(v) and v >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def gpu_info_local() -> dict:
     out = run_cmd(["nvidia-smi", "--query-gpu=name,memory.total,driver_version,power.limit,power.draw,pcie.link.gen.current,pcie.link.width.current,pstate,temperature.gpu",
                    "--format=csv,noheader,nounits"])
-    gpus = []
+    nvidia_gpus = []
     for line in out.splitlines():
         p = [x.strip() for x in line.split(",")]
         if len(p) >= 3:
-            g = {"name": p[0], "vram_mib": int(float(p[1])) if p[1].replace(".", "").isdigit() else None, "driver": p[2]}
+            g = {"name": p[0], "vram_mib": _parse_mib(p[1]), "driver": p[2]}
             if len(p) >= 9:
                 g.update({"power_limit_w": p[3], "power_draw_w": p[4], "pcie": f"gen{p[5]} x{p[6]}",
                           "pstate": p[7], "temp_c": p[8]})
-            gpus.append(g)
-    if not gpus:
+            nvidia_gpus.append(g)
+    if not nvidia_gpus:
         out = run_cmd(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"])
         for line in out.splitlines():
             p = [x.strip() for x in line.split(",")]
             if len(p) >= 3:
-                gpus.append({"name": p[0], "vram_mib": int(float(p[1])) if p[1].replace(".", "").isdigit() else None, "driver": p[2]})
-    info = {"gpus": gpus}
-    head = run_cmd(["nvidia-smi"])
-    m = re.search(r"CUDA(?: UMD)? Version:\s*([\d.]+)", head)
-    if m:
-        info["cuda"] = m.group(1)
-    if not gpus:
-        rocm = run_cmd(["rocm-smi", "--showproductname"])
-        names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
-        info["gpus"] = [{"name": n.strip(), "vram_mib": None, "driver": None} for n in names]
+                nvidia_gpus.append({"name": p[0], "vram_mib": _parse_mib(p[1]), "driver": p[2]})
+    info: dict = {"gpus": list(nvidia_gpus), "nvidia_gpus": nvidia_gpus, "amd_gpus": []}
+    if nvidia_gpus:
+        head = run_cmd(["nvidia-smi"])
+        m = re.search(r"CUDA(?: UMD)? Version:\s*([\d.]+)", head)
+        if m:
+            info["cuda"] = m.group(1)
+    # Probe AMD ROCm GPUs even when NVIDIA GPUs are present so heterogeneous AMD ROCm + NVIDIA CUDA hosts
+    # never hide their RX/Radeon cards behind nvidia-smi.
+    amd_gpus = []
+    rocm = run_cmd(["rocm-smi", "--showproductname"])
+    names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
+    if names:
+        amd_gpus = [{"name": n.strip(), "vram_mib": None, "driver": None} for n in names]
         v = run_cmd(["rocm-smi", "--showdriverversion"])
         m2 = re.search(r"Driver version:\s*(\S+)", v)
         if m2:
             info["rocm_driver"] = m2.group(1)
-    if not info["gpus"] and os.name != "nt":
+    if not amd_gpus and os.name != "nt":
         # ROCm 7 and newer ship `amd-smi` and no `rocm-smi`, so a Radeon wrote the server's vendor stub ("AMD
         # Radeon", `...-community-unknown-...`) and `GPU driver: not read`. `static --asic` gives the marketing
         # name, `static --driver` the kernel driver's version, the PCI address only comes from `amd-smi list` and
@@ -569,7 +588,6 @@ def gpu_info_local() -> dict:
         except ValueError:
             bdf = {}
         drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
-        cards = []
         for e in amd_json(["--asic"]):
             name = ((e.get("asic") or {}).get("market_name") or "").strip()
             if not name:
@@ -585,19 +603,21 @@ def gpu_info_local() -> dict:
                         vram = int((dev / "mem_info_vram_total").read_text(encoding="utf-8").strip()) >> 20
                 except (OSError, ValueError):
                     pass
-            cards.append({"name": name, "vram_mib": vram, "driver": d})
-        info["gpus"] = cards
-    if not info["gpus"] and os.name == "nt":
-        # #1587: Windows with only an AMD card has neither nvidia-smi nor rocm-smi; the display class in the registry
+            amd_gpus.append({"name": name, "vram_mib": vram, "driver": d})
+    if not amd_gpus and os.name == "nt":
+        # #1587: Windows with an AMD card has neither nvidia-smi nor rocm-smi; the display class in the registry
         # names the card, its VRAM and its driver (the run was labelled "CPU only" before)
         try:
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
             from serve.telemetry import windows_amd_cards
-            info["gpus"] = [{"name": c["name"], "vram_mib": (c["vram_bytes"] >> 20) if c["vram_bytes"] else None,
-                             "driver": c["driver"]} for c in windows_amd_cards()]
+            amd_gpus = [{"name": c["name"], "vram_mib": (c["vram_bytes"] >> 20) if c["vram_bytes"] else None,
+                         "driver": c["driver"]} for c in windows_amd_cards()]
         except Exception:   # noqa: BLE001 - a report without the card's name is still a report
             pass
+    info["amd_gpus"] = amd_gpus
+    if amd_gpus:
+        info["gpus"] = info["gpus"] + amd_gpus
     return info
 
 
@@ -725,14 +745,24 @@ def collect_machine(base: str, key: str, cfg: dict | None, gpu_arg: str | None =
     local = gpu_info_local()
     view = config_view(cfg) if cfg else {}
     # #1985: only the GPUs the engine uses - the config's / --gpu selection; with none given the engine runs on one card
-    # (the one the server reports), not on every card the PC has
-    used = local["gpus"]
+    # (the one the server reports), not on every card the PC has. On heterogeneous AMD ROCm + NVIDIA CUDA hosts,
+    # scope index selection to the active backend's vendor pool so --gpu 0 picks the right vendor's card.
+    backend = str((cfg or {}).get("backend") or eng.get("backend") or "").lower()
+    if backend == "hip" and local.get("amd_gpus"):
+        pool = local["amd_gpus"]
+        local = {**local, "cuda": None}
+    elif backend == "cuda" and local.get("nvidia_gpus"):
+        pool = local["nvidia_gpus"]
+    else:
+        pool = local["gpus"]
+    used = pool
     sel = gpu_selection(cfg, gpu_arg)
     if sel:
-        used = [local["gpus"][i] for i in sel if 0 <= i < len(local["gpus"])] or used
+        used = [pool[i] for i in sel if 0 <= i < len(pool)] or used
     elif len(used) > 1 and static.get("gpu_name"):
-        named = [g for g in used if g["name"] == static["gpu_name"]]
-        used = named[:1] or used[:1]
+        wanted = [n.strip() for n in str(static["gpu_name"]).split(" + ") if n.strip()]
+        named = [g for g in used if g["name"] in wanted]
+        used = named[:max(1, len(wanted))] or used[:1]
     gpu_names = [g["name"] for g in used] or ([static["gpu_name"]] if static.get("gpu_name") else [])
     m = status.get("machine") or {}
     vram_mib = (m.get("gpu") or {}).get("total_mib") or None
@@ -820,13 +850,19 @@ def start_server(cfg_path: Path, port: int, gpu: str | None, log_path: Path):
             print("Note: the bench starts this model without --expert-profile-save, so its short prompts do not "
                   "overwrite your saved expert profile.", file=sys.stderr)
             tmp = log_path.with_suffix(".config.json")
-            tmp.write_text(json.dumps(safe), encoding="utf-8")
+            stage = tmp.with_name(f"{tmp.name}.{os.getpid()}.tmp")
+            try:
+                stage.write_text(json.dumps(safe, ensure_ascii=False), encoding="utf-8")
+                os.replace(stage, tmp)
+            except BaseException:
+                stage.unlink(missing_ok=True)
+                raise
             cfg_path = tmp
     cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path), "--port", str(port)]
     if gpu:
         cmd += ["--gpu", gpu]
-    logf = open(log_path, "w", encoding="utf-8", errors="replace")
-    return subprocess.Popen(cmd, cwd=str(ROOT), stdout=logf, stderr=subprocess.STDOUT)
+    with open(log_path, "w", encoding="utf-8", errors="replace") as logf:
+        return subprocess.Popen(cmd, cwd=str(ROOT), stdout=logf, stderr=subprocess.STDOUT)
 
 
 def wait_ready(base: str, key: str, proc, timeout: float, log=print) -> bool:
@@ -852,6 +888,10 @@ def stop_server(proc):
         proc.wait(90)
     except subprocess.TimeoutExpired:
         proc.kill()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def log_excerpt(path: Path, limit: int = 80) -> list[str]:
@@ -968,7 +1008,7 @@ def render_readme(res: dict) -> str:
           f"timed. One warm-up chat and a 1K prompt are discarded first. Every prompt starts with a unique tag, so the conversation "
           f"cache cannot help the fresh-prompt tests.", "",
           f"- short chat: the three questions of `tools/ab_engine.py`, up to {CHAT_MAX_TOKENS} new tokens, {p['runs']} runs",
-          f"- 4K / 16K{' / 32K' if 'prompt' in res['results'] and '32K' in res['results']['prompts'] else ''} prompts: generated word lists sized by a calibration request, "
+          f"- 4K / 16K{' / 32K' if 'prompts' in res['results'] and '32K' in res['results']['prompts'] else ''} prompts: generated word lists sized by a calibration request, "
           f"{LONG_MAX_TOKENS} new tokens, {p['runs']} fresh prompts each",
           f"- agent session: system prompt and four tools, then {AGENT_TURNS} turns that each add about {AGENT_WORDS} words of a project file "
           f"and continue from the model's own earlier answers (the way agent clients resend a conversation), {AGENT_MAX_TOKENS} new tokens per turn, "
@@ -1018,7 +1058,9 @@ def compare_table(old: dict, new: dict) -> str:
         x, y = (a.get(k) or {}).get("median"), (b.get(k) or {}).get("median")
         if x is None and y is None:
             continue
-        ch = f"{(y - x) / x * 100:+.1f}%" if x and y is not None else ""
+        ch = (f"{(y - x) / x * 100:+.1f}%"
+              if isinstance(x, (int, float)) and isinstance(y, (int, float))
+              and math.isfinite(x) and math.isfinite(y) and x != 0 else "")
         rows.append(f"{k:32s} {('-' if x is None else format(x, '.2f')):>12s} {('-' if y is None else format(y, '.2f')):>12s} {ch:>9s}")
     ho, hn = old["machine"], new["machine"]
     notes = [f"  {n}: {ho.get(f)} -> {hn.get(f)}" for n, f in (("GPU", "gpu"), ("engine", "engine_version"), ("model", "model"), ("quant", "quant"),
@@ -1054,14 +1096,24 @@ def short_table(res: dict) -> str:
     return "\n".join(lines)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write_results(res: dict, parent: Path, red, log_lines: list[str]) -> Path:
     d = unique_dir(parent, results_dir_name(res["machine"], res["date"]))
     d.mkdir(parents=True)
     clean = redact_obj(res, red)
-    (d / "results.json").write_text(json.dumps(clean, indent=1, ensure_ascii=False), encoding="utf-8")
-    (d / "README.md").write_text(red(render_readme(res)), encoding="utf-8")
+    _atomic_write_text(d / "results.json", json.dumps(clean, indent=1, ensure_ascii=False))
+    _atomic_write_text(d / "README.md", red(render_readme(res)))
     if log_lines:
-        (d / "engine-log-excerpt.txt").write_text(red("\n".join(log_lines)) + "\n", encoding="utf-8")
+        _atomic_write_text(d / "engine-log-excerpt.txt", red("\n".join(log_lines)) + "\n")
     return d
 
 

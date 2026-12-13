@@ -48,10 +48,14 @@ export function storeFailure(error) {
   return new ChatStoreError(error?.message ?? 'The chat could not be written.', 500, code ?? 'write-failed');
 }
 
-export function createChatStore({ dir, io = realIo, privateDir = () => {}, now = () => new Date() }) {
+export function createChatStore(opts = {}) {
+  const { dir, io = realIo, privateDir = () => {}, now = () => new Date() } = opts && typeof opts === 'object' ? opts : {};
+  if (typeof dir !== 'string' || !dir.trim() || dir.includes('\0')) {
+    throw new ChatStoreError('A valid chat store directory is required.', 500, 'bad-dir');
+  }
   const root = join(dir, 'chats');
   const conflictsDir = join(root, 'conflicts');
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  try { mkdirSync(root, { recursive: true, mode: 0o700 }); } catch (e) { throw storeFailure(e); }
   try { privateDir(root); } catch { /* the folder is inside the profile; the tighter ACL is best effort */ }
   let tmpCount = 0;
   let index = new Map();   // id -> entry
@@ -83,19 +87,25 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     try {
       const path = join(root, 'index.json');
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
-      if (parsed?.v === CHAT_FORMAT && Array.isArray(parsed.chats)) { saved = new Map(parsed.chats.filter(e => e && validChatId(e.id)).map(e => [e.id, e])); indexMs = statSync(path).mtimeMs; }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.v === CHAT_FORMAT && Array.isArray(parsed.chats)) {
+        saved = new Map(parsed.chats.filter(e => e && typeof e === 'object' && !Array.isArray(e) && validChatId(e.id) && Number.isInteger(e.rev) && e.rev >= 1 && Number.isFinite(e.bytes) && e.bytes >= 0).map(e => [e.id, e]));
+        indexMs = statSync(path).mtimeMs;
+      }
     } catch { /* every chat is read below */ }
     for (const id of files) {
       const known = saved?.get(id);
-      if (known && Number.isFinite(known.rev)) {
+      if (known) {
         try { const st = statSync(fileOf(id)); if (st.mtimeMs < indexMs && st.size === known.bytes) { map.set(id, known); continue; } } catch { /* read below */ }
       }
       try {
-        const parsed = JSON.parse(readFileSync(fileOf(id), 'utf8'));
+        const raw = readFileSync(fileOf(id), 'utf8');
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a chat file');
         // A chat saved by a newer Strata (a higher format) is not damaged: it is kept apart, never offered for deletion, never overwritten.
-        if (Number.isInteger(parsed?.v) && parsed.v > CHAT_FORMAT) { newer.add(id); continue; }
-        if (parsed?.v !== CHAT_FORMAT || !parsed.session || parsed.session.id !== id) throw new Error('not a chat file');
-        map.set(id, entryOf(id, Number(parsed.rev) || 1, parsed.session, statSync(fileOf(id)).size));
+        if (Number.isInteger(parsed.v) && parsed.v > CHAT_FORMAT) { newer.add(id); continue; }
+        if (parsed.v !== CHAT_FORMAT || !parsed.session || typeof parsed.session !== 'object' || Array.isArray(parsed.session) || parsed.session.id !== id) throw new Error('not a chat file');
+        const rev = Number.isInteger(parsed.rev) && parsed.rev >= 1 ? parsed.rev : 1;
+        map.set(id, entryOf(id, rev, parsed.session, bytesOf(raw)));
       } catch { damaged.add(id); }
     }
     index = map;
@@ -108,7 +118,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       await io.writeFile(temp, text, { sync });
       for (let attempt = 0; ; attempt++) {
         try { await io.rename(temp, path); break; }
-        catch (e) { if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; await new Promise(r => setTimeout(r, 40 * (attempt + 1))); }   // an antivirus scan holds the file for a moment on Windows
+        catch (e) { if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; await new Promise(r => { const t = setTimeout(r, 40 * (attempt + 1)); t.unref?.(); }); }   // an antivirus scan holds the file for a moment on Windows
       }
     } catch (e) {
       try { await io.unlink(temp); } catch { /* nothing to remove */ }
@@ -125,9 +135,12 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
 
   async function keepDisplaced(id, rev) {
     try {
-      await io.mkdir(conflictsDir, { recursive: true });
+      await io.mkdir(conflictsDir, { recursive: true, mode: 0o700 });
       await io.copyFile(fileOf(id), join(conflictsDir, `${id}.rev${rev}.json`));
-      const mine = (await io.readdir(conflictsDir)).filter(n => n.startsWith(`${id}.rev`)).sort((a, b) => Number(a.match(/rev(\d+)/)?.[1]) - Number(b.match(/rev(\d+)/)?.[1]));
+      const prefix = `${id}.rev`;
+      const mine = (await io.readdir(conflictsDir))
+        .filter(n => n.startsWith(prefix) && /^\d+\.json$/.test(n.slice(prefix.length)))
+        .sort((a, b) => Number(a.slice(prefix.length, -5)) - Number(b.slice(prefix.length, -5)));
       for (const old of mine.slice(0, Math.max(0, mine.length - KEEP_CONFLICTS))) { try { await io.unlink(join(conflictsDir, old)); } catch { /* left */ } }
     } catch (e) {
       throw storeFailure(e);   // not saved rather than saved over the only copy of the other window's work
@@ -147,7 +160,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     async read(id) {
       if (!validChatId(id) || !index.has(id)) return null;
       try { return await io.readFile(fileOf(id), 'utf8'); }
-      catch (e) { if (e?.code === 'ENOENT') { index.delete(id); return null; } throw storeFailure(e); }
+      catch (e) { if (e?.code === 'ENOENT') { index.delete(id); indexDirty = true; return null; } throw storeFailure(e); }
     },
     /**
      * Save one chat. `sessionText` is the chat's JSON as the page wrote it. Resolves { id, rev, bytes, conflict }.
@@ -156,6 +169,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     save(id, sessionText, { baseRev = null, durable = true } = {}) {
       if (!validChatId(id)) return Promise.reject(new ChatStoreError('That is not a chat id.', 400, 'bad-id'));
       if (newer.has(id)) return Promise.reject(new ChatStoreError(NEWER_TEXT, 409, 'newer-format'));
+      if (typeof sessionText !== 'string') return Promise.reject(new ChatStoreError('The chat must be JSON.', 400, 'bad-json'));
       let session;
       try { session = JSON.parse(sessionText); } catch { return Promise.reject(new ChatStoreError('The chat must be JSON.', 400, 'bad-json')); }
       if (!session || typeof session !== 'object' || Array.isArray(session) || session.id !== id) return Promise.reject(new ChatStoreError('The chat does not match its id.', 400, 'bad-chat'));
@@ -225,16 +239,18 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
  * Drain any in-flight HTTP chat saves and then wait for chatStore's write queue to flush to disk,
  * bounded by `timeoutMs` so host shutdown never drops the last edit or hangs indefinitely (#6661).
  */
-export async function drainChatStore(chatStore, { inFlight = [], timeoutMs = 5000 } = {}) {
+export async function drainChatStore(chatStore, opts) {
+  const { inFlight = [], timeoutMs = 5000 } = opts && typeof opts === 'object' ? opts : {};
   const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : 5000;
   let timer;
   const wait = (async () => {
-    const active = [...inFlight];
+    const active = inFlight && typeof inFlight[Symbol.iterator] === 'function' ? [...inFlight] : [];
     if (active.length) await Promise.allSettled(active);
     if (chatStore && typeof chatStore.flushIndex === 'function') await chatStore.flushIndex();
     if (chatStore && typeof chatStore.idle === 'function') await chatStore.idle();
     return true;
   })();
+  wait.catch(() => {});
   const timedOut = new Promise(resolve => {
     timer = setTimeout(() => resolve(false), limit);
     timer.unref?.();

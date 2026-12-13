@@ -28,13 +28,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -65,9 +68,24 @@ struct ServeCfg {
 namespace serve_detail {
 
 #ifndef _MSC_VER
+inline void proto_buf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 inline void proto(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #endif
 inline FILE* g_out = nullptr;   // the protocol stream (a dup of the original stdout: every other printf of the process is moved to stderr in serve mode)
+inline void proto_flush() {
+    FILE* o = g_out ? g_out : stdout;
+    fflush(o);
+}
+inline void proto_buf(const char* fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    FILE* o = g_out ? g_out : stdout;
+    fputs(buf, o);
+    fputc('\n', o);
+}
 inline void proto(const char* fmt, ...) {
     char buf[2048];
     va_list ap;
@@ -78,6 +96,14 @@ inline void proto(const char* fmt, ...) {
     fputs(buf, o);
     fputc('\n', o);
     fflush(o);
+}
+
+// Dynamic env-derived serve flags (evaluated per request so runtime env toggles are always respected).
+inline bool dev_argmax_enabled() noexcept {
+    return strata::core::resolve_fusion_flag("STRATA_Q4_DEV_ARGMAX", /*fallback_mega_fuse=*/true);
+}
+inline strata::core::PhaseSamplingState env_phase_sampling() noexcept {
+    return strata::core::PhaseSamplingState::from_env();
 }
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -182,8 +208,9 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         return false;
     }
     char* e = nullptr;
+    errno = 0;
     const long mn = std::strtol(w[1].c_str(), &e, 10);
-    if (*e || mn < 0) {
+    if (errno == ERANGE || e == w[1].c_str() || *e != '\0' || mn < 0 || mn > INT_MAX) {
         err = "bad max_new";
         return false;
     }
@@ -195,23 +222,53 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
             return false;
         }
         const std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
-        const double d = std::atof(val.c_str());
+        auto chk_f = [&](float& dst) -> bool {
+            char* fe = nullptr;
+            errno = 0;
+            const double d = std::strtod(val.c_str(), &fe);
+            if (errno == ERANGE || fe == val.c_str() || *fe != '\0' || !std::isfinite(d)) {
+                err = "invalid or non-finite value for " + key;
+                return false;
+            }
+            dst = static_cast<float>(d);
+            return true;
+        };
+        auto chk_i = [&](int& dst) -> bool {
+            char* ie = nullptr;
+            errno = 0;
+            const long long iv = std::strtoll(val.c_str(), &ie, 10);
+            if (errno == ERANGE || ie == val.c_str() || *ie != '\0' || iv < INT_MIN || iv > INT_MAX) {
+                err = "invalid integer value for " + key;
+                return false;
+            }
+            dst = static_cast<int>(iv);
+            return true;
+        };
         if (key == "image") { r.has_image = true; r.images.push_back(pct_decode(val)); }
-        else if (key == "temperature") r.temperature = static_cast<float>(d);
-        else if (key == "top_p") r.top_p = static_cast<float>(d);
-        else if (key == "top_k") { const int tk = static_cast<int>(d); r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
-        else if (key == "min_p") r.min_p = static_cast<float>(d);
-        else if (key == "seed") r.seed = static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10));
-        else if (key == "penalty_repeat") r.pen_repeat = static_cast<float>(d);
-        else if (key == "penalty_freq") r.pen_freq = static_cast<float>(d);
-        else if (key == "penalty_present") r.pen_present = static_cast<float>(d);
-        else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
-        else if (key == "pen_from") r.pen_from = static_cast<int>(d);
-        else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
-        else if (key == "think_temp") r.think_temp = static_cast<float>(d);
-        else if (key == "answer_temp") r.answer_temp = static_cast<float>(d);
-        else if (key == "think_start_id") r.think_start_id = static_cast<int>(d);
-        else if (key == "think_end_id") r.think_end_id = static_cast<int>(d);
+        else if (key == "temperature") { if (!chk_f(r.temperature)) return false; }
+        else if (key == "top_p") { if (!chk_f(r.top_p)) return false; }
+        else if (key == "top_k") { int tk = 64; if (!chk_i(tk)) return false; r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
+        else if (key == "min_p") { if (!chk_f(r.min_p)) return false; }
+        else if (key == "seed") {
+            char* se = nullptr;
+            errno = 0;
+            const unsigned long long sv = std::strtoull(val.c_str(), &se, 10);
+            if (errno == ERANGE || se == val.c_str() || *se != '\0') { err = "invalid seed"; return false; }
+            r.seed = static_cast<uint64_t>(sv);
+        }
+        else if (key == "penalty_repeat") {
+            if (!chk_f(r.pen_repeat)) return false;
+            if (!(r.pen_repeat > 0.0f)) { err = "penalty_repeat must be > 0"; return false; }
+        }
+        else if (key == "penalty_freq") { if (!chk_f(r.pen_freq)) return false; }
+        else if (key == "penalty_present") { if (!chk_f(r.pen_present)) return false; }
+        else if (key == "penalty_last_n") { if (!chk_i(r.pen_last_n)) return false; }
+        else if (key == "pen_from") { if (!chk_i(r.pen_from)) return false; }
+        else if (key == "loop_passes") { if (!chk_i(r.loop_passes)) return false; }
+        else if (key == "think_temp") { if (!chk_f(r.think_temp)) return false; }
+        else if (key == "answer_temp") { if (!chk_f(r.answer_temp)) return false; }
+        else if (key == "think_start_id") { if (!chk_i(r.think_start_id)) return false; }
+        else if (key == "think_end_id") { if (!chk_i(r.think_end_id)) return false; }
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -220,11 +277,13 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         }
     }
     const std::string& ids = w.back();
+    r.ids.reserve(ids.size() / 4 + 1);
     size_t p = 0;
     while (p < ids.size()) {
         char* ee = nullptr;
+        errno = 0;
         const long v = std::strtol(ids.c_str() + p, &ee, 10);
-        if (ee == ids.c_str() + p) {
+        if (errno == ERANGE || ee == ids.c_str() + p || v < INT_MIN || v > INT_MAX) {
             err = "bad token id list";
             return false;
         }
@@ -235,15 +294,21 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
     return true;
 }
 
+// Full-vocab NaN/Inf guard: bitmask exponent check (0x7F800000) catches every NaN and +/-Inf without stride blind spots.
 inline bool finite_row(const float* lg, int V) {
-    for (int i = 0; i < V; i += 97)
-        if (!std::isfinite(lg[i])) return false;
-    return true;
+    if (!lg || V <= 0) return false;
+    uint32_t bad = 0;
+    for (int i = 0; i < V; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, lg + i, sizeof(u));
+        bad |= ((u & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+    }
+    return bad == 0;
 }
 
 // llama-style penalties over the window of the sequence so far (repeat: divide a positive / multiply a negative logit; then minus freq * count and minus present once)
 inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector<int>& seq, std::vector<int>& cnt_scratch) {
-    if (!q.has_penalty() || q.pen_last_n == 0) return;
+    if (!lg || V <= 0 || !q.has_penalty() || q.pen_last_n == 0) return;
     const int n = static_cast<int>(seq.size());
     int lo = q.pen_last_n < 0 ? 0 : std::max(0, n - q.pen_last_n);
     if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, n));
@@ -254,7 +319,7 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
         size_t b = a;
         while (b < cnt_scratch.size() && cnt_scratch[b] == cnt_scratch[a]) ++b;
         float& x = lg[cnt_scratch[a]];
-        if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
+        if (q.pen_repeat > 0.0f && q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
         x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
         a = b;
     }
@@ -262,26 +327,51 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
 
 // greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
 inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, float eff_temp_override = -1.0f) {
+    if (!lg || V <= 0) return 0;
     const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
     if (eff_temp <= 0.0f) {
+        // Wave 10: register-held best_v avoids 248K redundant lg[best] reloads per greedy token (bit-identical, incl. NaN).
         int best = 0;
-        for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+        float best_v = lg[0];
+        for (int i = 1; i < V; ++i) {
+            const float x = lg[i];
+            if (x > best_v) { best_v = x; best = i; }
+        }
         return best;
     }
     const int K = std::min(std::max(1, q.top_k), 64);
-    int idx[64];
-    float val[64];
+    int idx[64]{};
+    float val[64]{};
+    // Wave 10: split top-K scan (fill initial K, then register-held threshold skips >99.97% of vocab in 1 compare).
+    const int init_n = std::min(K, V);
     int n = 0;
-    for (int i = 0; i < V; ++i) {   // insertion into a sorted list of the K best (descending value, ascending index on ties)
+    for (int i = 0; i < init_n; ++i) {   // insertion into a sorted list of the K best (descending value, ascending index on ties)
         const float x = lg[i];
-        if (n == K && !(x > val[n - 1])) continue;
-        int p = n < K ? n++ : n - 1;
+        int p = n++;
         while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
         val[p] = x;
         idx[p] = i;
     }
+    if (V > init_n) {
+        float thresh = val[K - 1];
+        for (int i = init_n; i < V; ++i) {
+            const float x = lg[i];
+            if (!(x > thresh)) continue;
+            int p = K - 1;
+            while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
+            val[p] = x;
+            idx[p] = i;
+            thresh = val[K - 1];
+        }
+    }
+    if (n <= 0 || !std::isfinite(val[0])) return 0;
     double pr[64], z = 0;
-    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += pr[i]; }
+    for (int i = 0; i < n; ++i) {
+        const double d = std::isfinite(val[i]) ? std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp) : 0.0;
+        pr[i] = std::isfinite(d) ? d : 0.0;
+        z += pr[i];
+    }
+    if (!(z > 0.0) || !std::isfinite(z)) return idx[0];
     int cut = n;
     if (q.min_p > 0.0f) {   // relative to the best candidate (pr[0] == 1)
         int c2 = 1;
@@ -292,6 +382,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, f
     if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
     double zc = 0;
     for (int i = 0; i < cut; ++i) zc += pr[i];
+    if (!(zc > 0.0) || !std::isfinite(zc)) return idx[0];
     double r = std::uniform_real_distribution<double>(0, zc)(rng);
     for (int i = 0; i < cut; ++i) { r -= pr[i]; if (r <= 0) return idx[i]; }
     return idx[cut - 1];
@@ -308,7 +399,7 @@ inline int pictures_prepare(const Q4Engine& E, const ServeCfg& cfg, GenReq& q, M
     std::string ierr;
     if (!cfg.vision->build(q.ids, q.images, cfg.max_ctx, cfg.n_embd, mp, ierr)) { proto("ERR image: %s", ierr.c_str()); return -1; }
     for (size_t i = 0; i < mp.tokens.size(); ++i) proto("IMG %zu %d", i + 1, mp.tokens[i]);
-    std::fprintf(stderr, "[vision] %zu picture(s), %zu picture rows, encoded in %.2f s (%s%s)\n", mp.tokens.size(), mp.emb.size() / static_cast<size_t>(mp.D), mp.encode_ms / 1000.0,
+    std::fprintf(stderr, "[vision] %zu picture(s), %zu picture rows, encoded in %.2f s (%s%s)\n", mp.tokens.size(), mp.D > 0 ? mp.emb.size() / static_cast<size_t>(mp.D) : size_t(0), mp.encode_ms / 1000.0,
                  cfg.vision->backend().c_str(), mp.any_cpu ? ", CPU for at least one" : "");
     q.ids = mp.ids;
     return 1;
@@ -333,9 +424,14 @@ inline bool mm_table_for(Q4Engine& E, bool mm_req, const MmPrompt& mp, bool& dir
 
 // the picture rows of the prefill chunk done .. done+n go to the engine's next forward() (rows of text tokens stay null)
 inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::vector<const float*>& crow) {
+    if (done < 0 || n <= 0) { E.set_embd_rows(nullptr); return; }
     crow.assign(static_cast<size_t>(n), nullptr);
     bool any = false;
-    for (int i = 0; i < n; ++i) { crow[static_cast<size_t>(i)] = mp.row[static_cast<size_t>(done + i)]; any = any || crow[static_cast<size_t>(i)] != nullptr; }
+    for (int i = 0; i < n; ++i) {
+        const size_t idx = static_cast<size_t>(done + i);
+        crow[static_cast<size_t>(i)] = idx < mp.row.size() ? mp.row[idx] : nullptr;
+        any = any || crow[static_cast<size_t>(i)] != nullptr;
+    }
     E.set_embd_rows(any ? crow.data() : nullptr);
 }
 
@@ -345,6 +441,10 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
+    if (V <= 0 || max_ctx <= 1 || cfg.chunk <= 0) {
+        proto("ERR invalid serve configuration (vocab=%d max_ctx=%d chunk=%d)", V, max_ctx, cfg.chunk);
+        return 1;
+    }
     proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
@@ -359,6 +459,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
     std::vector<int> cnt;
+    std::vector<const float*> crow;
+    tok.reserve(static_cast<size_t>(max_ctx));
+    lg.reserve(static_cast<size_t>(V));
+    cnt.reserve(256);
+    crow.reserve(static_cast<size_t>(cfg.chunk));
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     if (spec && cfg.lookup.enabled()) {
@@ -401,7 +506,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
-        const double t_req = now_s();
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         // ---- prefix reuse
@@ -424,7 +528,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         // ---- prefill, in chunks
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
-        std::vector<const float*> crow;
         int done = start;
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
@@ -466,9 +569,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool have_stats = false;
         strata::core::PhaseSamplingState phase = (q.think_temp >= 0.0f || q.answer_temp >= 0.0f)
             ? strata::core::PhaseSamplingState::from_params(q.think_temp, q.answer_temp, q.temperature, q.think_start_id, q.think_end_id)
-            : strata::core::PhaseSamplingState::from_env();
+            : env_phase_sampling();
         if (phase.enabled) phase.init_from_prompt(tok);
-        const bool dev_greedy = strata::core::resolve_fusion_flag("STRATA_Q4_DEV_ARGMAX", /*fallback_mega_fuse=*/true) &&
+        const bool dev_greedy = dev_argmax_enabled() &&
                                 !q.has_penalty() && !phase.may_sample_stochastic(q.temperature);
         int dev_next = -1;
         const char* finish = "length";
@@ -476,6 +579,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         while (made < limit) {
             int next = -1;
             if (dev_greedy && dev_next >= 0) {
+                if (dev_next >= V) { finish = "nonfinite"; break; }
                 next = dev_next;
                 dev_next = -1;
             } else {
@@ -501,16 +605,17 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(tok, made, limit, sp, rng,
                                   [&](int t) {
-                                      proto("T %d", t);
+                                      proto_buf("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
                                       // PR #8500: a STOP ends the request after this window so kept tokens already in engine state are sent and the next request reuses the KV prefix
                                       if (in.stop.load()) finish = "cancel";
                                       return true;
                                   },
-                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
+                                  [&]() { proto_flush(); if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
+                proto_flush();
                 for (int j = 0; j < 8; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // MTP windows (the default path: unchanged) ...
                 spec_offered += sstats.ext_drafted; spec_accepted += sstats.ext_accepted;                                // ... plus the drafts of host windows (--lookup / --num-draft)
                 fed = E.pos();
@@ -532,7 +637,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
+        if (std::strcmp(finish, "nonfinite") == 0) { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         if (have_stats && sstats.rounds > 0)   // spec rounds of this request: tokens kept, window widths, tokens that came from host drafts ("forced"), per source rounds / drafted / accepted
             proto("SPEC rounds=%ld tokens=%ld width=%ld forced=%ld ext_rounds=%ld ext_drafted=%ld mtp_rounds=%ld mtp_drafted=%ld mtp_accepted=%ld lk_rounds=%ld lk_drafted=%ld lk_accepted=%ld num_rounds=%ld num_drafted=%ld num_accepted=%ld verify_ms=%.1f",
                   sstats.rounds, sstats.tokens, sstats.width_sum, sstats.ext_accepted, sstats.ext_rounds, sstats.ext_drafted, sstats.src_rounds[0], sstats.src_drafted[0], sstats.src_accepted[0],
@@ -545,7 +650,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, spec_accepted, spec_offered, start);
-        (void)t_req;
     }
     return 0;
 }

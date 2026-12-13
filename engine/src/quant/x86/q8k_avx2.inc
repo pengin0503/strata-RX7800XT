@@ -25,11 +25,14 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     const __m256i sign80 = _mm256_set1_epi8((char) 0x80);
     const __m256i zero = _mm256_setzero_si256();
+    const __m128i c2048 = _mm_set1_epi32(2048);
 
     for (int64_t i = 0; i < nb; ++i, x += QK_K) {
         if (i + 1 < nb) {
-            _mm_prefetch((const char*) (x + QK_K), _MM_HINT_T0);
-            _mm_prefetch((const char*) (x + QK_K + 64), _MM_HINT_T0);
+            _mm_prefetch((const char*) (x + QK_K +   0), _MM_HINT_T0);
+            _mm_prefetch((const char*) (x + QK_K +  64), _MM_HINT_T0);
+            _mm_prefetch((const char*) (x + QK_K + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*) (x + QK_K + 192), _MM_HINT_T0);
         }
 
         // 4-way unrolled max(abs(x)) to break the vmaxps dependency chain
@@ -50,7 +53,9 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
         const float amax = _mm_cvtss_f32(h);
         if (!amax) {
             y[i].d = 0;
-            std::memset(y[i].qs, 0, QK_K);
+            for (int j = 0; j < QK_K; j += 32) {
+                _mm256_storeu_si256((__m256i*) (y[i].qs + j), zero);
+            }
             continue;
         }
 
@@ -89,12 +94,13 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
             const __m256i p8 = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16a, p16b), perm);
             _mm256_storeu_si256((__m256i*) (y[i].qs + j), p8);
 
-            // Fast exact 16-byte signed sums via psadbw on (byte ^ 0x80) = (byte + 128) in [0, 255]
+            // Fast exact 16-byte signed sums via psadbw on (byte ^ 0x80) = (byte + 128) in [0, 255]; single 32-bit store.
             const __m256i sad = _mm256_sad_epu8(_mm256_xor_si256(p8, sign80), zero);
             const __m128i slo = _mm256_castsi256_si128(sad);
             const __m128i shi = _mm256_extracti128_si256(sad, 1);
-            y[i].bsums[j / 16 + 0] = (int16_t) (_mm_cvtsi128_si32(slo) + _mm_extract_epi32(slo, 2) - 2048);
-            y[i].bsums[j / 16 + 1] = (int16_t) (_mm_cvtsi128_si32(shi) + _mm_extract_epi32(shi, 2) - 2048);
+            const __m128i sum32 = _mm_sub_epi32(_mm_add_epi32(_mm_unpacklo_epi32(slo, shi), _mm_unpackhi_epi32(slo, shi)), c2048);
+            const uint32_t bpair = (uint32_t) _mm_cvtsi128_si32(_mm_packs_epi32(sum32, sum32));
+            std::memcpy(y[i].bsums + j / 16, &bpair, sizeof(bpair));
         }
         y[i].d = 1 / iscale;
     }

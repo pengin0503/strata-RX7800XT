@@ -1,6 +1,6 @@
 import type { GpuInfo, GpuReading } from './types';
 export const hasReading=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v);
-export const gpuId=(gpu:GpuInfo)=>gpu.id??`${gpu.vendor}:${gpu.index}`;
+export const gpuId=(gpu:GpuInfo)=>(typeof gpu.id==='string'&&gpu.id.trim())||`${gpu.vendor}:${gpu.index}`;
 
 /** A total, mean, or maximum must cover every selected device. Partial totals are misleading. */
 export function gpuMetric(devices:GpuInfo[],readings:GpuReading[]|undefined,key:keyof GpuReading,mode:'sum'|'mean'|'max'='sum'):number|null {
@@ -23,12 +23,21 @@ let lastTotals='';
 export function gpuTotalShown(devices:GpuInfo[],readings:GpuReading[]|undefined,used:number|null):number {
   const host=gpuCapacity(devices);
   const engineValues=devices.map(device=>readings?.find(reading=>reading.id===gpuId(device))?.memoryTotalGb);
-  const engine=engineValues.length&&engineValues.every(hasReading)
-    ?devices.filter(d=>!d.unified).reduce((n,d)=>n+(readings?.find(r=>r.id===gpuId(d))?.memoryTotalGb as number),0)+Math.max(0,...devices.filter(d=>d.unified).map(d=>readings?.find(r=>r.id===gpuId(d))?.memoryTotalGb as number))
-    :NaN;
+  const validEngine=(v:unknown):v is number=>hasReading(v)&&v>=0;
+  let engine=NaN;
+  if(engineValues.length&&engineValues.every(validEngine)) {
+    let dedicated=0,sharedMax=0;
+    for(let i=0;i<devices.length;i++) {
+      const val=engineValues[i] as number;
+      if(devices[i].unified) sharedMax=Math.max(sharedMax,val);
+      else dedicated+=val;
+    }
+    engine=dedicated+sharedMax;
+  }
   const total=Math.max(host,hasReading(engine)?engine:0);
   const signature=`${host}|${hasReading(engine)?engine:'-'}`;
   if(signature!==lastTotals){lastTotals=signature;try{console.debug('[monitor] GPU memory total, GB: host probe',host,'engine',hasReading(engine)?Math.round(engine*10)/10:'not reported','shown',total);}catch{/* no console */}}
+  if(total<=0)return NaN;
   return hasReading(used)&&used>total+0.05?NaN:total;
 }
 
@@ -45,18 +54,19 @@ export function gpuReported(devices:GpuInfo[],readings:GpuReading[]|undefined,ke
 }
 
 export function gpuCapacity(devices:GpuInfo[]) {
-  const shared=devices.filter(g=>g.unified).map(g=>g.vramGb);
-  return devices.filter(g=>!g.unified).reduce((n,g)=>n+g.vramGb,0)+(shared.length?Math.max(...shared):0);
+  const valid=(g:GpuInfo)=>hasReading(g.vramGb)&&g.vramGb>=0;
+  const shared=devices.filter(g=>g.unified&&valid(g)).map(g=>g.vramGb);
+  return devices.filter(g=>!g.unified&&valid(g)).reduce((n,g)=>n+g.vramGb,0)+(shared.length?Math.max(...shared):0);
 }
 
 /**
- * The cards "All GPUs" covers by default. A small integrated chip (an AMD or Intel adapter on the Windows/Vulkan list with a carve-out under
+ * The cards "All GPUs" covers by default. A small integrated chip (an AMD or Intel adapter on the Windows/Vulkan/ROCm list with a carve-out under
  * 2 GB) beside a real card is left out: Strata cannot run a model on it (the native engine report marks it unusable), and counting it adds a
  * second "GPU" and half a gigabyte to every total. It stays in the picker. Alone (a Strix Halo, an iGPU-only PC) it stays the default.
  */
 export function defaultGpuSet(devices:GpuInfo[]):GpuInfo[] {
-  const real=(g:GpuInfo)=>g.vramGb>=4||g.vendor==='nvidia'||g.backend==='cuda';
-  const small=(g:GpuInfo)=>g.backend==='vulkan'&&(g.vendor==='amd'||g.vendor==='intel')&&g.vramGb<2&&!g.unified;
+  const real=(g:GpuInfo)=>(hasReading(g.vramGb)&&g.vramGb>=4)||g.vendor==='nvidia'||g.backend==='cuda';
+  const small=(g:GpuInfo)=>(g.backend==='vulkan'||g.backend==='rocm')&&(g.vendor==='amd'||g.vendor==='intel')&&hasReading(g.vramGb)&&g.vramGb>=0&&g.vramGb<2&&!g.unified;
   if(!devices.some(real))return devices;
   const kept=devices.filter(g=>!small(g));
   return kept.length?kept:devices;

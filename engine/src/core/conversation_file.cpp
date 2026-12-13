@@ -76,554 +76,7 @@ uint64_t rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
 uint64_t round1(uint64_t acc, uint64_t w) { return rotl(acc + w * P2, 31) * P1; }
 uint64_t load64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
-// ---- file I/O in aligned 16 MiB blocks.  Linux: O_DIRECT when the filesystem takes it (no page cache, so a
-// 1.2 GB session neither evicts other files nor is charged to the engine's memory cgroup), buffered I/O otherwise
-// (tmpfs, a filesystem that refuses an aligned direct transfer, or STRATA_SESSION_BUFFERED=1).  Windows and other
-// systems: ordinary buffered I/O, same blocks.
-constexpr size_t kAlign = 4096, kBlock = 16u << 20;
-#ifdef _WIN32
-struct AlignedFree { void operator()(uint8_t* p) const { _aligned_free(p); } };
-using Aligned = std::unique_ptr<uint8_t, AlignedFree>;
-Aligned aligned_block() { return Aligned(static_cast<uint8_t*>(_aligned_malloc(kBlock, kAlign))); }
-#else
-struct AlignedFree { void operator()(uint8_t* p) const { std::free(p); } };
-using Aligned = std::unique_ptr<uint8_t, AlignedFree>;
-Aligned aligned_block() { return Aligned(static_cast<uint8_t*>(std::aligned_alloc(kAlign, kBlock))); }
-#endif
-
-uint64_t random64() {
-    std::random_device rd;
-    uint64_t r = (uint64_t(rd()) << 32) ^ rd();
-    r ^= (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() * P1;
-#ifdef _WIN32
-    r ^= (uint64_t) _getpid() * P2;
-#else
-    r ^= (uint64_t) ::getpid() * P2;
-#endif
-    return r;
-}
-
-// The temporary name beside the destination: hidden (a leading dot, which the server never accepts as a session
-// name), unique, and short enough for any filesystem whatever the destination's length.
-std::string temp_name(const std::string& leaf) {
-    size_t keep = std::min<size_t>(leaf.size(), 64);
-    while (keep > 0 && keep < leaf.size() && (uint8_t(leaf[keep]) & 0xC0) == 0x80) --keep;   // whole UTF-8 chars
-    char hex[17];
-    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) random64());
-    return "." + leaf.substr(0, keep) + "." + hex + ".tmp";
-}
-
-// a test's injected failure at `step`: its errno value (0 = none)
-int injected(const std::function<int(const char*)>* fault, const char* step) {
-    return fault && *fault ? (*fault)(step) : 0;
-}
-
-bool split_path(const std::string& path, std::string& dir, std::string& leaf, std::string& error) {
-    const size_t cut = path.find_last_of(
-#ifdef _WIN32
-        "/\\"
-#else
-        "/"
-#endif
-    );
-    dir = cut == std::string::npos ? std::string() : path.substr(0, cut == 0 ? 1 : cut);
-    leaf = cut == std::string::npos ? path : path.substr(cut + 1);
-    if (leaf.empty() || leaf == "." || leaf == "..") { error = "session file: " + path + " names no file"; return false; }
-    return true;
-}
-
-#ifdef _WIN32
-// paths reach the engine as UTF-8 (the server writes its commands as UTF-8); invalid UTF-8 is refused, not replaced
-bool wide(const std::string& s, std::wstring& w) {
-    w.clear();
-    if (s.empty()) return true;
-    if (s.size() > (size_t) INT_MAX) return false;
-    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), nullptr, 0);
-    if (n <= 0) return false;
-    w.assign((size_t) n, L'\0');
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), w.data(), n) == n;
-}
-
-SessionError win_kind(DWORD code) {
-    switch (code) {
-        case ERROR_DISK_FULL: case ERROR_HANDLE_DISK_FULL: case ERROR_FILE_TOO_LARGE: return SessionError::storage;
-        case ERROR_NOT_ENOUGH_MEMORY: case ERROR_OUTOFMEMORY: return SessionError::memory;
-        default: return SessionError::io;
-    }
-}
-
-std::string last_error(DWORD code = GetLastError()) {
-    char msg[256] = {};
-    const DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, msg,
-                                   sizeof msg, nullptr);
-    std::string s(msg, n);
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '.')) s.pop_back();
-    return s.empty() ? "error " + std::to_string(code) : s;
-}
-
-class RawFile {
-public:
-    ~RawFile() { close(); }
-    // a new file that did not exist (CREATE_NEW: never an existing file or link)
-    bool create_new(const std::wstring& path) {
-        h_ = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
-        return true;
-    }
-    // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
-    // an ordinary disk file with one name
-    bool open_session(const std::string& path, uint64_t& size) {
-        std::wstring w;
-        if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
-        h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(h_, &info)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { refused_ = true; error_ = "a link or reparse point, not a file"; return false; }
-        if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || GetFileType(h_) != FILE_TYPE_DISK) {
-            refused_ = true;
-            error_ = "not a regular file";
-            return false;
-        }
-        if (info.nNumberOfLinks != 1) { refused_ = true; error_ = "the file has more than one name (hard link)"; return false; }
-        size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-        return true;
-    }
-    // a model input: links followed (model folders are often linked)
-    bool open_model(const std::string& path, uint64_t& size) {
-        std::wstring w;
-        if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
-        h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                         nullptr);
-        if (h_ == INVALID_HANDLE_VALUE) {
-            const DWORD code = GetLastError();
-            missing_ = code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
-            kind_ = win_kind(code); error_ = last_error(code);
-            return false;
-        }
-        LARGE_INTEGER s{};
-        if (!GetFileSizeEx(h_, &s)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
-        size = (uint64_t) s.QuadPart;
-        return true;
-    }
-    bool is_open() const { return h_ != INVALID_HANDLE_VALUE; }
-    bool direct() const { return false; }
-    bool write_all(const uint8_t* p, size_t n) {
-        while (n) {
-            DWORD w = 0;
-            const DWORD want = (DWORD) std::min<size_t>(n, size_t(1) << 30);
-            if (!WriteFile(h_, p, want, &w, nullptr) || w == 0) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
-            p += w; n -= w;
-        }
-        return true;
-    }
-    // bytes read, 0 at the end of the file, -1 on error
-    long long read_some(uint8_t* p, size_t n) {
-        DWORD r = 0;
-        if (!ReadFile(h_, p, (DWORD) std::min<size_t>(n, size_t(1) << 30), &r, nullptr)) {
-            { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); }
-            return -1;
-        }
-        return (long long) r;
-    }
-    bool read_at(uint64_t offset, uint8_t* p, size_t n) {
-        LARGE_INTEGER at{};
-        at.QuadPart = (LONGLONG) offset;
-        if (!SetFilePointerEx(h_, at, nullptr, FILE_BEGIN)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
-        while (n) {
-            const long long r = read_some(p, n);
-            if (r <= 0) { if (r == 0) error_ = "file ends early"; return false; }
-            p += r; n -= (size_t) r;
-        }
-        return true;
-    }
-    bool truncate(uint64_t n) {
-        LARGE_INTEGER at{};
-        at.QuadPart = (LONGLONG) n;
-        if (SetFilePointerEx(h_, at, nullptr, FILE_BEGIN) && SetEndOfFile(h_)) return true;
-        { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); }
-        return false;
-    }
-    bool sync() {
-        if (FlushFileBuffers(h_)) return true;
-        { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); }
-        return false;
-    }
-    bool close() {
-        if (h_ == INVALID_HANDLE_VALUE) return true;
-        const bool ok = CloseHandle(h_) != 0;
-        if (!ok) { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); }
-        h_ = INVALID_HANDLE_VALUE;
-        return ok;
-    }
-    const std::string& error() const { return error_; }
-    bool missing() const { return missing_; }
-    SessionError kind() const { return kind_; }
-    // a validation refusal (a link, not a regular file, ...): bad input, not an I/O failure
-    bool refused() const { return refused_; }
-private:
-    HANDLE h_ = INVALID_HANDLE_VALUE;
-    SessionError kind_ = SessionError::io;
-    bool refused_ = false;
-    bool missing_ = false;
-    std::string error_;
-};
-
-// Where the file is published.  MoveFileExW replaces an existing destination (std::rename does not on Windows); the
-// replacement is a rename on one volume, but Windows promises no transaction on every filesystem.  A directory cannot
-// be flushed on Windows: the file's data was flushed (FlushFileBuffers) before the move, and the move is write-through.
-class Publisher {
-public:
-    bool open(const std::string& path, std::string& error) {
-        std::string dir, leaf;
-        if (!split_path(path, dir, leaf, error)) return false;
-        std::wstring wdir, wleaf;
-        if (!wide(dir, wdir) || !wide(leaf, wleaf)) { error = "session file: the path is not valid UTF-8"; return false; }
-        prefix_ = wdir.empty() ? std::wstring() : (wdir.back() == L'\\' || wdir.back() == L'/' ? wdir : wdir + L"\\");
-        final_ = prefix_ + wleaf;
-        leaf_ = leaf;
-        return true;
-    }
-    bool create_temp(RawFile& f, std::string& error) {
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            std::wstring name;
-            wide(temp_name(leaf_), name);
-            temp_ = prefix_ + name;
-            if (f.create_new(temp_)) { own_ = true; return true; }
-            if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) break;
-        }
-        error = f.error();
-        return false;
-    }
-    bool publish(std::string& error, bool, SessionStatus& st, const std::function<int(const char*)>* fault) {
-        if (const int e = injected(fault, "rename")) { error = std::strerror(e); st.error = errno_kind(e); return false; }
-        if (MoveFileExW(temp_.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            own_ = false;
-            st.published = true;
-            // Windows has no folder flush; a test can still make this step fail after the move
-            if (const int e = injected(fault, "dir_flush")) {
-                error = std::string("flushing the directory: ") + std::strerror(e);
-                st.error = errno_kind(e);
-                return false;
-            }
-            return true;
-        }
-        const DWORD c = GetLastError();
-        st.error = win_kind(c);
-        error = last_error(c);
-        return false;
-    }
-    SessionError kind() const { return SessionError::io; }
-    ~Publisher() { if (own_) DeleteFileW(temp_.c_str()); }   // only the temporary file this call created
-private:
-    std::wstring prefix_, final_, temp_;
-    std::string leaf_;
-    bool own_ = false;
-};
-
-bool free_space(const std::string& path, uint64_t& out) {
-    std::wstring w;
-    if (!wide(session_free_space_dir(path, true), w)) return false;
-    ULARGE_INTEGER avail{};
-    if (!GetDiskFreeSpaceExW(w.empty() ? nullptr : w.c_str(), &avail, nullptr, nullptr)) return false;
-    out = avail.QuadPart;
-    return true;
-}
-#else
-#ifndef O_DIRECT
-#define O_DIRECT 0            // not offered by this system: buffered I/O
-#endif
-
-bool buffered_forced() {
-    const char* e = std::getenv("STRATA_SESSION_BUFFERED");
-    return e != nullptr && e[0] == '1';
-}
-
-static_assert(sizeof(off_t) >= 8, "session files need 64-bit file offsets (large-file support)");
-
-class RawFile {
-public:
-    ~RawFile() { close(); }
-    // a new file that did not exist (O_CREAT|O_EXCL: never an existing file or link), readable by its owner only
-    bool create_new(int dirfd, const std::string& name) {
-        fd_ = ::openat(dirfd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd_ < 0) { kind_ = errno_kind(errno); error_ = std::strerror(errno); return false; }
-        try_direct();
-        return true;
-    }
-    // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
-    // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
-    bool open_session(const std::string& path, uint64_t& size) {
-        fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
-        if (fd_ < 0) {
-            refused_ = errno == ELOOP;
-            kind_ = errno_kind(errno);
-            error_ = errno == ELOOP ? std::string("a symbolic link, not a file") : std::string(std::strerror(errno));
-            return false;
-        }
-        struct stat st {};
-        if (::fstat(fd_, &st) != 0) { error_ = std::strerror(errno); return false; }
-        if (!S_ISREG(st.st_mode)) { refused_ = true; error_ = "not a regular file"; return false; }
-        if (st.st_nlink != 1) { refused_ = true; error_ = "the file has more than one name (hard link)"; return false; }
-        const int fl = ::fcntl(fd_, F_GETFL);
-        if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
-        size = (uint64_t) st.st_size;
-        try_direct();
-        return true;
-    }
-    // a model input: links followed (model folders are often linked)
-    bool open_model(const std::string& path, uint64_t& size) {
-        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd_ < 0) { missing_ = errno == ENOENT; kind_ = errno_kind(errno); error_ = std::strerror(errno); return false; }
-        struct stat st {};
-        if (::fstat(fd_, &st) != 0) { error_ = std::strerror(errno); return false; }
-        if (!S_ISREG(st.st_mode)) { error_ = "not a regular file"; return false; }
-        size = (uint64_t) st.st_size;
-        return true;
-    }
-    bool is_open() const { return fd_ >= 0; }
-    bool direct() const { return direct_; }
-    bool write_all(const uint8_t* p, size_t n) {
-        while (n) {
-            const ssize_t w = ::write(fd_, p, n);
-            if (w < 0 && errno == EINTR) continue;
-            // a filesystem that took O_DIRECT at open but refuses this transfer: nothing was written, go buffered
-            if (w < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
-            if (w <= 0) { kind_ = w < 0 ? errno_kind(errno) : SessionError::io; error_ = w < 0 ? std::strerror(errno) : "short write"; return false; }
-            p += w; n -= (size_t) w;
-        }
-        return true;
-    }
-    // bytes read, 0 at the end of the file, -1 on error
-    long long read_some(uint8_t* p, size_t n) {
-        for (;;) {
-            const ssize_t r = ::read(fd_, p, n);
-            if (r < 0 && errno == EINTR) continue;
-            if (r < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
-            if (r < 0) { kind_ = errno_kind(errno); error_ = std::strerror(errno); }
-            return (long long) r;
-        }
-    }
-    bool read_at(uint64_t offset, uint8_t* p, size_t n) {
-        while (n) {
-            const ssize_t r = ::pread(fd_, p, n, (off_t) offset);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) { kind_ = r < 0 ? errno_kind(errno) : SessionError::io; error_ = r < 0 ? std::strerror(errno) : "file ends early"; return false; }
-            p += r; n -= (size_t) r; offset += (uint64_t) r;
-        }
-        return true;
-    }
-    bool truncate(uint64_t n) {
-        if (::ftruncate(fd_, (off_t) n) == 0) return true;
-        kind_ = errno_kind(errno);
-        error_ = std::strerror(errno);
-        return false;
-    }
-    bool sync() {
-        if (::fsync(fd_) == 0) return true;
-        kind_ = errno_kind(errno);
-        error_ = std::strerror(errno);
-        return false;
-    }
-    bool close() {
-        if (fd_ < 0) return true;
-        const bool ok = ::close(fd_) == 0;
-        if (!ok) { kind_ = errno_kind(errno); error_ = std::strerror(errno); }
-        fd_ = -1;
-        return ok;
-    }
-    const std::string& error() const { return error_; }
-    bool missing() const { return missing_; }
-    SessionError kind() const { return kind_; }
-    // a validation refusal (a link, not a regular file, ...): bad input, not an I/O failure
-    bool refused() const { return refused_; }
-private:
-    // O_DIRECT is switched on the open descriptor: a filesystem that refuses it (EINVAL, e.g. tmpfs) keeps buffered
-    // I/O, and the file is never opened twice
-    void try_direct() {
-        if (O_DIRECT == 0 || buffered_forced()) return;
-        const int fl = ::fcntl(fd_, F_GETFL);
-        direct_ = fl >= 0 && ::fcntl(fd_, F_SETFL, fl | O_DIRECT) == 0;
-    }
-    bool leave_direct() {
-        const int fl = ::fcntl(fd_, F_GETFL);
-        if (fl < 0 || ::fcntl(fd_, F_SETFL, fl & ~O_DIRECT) != 0) return false;
-        direct_ = false;
-        return true;
-    }
-    int fd_ = -1;
-    bool direct_ = false, missing_ = false, refused_ = false;
-    SessionError kind_ = SessionError::io;
-    std::string error_;
-};
-
-// The destination directory is opened once; the temporary file is created in it exclusively, renamed over the
-// final name in the same directory (a symbolic link at the final name is replaced, never written through), and the
-// directory is flushed after the rename so the new name survives a power loss.
-class Publisher {
-public:
-    bool open(const std::string& path, std::string& error) {
-        std::string dir;
-        if (!split_path(path, dir, leaf_, error)) return false;
-        dirfd_ = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dirfd_ < 0) {
-            kind_ = errno_kind(errno);
-            error = "session file: cannot open the directory of " + path + ": " + std::strerror(errno);
-            return false;
-        }
-        return true;
-    }
-    bool create_temp(RawFile& f, std::string& error) {
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            temp_ = temp_name(leaf_);
-            if (f.create_new(dirfd_, temp_)) { own_ = true; return true; }
-            if (errno != EEXIST) break;
-        }
-        error = f.error();
-        return false;
-    }
-    bool publish(std::string& error, bool durable, SessionStatus& st, const std::function<int(const char*)>* fault) {
-        int e = injected(fault, "rename");
-        if (e || ::renameat(dirfd_, temp_.c_str(), dirfd_, leaf_.c_str()) != 0) {
-            if (!e) e = errno;
-            error = std::strerror(e);
-            st.error = errno_kind(e);
-            return false;
-        }
-        own_ = false;
-        st.published = true;   // the new file is at its name now: a failure below cannot bring the old one back
-        if (!durable) return true;
-        e = injected(fault, "dir_flush");
-        if (!e && ::fsync(dirfd_) != 0) e = errno;
-        if (e == EINVAL) { st.dir_flush_unsupported = true; return true; }   // this filesystem cannot flush a folder
-        if (e) {
-            error = std::string("flushing the directory: ") + std::strerror(e);
-            st.error = errno_kind(e);
-            return false;
-        }
-        return true;
-    }
-    SessionError kind() const { return kind_; }
-    ~Publisher() {
-        if (own_) ::unlinkat(dirfd_, temp_.c_str(), 0);   // only the temporary file this call created
-        if (dirfd_ >= 0) ::close(dirfd_);
-    }
-private:
-    int dirfd_ = -1;
-    std::string leaf_, temp_;
-    bool own_ = false;
-    SessionError kind_ = SessionError::io;
-};
-
-bool free_space(const std::string& path, uint64_t& out) {
-    struct statvfs s {};
-    if (::statvfs(session_free_space_dir(path, false).c_str(), &s) != 0) return false;
-    out = (uint64_t) s.f_bavail * (uint64_t) s.f_frsize;
-    return true;
-}
-#endif
-
-class FileSink {
-public:
-    explicit FileSink(RawFile& f) : buf_(aligned_block()), f_(f) {}
-    bool ok() const { return buf_ != nullptr; }
-    std::string error() const {
-        if (!buf_) return "out of memory for the write buffer";
-        return fault_ ? fault_msg_ : f_.error();
-    }
-    SessionError kind() const { return buf_ ? (fault_ ? fault_kind_ : f_.kind()) : SessionError::memory; }
-    // room in the block for in-place production (avoids a staging copy)
-    uint8_t* span(size_t& room) { room = kBlock - used_; return buf_.get() + used_; }
-    bool commit(size_t n) { used_ += n; total_ += n; return used_ < kBlock || drain(); }
-    bool write(const void* p, size_t n) {
-        const uint8_t* s = static_cast<const uint8_t*>(p);
-        while (n) {
-            size_t room = 0;
-            uint8_t* d = span(room);
-            const size_t c = std::min(room, n);
-            std::memcpy(d, s, c);
-            if (!commit(c)) return false;
-            s += c; n -= c;
-        }
-        return true;
-    }
-    // last block padded to the alignment for direct I/O, then the file cut back to its exact size and flushed
-    bool finish(bool durable) {
-        if (!f_.is_open()) return false;
-        if (fault_) { f_.close(); return false; }
-        const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
-        std::memset(buf_.get() + used_, 0, padded - used_);
-        bool ok = f_.write_all(buf_.get(), padded);
-        if (ok && used_ && progress) (*progress)(total_, expected);   // the last, partial block
-        ok = ok && (padded == used_ || f_.truncate(total_));
-        if (ok && durable && phase) phase("flush", total_);
-        if (ok && durable && flush_fault) { fail_with(flush_fault); ok = false; }
-        ok = ok && (!durable || f_.sync());
-        ok = f_.close() && ok;
-        return ok;
-    }
-    std::optional<Ticker> progress;
-    SessionPhase phase;
-    uint64_t expected = 0;
-    int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
-private:
-    void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
-    bool drain() {
-        if (write_fault) { fail_with(write_fault); return false; }
-        if (!f_.write_all(buf_.get(), used_)) return false;
-        used_ = 0;
-        if (progress) (*progress)(total_, expected);
-        return true;
-    }
-    Aligned buf_;
-    RawFile& f_;
-    bool fault_ = false;
-    SessionError fault_kind_ = SessionError::io;
-    std::string fault_msg_;
-    size_t used_ = 0;
-    uint64_t total_ = 0;
-};
-
-class FileSource {
-public:
-    explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
-    bool ok() const { return buf_ != nullptr; }
-    std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
-    SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
-    bool read(void* p, size_t n) {
-        uint8_t* d = static_cast<uint8_t*>(p);
-        while (n) {
-            if (at_ == have_ && !fill()) return false;
-            const size_t c = std::min(n, have_ - at_);
-            std::memcpy(d, buf_.get() + at_, c);
-            at_ += c; d += c; n -= c;
-        }
-        return true;
-    }
-    std::optional<Ticker> progress;
-    uint64_t expected = 0;
-private:
-    bool fill() {
-        at_ = have_ = 0;
-        while (have_ < kBlock) {
-            const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
-            if (r < 0) return false;
-            if (r == 0) break;
-            have_ += (size_t) r;
-            if (f_.direct() && have_ % kAlign) break;   // short aligned read: end of file
-        }
-        const uint64_t before = total_;
-        total_ += have_;
-        if (progress && total_ > before) (*progress)(total_, expected);
-        return have_ > 0;
-    }
-    Aligned buf_;
-    RawFile& f_;
-    size_t at_ = 0, have_ = 0;
-    uint64_t total_ = 0;
-};
+#include "conversation_file_io.inl"
 
 // ---- serialization: the same walk counts (f == nullptr) and writes
 struct Out {
@@ -643,7 +96,7 @@ struct Out {
     }
     void u64(uint64_t v) { raw(&v, 8); }
     void i64(int64_t v) { raw(&v, 8); }
-    template<class T> void vec(const std::vector<T>& v) { u64(v.size()); raw(v.data(), v.size() * sizeof(T)); }
+    template<class T> void vec(const std::vector<T>& v) { u64(v.size()); if (!v.empty()) raw(v.data(), v.size() * sizeof(T)); }
     void buffer(const ConversationBuffer& b) {
         u64(b.size());
         b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; });
@@ -657,6 +110,7 @@ struct Out {
             size_t room = 0;
             uint8_t* d = f->span(room);
             const size_t c = std::min(room, size - at);
+            if (c == 0) { ok = false; return; }
             if (!s.read || !s.read(part, at, d, c)) {
                 ok = false;
                 read_failed = true;
@@ -719,6 +173,7 @@ struct In {
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
+        if (c && !p) return fail("null read buffer");
         if (c && !f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
         hash.update(p, c);
         left -= c;
@@ -739,7 +194,7 @@ struct In {
         uint64_t n = 0;
         if (!count(n, sizeof(T), limit)) return false;
         v.resize((size_t) n);
-        return raw(v.data(), (size_t) n * sizeof(T));
+        return n == 0 || raw(v.data(), (size_t) n * sizeof(T));
     }
     bool buffer(ConversationBuffer& b, size_t part) {
         uint64_t n = 0;
@@ -825,6 +280,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
+    if (!n) return;
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -1000,7 +456,8 @@ std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, con
 bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint64_t& fingerprint, std::string& error,
                                const std::function<void()>& beat) {
     SessionIdentityBuilder h(0x5354524154414d44ull);
-    std::vector<uint8_t> buf(1u << 20);
+    constexpr size_t kSampleCap = 1u << 20;
+    std::vector<uint8_t> buf;
     // a file in several roles is read once; its sample enters the fingerprint under every role
     std::unordered_map<std::string, std::pair<bool, uint64_t>> seen;   // path -> (present, sample digest)
     h.u64("files", files.size());
@@ -1018,14 +475,16 @@ bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint6
             } else {
                 SessionIdentityBuilder one(0x46494c4553414d50ull);   // "FILESAMP"
                 one.u64("size", size);
-                const uint64_t head = std::min<uint64_t>(size, buf.size());
-                if (!f.read_at(0, buf.data(), (size_t) head)) {
+                const uint64_t head = std::min<uint64_t>(size, kSampleCap);
+                if (head > buf.size()) buf.resize((size_t) head);
+                if (head && !f.read_at(0, buf.data(), (size_t) head)) {
                     error = "session fingerprint: reading " + file.path + ": " + f.error();
                     return false;
                 }
                 one.bytes("head", buf.data(), (size_t) head);
-                if (size > buf.size()) {
-                    const uint64_t tail = std::min<uint64_t>(size - head, buf.size());
+                if (size > kSampleCap) {
+                    const uint64_t tail = std::min<uint64_t>(size - head, kSampleCap);
+                    if (tail > buf.size()) buf.resize((size_t) tail);
                     if (!f.read_at(size - tail, buf.data(), (size_t) tail)) {
                         error = "session fingerprint: reading " + file.path + ": " + f.error();
                         return false;
@@ -1116,7 +575,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         error = "session file: cannot create a temporary file beside " + path + ": " + error;
         return false;
     }
-    FileSink f(raw);
+    FileSink f(raw, total);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     if (opt.progress) f.progress.emplace(opt.progress);
     f.phase = opt.phase;
@@ -1247,7 +706,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
         return false;
     }
-    FileSource f(raw);
+    FileSource f(raw, size);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
@@ -1267,7 +726,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
     if (payload > size || size - kHeader - kTrailer != payload) {
         error = "session file: size " + std::to_string(size) + " does not match the header (" +
-                std::to_string(kHeader + payload + kTrailer) + ")";
+                std::to_string(sat_add(payload, kHeader + kTrailer)) + ")";
         return false;
     }
     if (limits.admit) {
@@ -1288,6 +747,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&ph, t, 8);
     if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
     if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
+    raw.advise_dontneed();
     image = std::move(parsed);
     bytes = (size_t) size;
     st.error = SessionError::none;

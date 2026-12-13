@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
     const int rows = 24 * 8;       // 24 heads over 8 positions, so several positions exercise the table
     const int max_pos = 32;
     const int half = n_rot / 2;
-    int bad = 0;
+    long long bad = 0;
 
     // ---- 1. the table against the float64 reference
     std::vector<float> hcos((size_t) max_pos * half), hsin((size_t) max_pos * half);
@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
     std::vector<float> got(ref.size());
     check(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "back");
 
-    // A RELATIVE TOLERANCE, NOT BIT EQUALITY.  *c - b*s is one of the expressions the compiler is free to
+    // A RELATIVE TOLERANCE, NOT BIT EQUALITY.  a*c - b*s is one of the expressions the compiler is free to
     // contract into an FMA, and the host and device compilers choose differently - so a handful of values
     // differ in the last bit.  Round 167 established this the hard way: a bit-equality expectation that a
     // kernel cannot meet is a test that reports a correct kernel as broken.  The residual is reported, and if
@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
     long long rot_bad = 0;
     double worst = 0.0;
     long long first_bad = -1;
-    // The denominator is the ROW'S INPUT MAGNITUDE, not the element's own value.  *c - b*s cancels, so an
+    // The denominator is the ROW'S INPUT MAGNITUDE, not the element's own value.  a*c - b*s cancels, so an
     // element whose result is near zero reports a large relative error for a 1-ULP absolute one - which is the
     // same metric mistake round 169 found on Q4_K's dot products, where the fix was to measure against
     // sum|term| instead of the result.  Here the natural scale of the computation is the largest input in the
@@ -166,10 +166,6 @@ int main(int argc, char** argv) {
         check(cudaMemcpy(d_pos, &p7, sizeof(int), cudaMemcpyHostToDevice), "copy p7");
         strata::kernels::rope_neox_apply(d_x, d_out, 1, head_dim, n_rot, d_cos, d_sin, d_pos, nullptr);
         check(cudaMemcpy(o.data(), d_out, o.size() * sizeof(float), cudaMemcpyDeviceToHost), "back e");
-        int moved[4] = {0, 0, 0, 0};       // dims 0, 1, half, half+1
-        const float* chk[4] = {&e[0], &e[1], &e[half], &e[half + 1]};
-        (void) chk;
-        moved[0] = (o[0] != 0.0f || o[half] != 0.0f) ? 1 : 0;
         const bool adjacent_moved = (o[1] != 0.0f);
         const bool neox_moved = (o[half] != 0.0f);
         std::printf("  pairing: dim 0 set -> NEOX moves dim %d (o[half]=%.6f), adjacent would move dim 1 "
@@ -337,7 +333,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < ref2.size(); ++i) {
             const double a = ref2[i], b = got2[i];
             const double rel = std::fabs(a - b) / row_scale[i / (size_t) head_dim];
-            worst2 = std::max(worst2, rel);
+            if (!(rel <= worst2)) worst2 = rel;
             if (!(rel <= 1e-6)) ++rot2_bad;
         }
         std::printf("  rope rotation over the yarn table      %s (%lld of %zu over 1e-6, worst rel %.3e)\n",
@@ -398,7 +394,7 @@ int main(int argc, char** argv) {
             for (int d = 0; d < head_dim; ++d) {
                 const double rel = std::fabs((double) got_t[(size_t) r * head_dim + d] -
                                              (double) got_n[(size_t) r * head_dim + d]) / scale;
-                worst = std::max(worst, rel);
+                if (!(rel <= worst)) worst = rel;
                 if (!(rel <= 3e-3)) ++agree_bad;
             }
         }
@@ -427,7 +423,7 @@ int main(int argc, char** argv) {
             for (int d = 0; d < head_dim; ++d) {
                 const double rel = std::fabs((double) got_t[(size_t) r * head_dim + d] -
                                              (double) got_n[(size_t) r * head_dim + d]) / scale;
-                worst5 = std::max(worst5, rel);
+                if (!(rel <= worst5)) worst5 = rel;
                 if (!(rel <= 3e-3)) ++none_bad5;
             }
         }
@@ -511,9 +507,22 @@ int main(int argc, char** argv) {
             cudaFree(d_fus6);
             cudaFree(d_pos6);
         }
+        cudaStreamDestroy(cs5);
+        cudaFree(d_x2);
+        cudaFree(d_t2);
+        cudaFree(d_n2);
+        cudaFree(d_c2);
+        cudaFree(d_s2);
+        cudaFree(d_p2);
     }
 
-    std::printf("\nrope: %d failures\n", bad);
+    cudaFree(d_x);
+    cudaFree(d_out);
+    cudaFree(d_cos);
+    cudaFree(d_sin);
+    cudaFree(d_pos);
+
+    std::printf("\nrope: %lld failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("rope_parity OK\n");
     return 0;

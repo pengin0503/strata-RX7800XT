@@ -90,6 +90,36 @@ class ShardLoader:
     def clear_gpu_cache(self) -> None:
         self._gpu_cache.clear()
 
+    @staticmethod
+    def _close_handle(h) -> None:
+        if h is None:
+            return
+        exit_fn = getattr(h, "__exit__", None)
+        if callable(exit_fn):
+            try:
+                exit_fn(None, None, None)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        for h in list(self._handles.values()):
+            self._close_handle(h)
+        self._handles.clear()
+        self._lru.clear()
+        self._gpu_cache.clear()
+
+    def __enter__(self) -> "ShardLoader":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _get_handle(self, fname: str):
         if fname in self._handles:
             self._lru.remove(fname)
@@ -97,7 +127,7 @@ class ShardLoader:
             return self._handles[fname]
         if len(self._lru) >= self.max_open:
             old = self._lru.pop(0)
-            self._handles.pop(old, None)
+            self._close_handle(self._handles.pop(old, None))
         h = safe_open(str(self.model_dir / fname), framework="pt", device="cpu")
         self._handles[fname] = h
         self._lru.append(fname)
@@ -147,11 +177,39 @@ class EngramTableReader:
         self.loader = None
         if engram_q8_path is not None and Path(engram_q8_path).is_file():
             self.q8_file = open(engram_q8_path, "rb")
-            frame = self.q8_file.read(PAGE_SIZE)
-            _, _, sections, _ = parse_header_frame(frame)
-            self.q8_sec4_offset = sections[4].file_offset
+            try:
+                frame = self.q8_file.read(PAGE_SIZE)
+                _, _, sections, _ = parse_header_frame(frame)
+                self.q8_sec4_offset = sections[4].file_offset
+            except Exception:
+                self.close()
+                raise
         else:
             self.loader = ShardLoader(self.model_dir, max_open=4)
+
+    def close(self) -> None:
+        if self.q8_file is not None:
+            try:
+                self.q8_file.close()
+            finally:
+                self.q8_file = None
+        if self.loader is not None:
+            try:
+                self.loader.close()
+            finally:
+                self.loader = None
+
+    def __enter__(self) -> "EngramTableReader":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def hash_tokens(self, mod_idx: int, token_ids: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Exact match to hy-v4-flash.cpp::engram_hash for a single sequence token_ids [T].
@@ -194,7 +252,10 @@ class EngramTableReader:
             page_buf = np.empty((len(uniq_pages), PAGE_SIZE), dtype=np.uint8)
             for idx_u, p in enumerate(uniq_pages):
                 self.q8_file.seek(self.q8_sec4_offset + int(p) * PAGE_SIZE)
-                page_buf[idx_u] = np.frombuffer(self.q8_file.read(PAGE_SIZE), dtype=np.uint8)
+                raw_page = self.q8_file.read(PAGE_SIZE)
+                if len(raw_page) != PAGE_SIZE:
+                    raise EOFError(f"Short read on Engram-Q8 page {int(p)}: got {len(raw_page)}/{PAGE_SIZE} bytes")
+                page_buf[idx_u] = np.frombuffer(raw_page, dtype=np.uint8)
             raw_rows = np.empty((len(flat_ids), ENGRAM_ROW_BYTES), dtype=np.uint8)
             for i in range(len(flat_ids)):
                 o = int(in_page[i]) * ENGRAM_ROW_BYTES
@@ -254,6 +315,24 @@ class Hy4FlashStreamedModel:
         self.top_k = int(self.tc["num_experts_per_tok"])
         self.layer_types = list(self.tc["layer_types"])
         self.engram_layers = {l: i for i, l in enumerate(self.engram.ple_layers)}
+
+    def close(self) -> None:
+        if hasattr(self, "engram") and self.engram is not None:
+            self.engram.close()
+        if hasattr(self, "loader") and self.loader is not None:
+            self.loader.close()
+
+    def __enter__(self) -> "Hy4FlashStreamedModel":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _hc_pre(self, x: torch.Tensor, prefix: str) -> Tuple[torch.Tensor, torch.Tensor]:
         """x: [T, 4, 3072] -> (cur [T, 3072], post [T, 4])."""
@@ -375,7 +454,7 @@ class Hy4FlashStreamedModel:
         p_idx = torch.arange(n_pools, device=self.device)
         causal_pool = p_idx.unsqueeze(0) < tok_group.unsqueeze(1)
         score = score.masked_fill(~causal_pool, float("-inf"))
-        n_top_pool = min(n_pools, self.index_topk // self.kpool - 1)
+        n_top_pool = max(1, min(n_pools, self.index_topk // self.kpool - 1))
         _, top_p = torch.topk(score, k=n_top_pool, dim=-1)  # [T, n_top_pool]
         mask = torch.full((T, T), float("-inf"), device=self.device, dtype=torch.float32)
         # Unmask selected pools

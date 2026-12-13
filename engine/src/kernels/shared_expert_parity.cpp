@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -39,17 +40,6 @@ void check(cudaError_t e, const char* what) {
         std::exit(1);
     }
 }
-
-// THE CONVERSIONS COME FROM `f16_bits.hpp`, and this test used to carry its own copies.  The private
-// `f16_to_f32` here flushed fp16 SUBNORMALS to zero (`if (ex == 0) out = sign`), so 0x0001 decoded as 0.0
-// instead of 2^-24; and the private encoder returned NaN for finite fp16 overflow.  Neither is visible with
-// an O(1) fixture, which is exactly what this file had.  Using the shared, oracle-validated pair means the
-// test and the kernel cannot disagree about the conversion itself.
-// using-declarations rather than renames at the call sites, so the body below is untouched by the swap.
-using strata::kernels::f16_from_f32;
-using strata::kernels::f32_from_f16;
-inline uint16_t f32_to_f16(float f) { return f16_from_f32(f); }
-inline float f16_to_f32(uint16_t h) { return f32_from_f16(h); }
 
 // The S2 decode used from the host: one code per element, group 64, bias -1.
 // Normalised L1 difference, used by the moe_combine checks.  (The shared-expert checks above report worst
@@ -97,9 +87,7 @@ int main(int argc, char** argv) {
     // POSITIVE activations, so the sign of each projection is set by the sign of its weights.
     std::vector<float> fx((size_t) n_embd);
     for (auto& v : fx) v = std::fabs(gauss(rng)) + 0.5f;
-    std::vector<uint16_t> hx((size_t) n_embd);
     std::vector<uint8_t> hx0;   // filled below, once the Q8_0 image exists; the reference reads it
-    for (long long i = 0; i < n_embd; ++i) hx[(size_t) i] = f32_to_f16(fx[(size_t) i]);
 
     // GATE CODES ALL 3 (+2d) AND UP CODES ALL 0 (-d): with positive scales and positive activations the gate
     // projection is strongly POSITIVE and the up projection strongly NEGATIVE, which is the configuration where
@@ -140,7 +128,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- host reference, exactly as ref/moe.py writes it
-    auto reference = [&](bool silu_on_up, bool elementwise_gate) {
+    auto reference = [&](bool silu_on_up) {
         std::vector<float> gp((size_t) n_ff, 0.0f), upp((size_t) n_ff, 0.0f);
         for (long long r = 0; r < n_ff; ++r) {
             double a = 0, b = 0;
@@ -185,37 +173,31 @@ int main(int argc, char** argv) {
             dot += (double) strata::kernels::f32_from_bf16(hx_bf16[(size_t) i]) * (double) strata::kernels::f32_from_bf16(hginp_bf16[(size_t) i]);
         const double sg = 1.0 / (1.0 + std::exp(-dot));
         for (long long o = 0; o < n_embd; ++o) {
-            out[(size_t) o] = elementwise_gate ? (float) ((double) out[(size_t) o] * sg)
-                                               : (float) ((double) out[(size_t) o] * sg);
+            out[(size_t) o] = (float) ((double) out[(size_t) o] * sg);
         }
         return out;
     };
 
     // ---- device side
-    uint16_t* d_x = nullptr;
     uint8_t* d_x_used = nullptr;   // the Q8_0 image the kernel now takes
     uint16_t *d_xb = nullptr, *d_ginpb = nullptr;
     uint8_t *d_gc = nullptr, *d_uc = nullptr, *d_dc = nullptr;
-    float *d_gs = nullptr, *d_us = nullptr, *d_ds = nullptr, *d_ginp = nullptr, *d_out = nullptr;
-    check(cudaMalloc(&d_x, hx.size() * sizeof(uint16_t)), "m x");
+    float *d_gs = nullptr, *d_us = nullptr, *d_ds = nullptr, *d_out = nullptr;
     check(cudaMalloc(&d_gc, gc.size()), "m gc");
     check(cudaMalloc(&d_uc, uc.size()), "m uc");
     check(cudaMalloc(&d_dc, dc.size()), "m dc");
     check(cudaMalloc(&d_gs, gs.size() * sizeof(float)), "m gs");
     check(cudaMalloc(&d_us, us.size() * sizeof(float)), "m us");
     check(cudaMalloc(&d_ds, ds.size() * sizeof(float)), "m ds");
-    check(cudaMalloc(&d_ginp, ginp.size() * sizeof(float)), "m ginp");
     check(cudaMalloc(&d_xb, hx_bf16.size() * sizeof(uint16_t)), "m xb");
     check(cudaMalloc(&d_ginpb, hginp_bf16.size() * sizeof(uint16_t)), "m ginpb");
     check(cudaMalloc(&d_out, (size_t) n_embd * sizeof(float)), "m out");
-    check(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c x");
     check(cudaMemcpy(d_gc, gc.data(), gc.size(), cudaMemcpyHostToDevice), "c gc");
     check(cudaMemcpy(d_uc, uc.data(), uc.size(), cudaMemcpyHostToDevice), "c uc");
     check(cudaMemcpy(d_dc, dc.data(), dc.size(), cudaMemcpyHostToDevice), "c dc");
     check(cudaMemcpy(d_gs, gs.data(), gs.size() * sizeof(float), cudaMemcpyHostToDevice), "c gs");
     check(cudaMemcpy(d_us, us.data(), us.size() * sizeof(float), cudaMemcpyHostToDevice), "c us");
     check(cudaMemcpy(d_ds, ds.data(), ds.size() * sizeof(float), cudaMemcpyHostToDevice), "c ds");
-    check(cudaMemcpy(d_ginp, ginp.data(), ginp.size() * sizeof(float), cudaMemcpyHostToDevice), "c ginp");
     check(cudaMemcpy(d_xb, hx_bf16.data(), hx_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c xb");
     check(cudaMemcpy(d_ginpb, hginp_bf16.data(), hginp_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
           "c ginpb");
@@ -233,6 +215,7 @@ int main(int argc, char** argv) {
         check(cudaMalloc(&d_x0, hx0.size()), "x0");
         check(cudaMemcpy(d_xf, fx.data(), (size_t) n_embd * 4, cudaMemcpyHostToDevice), "cxf");
         strata::kernels::quantize_q8_0(d_xf, d_x0, n_embd, nullptr);
+        check(cudaGetLastError(), "quantize_q8_0");
         check(cudaMemcpy(hx0.data(), d_x0, hx0.size(), cudaMemcpyDeviceToHost), "cx0");
         d_x_used = d_x0;
         cudaFree(d_xf);
@@ -244,12 +227,13 @@ int main(int argc, char** argv) {
     check(cudaMalloc(&d_scratch, strata::kernels::shared_expert_scratch_bytes(n_ff)), "m scratch");
     strata::kernels::shared_expert(d_x_used, nullptr, d_xb, f, d_gc, d_gs, nullptr, f, d_uc, d_us, nullptr, f,
                                    d_dc, d_ds, nullptr, d_ginpb, d_scratch, d_out, n_embd, n_ff, tpr, nullptr);
+    check(cudaGetLastError(), "shared_expert");
     std::vector<float> got((size_t) n_embd);
     check(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "c out");
 
     int bad = 0;
-    const std::vector<float> want = reference(false, false);
-    const std::vector<float> wrong_silu = reference(true, false);
+    const std::vector<float> want = reference(false);
+    const std::vector<float> wrong_silu = reference(true);
 
     // ---- the trap, asserted observable BEFORE the kernel is judged
     double d_wrong = 0, mag = 0;
@@ -322,7 +306,8 @@ int main(int argc, char** argv) {
                 b += xv * (double) s2_weight(uc, us, r, n_embd, i);
             }
             const double h = (a / (1.0 + std::exp(-a))) * b;
-            hmax = std::fmax(hmax, std::fabs(h));
+            const double ah = std::fabs(h);
+            if (!(ah <= hmax)) hmax = ah;
         }
         const bool in_range = hmax < 65504.0 && std::isfinite(hmax);
         std::printf("  %-40s %s (max |h| %.1f, fp16 max 65504)\n", "the fixture's SwiGLU stays in fp16 range",
@@ -487,6 +472,7 @@ int main(int argc, char** argv) {
         check(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "mc cw");
         check(cudaMemcpy(d_s, shared.data(), shared.size() * 4, cudaMemcpyHostToDevice), "mc cs");
         strata::kernels::moe_combine(d_p, d_w, d_s, d_y, n_embd2, k2, nullptr);
+        check(cudaGetLastError(), "moe_combine");
         std::vector<float> got((size_t) n_embd2);
         check(cudaMemcpy(got.data(), d_y, got.size() * 4, cudaMemcpyDeviceToHost), "mc cy");
 
@@ -507,6 +493,7 @@ int main(int argc, char** argv) {
 
         // a null `shared` must mean "no shared expert", not "add nothing but leave it undefined"
         strata::kernels::moe_combine(d_p, d_w, nullptr, d_y, n_embd2, k2, nullptr);
+        check(cudaGetLastError(), "moe_combine null shared");
         check(cudaMemcpy(got.data(), d_y, got.size() * 4, cudaMemcpyDeviceToHost), "mc cy2");
         const double rel_no_shared = rel_l1(want, got);
         const bool differs = rel_no_shared > 0.05;
@@ -515,6 +502,18 @@ int main(int argc, char** argv) {
         if (!differs) ++bad;
         cudaFree(d_p); cudaFree(d_w); cudaFree(d_s); cudaFree(d_y);
     }
+
+    cudaFree(d_scratch);
+    cudaFree(d_x_used);
+    cudaFree(d_out);
+    cudaFree(d_ginpb);
+    cudaFree(d_xb);
+    cudaFree(d_ds);
+    cudaFree(d_us);
+    cudaFree(d_gs);
+    cudaFree(d_dc);
+    cudaFree(d_uc);
+    cudaFree(d_gc);
 
     std::printf("\nshared_expert: %d failures\n", bad);
     if (bad) return 1;

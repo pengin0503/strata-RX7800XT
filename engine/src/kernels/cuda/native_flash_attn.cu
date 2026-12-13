@@ -51,18 +51,36 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_flash_attn RDNA3/RDNA4 path
 #endif
 
 template<int Width> __device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (Width >= 32) x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
+    if constexpr (Width >= 16) x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false));
+    if constexpr (Width >= 8)  x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false));
+    if constexpr (Width >= 4)  x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
+    if constexpr (Width >= 2)  x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
+    return x;
+#else
 #pragma unroll
     for (int offset = Width / 2; offset; offset >>= 1)
         x += __shfl_xor_sync(kWarpFullMask, x, offset, Width);
     return x;
+#endif
 }
 
 template<int StartOffset = 16, int EndOffset = 1>
 __device__ __forceinline__ float warp_max_down(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (StartOffset >= 16 && EndOffset <= 16) x = fmaxf(x, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false)));
+    if constexpr (StartOffset >= 8  && EndOffset <= 8)  x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false)));
+    if constexpr (StartOffset >= 4  && EndOffset <= 4)  x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false)));
+    if constexpr (StartOffset >= 2  && EndOffset <= 2)  x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false)));
+    if constexpr (StartOffset >= 1  && EndOffset <= 1)  x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false)));
+    return x;
+#else
 #pragma unroll
     for (int offset = StartOffset; offset >= EndOffset; offset >>= 1)
         x = fmaxf(x, __shfl_xor_sync(kWarpFullMask, x, offset, 32));
     return x;
+#endif
 }
 
 __device__ __forceinline__ float safe_expf(float diff) {
@@ -78,7 +96,9 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                        int max_context, int padded_length, float scale, float* __restrict__ out, int32_t* __restrict__ status,
                        const half* __restrict__ mask) {
     const int lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
-    const int head = blockIdx.x, kv = head / 12;
+    static_assert(strata::core::kCompiledGeometry.n_head % 2 == 0, "native_flash_attn requires even n_head");
+    constexpr int kGqaGroup = (int)(strata::core::kCompiledGeometry.n_head / 2);
+    const int head = blockIdx.x, kv = head / kGqaGroup;
     const int width = step[kStepWidth], nkv = step[kStepNKv];
     const bool valid = width >= 1 && width <= max_context && nkv == width &&
                        step[kStepPos] == width - 1 && step[kStepNBid] == width / 4;

@@ -1,6 +1,7 @@
 /** The original dashboard's 100×32 spark: y=30−value/top×26, 12% area, 1.6px stroke. */
 export function referencePaths(data:(number|null|undefined)[],maximum?:number) {
-  const top=Math.max(maximum??0,...data.filter((v):v is number=>typeof v==='number'&&Number.isFinite(v)),1e-9);
+  const maxBound=typeof maximum==='number'&&Number.isFinite(maximum)?maximum:0;
+  const top=Math.max(maxBound,...data.filter((v):v is number=>typeof v==='number'&&Number.isFinite(v)),1e-9);
   const points=data.map((value,i)=>typeof value==='number'&&Number.isFinite(value)?[data.length>1?i/(data.length-1)*100:0,30-value/top*26] as const:null);
   const segments:(readonly [number,number])[][]=[];
   for(const point of points) {

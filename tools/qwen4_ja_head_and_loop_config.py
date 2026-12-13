@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sys
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 
 @dataclass(frozen=True)
@@ -113,12 +115,19 @@ PRESETS: Dict[str, SamplingPreset] = {
 def validate_ja_head_sampler(top_k: int, min_p: float, temperature: float) -> List[str]:
     """Validate sampler invariants for mattyatea zeroed output-head-ja.gguf (28,428 zeroed rows)."""
     warnings: List[str] = []
-    if not ((0 < top_k <= 40) or (min_p >= 0.01)):
+    min_p_ok = math.isfinite(min_p) and (0.01 <= min_p <= 1.0)
+    if top_k < 0:
+        warnings.append(f"CRITICAL: top_k must be >= 0, got {top_k}.")
+    if not math.isfinite(min_p) or min_p < 0.0 or min_p > 1.0:
+        warnings.append(f"CRITICAL: min_p must be finite and in [0.0, 1.0], got {min_p}.")
+    if not ((0 < top_k <= 40) or min_p_ok):
         warnings.append(
             "CRITICAL: Zeroed JA head requires (0 < top_k <= 40) OR (min_p >= 0.01) "
             "so 28,428 zeroed rows do not soak softmax probability mass."
         )
-    if temperature >= 1.0:
+    if not math.isfinite(temperature) or temperature < 0.0:
+        warnings.append(f"CRITICAL: temperature must be finite and >= 0.0, got {temperature}.")
+    elif temperature >= 1.0:
         warnings.append(
             "ADVISORY: temperature >= 1.0 can increase rare JIS-overlapping Chinese phrasing; "
             "0.7 is recommended for Japanese prose."
@@ -128,6 +137,8 @@ def validate_ja_head_sampler(top_k: int, min_p: float, temperature: float) -> Li
 
 def estimate_ja_head_vram_mib(quant: str = "Q8_0", vocab_size: int = 248320, hidden_dim: int = 2048) -> float:
     """Estimate Qwen4-35B-A3B output-head-ja.gguf size in MiB for Q6_K vs Q8_0."""
+    if vocab_size <= 0 or hidden_dim <= 0:
+        raise ValueError(f"vocab_size and hidden_dim must be > 0, got ({vocab_size}, {hidden_dim})")
     n_elems = vocab_size * hidden_dim
     bpw_map = {"Q6_K": 6.5625, "Q8_0": 8.5, "BF16": 16.0}
     if quant not in bpw_map:
@@ -228,6 +239,8 @@ def run_self_test() -> None:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Wave 11 Qwen4 JA-Head, Loop & Agent Config Tool")
     parser.add_argument("--self-test", action="store_true", help="Run built-in verification suite")
     parser.add_argument("--preset", choices=sorted(PRESETS.keys()), help="Print a sampling preset as JSON")

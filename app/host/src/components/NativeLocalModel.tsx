@@ -1,5 +1,5 @@
 import { tr } from '../lib/i18n';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Screen } from './layout';
 import { Btn, ErrorNotice, Icon } from './ui';
 import { api } from '../lib/client';
@@ -21,7 +21,8 @@ export const SUPPORTED_FAMILIES_TEXT = 'Strata runs Qwen3.8-Flash-Next, Qwen3.6-
 
 /** The words for why a folder of model files cannot be used: a sentence and what to do, the checker's own codes under Details. */
 export function problem(issues: string[]): { message: string; next: string } {
-    const has = (re: RegExp) => issues.some(i => re.test(i));
+    const safeIssues = Array.isArray(issues) ? issues : [];
+    const has = (re: RegExp) => safeIssues.some(i => re.test(i));
     if (has(/multiple_model_groups/))
         return { message: 'This folder holds more than one model.', next: 'Type the full path of the .gguf file of the one you want, or choose the folder of that model.' };
     if (has(/incomplete_or_invalid_shard_set/))
@@ -38,36 +39,51 @@ export function problem(issues: string[]): { message: string; next: string } {
 export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const native = useNative(), ime = useImeKeys();
     const [typed, setTyped] = useState(''), [checked, setChecked] = useState<Preview | null>(null), [pending, setPending] = useState(false), [error, setError] = useState(''), [jobId, setJobId] = useState('');
-    const job = native?.jobs.find(j => j.id === jobId);
-    const active = native?.jobs.find(j => j.state === 'running');
+    const mountedRef = useRef(true);
+    const checkSeqRef = useRef(0);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
+    const job = native?.jobs?.find(j => j.id === jobId);
+    const active = native?.jobs?.find(j => j.state === 'running');
     const [label, setLabel] = useState('');
-    const selection = checked?.preview.candidate_selection;
+    const selection = checked?.preview?.candidate_selection;
     const isCustom = selection?.custom === true;
-    const usable = !!checked && checked.preview.file_set_status === 'plausible' && !!selection;
+    const usable = !!checked?.preview && checked.preview.file_set_status === 'plausible' && !!selection;
     /* Hy4-Flash GGUF files (NVIDIA builds): the checker accepts them but this release starts them from the terminal only (`strata launch`, the line is in the checker's messages), so there is no Prepare and load here. */
     const launchOnly = selection?.launch_only === true;
     const version = selection ? nativeCatalogModels(native?.catalog?.families ?? []).flatMap(f => f.sizes).find(s => s.sourceFamily === selection.family && s.model === selection.model) : undefined;
     const family = selection ? nativeCatalogModels(native?.catalog?.families ?? []).find(f => f.sizes.some(s => s.sourceFamily === selection.family && s.model === selection.model)) : undefined;
     async function check(path: string) {
+        const seq = ++checkSeqRef.current;
         setPending(true);
         setError('');
         setChecked(null);
         try {
             const result = await api.post<Preview & { cancelled?: boolean }>('/api/native/local/preview', { path });
-            if (!result.cancelled) {
+            if (!mountedRef.current || seq !== checkSeqRef.current)
+                return;
+            if (!result?.cancelled) {
                 setChecked(result);
                 setTyped(result.path);
-                setLabel(suggestedDisplayName(result.preview.candidate_selection?.suggested_label, result.path));
+                setLabel(suggestedDisplayName(result.preview?.candidate_selection?.suggested_label, result.path));
             }
         }
-        catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-        finally { setPending(false); }
+        catch (e) {
+            if (mountedRef.current && seq === checkSeqRef.current)
+                setError(e instanceof Error ? e.message : String(e));
+        }
+        finally {
+            if (mountedRef.current && seq === checkSeqRef.current)
+                setPending(false);
+        }
     }
     /* The first-run page hands over the folder the person chose (#3507): it is checked at once, as if they had pressed Check files. */
     useEffect(() => { const path = parseLocation(window.location.hash).query.get('path'); if (path) { setTyped(path); void check(path); } }, []);
     /* Files that sit in a Strata data folder (<data>/models/<tag>) with their prepared model data beside them: that folder is used as the data
      * folder, so the prepared data is not made a second time. A folder the installer would not accept as a data folder is not passed. */
-    const ownDataFolder = (() => { const d = checked?.preview.already_set_up?.pack ? checked.preview.already_set_up.data_dir : null; return d && /strata/i.test(d.split(/[\\/]/).filter(Boolean).pop() ?? '') ? d : null; })();
+    const ownDataFolder = (() => { const d = checked?.preview?.already_set_up?.pack ? checked.preview.already_set_up.data_dir : null; return d && /strata/i.test(d.split(/[\\/]/).filter(Boolean).pop() ?? '') ? d : null; })();
     async function prepare() {
         if (!usable || !selection || !checked || launchOnly)
             return;
@@ -81,38 +97,71 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
             if (isCustom && !customName)
                 throw new Error('Give this model a name.');
             const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: { family: selection.family, model: selection.model, gguf_dir: localTarget, ...(isCustom ? { custom_label: customName, drafting: 'auto' } : {}), ...(ownDataFolder && !isCustom ? { data_dir: ownDataFolder } : {}), context: isInkling ? 32768 : (native?.catalog?.recommendation?.context ?? 32768), vision: ownFilesVision(checked.preview.projectors, native?.visionReader, native?.installed?.models, selection.family), kv: 'int8', loadAfter: true } });
+            if (!mountedRef.current)
+                return;
             setJobId(result.id);
         }
-        catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-        finally { setPending(false); }
+        catch (e) {
+            if (mountedRef.current)
+                setError(e instanceof Error ? e.message : String(e));
+        }
+        finally {
+            if (mountedRef.current)
+                setPending(false);
+        }
     }
-    const found = checked ? problem(checked.preview.issues) : null;
+    const found = checked ? problem(checked.preview?.issues ?? []) : null;
+    const totalBytes = typeof checked?.preview?.total_bytes === 'number' && Number.isFinite(checked.preview.total_bytes) && checked.preview.total_bytes >= 0 ? checked.preview.total_bytes : 0;
+    const fileCount = typeof checked?.preview?.file_count === 'number' && Number.isFinite(checked.preview.file_count) && checked.preview.file_count >= 0 ? checked.preview.file_count : 0;
+    const ramGb = typeof native?.hardware?.ram_gb === 'number' && Number.isFinite(native.hardware.ram_gb) && native.hardware.ram_gb > 0 ? native.hardware.ram_gb : '—';
+    const gpus = native?.hardware?.gpus ?? [];
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
    <div className="stack stack--lg">
     <section className="st-card native-choice"><h2 className="h3">{tr("Use local model files (.strata or .gguf)…")}</h2>
      <p className="small muted">{tr("Already have a supported model on this computer, such as a compatible fine-tune or quantization? Choose the folder that holds its files, or one of its .strata or .gguf files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.")}</p>
-     <label className="input-field"><span>{tr("Folder with the model files, or one .strata or .gguf file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && typed.trim()) void check(typed); }}/></label>
+     <label className="input-field"><span>{tr("Folder with the model files, or one .strata or .gguf file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => {
+         if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+             if (e.key === 'Enter' || e.key === 'Escape') {
+                 e.preventDefault();
+                 e.stopPropagation();
+             }
+             return;
+         }
+         if (e.key === 'Enter' && typed.trim()) void check(typed);
+     }}/></label>
      <div className="native-settings-actions"><Btn icon="folder" disabled={pending || !!active} onClick={() => void check('')}>{tr("Choose folder")}</Btn><Btn disabled={pending || !typed.trim() || !!active} onClick={() => void check(typed)}>{tr(pending && !jobId ? 'Checking…' : 'Check files')}</Btn></div>
     </section>
     {tr(checked ? <section className="st-card native-choice">{tr(usable ? <>
       <h2 className="h3">{tr(selection?.family_title ?? family?.title ?? 'Model found')}{tr(isCustom ? <> <span className="version-tag">{tr("Custom")}</span></> : null)}</h2>
       <p><strong>{tr(isCustom ? 'Custom build' : version ? catalogVersionLabel(version) : selection?.model ?? '')}</strong> · {tr(isCustom ? (version ? `${tr('Closest build:')} ${catalogVersionLabel(version)}` : selection?.model ?? '') : selection?.model ?? '')}</p>
-      {tr(isCustom ? <label className="input-field local-model-name"><span>{tr("Display name")}</span><input className="st-input" aria-label={tr("Display name")} value={label} maxLength={80} spellCheck={false} disabled={pending || !!active} onChange={e => setLabel(e.target.value)}/><small className="muted">{tr("This is how the model is listed in Strata. Your files stay where they are.")}</small></label> : null)}
-      <p className="small muted">{tr("{0} files · {1}", [checked.preview.file_count, sizeGb(checked.preview.total_bytes / 1024 ** 3)])}</p>
-      {tr(checked.preview.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
+      {tr(isCustom ? <label className="input-field local-model-name"><span>{tr("Display name")}</span><input className="st-input" aria-label={tr("Display name")} value={label} maxLength={80} spellCheck={false} disabled={pending || !!active} onChange={e => setLabel(e.target.value)} {...ime.events} onKeyDown={e => {
+          if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+              if (e.key === 'Enter' || e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+              }
+              return;
+          }
+          if (e.key === 'Enter' && !launchOnly && !pending && !active && cleanDisplayName(label)) {
+              e.preventDefault();
+              void prepare();
+          }
+      }}/><small className="muted">{tr("This is how the model is listed in Strata. Your files stay where they are.")}</small></label> : null)}
+      <p className="small muted">{tr("{0} files · {1}", [fileCount, sizeGb(totalBytes / 1024 ** 3)])}</p>
+      {tr(checked.preview?.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
       {tr(launchOnly ? null : <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>)}
      </> : <>
       <h2 className="h3">{tr(found!.message)}</h2>
       <p className="small muted">{tr(found!.next)}</p>
-      {tr(checked.preview.plain_issues?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
-      {tr(checked.preview.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
-      {tr(checked.preview.issues.length ? <details><summary className="small">{tr("Details")}</summary><pre className="small muted error-detail-text">{checked.preview.issues.join(String.fromCharCode(10))}</pre></details> : null)}
+      {tr(checked.preview?.plain_issues?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
+      {tr(checked.preview?.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
+      {tr((checked.preview?.issues ?? []).length ? <details><summary className="small">{tr("Details")}</summary><pre className="small muted error-detail-text">{(checked.preview?.issues ?? []).join(String.fromCharCode(10))}</pre></details> : null)}
      </>)}</section> : null)}
     {tr(active ? <NativeProgress job={active}/> : job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} detail={job.details}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null)}
     {tr(error ? <ErrorNotice message={error}/> : null)}
    </div>
-   <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(native?.hardware?.ram_gb || '—')}{tr(" GB RAM")}</p>{tr(native?.hardware?.gpus.length ? native.hardware.gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(g.vram_gb)}{tr(" GB")}</p>) : null)}</section></aside>
+   <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(ramGb)}{tr(" GB RAM")}</p>{tr(gpus.length ? gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(typeof g.vram_gb === 'number' && Number.isFinite(g.vram_gb) ? g.vram_gb : '—')}{tr(" GB")}</p>) : null)}</section></aside>
   </div>
  </Screen>;
 }

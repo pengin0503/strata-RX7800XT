@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -91,6 +93,13 @@ class CheckSpec:
             raise TimeSkipError(f"check {raw['id']}: kind must be 'deterministic' or 'advice'")
         if not raw.get("command") and not raw.get("file"):
             raise TimeSkipError(f"check {raw['id']}: needs a command or a file")
+        raw_timeout = raw.get("timeout_s")
+        try:
+            timeout_s = 300.0 if raw_timeout is None else float(raw_timeout)
+        except (TypeError, ValueError):
+            raise TimeSkipError(f"check {raw['id']}: timeout_s must be a positive number") from None
+        if isinstance(raw_timeout, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise TimeSkipError(f"check {raw['id']}: timeout_s must be a positive finite number")
         return CheckSpec(
             id=str(raw["id"]),
             command=raw.get("command"),
@@ -98,7 +107,7 @@ class CheckSpec:
             sha256=raw.get("sha256"),
             kind=kind,
             description=str(raw.get("description") or ""),
-            timeout_s=float(raw.get("timeout_s") or 300.0),
+            timeout_s=timeout_s,
         )
 
 
@@ -160,15 +169,55 @@ def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "
     so a hung check would block here until it ended on its own. On Windows the whole tree is killed.
     """
     if os.name != "nt":
-        return subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, errors="replace",
-                              timeout=timeout, env=env)
-    with subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, errors="replace", env=env) as process:
+        with subprocess.Popen(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace", env=env, start_new_session=True) as process:
+            try:
+                out, err = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                raise
+            return subprocess.CompletedProcess(command, process.returncode, out, err)
+    with subprocess.Popen(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace", env=env) as process:
         try:
             out, err = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
-            process.communicate()
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                               capture_output=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                process.communicate(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
             raise
         return subprocess.CompletedProcess(command, process.returncode, out, err)
 
@@ -179,18 +228,19 @@ def run_check(spec: CheckSpec, workdir: Path, env: dict[str, str] | None = None)
     A check that could not be run is ``unknown``; a check that ran and crashed is ``error``. Neither
     is ever reported as ``passed``.
     """
-    started = time.time()
+    started = time.monotonic()
     if spec.command:
+        merged_env = {**os.environ, **(env or {})}
         try:
-            proc = _run_shell(spec.command, str(workdir), spec.timeout_s, {**os.environ, **(env or {})})
+            proc = _run_shell(spec.command, str(workdir), spec.timeout_s, merged_env)
         except subprocess.TimeoutExpired:
             return CheckResult(spec.id, spec.kind, "unknown",
                                detail=f"timed out after {spec.timeout_s:.0f}s",
-                               duration_ms=int((time.time() - started) * 1000))
+                               duration_ms=int((time.monotonic() - started) * 1000))
         except OSError as e:
             return CheckResult(spec.id, spec.kind, "unknown", detail=f"could not run: {e}")
         tail = lambda s: (s or "")[-2000:]  # noqa: E731 - a local shorthand
-        if _shell_could_not_run(spec.command, proc.returncode, {**os.environ, **(env or {})}):
+        if _shell_could_not_run(spec.command, proc.returncode, merged_env):
             # The shell's own "not executable" / "command not found" (126/127 on sh, 9009 on cmd).
             # The check never ran, so this is `unknown`: reporting it as `failed` would blame the
             # candidate for a declaration mistake, and reporting it as `passed` would be worse.
@@ -198,23 +248,29 @@ def run_check(spec: CheckSpec, workdir: Path, env: dict[str, str] | None = None)
                                detail=f"the check's command could not be run (shell exit "
                                       f"{proc.returncode}): {spec.command}",
                                exit_code=proc.returncode, stderr_tail=tail(proc.stderr),
-                               duration_ms=int((time.time() - started) * 1000))
+                               duration_ms=int((time.monotonic() - started) * 1000))
         outcome = "passed" if proc.returncode == 0 else "failed"
         return CheckResult(spec.id, spec.kind, outcome, exit_code=proc.returncode,
                            stdout_tail=tail(proc.stdout), stderr_tail=tail(proc.stderr),
-                           duration_ms=int((time.time() - started) * 1000))
+                           duration_ms=int((time.monotonic() - started) * 1000))
 
     # file assertion
     target = workdir / spec.file  # type: ignore[operator]
     if not target.exists():
         return CheckResult(spec.id, spec.kind, "failed", detail=f"{spec.file} is missing")
-    digest = sha256_file(target)
+    if not target.is_file():
+        return CheckResult(spec.id, spec.kind, "failed", detail=f"{spec.file} is not a regular file")
+    try:
+        digest = sha256_file(target)
+    except OSError as e:
+        return CheckResult(spec.id, spec.kind, "error", detail=f"could not read {spec.file}: {e}",
+                           duration_ms=int((time.monotonic() - started) * 1000))
     if spec.sha256 and digest != spec.sha256:
         return CheckResult(spec.id, spec.kind, "failed",
                            detail=f"{spec.file} digest {digest[:12]} does not match the expected "
                                   f"{spec.sha256[:12]}", sha256=digest)
     return CheckResult(spec.id, spec.kind, "passed", sha256=digest,
-                       duration_ms=int((time.time() - started) * 1000))
+                       duration_ms=int((time.monotonic() - started) * 1000))
 
 
 def summarise(results: Sequence[CheckResult]) -> dict[str, Any]:
@@ -254,17 +310,18 @@ def inventory(root: Path, ignore: Iterable[str] = (".git", "__pycache__", ".stra
                 continue
             try:
                 st = p.stat()
+                digest = sha256_file(p)
             except OSError:
                 continue
             rel = p.relative_to(root).as_posix()
-            out.append({"path": rel, "bytes": st.st_size, "sha256": sha256_file(p)})
+            out.append({"path": rel, "bytes": st.st_size, "sha256": digest})
     return out
 
 
 def inventory_digest(items: Sequence[dict[str, Any]]) -> str:
     h = hashlib.sha256()
     for it in items:
-        h.update(f"{it['path']}\0{it['bytes']}\0{it['sha256']}\n".encode())
+        h.update(f"{it['path']}\0{it['bytes']}\0{it['sha256']}\n".encode("utf-8"))
     return h.hexdigest()
 
 
@@ -367,16 +424,29 @@ class TimeSkipRun:
         }
 
     def save(self) -> None:
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
-        atomic.replace(tmp, self.state_file)
+        tmp = self.state_file.with_name(f"{self.state_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+            atomic.replace(tmp, self.state_file)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def load(root: Path, run_id: str) -> dict[str, Any]:
         p = Path(root) / run_id / "run.json"
         if not p.exists():
             raise TimeSkipError(f"no Time-skip run {run_id}")
-        return json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise TimeSkipError(f"could not read Time-skip run {run_id}: {e}") from None
+        if not isinstance(data, dict):
+            raise TimeSkipError(f"Time-skip run {run_id} is malformed")
+        return data
 
     # ---- cancellation ----------------------------------------------------
 
@@ -407,7 +477,7 @@ class TimeSkipRun:
 
     def checkpoint(self, label: str, source: Path | None = None, parent: str | None = None) -> Checkpoint:
         """Snapshot a directory and record what it contained."""
-        src = Path(source or (self.workspace if label == "baseline" else self.workspace))
+        src = Path(source) if source is not None else self.workspace
         # `pending` holds speculative work; the workspace itself is only read here.
         cp_id = f"cp{len(self.checkpoints) + 1}-{label}"
         dest = self.root / "checkpoints" / cp_id
@@ -626,8 +696,9 @@ class TimeSkipRun:
                     "reason": "the destination changed since the run started; refusing to overwrite it",
                     "changed_path": changed}
 
-        applied = [it["path"] for it in inventory(kept) if not _same_in(baseline.inventory, it)]
-        removed = [it["path"] for it in baseline.inventory if not _exists_in(inventory(kept), it["path"])]
+        kept_inv = inventory(kept)
+        applied = [it["path"] for it in kept_inv if not _same_in(baseline.inventory, it)]
+        removed = [it["path"] for it in baseline.inventory if not _exists_in(kept_inv, it["path"])]
         if dry_run:
             return {"applied": False, "dry_run": True, "would_write": applied, "would_remove": removed}
 
@@ -638,11 +709,15 @@ class TimeSkipRun:
                 target = dest / rel
                 if target.exists():
                     target.unlink()
-            for dirpath, _dirnames, filenames in os.walk(kept):
+            for dirpath, dirnames, filenames in os.walk(kept):
+                dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", ".strata")]
                 rel = Path(dirpath).relative_to(kept)
                 (dest / rel).mkdir(parents=True, exist_ok=True)
                 for name in filenames:
-                    shutil.copy2(Path(dirpath) / name, dest / rel / name, follow_symlinks=False)
+                    src_file = Path(dirpath) / name
+                    if src_file.is_symlink():
+                        continue
+                    shutil.copy2(src_file, dest / rel / name, follow_symlinks=False)
         except Exception as e:  # noqa: BLE001 - restore and report, never leave a half-applied tree
             copy_tree(rollback, dest)
             return {"applied": False, "rolled_back": True,
@@ -708,6 +783,8 @@ class TimeSkipStore:
                     data = json.loads(f.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
+                if not isinstance(data, dict):
+                    continue
                 out.append({k: data.get(k) for k in
                             ("id", "state", "workspace", "prompt", "started_at", "finished_at", "decision")})
         return out
@@ -724,7 +801,10 @@ class TimeSkipStore:
         path = Path(workspace) / ".strata" / "checks.json"
         if not path.exists():
             return []
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise TimeSkipError(f"{path}: could not read checks: {e}") from None
         items = raw.get("checks") if isinstance(raw, dict) else raw
         if not isinstance(items, list):
             raise TimeSkipError(f"{path}: expected a list of checks")

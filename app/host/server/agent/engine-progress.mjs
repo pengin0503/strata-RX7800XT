@@ -9,8 +9,11 @@
  */
 export function engineProgressMark(instance) {
   const live = instance?.metrics?.live;
-  if (!live || live.state === 'idle' || live.state === 'unloaded') return null;
-  const slots = Array.isArray(live.slots) ? live.slots.map(s => `${s?.state}:${s?.prompt_read ?? ''}:${s?.generated ?? ''}`).join(',') : '';
+  if (!live || typeof live !== 'object') return null;
+  if (typeof live.state !== 'string' || !live.state.trim() || live.state === 'idle' || live.state === 'unloaded') return null;
+  const slots = Array.isArray(live.slots)
+    ? live.slots.map(s => `${s?.state ?? ''}:${s?.prompt_read ?? ''}:${s?.generated ?? ''}`).join(',')
+    : '';
   return `${live.state}|${live.prompt_read ?? ''}|${live.generated ?? ''}|${slots}`;
 }
 
@@ -27,10 +30,14 @@ export const ENGINE_QUIET_MS = 20 * 60_000;
  * has been silent for `graceMs`: progress for another chat must not keep a lost turn alive for ever.
  */
 export function engineKeepsTurnAlive(turn, mark, { now = Date.now(), graceMs, quietMs = ENGINE_QUIET_MS } = {}) {
-  if (now - turn.heard >= graceMs || mark == null) return false;
+  if (!turn || typeof turn !== 'object' || mark == null || mark === '') return false;
+  if (!Number.isFinite(now) || !Number.isFinite(turn.heard) || !Number.isFinite(graceMs) || graceMs <= 0) return false;
+  if (now - turn.heard >= graceMs) return false;
   if (mark !== turn.engineMark) {
     turn.engineMark = mark; turn.engineMarkAt = now; turn.lastActivity = now;
     return true;
   }
-  return now - (turn.engineMarkAt ?? turn.heard) < quietMs;
+  const quiet = Number.isFinite(quietMs) && quietMs > 0 ? quietMs : ENGINE_QUIET_MS;
+  const since = Number.isFinite(turn.engineMarkAt) ? turn.engineMarkAt : turn.heard;
+  return now - since < quiet;
 }

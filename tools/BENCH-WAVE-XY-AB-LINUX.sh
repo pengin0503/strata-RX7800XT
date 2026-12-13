@@ -479,13 +479,94 @@ list_nvme_devices() {
   echo "${devs:-none}"
 }
 
+# --- Child Process Cleanup Trap ---
+ACTIVE_CHILD_PID=""
+SELF_TEST_TMP_ROOT=""
+cleanup_wave_xy() {
+  local rc=$?
+  if [[ -n "${ACTIVE_CHILD_PID}" ]] && kill -0 "${ACTIVE_CHILD_PID}" 2>/dev/null; then
+    local cpids
+    mapfile -t cpids < <(pgrep -P "${ACTIVE_CHILD_PID}" 2>/dev/null || true)
+    kill -TERM "${ACTIVE_CHILD_PID}" "${cpids[@]}" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "${ACTIVE_CHILD_PID}" "${cpids[@]}" 2>/dev/null || true
+  fi
+  if [[ -n "${SELF_TEST_TMP_ROOT}" && -d "${SELF_TEST_TMP_ROOT}" ]]; then
+    rm -rf "${SELF_TEST_TMP_ROOT}"
+  fi
+  return "${rc}"
+}
+trap cleanup_wave_xy EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+resolve_rocm_path() {
+  local cand pkg_dir
+  for cand in "${ROCM_PATH:-}" "/opt/rocm" /opt/rocm-10.2* /opt/rocm-*; do
+    [[ -n "${cand}" && -d "${cand}" ]] || continue
+    if [[ -x "${cand}/bin/rocminfo" || -d "${cand}/lib" ]]; then
+      ROCM_PATH="${cand}"
+      return 0
+    fi
+  done
+  if command -v dpkg-query >/dev/null 2>&1; then
+    pkg_dir="$(dpkg-query -L amdrocm10.2-gfx1101 2>/dev/null | awk '/^\/opt\/rocm[^\/]*\// { split($0, a, "/"); print "/" a[2] "/" a[3]; exit }' || true)"
+    if [[ -n "${pkg_dir}" && -d "${pkg_dir}" ]]; then
+      ROCM_PATH="${pkg_dir}"
+      return 0
+    fi
+  fi
+  return 0
+}
+
+detect_gfx1101_hip_device() {
+  if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+    printf '%s' "${HIP_VISIBLE_DEVICES}"
+    return 0
+  fi
+  local rocminfo_bin=""
+  if [[ -x "${ROCM_PATH}/bin/rocminfo" ]]; then
+    rocminfo_bin="${ROCM_PATH}/bin/rocminfo"
+  elif command -v rocminfo >/dev/null 2>&1; then
+    rocminfo_bin="$(command -v rocminfo)"
+  fi
+  if [[ -n "${rocminfo_bin}" ]]; then
+    local idx
+    idx="$("${rocminfo_bin}" 2>/dev/null | awk '
+      function flush_agent() {
+        if (in_agent && is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; found=1; exit 0 }
+          gpu_idx++
+        }
+      }
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { flush_agent(); in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ { if (arch == "") arch=$2 }
+      END { if (!found) flush_agent() }
+    ' || true)"
+    if [[ "${idx}" =~ ^[0-9]+$ ]]; then
+      printf '%s' "${idx}"
+      return 0
+    fi
+  fi
+  printf '0'
+}
+
 # --- Environment Setup ---
 apply_base_w9_env() {
+  resolve_rocm_path
   unset GPU_MAX_HW_QUEUES || true
-  export HIP_VISIBLE_DEVICES="0"
+  local hip_dev
+  hip_dev="$(detect_gfx1101_hip_device)"
+  export HIP_VISIBLE_DEVICES="${hip_dev}"
+  export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-${hip_dev}}"
   export STRATA_HIP_SAFE_CAP_MIB="${HIP_SAFE_CAP_MIB}"
   export STRATA_PREFILL_CPU_SHARE="0"
-  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  if [[ -d "${ROCM_PATH}" ]]; then
+    export ROCM_PATH
+    export PATH="${ROCM_PATH}/bin:${PATH}"
+    export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  fi
 
   # Base W9 stable defaults (RX 7800 XT gfx1101)
   export STRATA_WMMA_SPLITK_HINTS="1"
@@ -493,7 +574,7 @@ apply_base_w9_env() {
   export STRATA_PF_KQ_OCC="1"
   export STRATA_DP4A_K_USE_DSY="1"
   export STRATA_Q8_WAVE="1"
-  export STRATA_ATTN_RDNA3_DPP="1"
+  export STRATA_ATTN_RDNA3_DPP="0"
   export STRATA_AVG_BLOB_SIZING="1"
   export STRATA_KV_GROW_COLD_VICTIM="1"
   export STRATA_SHADOW_SAM="1"
@@ -533,7 +614,10 @@ apply_arm_env() {
   local flags_str kv key val
   flags_str="$(arm_enabled_flags "${arm}")"
   if [[ -n "${flags_str}" ]]; then
-    for kv in ${flags_str}; do
+    local -a kv_arr=()
+    read -r -a kv_arr <<< "${flags_str}"
+    for kv in "${kv_arr[@]}"; do
+      [[ -n "${kv}" ]] || continue
       key="${kv%%=*}"
       val="${kv#*=}"
       export "${key}=${val}"
@@ -622,6 +706,7 @@ run_single_trial() {
   timeout --signal=TERM --kill-after=15s "${ARM_TIMEOUT_S}s" \
     "${STRATA_BIN}" "${STRATA_ARGS[@]}" >"${log_file}" 2>&1 &
   local child_pid=$!
+  ACTIVE_CHILD_PID="${child_pid}"
 
   while kill -0 "${child_pid}" 2>/dev/null; do
     cur_vram="$(read_vram_used_bytes "${DGPU_VRAM_SYSFS}")"
@@ -636,6 +721,7 @@ run_single_trial() {
   done
 
   wait "${child_pid}" || rc=$?
+  ACTIVE_CHILD_PID=""
   t_end="$(date +%s.%N)"
   wall_s="$(awk -v s="${t_start}" -v e="${t_end}" 'BEGIN { printf "%.3f", (e - s) }')"
 
@@ -807,6 +893,7 @@ summarize_ab_results() {
 import datetime as dt
 import json
 import re
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -867,18 +954,22 @@ for arm in active_arms:
     a_pf = [t["prefill_tps"] for t in a_trials if t.get("prefill_tps") is not None]
     b_pf = [t["prefill_tps"] for t in b_trials if t.get("prefill_tps") is not None]
 
+    a_dec = [float(x) for x in a_dec if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
+    b_dec = [float(x) for x in b_dec if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
+    a_pf = [float(x) for x in a_pf if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
+    b_pf = [float(x) for x in b_pf if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
     base_dec_med = round(statistics.median(a_dec), 3) if a_dec else None
     cand_dec_med = round(statistics.median(b_dec), 3) if b_dec else None
     dec_delta_pct = (
         round(((cand_dec_med - base_dec_med) / base_dec_med) * 100.0, 2)
-        if (base_dec_med and cand_dec_med is not None) else None
+        if (base_dec_med is not None and base_dec_med > 0 and cand_dec_med is not None) else None
     )
 
     base_pf_med = round(statistics.median(a_pf), 3) if a_pf else None
     cand_pf_med = round(statistics.median(b_pf), 3) if b_pf else None
     pf_delta_pct = (
         round(((cand_pf_med - base_pf_med) / base_pf_med) * 100.0, 2)
-        if (base_pf_med and cand_pf_med is not None) else None
+        if (base_pf_med is not None and base_pf_med > 0 and cand_pf_med is not None) else None
     )
 
     vram_vals = [t["peak_vram_mib"] for t in b_trials if t.get("peak_vram_mib") is not None]
@@ -1010,7 +1101,7 @@ PYEOF
 # --- Pick an executable temporary directory (handles noexec /tmp containers) ---
 mk_exec_tempdir() {
   local base cand probe
-  for base in "${TMPDIR:-/tmp}" "/var/tmp" "${HOME:-/tmp}/.cache" "${REPO_ROOT}"; do
+  for base in "/dev/shm" "${TMPDIR:-/tmp}" "/var/tmp" "${HOME:-/tmp}/.cache" "${REPO_ROOT}"; do
     [[ -n "${base}" ]] || continue
     mkdir -p "${base}" 2>/dev/null || continue
     cand="$(mktemp -d "${base}/bench_wave_xy_selftest.XXXXXX" 2>/dev/null || true)"
@@ -1033,7 +1124,7 @@ run_self_test() {
   echo -e "${C_CYAN}=== [Self-Test] BENCH-WAVE-XY-AB-LINUX.sh ===${C_RESET}"
   local tmp_root
   tmp_root="$(mk_exec_tempdir)"
-  trap "rm -rf '${tmp_root}'" EXIT
+  SELF_TEST_TMP_ROOT="${tmp_root}"
 
   local checks_passed=0 checks_total=0
   record_check() {
@@ -1183,7 +1274,7 @@ PYEOF
   WAVE_XY_VRAM_SYSFS_OVERRIDE="${mock_vram}" \
   WAVE_XY_MEMINFO_OVERRIDE="${mock_meminfo}" \
   WAVE_XY_DISKSTATS_OVERRIDE="${mock_diskstats}" \
-    "${SCRIPT_PATH}" \
+    bash "${SCRIPT_PATH}" \
       --strata-bin "${mock_bin}" \
       --model-shard1 "${mock_model}" \
       --ple-path "${mock_ple}" \
@@ -1267,7 +1358,7 @@ PYEOF
   WAVE_XY_VRAM_SYSFS_OVERRIDE="${mock_vram}" \
   WAVE_XY_MEMINFO_OVERRIDE="${mock_meminfo}" \
   WAVE_XY_DISKSTATS_OVERRIDE="${mock_diskstats}" \
-    "${SCRIPT_PATH}" \
+    bash "${SCRIPT_PATH}" \
       --strata-bin "${mock_bin}" \
       --model-shard1 "${mock_model}" \
       --ple-path "${mock_ple}" \
@@ -1278,7 +1369,7 @@ PYEOF
       --fixed-base-dir "${tmp_root}/empty_base" \
       --out-dir "${out_rej}" >/dev/null 2>&1 || rej_rc=$?
   local rej_grade=""
-  rej_grade="$(python3 -c "import json; d=json.load(open('${out_rej}/wave_xy_ab_summary.json')); print(d['arms'][0]['kld_grade'])" 2>/dev/null || echo "ERR")"
+  rej_grade="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d["arms"][0]["kld_grade"])' "${out_rej}/wave_xy_ab_summary.json" 2>/dev/null || echo "ERR")"
   ok=0; [[ ${rej_rc} -ne 0 && "${rej_grade}" == "REJECT" ]] && ok=1
   record_check "kld_reject_gate_enforced" "${ok}" "rc=${rej_rc}, grade=${rej_grade}"
 
@@ -1290,7 +1381,7 @@ PYEOF
   WAVE_XY_VRAM_SYSFS_OVERRIDE="${mock_vram}" \
   WAVE_XY_MEMINFO_OVERRIDE="${mock_meminfo_swap}" \
   WAVE_XY_DISKSTATS_OVERRIDE="${mock_diskstats}" \
-    "${SCRIPT_PATH}" \
+    bash "${SCRIPT_PATH}" \
       --strata-bin "${mock_bin}" \
       --model-shard1 "${mock_model}" \
       --ple-path "${mock_ple}" \
@@ -1301,7 +1392,7 @@ PYEOF
       --fixed-base-dir "${tmp_root}/empty_base" \
       --out-dir "${out_swap}" >/dev/null 2>&1 || swap_rc=$?
   local swap_ok=""
-  swap_ok="$(python3 -c "import json; d=json.load(open('${out_swap}/wave_xy_ab_summary.json')); print(d['arms'][0]['swap_zero_ok'])" 2>/dev/null || echo "ERR")"
+  swap_ok="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d["arms"][0]["swap_zero_ok"])' "${out_swap}/wave_xy_ab_summary.json" 2>/dev/null || echo "ERR")"
   ok=0; [[ ${swap_rc} -ne 0 && "${swap_ok}" == "False" ]] && ok=1
   record_check "swap_nonzero_detected" "${ok}" "rc=${swap_rc}, swap_zero_ok=${swap_ok}"
 
@@ -1312,7 +1403,7 @@ PYEOF
   WAVE_XY_VRAM_SYSFS_OVERRIDE="${mock_vram}" \
   WAVE_XY_MEMINFO_OVERRIDE="${mock_meminfo}" \
   WAVE_XY_DISKSTATS_OVERRIDE="${mock_diskstats_nvme}" \
-    "${SCRIPT_PATH}" \
+    bash "${SCRIPT_PATH}" \
       --strata-bin "${mock_bin}" \
       --model-shard1 "${mock_model}" \
       --ple-path "${mock_ple}" \
@@ -1324,8 +1415,8 @@ PYEOF
       --fixed-base-dir "${tmp_root}/empty_base" \
       --out-dir "${out_nvme}" >/dev/null 2>&1 || nvme_rc=$?
   local nvme_ok="" nvme_bytes=""
-  nvme_ok="$(python3 -c "import json; d=json.load(open('${out_nvme}/wave_xy_ab_summary.json')); print(d['arms'][0]['nvme_zero_ok'])" 2>/dev/null || echo "ERR")"
-  nvme_bytes="$(python3 -c "import json; d=json.load(open('${out_nvme}/wave_xy_ab_summary.json')); print(d['arms'][0]['nvme_read_bytes_max'])" 2>/dev/null || echo "-1")"
+  nvme_ok="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d["arms"][0]["nvme_zero_ok"])' "${out_nvme}/wave_xy_ab_summary.json" 2>/dev/null || echo "ERR")"
+  nvme_bytes="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d["arms"][0]["nvme_read_bytes_max"])' "${out_nvme}/wave_xy_ab_summary.json" 2>/dev/null || echo "-1")"
   ok=0; [[ ${nvme_rc} -ne 0 && "${nvme_ok}" == "False" && "${nvme_bytes}" == "32768" ]] && ok=1
   record_check "nvme_read_nonzero_detected" "${ok}" "rc=${nvme_rc}, nvme_zero_ok=${nvme_ok}, nvme_read_bytes=${nvme_bytes}"
 
@@ -1337,7 +1428,7 @@ PYEOF
   WAVE_XY_VRAM_SYSFS_OVERRIDE="${mock_vram}" \
   WAVE_XY_MEMINFO_OVERRIDE="${mock_meminfo}" \
   WAVE_XY_DISKSTATS_OVERRIDE="${mock_diskstats}" \
-    "${SCRIPT_PATH}" \
+    bash "${SCRIPT_PATH}" \
       --strata-bin "${mock_bin}" \
       --model-shard1 "${mock_model}" \
       --ple-path "${mock_ple}" \
@@ -1464,14 +1555,14 @@ if [[ ${FAIL_ON_REJECT} -eq 1 && ${KLD_RC} -ne 0 ]]; then
 fi
 
 if [[ ${FAIL_ON_ZERO_SSD} -eq 1 ]]; then
-  ZERO_SSD_OK="$(python3 -c "import json; d=json.load(open('${OUT_DIR}/wave_xy_ab_summary.json')); print('0' if d['gate']['any_zero_ssd_fail'] else '1')")"
+  ZERO_SSD_OK="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print("0" if d["gate"]["any_zero_ssd_fail"] else "1")' "${OUT_DIR}/wave_xy_ab_summary.json")"
   if [[ "${ZERO_SSD_OK}" != "1" ]]; then
     echo -e "${C_RED}[GATE FAIL] Zero-SSD invariant violated (SwapUsed != 0 or NVMe read != 0).${C_RESET}" >&2
     FINAL_RC=1
   fi
 fi
 
-EXEC_OK="$(python3 -c "import json; d=json.load(open('${OUT_DIR}/wave_xy_ab_summary.json')); print('0' if d['gate']['any_exec_fail'] else '1')")"
+EXEC_OK="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print("0" if d["gate"]["any_exec_fail"] else "1")' "${OUT_DIR}/wave_xy_ab_summary.json")"
 if [[ "${EXEC_OK}" != "1" ]]; then
   echo -e "${C_RED}[GATE FAIL] One or more benchmark trials exited non-zero.${C_RESET}" >&2
   FINAL_RC=1

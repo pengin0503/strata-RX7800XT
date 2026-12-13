@@ -29,22 +29,30 @@ export class GatewayClient {
    * @param {{baseUrl: string, token: string, onState?: (state: 'open'|'closed') => void}} options
    */
   constructor({ baseUrl, token, onState = () => {} }) {
-    this.#base = baseUrl.replace(/\/+$/, '');
-    this.#token = token;
+    this.#base = String(baseUrl ?? '').replace(/\/+$/, '');
+    this.#token = String(token ?? '');
     this.#onState = onState;
   }
 
   /** Exchange the launch token for the API cookie. */
   async connect({ signal } = {}) {
     const res = await fetch(`${this.#base}/?token=${encodeURIComponent(this.#token)}`, { redirect: 'manual', signal });
-    const cookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
-    if (!cookie.startsWith('dsh-auth-')) throw new GatewayError(`the agent refused the launch token (HTTP ${res.status})`, { code: 'gateway/auth' });
+    const setCookieHeader = res.headers.get('set-cookie');
+    const rawCookies = typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : (setCookieHeader ? setCookieHeader.split(/,(?=\s*[^;=,\s]+=)/) : []);
+    await res.body?.cancel?.().catch(() => {});
+    const cookie = rawCookies.map(c => c.split(';')[0].trim()).find(c => c.startsWith('dsh-auth-')) ?? '';
+    if (!cookie) throw new GatewayError(`the agent refused the launch token (HTTP ${res.status})`, { code: 'gateway/auth' });
     this.#cookie = cookie;
   }
 
   /** One unary call. Resolves with the value, rejects with a GatewayError carrying the gateway's code. */
   async rpc(method, args = {}, { signal } = {}) {
     if (!this.#cookie) throw new GatewayError('not connected', { code: 'gateway/not-connected' });
+    if (typeof method !== 'string' || !method || /(?:^|\/)\.\.(?:\/|$)|[?#\r\n]/.test(method)) {
+      throw new GatewayError('invalid gateway method', { code: 'gateway/invalid-method' });
+    }
     const rpcId = `h${++this.#rpcId}`;
     const res = await fetch(`${this.#base}/api/${method}`, {
       method: 'POST',
@@ -80,7 +88,15 @@ export class GatewayClient {
     this.#streams.set(streamId, entry);
     // A socket that fails to open is retried by the reconnect below, which tells the owner when that fails too; a client closed before the stream
     // was ever opened retries nothing, and close() tells the owner (so a follower is never left waiting on a connection that is gone).
-    void this.#ensureSocket().then(() => this.#sendOpen(entry), () => {});
+    void this.#ensureSocket().then(
+      () => this.#sendOpen(entry),
+      err => {
+        if (entry.closed || this.#closed || this.#reconnectTimer) return;
+        entry.closed = true;
+        this.#streams.delete(streamId);
+        entry.onError?.(err instanceof GatewayError ? err : new GatewayError(String(err?.message ?? err), { code: 'gateway/socket' }));
+      },
+    );
     return {
       streamId,
       close: () => {
@@ -105,6 +121,7 @@ export class GatewayClient {
   close() {
     this.#closed = true;
     clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = null;
     const neverOpened = [];
     for (const s of this.#streams.values()) { s.closed = true; if (!s.opened) neverOpened.push(s); }
     this.#streams.clear();
@@ -119,14 +136,20 @@ export class GatewayClient {
     if (this.#closed) return Promise.reject(new GatewayError('closed', { code: 'gateway/closed' }));
     if (this.#ws && this.#ws.readyState === 1) return Promise.resolve();
     if (this.#wsReady) return this.#wsReady;
+    if (typeof WebSocket !== 'function') {
+      return Promise.reject(new GatewayError('global WebSocket is unavailable in this Node runtime', { code: 'gateway/socket' }));
+    }
     this.#wsReady = new Promise((resolve, reject) => {
-      const url = `${this.#base.replace(/^http/, 'ws')}/api/remote.mux`;
-      const ws = new WebSocket(url, { headers: { cookie: this.#cookie } });
+      const url = `${this.#base.replace(/^http/i, 'ws')}/api/remote.mux`;
+      let ws;
+      try { ws = new WebSocket(url, { headers: { cookie: this.#cookie } }); }
+      catch (e) { this.#wsReady = null; reject(new GatewayError(`the agent socket could not open: ${e?.message ?? e}`, { code: 'gateway/socket' })); return; }
       this.#ws = ws;
       ws.onopen = () => { this.#wsReady = null; this.#onState('open'); resolve(); };
       ws.onmessage = e => this.#onMessage(String(e.data));
       ws.onerror = () => { /* the close handler reports it */ };
       ws.onclose = () => {
+        ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
         const wasReady = this.#wsReady;
         this.#wsReady = null;
         if (this.#ws === ws) this.#ws = null;
@@ -135,11 +158,18 @@ export class GatewayClient {
         if (this.#closed) return;
         // Streams are re-opened by a new socket; a dropped socket must not strand a follower.
         clearTimeout(this.#reconnectTimer);
-        if (this.#streams.size) this.#reconnectTimer = setTimeout(() => {
-          this.#ensureSocket().then(() => { for (const s of this.#streams.values()) this.#sendOpen(s); }).catch(() => {
-            for (const s of [...this.#streams.values()]) s.onError?.(new GatewayError('the agent socket could not be re-opened', { code: 'gateway/socket' }));
-          });
-        }, 500);
+        this.#reconnectTimer = null;
+        if (this.#streams.size) {
+          this.#reconnectTimer = setTimeout(() => {
+            this.#reconnectTimer = null;
+            if (this.#closed || !this.#streams.size) return;
+            this.#ensureSocket().then(() => { for (const s of this.#streams.values()) this.#sendOpen(s); }).catch(() => {
+              if (this.#closed) return;
+              for (const s of [...this.#streams.values()]) s.onError?.(new GatewayError('the agent socket could not be re-opened', { code: 'gateway/socket' }));
+            });
+          }, 500);
+          this.#reconnectTimer.unref?.();
+        }
       };
     });
     return this.#wsReady;
@@ -147,16 +177,19 @@ export class GatewayClient {
 
   #sendOpen(entry) {
     if (entry.closed || this.#ws?.readyState !== 1) return;
-    entry.opened = true;
-    this.#ws.send(JSON.stringify({ type: 'open', streamId: entry.streamId, endpoint: entry.endpoint, payload: { args: entry.args } }));
+    try {
+      this.#ws.send(JSON.stringify({ type: 'open', streamId: entry.streamId, endpoint: entry.endpoint, payload: { args: entry.args } }));
+      entry.opened = true;
+    } catch { /* socket closing; reconnect will re-open */ }
   }
 
   #onMessage(text) {
     let m; try { m = JSON.parse(text); } catch { return; }
+    if (!m || typeof m !== 'object') return;
     const s = this.#streams.get(m.streamId);
     if (!s) return;
     if (m.type === 'item') s.onItem?.(m.value);
-    else if (m.type === 'end') { this.#streams.delete(s.streamId); s.onEnd?.(); }
-    else if (m.type === 'error') s.onError?.(new GatewayError(m.error?.message ?? 'stream failed', { code: m.error?.code, details: m.error?.details }));
+    else if (m.type === 'end') { s.closed = true; this.#streams.delete(s.streamId); s.onEnd?.(); }
+    else if (m.type === 'error') { s.closed = true; this.#streams.delete(s.streamId); s.onError?.(new GatewayError(m.error?.message ?? 'stream failed', { code: m.error?.code, details: m.error?.details })); }
   }
 }

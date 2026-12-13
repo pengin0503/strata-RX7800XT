@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -17,6 +18,65 @@ from pathlib import Path
 from strata_control import profiles
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _json_loads(raw: str):
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
+def _preserve_rocm_env(env: dict[str, str]) -> dict[str, str]:
+    """Preserve $ROCM_PATH/lib and $ROCM_PATH/lib64 in LD_LIBRARY_PATH on Linux."""
+    if os.name == "nt" or sys.platform == "darwin":
+        return env
+    rocm_root = env.get("ROCM_PATH") or os.environ.get("ROCM_PATH")
+    if not rocm_root and Path("/opt/rocm").is_dir():
+        rocm_root = "/opt/rocm"
+    if not rocm_root:
+        return env
+    extras = [str(Path(rocm_root) / sub) for sub in ("lib", "lib64") if (Path(rocm_root) / sub).is_dir()]
+    if not extras:
+        return env
+    existing = [p for p in (env.get("LD_LIBRARY_PATH") or "").split(os.pathsep) if p]
+    for d in extras:
+        if d not in existing:
+            existing.append(d)
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(existing)
+    return env
+
+
+def _kill_proc_group(proc: subprocess.Popen) -> None:
+    if os.name != "nt":
+        for sig, wait_s in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
+            try:
+                os.killpg(proc.pid, sig)
+            except OSError:
+                try:
+                    proc.terminate() if sig == signal.SIGTERM else proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=wait_s)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+    else:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 #: Backend families, as the engine package manifest records them. Kept here so the argument parsers
 #: stay declarative without importing the tuning module on every CLI start.
@@ -1424,7 +1484,13 @@ def _bench_standard(a: argparse.Namespace, machine: bool) -> int:
         print(f"\nERROR: the engine this run started could not be stopped: {stop_problem}. It may still hold the server port "
               "and the GPU: stop it by hand before the next run. This run is marked FAILED.", file=sys.stderr, flush=True)
         try:
-            (out_dir / "ENGINE-NOT-STOPPED.txt").write_text(stop_problem + "\n", encoding="utf-8")
+            err_path = out_dir / "ENGINE-NOT-STOPPED.txt"
+            err_tmp = err_path.with_name(f"{err_path.name}.{os.getpid()}.tmp")
+            try:
+                err_tmp.write_text(stop_problem + "\n", encoding="utf-8")
+                os.replace(err_tmp, err_path)
+            finally:
+                err_tmp.unlink(missing_ok=True)
         except OSError:
             pass
     path = out_dir / "results.json"
@@ -1681,15 +1747,33 @@ def _timeskip(a: argparse.Namespace) -> int:
     def revise(candidate: Path, prompt: str, attempt: int):
         if not a.revise_command:
             return None
-        env = {**os.environ, "STRATA_TIMESKIP_PROMPT": prompt,
-               "STRATA_TIMESKIP_ATTEMPT": str(attempt)}
-        proc = subprocess.run(a.revise_command, shell=True, cwd=str(candidate), env=env,
-                              capture_output=True, text=True, errors="replace")
+        env = _preserve_rocm_env({**os.environ, "STRATA_TIMESKIP_PROMPT": prompt,
+                                  "STRATA_TIMESKIP_ATTEMPT": str(attempt)})
+        try:
+            timeout_s = float(os.environ.get("STRATA_TIMESKIP_REVISE_TIMEOUT", "1800"))
+        except ValueError:
+            timeout_s = 1800.0
+        if not math.isfinite(timeout_s):
+            timeout_s = 1800.0
+        proc = subprocess.Popen(
+            a.revise_command, shell=True, cwd=str(candidate), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+            start_new_session=(os.name != "nt"),
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s if timeout_s > 0 else None)
+        except subprocess.TimeoutExpired:
+            _kill_proc_group(proc)
+            raise time_skip.TimeSkipError(f"the revision command timed out after {int(timeout_s)}s") from None
+        except BaseException:
+            _kill_proc_group(proc)
+            raise
         if proc.returncode != 0:
             raise time_skip.TimeSkipError(
                 f"the revision command failed (exit {proc.returncode}): "
-                f"{(proc.stderr or proc.stdout or '')[-300:]}")
-        return (proc.stdout or "").strip()[-500:] or None
+                f"{(stderr or stdout or '')[-300:]}")
+        return (stdout or "").strip()[-500:] or None
 
     result = run.run(revise)
     if a.output == "json":
@@ -1772,8 +1856,10 @@ def _tune(a: argparse.Namespace) -> int:
                 f = d / "job.json"
                 if f.is_file():
                     try:
-                        data = json.loads(f.read_text(encoding="utf-8"))
+                        data = _json_loads(f.read_text(encoding="utf-8", errors="replace"))
                     except (OSError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
                         continue
                     jobs.append({"id": data.get("id"), "state": data.get("state"),
                                  "backend": (data.get("plan") or {}).get("backend"),
@@ -1792,7 +1878,12 @@ def _tune(a: argparse.Namespace) -> int:
         f = root / a.job_id / "job.json"
         if not f.is_file():
             return _error(f"no tuning job {a.job_id}", 2, machine)
-        data = json.loads(f.read_text(encoding="utf-8"))
+        try:
+            data = _json_loads(f.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError) as e:
+            return _error(f"could not read tuning job {a.job_id}: {e}", 2, machine)
+        if not isinstance(data, dict):
+            return _error(f"tuning job {a.job_id} is malformed", 2, machine)
         if machine:
             return _success({"job": data}, machine=True)
         print(f"job       {data['id']}")
@@ -2057,8 +2148,9 @@ def _load_job(store_root: Path, job_id: str) -> dict | None:
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = _json_loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
         return None
 
 
@@ -2087,9 +2179,11 @@ def _components_plan(a: argparse.Namespace) -> int:
     if not path.exists():
         return _error(f"no component manifest at {path}", 2, a.output == "json")
     try:
-        component = components.parse_manifest(path.read_text(encoding="utf-8"))
+        component = components.parse_manifest(path.read_text(encoding="utf-8", errors="replace"))
     except components.ComponentError as e:
         return _error(str(e), e.code, a.output == "json")
+    except OSError as e:
+        return _error(f"could not read component manifest {path}: {e}", 2, a.output == "json")
 
     target = a.target or components.host_platform()
     reasons = components.check_compatible(component, target=target, backend=a.backend)
@@ -2186,7 +2280,7 @@ def _install(a: argparse.Namespace) -> int:
                       "set STRATA_INSTALL_DIR to that folder to run it from here. To update the engine and Control "
                       "from the signed update feed, run `strata update`", 5)
     extra = [x for x in a.setup_args if x != "--"]
-    env = dict(os.environ)
+    env = _preserve_rocm_env(dict(os.environ))
     if (ROOT / "python").is_dir() and (ROOT / "VERSION").is_file():
         # the Terminal bundle: its installer only downloads and prepares the model (no pip, no engine fetch, no compiler)
         env["STRATA_CONTROL_INSTALL"] = "1"

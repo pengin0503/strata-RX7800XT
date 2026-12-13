@@ -277,7 +277,7 @@ def parse_rimworld_defs_dir(dir_path: str | Path, pack_name: str = "rimworld") -
         rel_posix = xml_file.relative_to(root_dir).as_posix()
         try:
             tree = ET.parse(xml_file)
-        except ET.ParseError as exc:
+        except (ET.ParseError, OSError) as exc:
             print(f"[warn] Skipping malformed XML {rel_posix}: {exc}", file=sys.stderr)
             continue
         xml_root = tree.getroot()
@@ -350,8 +350,7 @@ def build_pack_db(docs: Iterable[Mapping[str, Any]], out_db_path: str | Path, *,
     rows = [(str(d["doc_id"]), str(d["pack"]), str(d["title"]), str(d.get("url", "")), str(d["body"])) for d in docs]
     packs = sorted({r[1] for r in rows if r[1]})
     pack_meta = packs[0] if len(packs) == 1 else (",".join(packs) if packs else "")
-    if tmp_path.exists():
-        tmp_path.unlink()
+    tmp_path.unlink(missing_ok=True)
     fts5_enabled = False
     conn: sqlite3.Connection | None = None
     try:
@@ -384,11 +383,10 @@ def build_pack_db(docs: Iterable[Mapping[str, Any]], out_db_path: str | Path, *,
         conn.close()
         conn = None
         os.replace(tmp_path, out_path)
-    except Exception:
+    except BaseException:
         if conn is not None:
             conn.close()
-        if tmp_path.exists():
-            tmp_path.unlink()
+        tmp_path.unlink(missing_ok=True)
         raise
     return {"out_db_path": str(out_path), "pack": pack_meta, "doc_count": len(rows), "fts5_enabled": fts5_enabled}
 

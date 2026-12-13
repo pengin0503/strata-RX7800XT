@@ -249,16 +249,36 @@ RESOLVED_FIXED_BASE_DIR="${BENCH_FIXED_BASE_DIR:-${DEFAULT_FIXED_BASE_DIR}}"
 REPORT_MD="${OUT_DIR}/agy_verify_report.md"
 REPORT_JSON="${OUT_DIR}/agy_verify_summary.json"
 
-STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy_verify_state.XXXXXX")"
+STATE_BASE="${TMPDIR:-/tmp}"
+if [[ -d /dev/shm && -w /dev/shm ]]; then
+  STATE_BASE="/dev/shm"
+fi
+STATE_DIR="$(mktemp -d "${STATE_BASE}/agy_verify_state.XXXXXX")"
 PREFLIGHT_TSV="${STATE_DIR}/preflight.tsv"
 STAGES_TSV="${STATE_DIR}/stages.tsv"
 : > "${PREFLIGHT_TSV}"
 : > "${STAGES_TSV}"
 
 cleanup_state() {
+  local rc=$?
+  local pids
+  pids="$(jobs -pr 2>/dev/null || true)"
+  if [[ -n "${pids}" ]]; then
+    local pid
+    for pid in ${pids}; do
+      kill -TERM "${pid}" 2>/dev/null || true
+    done
+    sleep 0.2
+    for pid in ${pids}; do
+      kill -KILL "${pid}" 2>/dev/null || true
+    done
+  fi
   rm -rf "${STATE_DIR}"
+  return "${rc}"
 }
 trap cleanup_state EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 RUN_START_EPOCH="$(date +%s)"
 OVERALL_FAILED=0
@@ -323,23 +343,49 @@ detect_hip_compiler() {
   fi
 }
 
+resolve_rocm_path() {
+  local cand pkg_dir
+  for cand in "${ROCM_PATH:-}" "/opt/rocm" /opt/rocm-10.2* /opt/rocm-*; do
+    [[ -n "${cand}" && -d "${cand}" ]] || continue
+    if [[ -x "${cand}/bin/rocminfo" || -d "${cand}/lib" ]]; then
+      ROCM_PATH="${cand}"
+      return 0
+    fi
+  done
+  if command -v dpkg-query >/dev/null 2>&1; then
+    pkg_dir="$(dpkg-query -L amdrocm10.2-gfx1101 2>/dev/null | awk '/^\/opt\/rocm[^\/]*\// { split($0, a, "/"); print "/" a[2] "/" a[3]; exit }' || true)"
+    if [[ -n "${pkg_dir}" && -d "${pkg_dir}" ]]; then
+      ROCM_PATH="${pkg_dir}"
+      return 0
+    fi
+  fi
+  return 0
+}
+
 detect_gfx1101_hip_device() {
   if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
     printf '%s' "${HIP_VISIBLE_DEVICES}"
     return 0
   fi
-  if command -v rocminfo >/dev/null 2>&1; then
+  local rocminfo_bin=""
+  if [[ -x "${ROCM_PATH}/bin/rocminfo" ]]; then
+    rocminfo_bin="${ROCM_PATH}/bin/rocminfo"
+  elif command -v rocminfo >/dev/null 2>&1; then
+    rocminfo_bin="$(command -v rocminfo)"
+  fi
+  if [[ -n "${rocminfo_bin}" ]]; then
     local idx
-    idx="$(rocminfo 2>/dev/null | awk '
-      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { in_agent=1; is_gpu=0; arch="" }
-      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
-      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ {
-        arch=$2
-        if (is_gpu) {
-          if (arch == "gfx1101") { print gpu_idx; exit 0 }
+    idx="$("${rocminfo_bin}" 2>/dev/null | awk '
+      function flush_agent() {
+        if (in_agent && is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; found=1; exit 0 }
           gpu_idx++
         }
       }
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { flush_agent(); in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ { if (arch == "") arch=$2 }
+      END { if (!found) flush_agent() }
     ' || true)"
     if [[ "${idx}" =~ ^[0-9]+$ ]]; then
       printf '%s' "${idx}"
@@ -357,7 +403,9 @@ stage_1_preflight() {
   t0="$(date +%s)"
   echo -e "${C_CYAN}=== [Stage 1/6] Preflight: Bare-Metal Ubuntu 24.04.5 LTS + ROCm 10.2.0 (${TARGET_ARCH}) ===${C_RESET}"
 
+  resolve_rocm_path
   if [[ -d "${ROCM_PATH}" ]]; then
+    export ROCM_PATH
     export PATH="${ROCM_PATH}/bin:${ROCM_PATH}/lib/llvm/bin:${PATH}"
     export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   fi
@@ -514,6 +562,7 @@ stage_1_preflight() {
     record_preflight "env_hygiene_queues" "WARN" "unset GPU_MAX_HW_QUEUES" "Cleared TheRock #9306 queue hazard"
   fi
   export HIP_VISIBLE_DEVICES="$(detect_gfx1101_hip_device)"
+  export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-${HIP_VISIBLE_DEVICES}}"
   if [[ ${hygiene_cleared} -eq 0 ]]; then
     record_preflight "env_hygiene" "PASS" "clean" "HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES}, no hazardous overrides"
   fi

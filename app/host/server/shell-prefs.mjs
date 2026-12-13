@@ -7,7 +7,8 @@
  *
  * Port 0 is the default: the shell asks for 47831 and takes a free port when that one is busy.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { componentsDirectory } from './control-runtime.mjs';
 
@@ -33,19 +34,22 @@ export function cleanPrefs(raw) {
 }
 
 export function readShellPrefs(file = shellPrefsFile()) {
-  try { return cleanPrefs(JSON.parse(readFileSync(file, 'utf8').replace(/^﻿/, ''))); } catch { return { ...DEFAULTS }; }
+  try { return cleanPrefs(JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))); } catch { return { ...DEFAULTS }; }
 }
 
 /** Merge a change into the file. Throws a plain sentence for a port that cannot be used. */
 export function writeShellPrefs(patch, file = shellPrefsFile()) {
   let hasAutoStart = false;
+  let next = { ...DEFAULTS };
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     hasAutoStart = !!(parsed && typeof parsed === 'object' && 'autoStart' in parsed);
-  } catch { /* first write */ }
-  const next = readShellPrefs(file);
+    next = cleanPrefs(parsed);
+  } catch { /* first write or unreadable file */ }
   if (patch && 'port' in patch) {
-    const wanted = patch.port === null || patch.port === '' || patch.port === 0 ? 0 : Number(patch.port);
+    if (typeof patch.port === 'boolean') throw new Error('Choose a port between 1024 and 65535, or leave it empty to let Strata choose.');
+    const rawPort = typeof patch.port === 'string' ? patch.port.trim() : patch.port;
+    const wanted = rawPort === null || rawPort === '' || rawPort === 0 ? 0 : Number(rawPort);
     if (wanted !== 0 && !validPort(wanted)) throw new Error('Choose a port between 1024 and 65535, or leave it empty to let Strata choose.');
     next.port = wanted;
   }
@@ -55,9 +59,21 @@ export function writeShellPrefs(patch, file = shellPrefsFile()) {
   const keepAutoStart = next.autoStart || ('autoStart' in (patch ?? {})) || hasAutoStart;
   const disk = { port: next.port, tray: next.tray, language: next.language, ...(keepAutoStart ? { autoStart: next.autoStart === true } : {}) };
   mkdirSync(dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
-  writeFileSync(temporary, JSON.stringify(disk, null, 2) + '\n');
-  renameSync(temporary, file);
+  const temporary = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const payload = JSON.stringify(disk, null, 2) + '\n';
+  let fd = null;
+  try {
+    fd = openSync(temporary, 'wx', 0o600);
+    writeFileSync(fd, payload, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    renameSync(temporary, file);
+  } catch (err) {
+    if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } }
+    try { rmSync(temporary, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
   return disk;
 }
 
@@ -70,7 +86,10 @@ export function parsePortNotice(value) {
   // "reserved:<wanted>:<used>": nothing listens on the wanted port, the system keeps it back (WSL mirrored networking, Hyper-V, Docker; #7244).
   const m = /^(busy|reserved):(\d{1,5}):(\d{1,5})(:terminal)?$/.exec(String(value ?? ''));
   if (!m || (m[1] === 'reserved' && m[4])) return null;
-  const notice = { wanted: Number(m[2]), used: Number(m[3]) };
+  const wanted = Number(m[2]);
+  const used = Number(m[3]);
+  if (wanted < 1 || wanted > 65535 || used < 1 || used > 65535) return null;
+  const notice = { wanted, used };
   if (m[4]) notice.terminal = true;
   if (m[1] === 'reserved') notice.reserved = true;
   return notice;

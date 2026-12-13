@@ -416,9 +416,9 @@ struct Qwen4SimMetrics {
 
 namespace detail {
 
-class SplitMix64 {
+class RemoeSplitMix64 {
  public:
-  explicit SplitMix64(std::uint64_t seed) noexcept : state_(seed) {}
+  explicit RemoeSplitMix64(std::uint64_t seed) noexcept : state_(seed) {}
 
   std::uint64_t next_u64() noexcept {
     std::uint64_t z = (state_ += 0x9e3779b97f4a7c15ULL);
@@ -479,7 +479,7 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
                                                        const RemoeTrustKlConfig& config,
                                                        const std::string& mode_name,
                                                        const Qwen4SimMetrics* baseline_ref = nullptr) {
-  detail::SplitMix64 rng(params.seed);
+  detail::RemoeSplitMix64 rng(params.seed);
 
   std::vector<std::vector<float>> base_prior(
       params.num_layers, std::vector<float>(params.num_experts, 0.0f));

@@ -36,14 +36,14 @@ const COOLDOWN_MAX_MS = 10 * 60_000;
 const RETRY_PAUSE_MS = 1500;
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'", '#x27': "'", '#x2F': '/' };
-const decode = text => String(text).replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (whole, key) => {
+const decode = text => String(text ?? '').replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (whole, key) => {
   if (key[0] === '#') {
     const code = key[1].toLowerCase() === 'x' ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
     return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : whole;
   }
   return ENTITIES[key.toLowerCase()] ?? whole;
 });
-const plain = html => decode(String(html).replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
+const plain = html => decode(String(html ?? '').replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
 
 /** DuckDuckGo wraps every result link in its own redirect; the real address is in `uddg`. */
 export function realUrl(href) {
@@ -52,7 +52,10 @@ export function realUrl(href) {
   try {
     const url = new URL(value, 'https://duckduckgo.com/');
     const target = url.searchParams.get('uddg');
-    if (target) return new URL(target).href;
+    if (target) {
+      const dest = new URL(target);
+      return /^https?:$/.test(dest.protocol) ? dest.href : null;
+    }
     if (url.hostname.endsWith('duckduckgo.com')) return null;      // an internal link, an ad or a "more results" link
     return /^https?:$/.test(url.protocol) ? url.href : null;
   } catch { return null; }
@@ -60,13 +63,14 @@ export function realUrl(href) {
 
 /** The result list of the HTML page. Tolerant: a result needs a link and a title; the snippet is optional. */
 export function parseHtmlResults(html) {
+  const src = String(html ?? '');
   const out = [];
-  const links = [...String(html).matchAll(/<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*>/gi)];
+  const links = [...src.matchAll(/<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*>/gi)];
   for (let i = 0; i < links.length; i++) {
     const open = links[i];
     const start = open.index + open[0].length;
-    const next = links[i + 1]?.index ?? html.length;
-    const chunk = html.slice(start, next);
+    const next = links[i + 1]?.index ?? src.length;
+    const chunk = src.slice(start, next);
     const close = chunk.indexOf('</a>');
     if (close < 0) continue;
     const href = /href="([^"]*)"/i.exec(open[0])?.[1];
@@ -74,8 +78,8 @@ export function parseHtmlResults(html) {
     const title = plain(chunk.slice(0, close));
     if (!url || !title) continue;
     // An ad is a result block whose own opening tag says so (the block that holds this link, not the one before it).
-    const block = html.lastIndexOf('<div class="result', open.index);
-    if (block >= 0 && /result--ad|result__ad/.test(html.slice(block, html.indexOf('>', block) + 1))) continue;
+    const block = src.lastIndexOf('<div class="result', open.index);
+    if (block >= 0 && /result--ad|result__ad/.test(src.slice(block, src.indexOf('>', block) + 1))) continue;
     const snippetMatch = /<(?:a|td|div)\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div)>/i.exec(chunk);
     const snippet = snippetMatch ? plain(snippetMatch[1]) : '';
     out.push({ url, title, ...(snippet ? { snippet } : {}) });
@@ -85,13 +89,14 @@ export function parseHtmlResults(html) {
 
 /** The result list of the lite page (a table), used when the HTML page gives nothing. */
 export function parseLiteResults(html) {
+  const src = String(html ?? '');
   const out = [];
-  const links = [...String(html).matchAll(/<a\b[^>]*class=['"][^'"]*\bresult-link\b[^'"]*['"][^>]*>/gi)];
+  const links = [...src.matchAll(/<a\b[^>]*class=['"][^'"]*\bresult-link\b[^'"]*['"][^>]*>/gi)];
   for (let i = 0; i < links.length; i++) {
     const open = links[i];
     const start = open.index + open[0].length;
-    const next = links[i + 1]?.index ?? html.length;
-    const chunk = html.slice(start, next);
+    const next = links[i + 1]?.index ?? src.length;
+    const chunk = src.slice(start, next);
     const close = chunk.indexOf('</a>');
     if (close < 0) continue;
     const href = /href=['"]([^'"]*)['"]/i.exec(open[0])?.[1];
@@ -113,8 +118,9 @@ function dedupe(rows) {
 /** DuckDuckGo asks a program to prove it is a person by serving a challenge page instead of results. */
 export function looksBlocked(status, html) {
   if (status === 202 || status === 403 || status === 418 || status === 429) return true;
-  return /anomaly-modal|anomaly\.js|unusual traffic|are you a (?:robot|human)|captcha|challenge-form/i.test(String(html).slice(0, 60000))
-    && !/class="[^"]*\bresult__a\b/.test(html);
+  const src = String(html ?? '');
+  return /anomaly-modal|anomaly\.js|unusual traffic|are you a (?:robot|human)|captcha|challenge-form/i.test(src.slice(0, 60000))
+    && !/class="[^"]*\bresult__a\b/.test(src);
 }
 
 
@@ -127,6 +133,16 @@ export const LIMITED_SENTENCE = 'Web search is limited right now. Try again in a
 /** What the tool answers: the sentence, then what the model should do (it must not keep searching). */
 export const BLOCKED_MESSAGE = `${LIMITED_SENTENCE} Do not retry this search: go on with what you know and tell the person, in one plain sentence, that web search was limited.`;
 export const UNREACHABLE_MESSAGE = 'The search could not reach the internet. Check the connection and try again. Do not retry this search now: go on with what you know and say that search was unavailable.';
+
+function sleepWithAbort(sleepFn, ms, signal) {
+  if (!signal) return sleepFn(ms);
+  if (signal.aborted) return Promise.reject(new SearchUnavailable('The search was cancelled.', 'WEB_ABORTED', { cause: signal.reason }));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new SearchUnavailable('The search was cancelled.', 'WEB_ABORTED', { cause: signal.reason }));
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve().then(() => sleepFn(ms)).then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
 
 /** One request at a time, spaced out with a little randomness, and at most PER_MINUTE a minute. */
 class Pacer {
@@ -142,9 +158,9 @@ class Pacer {
         const t = this.now();
         while (this.starts.length && t - this.starts[0] > 60_000) this.starts.shift();
         const wait = this.last ? Math.max(spacing - (t - this.last), this.starts.length >= this.perMinute ? 60_000 - (t - this.starts[0]) : 0) : 0;
-        if (wait <= 0) break;
+        if (!Number.isFinite(wait) || wait <= 0) break;
         if (wait > 30_000) throw new SearchUnavailable(LIMITED_SENTENCE, 'WEB_RATE_LIMITED');
-        await this.sleep(wait);
+        await sleepWithAbort(this.sleep, wait, signal);
       }
       this.last = this.now();
       this.starts.push(this.last);
@@ -154,10 +170,17 @@ class Pacer {
   }
 }
 
-const REFUSED = Symbol('refused');
-const retryAfterMs = res => {
-  const v = Number(res?.headers?.get?.('retry-after'));
-  return Number.isFinite(v) && v > 0 ? Math.min(v * 1000, COOLDOWN_MAX_MS) : 0;
+const retryAfterMs = (res, now) => {
+  const raw = res?.headers?.get?.('retry-after');
+  if (raw == null || raw === '') return 0;
+  const v = Number(raw);
+  if (Number.isFinite(v) && v > 0) return Math.min(v * 1000, COOLDOWN_MAX_MS);
+  const parsed = Date.parse(String(raw));
+  if (Number.isFinite(parsed)) {
+    const delta = parsed - now();
+    if (delta > 0) return Math.min(delta, COOLDOWN_MAX_MS);
+  }
+  return 0;
 };
 const serverError = status => status >= 500 && status < 600;
 const queryKey = query => query.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -165,7 +188,7 @@ const queryKey = query => query.toLowerCase().replace(/\s+/g, ' ').trim();
 /**
  * @param {{fetch?: typeof fetch, now?: () => number, sleep?: (ms: number) => Promise<void>, random?: () => number}} [deps]
  */
-export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)), random = Math.random } = {}) {
+export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, now = Date.now, sleep = ms => new Promise(r => { const t = setTimeout(r, ms); t.unref?.(); }), random = Math.random } = {}) {
   const cache = new Map();
 
   /** A source: its pacing, and what to do after it refuses. */
@@ -174,7 +197,7 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
   const bing = source('bing', 'Bing');
   const refuse = (s, res) => {
     s.strikes += 1; s.refusals += 1;
-    s.blockedUntil = now() + Math.max(retryAfterMs(res), Math.min(COOLDOWN_MS * 2 ** (s.strikes - 1), COOLDOWN_MAX_MS));
+    s.blockedUntil = now() + Math.max(retryAfterMs(res, now), Math.min(COOLDOWN_MS * 2 ** (s.strikes - 1), COOLDOWN_MAX_MS));
   };
   const accepted = s => { s.strikes = 0; s.blockedUntil = 0; };
 
@@ -185,9 +208,21 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
   });
 
   async function get(url, init, signal) {
-    const timeout = AbortSignal.timeout(15_000);
-    const res = await fetchImpl(url, { redirect: 'follow', ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    return { res, status: res.status, html: await res.text() };
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(signal.reason);
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(new Error('The search request timed out.')), 15_000);
+    timer.unref?.();
+    try {
+      const res = await fetchImpl(url, { redirect: 'follow', ...init, signal: controller.signal });
+      return { res, status: res.status, html: await res.text() };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   /** One page request with one retry after a pause for a timeout, a network error or a server error. Throws SearchUnavailable only for cancel. */
@@ -203,7 +238,7 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
         if (signal?.aborted) throw new SearchUnavailable('The search was cancelled.', 'WEB_ABORTED', { cause: error });
         failure = error;
       }
-      if (attempt === 0) await sleep(RETRY_PAUSE_MS + Math.floor(random() * 1000));
+      if (attempt === 0) await sleepWithAbort(sleep, RETRY_PAUSE_MS + Math.floor(random() * 1000), signal);
     }
     return { failure };
   }
@@ -240,12 +275,16 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
     /** What happened so far, for tests and for the status line in the app's log. */
     status: () => ({ duckduckgo: { strikes: ddg.strikes, refusals: ddg.refusals, blockedForMs: Math.max(0, ddg.blockedUntil - now()) }, bing: { strikes: bing.strikes, refusals: bing.refusals, blockedForMs: Math.max(0, bing.blockedUntil - now()) }, cached: cache.size }),
     async search(request, signal) {
-      const query = String(request.query ?? '').trim().slice(0, 400);
+      const query = String(request?.query ?? '').trim().slice(0, 400);
       if (!query) throw new SearchUnavailable('Type what to search for.', 'WEB_PROVIDER_ERROR');
       const key = queryKey(query);
-      const want = request.maxResults ?? 10;
+      const rawWant = Number(request?.maxResults);
+      const want = Number.isFinite(rawWant) ? Math.max(0, Math.min(50, Math.floor(rawWant))) : 10;
       const hit = cache.get(key);
-      if (hit && now() - hit.at < CACHE_MS) return { sources: hit.sources.slice(0, want), truncated: false };
+      if (hit) {
+        if (now() - hit.at < CACHE_MS) return { sources: hit.sources.slice(0, want), truncated: false };
+        cache.delete(key);
+      }
       let limited = false, unreachable = false;
       for (const [s, run] of [[ddg, searchDuckDuckGo], [bing, searchBing]]) {
         if (s.blockedUntil > now()) { limited = true; continue; }    // asked again too soon: that only extends a block
@@ -253,6 +292,7 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
         if (result.refused) { limited = true; continue; }
         if (result.failure) { unreachable = true; continue; }
         if (!result.sources.length) return { sources: [], truncated: false };      // a real search with no results is an answer, not an error
+        cache.delete(key);
         cache.set(key, { at: now(), sources: result.sources });
         if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value);
         return { sources: result.sources.slice(0, want), truncated: false };

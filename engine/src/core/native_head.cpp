@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -33,8 +34,76 @@ struct ScopedDev {
     ~ScopedDev() { if (switched) (void) cudaSetDevice(prev); }
 };
 
+struct UploadStream {
+    cudaStream_t s = nullptr;
+    UploadStream() {
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            s = nullptr;
+        }
+    }
+    ~UploadStream() {
+        if (s != nullptr) (void) cudaStreamDestroy(s);
+    }
+    cudaError_t sync() const {
+        return cudaStreamSynchronize(s);
+    }
+};
+
 void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+bool env_head_host() {
+    const char* s = std::getenv("STRATA_HEAD_HOST");
+    return s != nullptr && s[0] != '\0' && s[0] != '0';
+}
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+bool env_peer_head_split() {
+    const char* s = std::getenv("STRATA_PEER_HEAD_SPLIT");
+    return s != nullptr && std::atoi(s) != 0;
+}
+bool env_peer_no_p2p() {
+    const char* s = std::getenv("STRATA_PEER_NO_P2P");
+    return s != nullptr && std::atoi(s) != 0;
+}
+#endif
+bool env_q8_sm60() {
+    const char* s = std::getenv("STRATA_Q8_SM60");
+    return s != nullptr && s[0] != '\0' && s[0] != '0';
+}
+bool env_head_host_off() {
+    const char* s = std::getenv("STRATA_HEAD_HOST_OFF");
+    return s != nullptr && s[0] != '\0' && s[0] != '0';
+}
+bool env_embed_vram() {
+    const char* s = std::getenv("STRATA_EMBED_VRAM");
+    return s != nullptr && s[0] == '1';
+}
+
+bool current_device_spill_allowed() {
+    constexpr int kMaxCachedDevices = 32;
+    // 0 = uncached, 1 = disallowed, 2 = allowed
+    static std::atomic<int8_t> s_cache[kMaxCachedDevices]{};
+    int d = -1;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (d < kMaxCachedDevices) {
+        const int8_t cached = s_cache[d].load(std::memory_order_acquire);
+        if (cached != 0) return cached == 2;
+    }
+    cudaDeviceProp pr{};
+    if (cudaGetDeviceProperties(&pr, d) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool allowed = strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0);
+    if (d < kMaxCachedDevices) {
+        s_cache[d].store(allowed ? int8_t(2) : int8_t(1), std::memory_order_release);
+    }
+    return allowed;
 }
 }  // namespace
 
@@ -103,8 +172,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         return false;
     }
     try {
-        // The architecture is the metadata shard's; output.weight comes from whichever shard holds it (shard 2
-        // of Unsloth's UD-Q4_K_XL, whose shard 1 holds no tensor).  GgufModel refuses a duplicate across shards.
+        // The architecture is the metadata shard's; output.weight comes from whichever shard holds it.
         const strata::GgufModel model(shards);
         err = strata::check_engine_architecture(model.meta());
         if (!err.empty()) return false;
@@ -127,13 +195,11 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         void* host = nullptr;
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
-        const bool ask_host = std::getenv("STRATA_HEAD_HOST") != nullptr;
-#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
-        const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
-        const char* np = std::getenv("STRATA_PEER_NO_P2P");
-        if (sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
-            !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && std::getenv("STRATA_Q8_SM60") != nullptr) &&
-            n_out >= 2 && !(np != nullptr && std::atoi(np) != 0)) {
+        const bool ask_host = env_head_host();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+        if (env_peer_head_split() && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+            !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && env_q8_sm60()) &&
+            n_out >= 2 && !env_peer_no_p2p()) {
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
             cudaDeviceCanAccessPeer(&p10, peer_device, dev0);
@@ -215,24 +281,23 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 #else
         (void) peer_device;
 #endif
-        // SHORT OF VRAM: the head in mapped pinned host memory.  The head (about 0.4 GiB) is the one buffer a card that holds its sessions and weights but not this can
-        // spill whole; every logits row then reads it over PCIe (about 18 ms per row at 28 GB/s), so decode is slower, but the start works.  Taken only when the
-        // allocation in VRAM fails (or STRATA_HEAD_HOST=1 asks for it); the GEMV kernels read the same pointer either way.  Q5_K and the plain MMVQ types: the
-        // repacked Q6_K / SM60 layouts rewrite the weights in place and stay in VRAM.
+        // SHORT OF VRAM: the head in mapped pinned host memory. Taken only when the allocation in VRAM fails
+        // (or STRATA_HEAD_HOST=1 asks for it); the GEMV kernels read the same pointer either way.
         cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
-        bool discrete = false;
-        { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&pr, d) == cudaSuccess) discrete = strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0); else (void) cudaGetLastError(); }
-        if (status != cudaSuccess && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && !strata::kernels::native_q6_k_packed_enabled()) {
+        const bool discrete = current_device_spill_allowed();
+        if (status != cudaSuccess && discrete && !env_head_host_off() && !strata::kernels::native_q6_k_packed_enabled()) {
             (void) cudaGetLastError();
             void* hp = nullptr;
             void* dp = nullptr;
-            if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+            if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
                 std::memcpy(hp, gguf.tensor_data(*tensor), bytes);
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
                 std::fprintf(stderr, "strata generate: short of GPU memory: the output head (%llu MiB) stays in pinned host memory and is read over PCIe for every logits row: "
-                                     "decode is slower%s", (unsigned long long) (bytes >> 20), "\n");
+                                     "decode is slower\n", (unsigned long long) (bytes >> 20));
             } else {
                 if (hp) cudaFreeHost(hp);
                 (void) cudaGetLastError();
@@ -240,9 +305,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
-        strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
-        if (status == cudaSuccess && host == nullptr)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+        if (status == cudaSuccess && host == nullptr) {
+            strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+            UploadStream up;
+            status = cudaMemcpyAsync(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice, up.s);
+            if (status == cudaSuccess) status = up.sync();
+        }
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
@@ -285,7 +353,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                                 host_ != nullptr ? "held in mapped pinned host memory (short of VRAM or STRATA_HEAD_HOST)" : "held in VRAM",
                                 std::string("type ") + strata::ggml_type_name((uint32_t) type_) +
                                     (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() ? ", repacked (STRATA_Q6_PACKED)" : "") +
-                                    (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr ? ", repacked (STRATA_Q8_SM60)" : ""));
+                                    (type_ == 8 && env_q8_sm60() ? ", repacked (STRATA_Q8_SM60)" : ""));
         }
         return true;
     } catch (const std::exception& error) {
@@ -295,9 +363,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked/split stays in VRAM)
+    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && env_q8_sm60())) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
-    { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
+    if (!current_device_spill_allowed()) return false;   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
     void* dp = nullptr;
     if (cudaHostAlloc(&hp, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -305,7 +373,10 @@ bool NativeHead::to_host(std::string& err) {
         err = "native head: no pinned host memory for the head";
         return false;
     }
-    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || cudaMemcpy(hp, weights_, bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    UploadStream up;
+    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess ||
+        cudaMemcpyAsync(hp, weights_, bytes_, cudaMemcpyDeviceToHost, up.s) != cudaSuccess ||
+        up.sync() != cudaSuccess) {
         (void) cudaGetLastError();
         cudaFreeHost(hp);
         err = "native head: the head could not be moved to host memory";
@@ -368,18 +439,24 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
         return false;
     }
     const size_t rb = row_bytes();
-    std::vector<int32_t> id0, id1;
-    std::vector<int64_t> pos0, pos1;
-    id0.reserve((size_t) n_rows);
-    id1.reserve((size_t) n_rows);
-    pos0.reserve((size_t) n_rows);
-    pos1.reserve((size_t) n_rows);
+    size_t n0 = 0;
     for (int64_t i = 0; i < n_rows; ++i) {
         const int32_t id = vocab_host[i];
         if (id < 0 || id >= n_out_) {
             err = "native head gather_rows: vocabulary id out of range";
             return false;
         }
+        if (id < split_rows0_) ++n0;
+    }
+    const size_t n1 = (size_t) n_rows - n0;
+    std::vector<int32_t> id0, id1;
+    std::vector<int64_t> pos0, pos1;
+    id0.reserve(n0);
+    pos0.reserve(n0);
+    id1.reserve(n1);
+    pos1.reserve(n1);
+    for (int64_t i = 0; i < n_rows; ++i) {
+        const int32_t id = vocab_host[i];
         if (id < split_rows0_) {
             id0.push_back(id);
             pos0.push_back(i);
@@ -388,44 +465,53 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
             pos1.push_back(i);
         }
     }
-    auto gather_half = [&](int dev, const void* wsrc, const std::vector<int32_t>& ids, const std::vector<int64_t>& pos,
-                           std::vector<uint8_t>& h_dst) -> bool {
+    const bool both_halves = (n0 > 0 && n1 > 0);
+    std::vector<uint8_t> h_dst((size_t) n_rows * rb);
+    std::vector<uint8_t> h_tmp;
+    if (both_halves) h_tmp.resize(std::max(n0, n1) * rb);
+    auto gather_half = [&](int dev, const void* wsrc, const std::vector<int32_t>& ids,
+                           const std::vector<int64_t>& pos) -> bool {
         if (ids.empty()) return true;
         ScopedDev on_dev(dev);
-        int32_t* dv = nullptr;
-        uint8_t* tmp = nullptr;
+        UploadStream up;
         const size_t bytes = ids.size() * rb;
-        if (cudaMalloc((void**) &dv, ids.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &tmp, bytes) != cudaSuccess) {
-            if (dv) cudaFree(dv);
-            if (tmp) cudaFree(tmp);
+        const size_t tmp_aligned = (bytes + 15u) & ~size_t(15u);
+        uint8_t* dev_buf = nullptr;
+        if (cudaMalloc((void**) &dev_buf, tmp_aligned + ids.size() * sizeof(int32_t)) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "native head gather_rows: device temporary allocation failed";
             return false;
         }
-        std::vector<uint8_t> h_tmp(bytes);
-        const bool ok = cudaMemcpy(dv, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+        uint8_t* const tmp = dev_buf;
+        int32_t* const dv = reinterpret_cast<int32_t*>(dev_buf + tmp_aligned);
+        uint8_t* const copy_dst = both_halves ? h_tmp.data() : h_dst.data();
+        bool ok = cudaMemcpyAsync(dv, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, up.s) == cudaSuccess;
         if (ok) {
-            strata::kernels::gather_rows((const uint8_t*) wsrc, (int64_t) rb, dv, (int64_t) ids.size(), tmp, nullptr);
+            strata::kernels::gather_rows((const uint8_t*) wsrc, (int64_t) rb, dv, (int64_t) ids.size(), tmp, up.s);
+            ok = cudaGetLastError() == cudaSuccess;
         }
-        const bool ok2 = ok && cudaDeviceSynchronize() == cudaSuccess &&
-                           cudaMemcpy(h_tmp.data(), tmp, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
-        cudaFree(dv);
-        cudaFree(tmp);
+        const bool ok2 = ok &&
+                         cudaMemcpyAsync(copy_dst, tmp, bytes, cudaMemcpyDeviceToHost, up.s) == cudaSuccess &&
+                         up.sync() == cudaSuccess;
+        if (!ok2) (void) up.sync();
+        cudaFree(dev_buf);
         if (!ok2) {
             (void) cudaGetLastError();
             err = "native head gather_rows: device gather failed";
             return false;
         }
-        for (size_t k = 0; k < ids.size(); ++k)
-            std::memcpy(h_dst.data() + (size_t) pos[k] * rb, h_tmp.data() + k * rb, rb);
+        if (both_halves) {
+            for (size_t k = 0; k < ids.size(); ++k)
+                std::memcpy(h_dst.data() + (size_t) pos[k] * rb, h_tmp.data() + k * rb, rb);
+        }
         return true;
     };
-    std::vector<uint8_t> h_dst((size_t) n_rows * rb);
-    if (!gather_half(device_, weights_, id0, pos0, h_dst)) return false;
-    if (!gather_half(peer_device_, peer_weights_, id1, pos1, h_dst)) return false;
+    if (!gather_half(device_, weights_, id0, pos0)) return false;
+    if (!gather_half(peer_device_, peer_weights_, id1, pos1)) return false;
     ScopedDev on_dst(dst_dev);
-    if (cudaMemcpy(dst, h_dst.data(), (size_t) n_rows * rb, cudaMemcpyHostToDevice) != cudaSuccess) {
+    UploadStream up;
+    if (cudaMemcpyAsync(dst, h_dst.data(), (size_t) n_rows * rb, cudaMemcpyHostToDevice, up.s) != cudaSuccess ||
+        up.sync() != cudaSuccess) {
         (void) cudaGetLastError();
         err = "native head gather_rows: destination upload failed";
         return false;
@@ -539,28 +625,31 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             return false;
         }
         strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);   // copied out of the mapping below
-        // STRATA_EMBED_VRAM=1: the table in the current device's VRAM instead of mapped host memory. The same
-        // bytes, read by the same gather kernels through dev_ (bitwise the same rows); what changes is where a
-        // prompt's scattered row reads go: over a PCIe Gen2 x4 link they cost more than the table's size in VRAM
-        // is worth. Taken only with the table plus 512 MiB free; otherwise, or when the upload fails, the mapped
-        // placement below is used as before (and the fallback is said).
-        if (const char* ev = std::getenv("STRATA_EMBED_VRAM"); ev != nullptr && ev[0] == '1') {
+        auto upload_vram = [&](void*& out_dev) -> bool {
+            if (cudaMalloc(&out_dev, bytes_) != cudaSuccess) return false;
+            UploadStream up;
+            if (cudaMemcpyAsync(out_dev, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice, up.s) == cudaSuccess &&
+                up.sync() == cudaSuccess) {
+                return true;
+            }
+            (void) cudaFree(out_dev);
+            out_dev = nullptr;
+            return false;
+        };
+        // STRATA_EMBED_VRAM=1: place the table in VRAM instead of mapped host memory when >= bytes + 512 MiB free.
+        if (env_embed_vram()) {
             size_t free_b = 0, total_b = 0;
             const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
             void* d = nullptr;
-            if (have_free && (uint64_t) free_b > bytes_ + ((uint64_t) 512 << 20) &&
-                cudaMalloc(&d, bytes_) == cudaSuccess) {
-                if (cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) == cudaSuccess) {
-                    std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1: %llu MiB placed in VRAM "
-                                         "(%llu MiB were free)\n",
-                                 (unsigned long long) (bytes_ >> 20), (unsigned long long) (free_b >> 20));
-                    dev_ = d;   // host_ stays null: the destructor frees dev_
-                    type_ = (int) t->type;
-                    n_embd_ = n_embd;
-                    n_vocab_ = n_vocab;
-                    return true;
-                }
-                (void) cudaFree(d);
+            if (have_free && (uint64_t) free_b > bytes_ + ((uint64_t) 512 << 20) && upload_vram(d)) {
+                std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1: %llu MiB placed in VRAM "
+                                     "(%llu MiB were free)\n",
+                             (unsigned long long) (bytes_ >> 20), (unsigned long long) (free_b >> 20));
+                dev_ = d;   // host_ stays null: the destructor frees dev_
+                type_ = (int) t->type;
+                n_embd_ = n_embd;
+                n_vocab_ = n_vocab;
+                return true;
             }
             (void) cudaGetLastError();
             std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1 not taken (%llu MiB free, the table "
@@ -569,16 +658,11 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         }
         cudaError_t host_err = cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable);
         if (host_err != cudaSuccess) {
-            // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
-            // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
-            // instead: it costs its size there and reads faster than over PCIe.
-            cudaGetLastError();
+            (void) cudaGetLastError();
             host_ = nullptr;
             void* d = nullptr;
-            if (cudaMalloc(&d, bytes_) != cudaSuccess ||
-                cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
-                if (d) cudaFree(d);
-                cudaGetLastError();
+            if (!upload_vram(d)) {
+                (void) cudaGetLastError();
                 err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB: " +
                       cudaGetErrorString(host_err) + ", nor place it in VRAM";
                 return false;
@@ -590,17 +674,12 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             std::memcpy(host_, gguf.tensor_data(*t), bytes_);
             void* d = nullptr;
 #if defined(STRATA_USE_HIP)
-            // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
-            // one, it is the host address itself - unified addressing; kernels read it correctly there, a
-            // device-to-device copy into it does not land: tests/hip/mapped_alias). The table is only gathered from,
-            // so without an alias it goes into VRAM like the unpinnable case above, instead of failing the start.
+            // #325: the Windows HIP stack can refuse the device alias of a mapped allocation; fall back cleanly to VRAM.
             if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess || d == nullptr) {
-                cudaGetLastError();
+                (void) cudaGetLastError();
                 d = nullptr;
-                if (cudaMalloc(&d, bytes_) != cudaSuccess ||
-                    cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    if (d) cudaFree(d);
-                    cudaGetLastError();
+                if (!upload_vram(d)) {
+                    (void) cudaGetLastError();
                     err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";
                     return false;
                 }
@@ -610,6 +689,9 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             }
 #else
             if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaFreeHost(host_);
+                host_ = nullptr;
                 err = "native embedding: no device alias for the mapped table";
                 return false;
             }

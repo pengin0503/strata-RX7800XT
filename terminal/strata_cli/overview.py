@@ -12,6 +12,7 @@ last request's; the speed is the live rate while generating, else the last reque
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -53,7 +54,13 @@ def _series(history: dict, key: str, scale: float = 1.0) -> list[float | None]:
     raw = history.get(key) if isinstance(history, dict) else None
     if not isinstance(raw, list):
         return []
-    return [(None if _num(x) is None else _num(x) / scale) for x in raw[-60:]]
+    if not scale or not math.isfinite(scale):
+        scale = 1.0
+    out: list[float | None] = []
+    for x in raw[-60:]:
+        n = _num(x)
+        out.append(None if n is None else n / scale)
+    return out
 
 
 def request_speed(r: dict) -> float | None:
@@ -77,7 +84,8 @@ def _cards(hw: dict, static: dict) -> list[dict]:
     """Each graphics card's own readings when the server lists two or more (hardware.gpus); [] for one card or none: the Overview then
     draws exactly what it always drew."""
     raw = hw.get("gpus") if isinstance(hw.get("gpus"), list) else []
-    cards = [{"index": c.get("index"), "name": c.get("name"), "util": _num(c.get("util")), "mem_used": _gib(c.get("mem_used")),
+    cards = [{"index": c.get("index"), "name": c.get("name"), "vendor": c.get("vendor"), "backend": c.get("backend"),
+              "util": _num(c.get("util")), "mem_used": _gib(c.get("mem_used")),
               "mem_total": _gib(c.get("mem_total")), "temp": _num(c.get("temp")), "power": _num(c.get("power")),
               "power_limit": _num(c.get("power_limit")),
               # each card trains its own PCIe link, and can be capped below what the card itself can do: the tile shows
@@ -193,8 +201,11 @@ def build(metrics: dict | None) -> dict | None:
         # A link is not a total.  The tile shows the link of the ONE card whose link carries the least (the server's own rule,
         # serve/telemetry.py pcie_bottleneck: lane rate x width, every field from that card, never a link made of two cards' numbers;
         # a card with no reading never wins); the Cards strip under it names every card's own.
-        from serve.telemetry import pcie_bottleneck
-        slow = pcie_bottleneck([(c["index"], c) for c in cards])
+        try:
+            from serve.telemetry import pcie_bottleneck
+            slow = pcie_bottleneck([(c["index"], c) for c in cards])
+        except Exception:  # noqa: BLE001 - standalone CLI or heterogeneous card missing telemetry never crashes Overview
+            slow = None
         if slow is not None:
             g["pcie_gen"] = slow["gen"] if slow["gen"] is not None else slow["gen_max"]
             g["pcie_gen_max"] = slow["gen_max"]
@@ -207,13 +218,16 @@ def build(metrics: dict | None) -> dict | None:
 def solid_spark(values: list, width: int, lo: float | None, hi: float | None) -> Text:
     """The classic console's sparkline (glyphs="solid"): only solid blocks, no dithered shades (ClearType fringes those with colour):
     a thin dim ▄ for the lowest quarter, ▄ for the middle, █ for the top."""
-    vals = values[-width:]
+    if width <= 0:
+        return Text("")
+    vals = [_num(v) for v in values[-width:]]
     present = [v for v in vals if v is not None]
     if not present:
         return Text(" " * width)
     out = Text(" " * (width - len(vals)))
-    low = min(present) if lo is None else lo
-    high = max(present) if hi is None else hi
+    lo_n, hi_n = _num(lo), _num(hi)
+    low = min(present) if lo_n is None else lo_n
+    high = max(present) if hi_n is None else hi_n
     if high - low < 1e-9:
         high = low + 1.0
     for v in vals:
@@ -235,13 +249,16 @@ def spark(values: list[float | None], width: int, glyphs: str, lo: float | None 
     solid blocks (a Text) in the classic console's solid look."""
     if glyphs == "solid":
         return solid_spark(values, width, lo, hi)
+    if width <= 0:
+        return ""
     ramp = ".:-=+*#@" if glyphs == "ascii" else "▁▂▃▄▅▆▇█"
-    vals = values[-width:]
+    vals = [_num(v) for v in values[-width:]]
     present = [v for v in vals if v is not None]
     if not present:
         return " " * width
-    low = min(present) if lo is None else lo
-    high = max(present) if hi is None else hi
+    lo_n, hi_n = _num(lo), _num(hi)
+    low = min(present) if lo_n is None else lo_n
+    high = max(present) if hi_n is None else hi_n
     if high - low < 1e-9:
         high = low + 1.0
     cells = []
@@ -255,6 +272,9 @@ def spark(values: list[float | None], width: int, glyphs: str, lo: float | None 
 
 def bar(frac: float | None, width: int, glyphs: str, color: str, empty: str = GREY) -> Text:
     t = Text(no_wrap=True)
+    if width <= 0:
+        return t
+    frac = _num(frac)
     if glyphs == "solid":                       # solid █ and a thin ▄ track: no dithered shades in the classic console
         n = 0 if frac is None else int(round(max(0.0, min(1.0, frac)) * width))
         t.append("█" * n, style=color)
@@ -271,25 +291,28 @@ def bar(frac: float | None, width: int, glyphs: str, color: str, empty: str = GR
 
 
 def fmt(v: float | None, digits: int = 0, unit: str = "") -> str:
-    if v is None:
+    n = _num(v)
+    if n is None:
         return "--"
-    return f"{v:,.{digits}f}{unit}"
+    return f"{n:,.{digits}f}{unit}"
 
 
 def tokens(v: float | None) -> str:
-    return "--" if v is None else f"{v:,.0f}"
+    n = _num(v)
+    return "--" if n is None else f"{n:,.0f}"
 
 
 def k(v: float | None) -> str:
-    if v is None:
+    n = _num(v)
+    if n is None:
         return "--"
-    return f"{v / 1024:.0f}K" if v >= 1024 else f"{v:.0f}"
+    return f"{n / 1024:.0f}K" if n >= 1024 else f"{n:.0f}"
 
 
 def _tile(title: str, big: str, sub, series: str, width: int, *, accent: str, box_style, big_style: str = "bold") -> Panel:
     if isinstance(sub, (list, tuple)):          # 0217 item 11: the words that fit the tile (the longest first); a cut word ("64 experts cac", "memory is shar") is never shown
-        room = width - 4
-        sub = next((s for s in sub if len(s) <= room), str(sub[-1])[:room])
+        room = max(0, width - 4)
+        sub = next((s for s in sub if len(s) <= room), str(sub[-1])[:room]) if sub else ""
     body = Text(no_wrap=True, overflow="crop")
     body.append(big + "\n", style=big_style)
     body.append(sub + "\n", style="dim")
@@ -309,8 +332,10 @@ def _cards_strip(cards: list[dict], glyphs: str, accent: str, ascii_mode: bool, 
     t = Text(no_wrap=True, overflow="crop")
     t.append("Cards" + chr(10), style=f"bold {accent}")
     shown = cards[:4]
+    if not shown:
+        return t
     names = [short_gpu(c.get("name")) for c in shown]
-    pad = min(16, max(len(n) for n in names))
+    pad = min(16, max((len(n) for n in names), default=1))
     heads, tails = [], []
     for c, name in zip(shown, names):                          # the line's two text runs, the bar goes between them
         util, used, total = c["util"], c["mem_used"], c["mem_total"]
@@ -324,11 +349,11 @@ def _cards_strip(cards: list[dict], glyphs: str, accent: str, ascii_mode: bool, 
     # the strip's line is cropped, never wrapped, so a link too long for the terminal gets cut mid-word ("Gen5 x8 o"):
     # the column steps down a number at a time - the ceiling, then the generation, then nothing - so whatever is left
     # fits whole.  Read on this machine at 110, at 78 (an 80-column terminal less the shell's padding) and narrower.
-    room = width - max(len(h) + 10 + len(x) for h, x in zip(heads, tails)) - 2              # 10: the load bar
+    room = width - max((len(h) + 10 + len(x) for h, x in zip(heads, tails)), default=0) - 2 # 10: the load bar
     for form in ({"gap": False}, {"gap": False, "show_gen": False}, None):
         if not col or col <= room:
             break
-        links = [card_link(c, **form) if form is not None else "" for c in shown]
+        links = ["" if shares_memory(c.get("name")) else (card_link(c, **form) if form is not None else "") for c in shown]
         col = max((len(x) for x in links), default=0)
     for c, name, head, tail, link in zip(shown, names, heads, tails, links):
         t.append(head)
@@ -429,13 +454,13 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     ncards = len(cards)
     tile_w = max(18, (min(width, 110) - 3) // 4)
     inner = tile_w - 4
-    unified = shares_memory(g.get("name"))                 # T19: no card of its own: no VRAM figure and no PCIe link to show
+    unified = (all(shares_memory(c.get("name")) for c in cards) if ncards else shares_memory(g.get("name")))   # T19: only when every card shares memory (heterogeneous iGPU+dGPU keeps VRAM & PCIe)
     spd, spd_note, spd_hist = model["speed"]
     util_scale = dict(lo=0, hi=100)
     tiles1 = [
         _tile("Speed", f"{fmt(spd, 1)} tok/s" if spd is not None else "-- tok/s", spd_note, spark(spd_hist, inner, glyphs), tile_w, accent=accent, box_style=box_style),
         _tile("GPU load", f"{fmt(g['util'])} %", (f"busiest of {ncards} cards", "busiest card") if ncards else
-              short_gpu(g["name"]) if g["count"] in (None, 1) else f"{short_gpu(g['name'])} +{int(g['count']) - 1}",
+              short_gpu(g["name"]) if (g["count"] is None or g["count"] <= 1) else f"{short_gpu(g['name'])} +{int(g['count']) - 1}",
               spark(g["util_hist"], inner, glyphs, **util_scale), tile_w, accent=accent, box_style=box_style),
         (_tile("Memory", f"{fmt(model['ram'][0], 1)} / {fmt(model['ram'][1], 0)} GB", ("shared with graphics", "shared memory"), spark([], inner, glyphs, lo=0),
                tile_w, accent=accent, box_style=box_style) if unified and g["vram_total"] is None else
@@ -489,11 +514,11 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
 
     # ---- bars and requests
     left_w = max(32, min(width, 110) * 2 // 5)
-    used_ctx = (ctx_used / ctx_max) if ctx_used is not None and ctx_max else None
+    used_ctx = (ctx_used / ctx_max) if ctx_used is not None and ctx_max and ctx_max > 0 else None
     e = model["experts"]
-    e_frac = (e["slots"] / e["total"]) if e["slots"] is not None and e["total"] else None
+    e_frac = (e["slots"] / e["total"]) if e["slots"] is not None and e["total"] and e["total"] > 0 else None
     ram_used, ram_total = model["ram"]
-    ram_frac = (ram_used / ram_total) if ram_used is not None and ram_total else None
+    ram_frac = (ram_used / ram_total) if ram_used is not None and ram_total and ram_total > 0 else None
     lines: list[Text] = []
     t = Text(no_wrap=True, overflow="crop")
     t.append("Context fill  ", style=f"bold {accent}")
@@ -519,7 +544,10 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     strip_rows = (1 + min(ncards, 4) + (1 if ncards > 4 else 0) + 1) if ncards else 0
     show = max(2, min(6, height - 20 - strip_rows))
     for r in model["recent"][:show]:
-        stamp = time.strftime("%H:%M:%S", time.localtime(r["time"])) if r["time"] else "--"
+        try:
+            stamp = time.strftime("%H:%M:%S", time.localtime(r["time"])) if r["time"] else "--"
+        except (OSError, OverflowError, ValueError):
+            stamp = "--"
         cells = [stamp, Text(r["state"], style=plain(accent) if r["state"] == "Done" else plain(RED if r["state"] == "Error" else AMBER)),
                  tokens(r["prompt"]), tokens(r["reused"]), tokens(r["output"]), fmt(r["tps"], 1), fmt(r["duration"], 1, " s")]
         if narrow:

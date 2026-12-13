@@ -56,7 +56,7 @@ def _path(name: str) -> Path:
 
 
 def _bytes(profile: dict) -> bytes:
-    return (json.dumps(profile, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    return (json.dumps(profile, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
 
 
 def _revision(data: bytes) -> str:
@@ -126,7 +126,7 @@ def validate_profile(value: object, *, expected_name: str | None = None) -> dict
     if expected_name is not None and name != expected_name:
         raise ProfileError("profile ID does not match its filename")
     source = value["source_config"]
-    if not isinstance(source, str) or not Path(source).is_absolute():
+    if not isinstance(source, str) or "\x00" in source or not Path(source).is_absolute():
         raise ProfileError("source_config must be an absolute path")
     validate_overrides(value["overrides"])
     return value
@@ -230,8 +230,10 @@ def _lock(name: str):
 
 def _atomic(path: Path, data: bytes) -> None:
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".tmp", dir=path.parent)
+    fd_owned = True
     try:
         with os.fdopen(fd, "wb") as stream:
+            fd_owned = False
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -247,8 +249,16 @@ def _atomic(path: Path, data: bytes) -> None:
                 # Replacement already succeeded; do not report a failed save after it changed the profile.
                 pass
     finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if os.path.exists(temp_name):
-            os.unlink(temp_name)
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
 
 
 def create(name: str, source_config: str) -> tuple[dict, str]:
@@ -293,8 +303,11 @@ def save(name: str, proposed: dict, *, expected_revision: str,
         if expected_source_sha256 is not None:
             if not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256):
                 raise ProfileError("source digest must be a lowercase SHA-256")
+            source_path = Path(proposed["source_config"])
             try:
-                source = Path(proposed["source_config"]).read_bytes()
+                if source_path.stat().st_size > 1024 * 1024:
+                    raise ProfileError("run config changed after review; retry", 6)
+                source = source_path.read_bytes()
             except OSError:
                 raise ProfileError("run config changed after review; retry", 6) from None
             if len(source) > 1024 * 1024 or hashlib.sha256(source).hexdigest() != expected_source_sha256:
@@ -333,8 +346,14 @@ def history(name: str) -> list[dict]:
     entries = []
     if directory.exists():
         for path in directory.glob("*.json"):
-            if re.fullmatch(r"[0-9a-f]{16}", path.stem) and path.is_file() and not path.is_symlink():
-                entries.append({"revision": path.stem, "saved_at": path.stat().st_mtime})
+            if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
+                continue
+            try:
+                details = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(details.st_mode):
+                entries.append({"revision": path.stem, "saved_at": details.st_mtime})
     _, current = load(name)
     return [{"revision": current, "current": True},
             *sorted((item for item in entries if item["revision"] != current),
@@ -348,12 +367,15 @@ def rollback(name: str, target_revision: str) -> tuple[dict, str, str]:
     _, current_revision = load(name)
     path = profile_dir() / ".history" / name / f"{target_revision}.json"
     try:
-        if not stat.S_ISREG(path.lstat().st_mode):
+        details = path.lstat()
+        if not stat.S_ISREG(details.st_mode):
             raise ProfileError("profile history must be a regular file", 5)
+        if details.st_size > 1024 * 1024:
+            raise ProfileError("profile history is larger than 1 MiB", 5)
         data = path.read_bytes()
         if _revision(data) != target_revision:
             raise ProfileError("profile history content does not match its revision", 5)
-        target = validate_profile(json.loads(data.decode("utf-8")), expected_name=name)
+        target = validate_profile(json.loads(data.decode("utf-8-sig")), expected_name=name)
     except FileNotFoundError:
         raise ProfileError(f"profile revision {target_revision} was not found", 5) from None
     except (OSError, UnicodeError, ValueError) as exc:
@@ -373,16 +395,28 @@ def edit(name: str) -> tuple[dict, str, str]:
     if not command:
         raise ProfileError("VISUAL or EDITOR is empty")
     fd, temp_name = tempfile.mkstemp(prefix=f".{name}-edit-", suffix=".json", dir=profile_dir())
+    fd_owned = True
     keep_draft = False
     try:
         with os.fdopen(fd, "wb") as stream:
+            fd_owned = False
             stream.write(_bytes(current))
-        result = subprocess.run([*command, temp_name], check=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            result = subprocess.run([*command, temp_name], check=False)
+        except OSError as exc:
+            keep_draft = True
+            raise ProfileError(f"cannot start editor ({type(exc).__name__}); draft kept at {temp_name}", 6) from None
         if result.returncode:
             keep_draft = True
             raise ProfileError(f"editor exited with status {result.returncode}; draft kept at {temp_name}", 6)
         try:
-            proposed = json.loads(Path(temp_name).read_text(encoding="utf-8-sig"))
+            draft_path = Path(temp_name)
+            details = draft_path.lstat()
+            if not stat.S_ISREG(details.st_mode) or details.st_size > 1024 * 1024:
+                raise ValueError("edited profile is invalid or larger than 1 MiB")
+            proposed = json.loads(draft_path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
             keep_draft = True
             raise ProfileError(f"edited profile is not valid JSON ({type(exc).__name__}); draft kept at {temp_name}") from None
@@ -393,8 +427,16 @@ def edit(name: str) -> tuple[dict, str, str]:
             raise ProfileError(f"{exc}; draft kept at {temp_name}", exc.exit_code) from None
         return saved, revision, new_revision
     finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if not keep_draft:
-            Path(temp_name).unlink(missing_ok=True)
+            try:
+                Path(temp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def resolve(ref: str) -> tuple[Path, dict | None, str | None]:

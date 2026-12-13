@@ -127,7 +127,7 @@ def http_json(method: str, host: str, port: int, path: str, body=None, cookie: s
     headers = {}
     data = None
     if body is not None:
-        data = json.dumps(body).encode()
+        data = json.dumps(body).encode("utf-8")
         headers["content-type"] = "application/json"
     if cookie:
         headers["cookie"] = cookie
@@ -219,51 +219,57 @@ class ApprovalAnswerer:
 
     def close(self) -> None:
         sock = self._sock
-        if sock is None:
-            return
-        try:
-            self._send_frame(0x8, b"")       # close
-        except Exception:                    # noqa: BLE001 - the peer is going away either way
-            pass
-        self._sock = None
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        sock.close()
+        if sock is not None:
+            try:
+                self._send_frame(0x8, b"")   # close
+            except Exception:                # noqa: BLE001 - the peer is going away either way
+                pass
+            self._sock = None
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
 
     # -- WebSocket carrier -------------------------------------------------------------------------
 
     def _connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=15)
-        sock.settimeout(30)
-        key = base64.b64encode(os.urandom(16)).decode()
-        handshake = (
-            f"GET {REMOTE_STREAM_MUX_PATH} HTTP/1.1\r\n"
-            f"Host: {self.host}:{self.port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n"
-            # The operator credential from the launch URL: the same cookie the RPC calls use, and
-            # the only thing that makes this a peer rather than an anonymous socket.
-            f"Cookie: {self.cookie}\r\n\r\n"
-        )
-        sock.sendall(handshake.encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = sock.recv(4096)
-            if not chunk:
-                raise FlowError("the event stream socket closed during the WebSocket handshake")
-            head += chunk
-        header, self._buffer = head.split(b"\r\n\r\n", 1)
-        status = header.split(b"\r\n", 1)[0].decode("latin-1")
-        if " 101 " not in status:
-            raise FlowError(f"the event stream upgrade was refused: {status!r}")
-        # The stream is idle between events, so a read deadline would end the peer during a quiet
-        # stretch and silently turn A03 back into A04. Blocking reads are released by close().
-        sock.settimeout(None)
-        self._sock = sock
+        try:
+            sock.settimeout(30)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            handshake = (
+                f"GET {REMOTE_STREAM_MUX_PATH} HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                # The operator credential from the launch URL: the same cookie the RPC calls use, and
+                # the only thing that makes this a peer rather than an anonymous socket.
+                f"Cookie: {self.cookie}\r\n\r\n"
+            )
+            sock.sendall(handshake.encode("utf-8"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise FlowError("the event stream socket closed during the WebSocket handshake")
+                head += chunk
+            header, self._buffer = head.split(b"\r\n\r\n", 1)
+            status = header.split(b"\r\n", 1)[0].decode("latin-1")
+            if " 101 " not in status:
+                raise FlowError(f"the event stream upgrade was refused: {status!r}")
+            # The stream is idle between events, so a read deadline would end the peer during a quiet
+            # stretch and silently turn A03 back into A04. Blocking reads are released by close().
+            sock.settimeout(None)
+            self._sock = sock
+        except BaseException:
+            sock.close()
+            raise
 
     def _read_exactly(self, count: int) -> bytes:
         while len(self._buffer) < count:
@@ -288,7 +294,7 @@ class ApprovalAnswerer:
         self._sock.sendall(header + mask + masked)
 
     def _send_text(self, text: str) -> None:
-        self._send_frame(0x1, text.encode())
+        self._send_frame(0x1, text.encode("utf-8"))
 
     def _read_frame(self) -> tuple[int, bytes]:
         first, second = self._read_exactly(2)
@@ -397,8 +403,18 @@ def write_profile(port: int, tmp: Path) -> Path:
         raise FlowError(f"{PROFILE_PATCH} no longer names http://127.0.0.1:8095/v1; the substitution "
                         "below would silently do nothing")
     patched = tmp / "cordis.patch.yml"
-    patched.write_text(text.replace("http://127.0.0.1:8095/v1", f"http://127.0.0.1:{port}/v1"),
-                       encoding="utf-8")
+    content = text.replace("http://127.0.0.1:8095/v1", f"http://127.0.0.1:{port}/v1")
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".yml", dir=str(tmp))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_name, patched)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return patched
 
 
@@ -415,12 +431,25 @@ def start_worker(scripts: list[str], port: int, log_path: Path,
         argv += ["--script-delay", str(delay_s)]
     for script in scripts:
         argv += ["--script", script]
-    handle = log_path.open("wb")
-    return subprocess.Popen(argv, cwd=str(STRATA), stdout=handle, stderr=subprocess.STDOUT)
+    with log_path.open("wb") as handle:
+        return subprocess.Popen(argv, cwd=str(STRATA), stdout=handle, stderr=subprocess.STDOUT)
+
+
+def _stop_process(proc: subprocess.Popen, timeout: float = 20.0) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def worker_port_in_use(port: int) -> bool:
-    import socket
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.5)
         return probe.connect_ex(("127.0.0.1", port)) == 0
@@ -440,22 +469,23 @@ def start_agent(dsh: Path, port: int, home: Path, profile: str, log_path: Path,
     argv = [str(dsh), "--profile", profile, "--patch", str(patch),
             "--patch", str(SCRIPTED_OVERLAY),
             "--port", str(port), "--no-open"]
-    handle = log_path.open("wb")
-    return subprocess.Popen(argv, env=env, cwd=str(cwd), stdout=handle, stderr=subprocess.STDOUT)
+    with log_path.open("wb") as handle:
+        return subprocess.Popen(argv, env=env, cwd=str(cwd), stdout=handle, stderr=subprocess.STDOUT)
 
 
 def wait_for_agent(log_path: Path, proc: subprocess.Popen, timeout: float = 150.0) -> tuple[int, str]:
     deadline = time.time() + timeout
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise FlowError(f"the agent exited with code {proc.returncode}:\n"
-                            f"{log_path.read_text(errors='replace')[-800:]}")
-        text = log_path.read_text(errors="replace") if log_path.exists() else ""
+            log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:] if log_path.exists() else ""
+            raise FlowError(f"the agent exited with code {proc.returncode}:\n{log_tail}")
+        text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
         match = re.search(r"http://127\.0\.0\.1:(\d+)/\?token=([A-Za-z0-9_-]+)", text)
         if match:
             return int(match.group(1)), match.group(2)
         time.sleep(0.5)
-    raise FlowError(f"the agent never printed a URL:\n{log_path.read_text(errors='replace')[-800:]}")
+    log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:] if log_path.exists() else ""
+    raise FlowError(f"the agent never printed a URL:\n{log_tail}")
 
 
 def read_events(session_id: str, home: Path) -> list[dict]:
@@ -559,12 +589,7 @@ class Agent:
                 self.peer.close()
             except Exception as error:                     # noqa: BLE001 - cleanup must not mask the run
                 log(f"closing the approval peer failed: {type(error).__name__}: {error}")
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+        _stop_process(self.proc, timeout=20.0)
 
 
 def flow_a03(dsh: Path, tmp: Path, profile: str, base_port: int, results: dict) -> None:
@@ -591,7 +616,7 @@ def flow_a03(dsh: Path, tmp: Path, profile: str, base_port: int, results: dict) 
         asked = [e for e in events if e.get("type") == "approval/asked"]
         decided = [e for e in events if e.get("type") == "approval/decided"]
         executed = marker.exists()
-        lines = marker.read_text().splitlines() if executed else []
+        lines = marker.read_text(encoding="utf-8", errors="replace").splitlines() if executed else []
 
         results["A03"] = {
             "turn_end": summary["end"],
@@ -627,15 +652,14 @@ def flow_a03(dsh: Path, tmp: Path, profile: str, base_port: int, results: dict) 
         # The worker must have been given the transcript rather than executing the tool itself: it has
         # no tool-execution path, so a healthy worker is one that only ever answered.
         status, raw, _ = http_json("GET", "127.0.0.1", base_port, "/v1/status")
-        activity = json.loads(raw).get("activity") or {}
+        activity = (json.loads(raw).get("activity") or {}) if status == 200 and raw else {}
         results["A03"]["worker_requests"] = activity.get("requests")
         log(f"the worker recorded {activity.get('requests')} request(s) and executed nothing itself")
         print("  PASS A03")
     finally:
         if agent:
             agent.close()
-        worker.terminate()
-        worker.wait(timeout=20)
+        _stop_process(worker, timeout=20.0)
 
 
 def flow_a04(dsh: Path, tmp: Path, profile: str, base_port: int, results: dict) -> None:
@@ -696,8 +720,7 @@ def flow_a04(dsh: Path, tmp: Path, profile: str, base_port: int, results: dict) 
     finally:
         if agent:
             agent.close()
-        worker.terminate()
-        worker.wait(timeout=20)
+        _stop_process(worker, timeout=20.0)
 
 
 def flow_a05(dsh: Path, tmp: Path, profile: str, base_port: int, results: dict) -> None:
@@ -750,8 +773,7 @@ def flow_a05(dsh: Path, tmp: Path, profile: str, base_port: int, results: dict) 
     finally:
         if agent:
             agent.close()
-        worker.terminate()
-        worker.wait(timeout=20)
+        _stop_process(worker, timeout=20.0)
 
 
 def main() -> int:
@@ -779,6 +801,8 @@ def main() -> int:
     results: dict = {}
     try:
         flows = {"A03": flow_a03, "A04": flow_a04, "A05": flow_a05}
+        if args.only and args.only not in flows:
+            raise SystemExit(f"unknown flow {args.only!r}; choose from {', '.join(flows)}")
         chosen = [args.only] if args.only else list(flows)
         for index, name in enumerate(chosen):
             flows[name](dsh, tmp, args.profile, args.base_port + index * 10, results)

@@ -118,8 +118,9 @@ export function Bar({ value, tone = 'accent', size, indeterminate, label = 'Prog
     indeterminate?: boolean;
     label?: string;
 }) {
-    return (<div className={cx('st-progress', size === 'sm' && 'st-progress--sm', size === 'lg' && 'st-progress--lg', indeterminate && 'st-progress--indeterminate')} data-tone={tone === 'accent' ? undefined : tone} role="progressbar" aria-label={tr(label)} aria-valuenow={indeterminate ? undefined : Math.round(value)} aria-valuemin={0} aria-valuemax={100}>
-      <div className="st-progress__bar" style={{ width: `${Math.max(0, Math.min(100, value))}%` }}/>
+    const safeValue = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
+    return (<div className={cx('st-progress', size === 'sm' && 'st-progress--sm', size === 'lg' && 'st-progress--lg', indeterminate && 'st-progress--indeterminate')} data-tone={tone === 'accent' ? undefined : tone} role="progressbar" aria-label={tr(label)} aria-valuenow={indeterminate ? undefined : Math.round(safeValue)} aria-valuemin={0} aria-valuemax={100}>
+      <div className="st-progress__bar" style={{ width: `${safeValue}%` }}/>
     </div>);
 }
 /* ---------------------------------------------------------------- segments */
@@ -140,10 +141,14 @@ export function Seg<T extends string>({ value, options, onChange, ariaLabel, pan
 }) {
     return (<div className="st-tabs" role={panelId ? 'tablist' : 'radiogroup'} aria-label={tr(ariaLabel)}>
       {tr(options.map((o) => (<button key={o.value} type="button" role={panelId ? 'tab' : 'radio'} id={panelId ? `${panelId}-tab-${o.value}` : undefined} className="st-tab" aria-checked={panelId ? undefined : value === o.value} aria-selected={panelId ? value === o.value : undefined} aria-controls={panelId} disabled={o.disabled} tabIndex={value === o.value ? 0 : -1} onKeyDown={e => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process')
+                    return;
                 if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key))
                     return;
                 e.preventDefault();
                 const available = options.map((item, index) => ({ item, index })).filter(({ item }) => !item.disabled);
+                if (!available.length)
+                    return;
                 const at = available.findIndex(({ item }) => item === o);
                 const nextAt = e.key === 'Home' ? 0 : e.key === 'End' ? available.length - 1 : (at + (e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1) + available.length) % available.length;
                 const next = available[nextAt]?.index;
@@ -312,13 +317,14 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
         if (!el)
             return null;
         const { scale, viewport } = measureFrame();
+        const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
         const r = el.getBoundingClientRect();
-        const width = Math.min((menuWidth ?? Math.max(r.width / scale, menuMinWidth ?? (menuSize === 'comfortable' ? 340 : 180))) * scale, viewport.width - 24);
+        const width = Math.min((menuWidth ?? Math.max(r.width / safeScale, menuMinWidth ?? (menuSize === 'comfortable' ? 340 : 180))) * safeScale, viewport.width - 24);
         const natural = measured
-            ? measured.scrollHeight * scale + (measured.getBoundingClientRect().height - measured.clientHeight * scale)
-            : (options.length * (menuSize === 'comfortable' ? 52 : 38) + 12) * scale;
-        const p = placeAnchored({ anchor: r, size: { width, height: natural }, viewport, scale, gapBelow: 6, gapAbove: 6 });
-        return { left: p.left, top: p.top, width: width / scale, maxHeight: p.maxHeight };
+            ? measured.scrollHeight * safeScale + (measured.getBoundingClientRect().height - measured.clientHeight * safeScale)
+            : (options.length * (menuSize === 'comfortable' ? 52 : 38) + 12) * safeScale;
+        const p = placeAnchored({ anchor: r, size: { width, height: natural }, viewport, scale: safeScale, gapBelow: 6, gapAbove: 6 });
+        return { left: p.left, top: p.top, width: width / safeScale, maxHeight: p.maxHeight };
     }, [options.length, menuSize, menuMinWidth, menuWidth]);
     const openMenu = useCallback(() => {
         const next = placeList(null);
@@ -363,6 +369,8 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
             document.getElementById(`${listId}-${cursor}`)?.scrollIntoView({ block: 'nearest' });
     }, [open, cursor, listId]);
     function onKeyDown(e: React.KeyboardEvent) {
+        if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process')
+            return;
         if (!open) {
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
@@ -378,24 +386,28 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
                 break;
             case 'ArrowDown':
                 e.preventDefault();
-                setCursor((c) => (c + 1) % options.length);
+                if (options.length)
+                    setCursor((c) => (c + 1) % options.length);
                 break;
             case 'ArrowUp':
                 e.preventDefault();
-                setCursor((c) => (c - 1 + options.length) % options.length);
+                if (options.length)
+                    setCursor((c) => (c - 1 + options.length) % options.length);
                 break;
             case 'Home':
                 e.preventDefault();
-                setCursor(0);
+                if (options.length)
+                    setCursor(0);
                 break;
             case 'End':
                 e.preventDefault();
-                setCursor(options.length - 1);
+                if (options.length)
+                    setCursor(options.length - 1);
                 break;
             case 'Enter':
             case ' ':
                 e.preventDefault();
-                if (!options[cursor].disabled)
+                if (options[cursor] && !options[cursor].disabled)
                     onChange(options[cursor].value);
                 close();
                 break;
@@ -462,6 +474,7 @@ export function Dialog({ open, title, onClose, children, actions, headerActions,
         if (!open)
             return;
         const close = (e: KeyboardEvent) => {
+            if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
             if (e.key === 'Escape' && !e.defaultPrevented && isTopSurface(ref.current)) {
                 e.preventDefault();
                 e.stopImmediatePropagation();
@@ -586,6 +599,9 @@ export function ErrorNotice({ message, next, action, onRetry, detail, secondary,
     onDismiss?: () => void;
 }) {
     const [copied, setCopied] = useState(false);
+    const mountedRef = useRef(true);
+    const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; if (copyTimer.current !== null) clearTimeout(copyTimer.current); }; }, []);
     // A known failure is shown as a sentence and a next step; the original text stays under Details for experts.
     const plain = plainFailure(message);
     const known = plain.kind !== 'plain';
@@ -596,6 +612,6 @@ export function ErrorNotice({ message, next, action, onRetry, detail, secondary,
     // An unrecognised failure still goes through plainFailure: it peels an
     // `{"error":"…"}` body down to the sentence, where userError only capitalised
     // the JSON and showed an object to the person.
-    return <div className="error-notice" role="alert"><Icon name="error" size={15}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><div className="error-detail__head"><button type="button" className="error-detail__copy" onClick={() => { void navigator.clipboard?.writeText(raw).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }, () => {}); }}>{copied ? tr("Copied") : copyLabel}</button></div><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}{onDismiss ? <span className="error-notice__dismiss"><IconBtn name="x" size={13} title={tr("Dismiss")} onClick={onDismiss}/></span> : null}</div>;
+    return <div className="error-notice" role="alert"><Icon name="error" size={15}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><div className="error-detail__head"><button type="button" className="error-detail__copy" onClick={() => { try { const p = navigator.clipboard?.writeText?.(raw); if (p) void p.then(() => { if (!mountedRef.current) return; setCopied(true); if (copyTimer.current !== null) clearTimeout(copyTimer.current); copyTimer.current = setTimeout(() => { copyTimer.current = null; if (mountedRef.current) setCopied(false); }, 1600); }, () => {}); } catch { /* ignore clipboard errors */ } }}>{copied ? tr("Copied") : copyLabel}</button></div><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}{onDismiss ? <span className="error-notice__dismiss"><IconBtn name="x" size={13} title={tr("Dismiss")} onClick={onDismiss}/></span> : null}</div>;
 }
 export function PreviewBadge() { const demo = useStore(s => s.library?.mode === 'simulated'); return demo ? <span className="preview-badge">{tr("Preview build")}</span> : null; }

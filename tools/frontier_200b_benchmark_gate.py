@@ -14,9 +14,11 @@ import argparse
 from dataclasses import asdict, dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any, Mapping, Sequence
 
 # Sub-200B class bounds (30B <= params < 200B)
@@ -99,12 +101,46 @@ def count_ja_leak_markers(text: str) -> int:
     return non_jis_hanzi + hangul + bopomofo + zh_func
 
 
+def _require_finite(name: str, value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value}")
+    return value
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def compute_effective_intelligence_throughput(
     accuracy: float,
     effective_answer_tok_s: float,
     thinking_token_multiplier: float,
 ) -> float:
     """Compute Effective Intelligence Throughput = accuracy * effective_answer_tok_s / thinking_token_multiplier."""
+    _require_finite("accuracy", accuracy)
+    _require_finite("effective_answer_tok_s", effective_answer_tok_s)
+    _require_finite("thinking_token_multiplier", thinking_token_multiplier)
     if not (0.0 <= accuracy <= 1.0):
         raise ValueError(f"accuracy must be in [0.0, 1.0], got {accuracy}")
     if effective_answer_tok_s <= 0.0:
@@ -122,6 +158,10 @@ def compute_long_context_512k_retention(
     nolima_weight: float = 0.5,
 ) -> float:
     """Compute combined 512K RULER/NoLiMa retention ratio in [0.0, 1.0]."""
+    _require_finite("ruler_512k_retention", ruler_512k_retention)
+    _require_finite("nolima_512k_retention", nolima_512k_retention)
+    _require_finite("ruler_weight", ruler_weight)
+    _require_finite("nolima_weight", nolima_weight)
     if not (0.0 <= ruler_512k_retention <= 1.0):
         raise ValueError(f"ruler_512k_retention must be in [0.0, 1.0], got {ruler_512k_retention}")
     if not (0.0 <= nolima_512k_retention <= 1.0):
@@ -143,6 +183,11 @@ def compute_agent_turn_64k_time_s(
     tool_overhead_s: float = 0.05,
 ) -> float:
     """Estimate 64K agent turn latency (seconds) at 99.999% KV/prefix cache hit rate."""
+    _require_finite("decode_tok_s", decode_tok_s)
+    _require_finite("prefill_tok_s", prefill_tok_s)
+    _require_finite("cache_hit_rate", cache_hit_rate)
+    _require_finite("cache_restore_ms", cache_restore_ms)
+    _require_finite("tool_overhead_s", tool_overhead_s)
     if decode_tok_s <= 0.0 or prefill_tok_s <= 0.0:
         raise ValueError("decode_tok_s and prefill_tok_s must be > 0")
     if output_tokens < 0 or context_tokens <= 0:
@@ -173,6 +218,10 @@ def compute_zero_ssd_compliance(
       - Compliant yields (True, score in [0.5, 1.0]) where 0.5 is base compliance
         and up to 0.5 rewards safe VRAM/RAM headroom within the 0-SSD budget.
     """
+    _require_finite("vram_gib", vram_gib)
+    _require_finite("ram_gib", ram_gib)
+    _require_finite("vram_cap_gib", vram_cap_gib)
+    _require_finite("ram_cap_gib", ram_cap_gib)
     if vram_gib < 0.0 or ram_gib < 0.0 or ssd_spill_bytes < 0:
         raise ValueError("vram_gib, ram_gib, and ssd_spill_bytes must be >= 0")
     if vram_cap_gib <= 0.0 or ram_cap_gib <= 0.0:
@@ -196,6 +245,10 @@ def compute_wall_power_w(
     psu_efficiency: float = PSU_EFFICIENCY,
 ) -> float:
     """Compute wall power draw in Watts from component telemetry."""
+    _require_finite("gpu_w", gpu_w)
+    _require_finite("cpu_w", cpu_w)
+    _require_finite("system_overhead_w", system_overhead_w)
+    _require_finite("psu_efficiency", psu_efficiency)
     if gpu_w < 0.0 or cpu_w < 0.0 or system_overhead_w < 0.0:
         raise ValueError("Power values must be >= 0")
     if not (0.0 < psu_efficiency <= 1.0):
@@ -210,6 +263,9 @@ def compute_jpy_per_1m_tokens(
     jpy_per_kwh: float = DEFAULT_JPY_PER_KWH,
 ) -> float:
     """Compute electricity cost in JPY per 1,000,000 tokens at the given JPY/kWh tariff."""
+    _require_finite("wall_power_w", wall_power_w)
+    _require_finite("tok_s", tok_s)
+    _require_finite("jpy_per_kwh", jpy_per_kwh)
     if wall_power_w < 0.0 or jpy_per_kwh < 0.0:
         raise ValueError("wall_power_w and jpy_per_kwh must be >= 0")
     if tok_s <= 0.0:
@@ -235,10 +291,16 @@ def validate_base_w9_gold_kld(
         reasons.append(f"Invalid KLD baseline {baseline!r}; expected one of {KLD_ALLOWED_BASELINES}")
     if kld_mean > KLD_GOLD_MEAN_MAX:
         reasons.append(f"Base_W9 KLD mean {kld_mean:.6f} exceeds Gold limit {KLD_GOLD_MEAN_MAX:.6f}")
-    if kld_p999 is not None and kld_p999 > KLD_P999_MAX:
-        reasons.append(f"KLD p99.9 {kld_p999:.6f} exceeds limit {KLD_P999_MAX:.6f}")
-    if top1_match is not None and top1_match < KLD_TOP1_MATCH_MIN:
-        reasons.append(f"KLD top-1 match {top1_match:.6f} below limit {KLD_TOP1_MATCH_MIN:.6f}")
+    if kld_p999 is not None:
+        if not math.isfinite(kld_p999) or kld_p999 < 0.0:
+            raise ValueError(f"kld_p999 must be a finite non-negative float, got {kld_p999}")
+        if kld_p999 > KLD_P999_MAX:
+            reasons.append(f"KLD p99.9 {kld_p999:.6f} exceeds limit {KLD_P999_MAX:.6f}")
+    if top1_match is not None:
+        if not math.isfinite(top1_match) or not (0.0 <= top1_match <= 1.0):
+            raise ValueError(f"top1_match must be a finite float in [0.0, 1.0], got {top1_match}")
+        if top1_match < KLD_TOP1_MATCH_MIN:
+            reasons.append(f"KLD top-1 match {top1_match:.6f} below limit {KLD_TOP1_MATCH_MIN:.6f}")
     return len(reasons) == 0, reasons
 
 
@@ -353,6 +415,7 @@ def evaluate_model_profile(profile: ModelBenchmarkProfile) -> EvaluatedModelScor
         profile.nolima_512k_retention,
     )
     if profile.agent_turn_64k_cache99999_s is not None:
+        _require_finite("agent_turn_64k_cache99999_s", profile.agent_turn_64k_cache99999_s)
         if profile.agent_turn_64k_cache99999_s <= 0.0:
             raise ValueError("agent_turn_64k_cache99999_s must be > 0")
         turn_s = profile.agent_turn_64k_cache99999_s
@@ -414,8 +477,8 @@ def pareto_dominates(
     strictly_better_any = False
 
     for axis, higher_is_better in SIX_AXIS_DIRECTIONS.items():
-        va = vec_a[axis]
-        vb = vec_b[axis]
+        va = _require_finite(f"a.{axis}", vec_a[axis])
+        vb = _require_finite(f"b.{axis}", vec_b[axis])
         if higher_is_better:
             if va + eps < vb:
                 return False
@@ -627,11 +690,22 @@ def evaluate_thinking_reduction_gate(
          candidate.tool_call_failure_rate <= baseline.tool_call_failure_rate + max_tool_call_failure_increase
          (and tool_call_breakages <= baseline.tool_call_breakages if counts are provided).
     """
+    _require_finite("min_thinking_reduction", min_thinking_reduction)
+    _require_finite("max_accuracy_drop", max_accuracy_drop)
+    _require_finite("max_ja_leak_increase", max_ja_leak_increase)
+    _require_finite("max_tool_call_failure_increase", max_tool_call_failure_increase)
+    _require_finite("baseline.avg_thinking_tokens", baseline.avg_thinking_tokens)
+    _require_finite("candidate.avg_thinking_tokens", candidate.avg_thinking_tokens)
     if baseline.avg_thinking_tokens <= 0.0:
         raise ValueError("baseline.avg_thinking_tokens must be > 0")
     if candidate.avg_thinking_tokens < 0.0:
         raise ValueError("candidate.avg_thinking_tokens must be >= 0")
     for label, snap in (("baseline", baseline), ("candidate", candidate)):
+        _require_finite(f"{label}.accuracy", snap.accuracy)
+        _require_finite(f"{label}.ja_leak_rate", snap.ja_leak_rate)
+        _require_finite(f"{label}.tool_call_failure_rate", snap.tool_call_failure_rate)
+        _require_finite(f"{label}.avg_answer_tokens", snap.avg_answer_tokens)
+        _require_finite(f"{label}.effective_answer_tok_s", snap.effective_answer_tok_s)
         if not (0.0 <= snap.accuracy <= 1.0):
             raise ValueError(f"{label}.accuracy must be in [0.0, 1.0]")
         if not (0.0 <= snap.ja_leak_rate <= 1.0):
@@ -1010,8 +1084,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     rendered = json.dumps(output, ensure_ascii=False, indent=2)
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(rendered + "\n", encoding="utf-8")
+        _atomic_write_text(args.out, rendered + "\n")
     else:
         print(rendered)
 

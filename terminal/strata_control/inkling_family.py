@@ -363,9 +363,7 @@ def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | No
     """Download sources for native `.strata` / tokenizer files in priority order: config `inkling_source`, env `STRATA_INKLING_SOURCE`, then the pinned Strata repository
     (pack_base()), then any mirror listed in the shipped `inkling-sources.json`."""
     env = os.environ if env is None else env
-    out: list[dict] = []
-    for item in ((cfg or {}).get("inkling_source"),):
-        out += _normalise(item)
+    out = _normalise((cfg or {}).get("inkling_source"))
     if env.get(SOURCE_ENV):
         out += _normalise(env[SOURCE_ENV])
     return out + _shipped("sources", {"kind": "http", "base": pack_base()}, shipped)
@@ -445,6 +443,8 @@ def _normalise(item) -> list[dict]:
 
 
 def urls_for(name: str, source: dict) -> list[str]:
+    if not isinstance(source, dict):
+        return []
     listed = (source.get("files") or {}).get(name)
     if listed:
         return [listed] if isinstance(listed, str) else list(listed)

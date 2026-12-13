@@ -50,7 +50,7 @@ interface Limits { prompt: string; maxRuns?: number; maxMs?: number; stopWhen?: 
 
 /** The count, the time and the condition the person put in words, with those words taken out of the message the model gets. */
 export function readLimits(text: string): Limits {
-  let prompt = text.trim();
+  let prompt = (typeof text === 'string' ? text : '').trim();
   let maxRuns: number | undefined;
   let maxMs: number | undefined;
   let stopWhen: string | undefined;
@@ -83,7 +83,7 @@ export function readLimits(text: string): Limits {
 
 /** null means the text is an ordinary message. */
 export function parseLoop(text: string): LoopCommand | null {
-  const match = text.trim().match(/^\/loop(?:\s+([\s\S]*))?$/i);
+  const match = (typeof text === 'string' ? text : '').trim().match(/^\/loop(?:\s+([\s\S]*))?$/i);
   if (!match) return null;
   const rest = (match[1] ?? '').trim();
   if (!rest) return { kind: 'status' };
@@ -92,7 +92,7 @@ export function parseLoop(text: string): LoopCommand | null {
   const unit = timed ? UNITS[timed[2].toLowerCase()] : undefined;
   if (!timed || !unit) return { kind: 'help', problem: 'Say how often first, like 10m (minutes) or 2h (hours), then what to do.' };
   const everyMs = Math.round(Number(timed[1]) * unit);
-  if (everyMs < LOOP_MIN_MS) return { kind: 'help', problem: 'The shortest time between runs is 1 minute, so the model has time to finish each one.' };
+  if (!Number.isFinite(everyMs) || everyMs < LOOP_MIN_MS) return { kind: 'help', problem: 'The shortest time between runs is 1 minute, so the model has time to finish each one.' };
   if (everyMs > LOOP_MAX_MS) return { kind: 'help', problem: 'The longest time between runs is 24 hours. For longer waits, use a task on the Tasks screen.' };
   const limits = readLimits(timed[3]);
   if (!limits.prompt) return { kind: 'help', problem: 'Say what to do each time, not only when to stop.' };
@@ -101,8 +101,9 @@ export function parseLoop(text: string): LoopCommand | null {
 
 /** "every 10 minutes", "every hour". */
 export function loopEvery(ms: number): string {
-  if (ms % 3_600_000 === 0) { const h = ms / 3_600_000; return h === 1 ? tr('every hour') : tr('every {0} hours', [h]); }
-  const m = Math.round(ms / 60_000);
+  const safeMs = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : LOOP_MIN_MS;
+  if (safeMs % 3_600_000 === 0) { const h = safeMs / 3_600_000; return h === 1 ? tr('every hour') : tr('every {0} hours', [h]); }
+  const m = Math.max(1, Math.round(safeMs / 60_000));
   return m === 1 ? tr('every minute') : tr('every {0} minutes', [m]);
 }
 
@@ -122,7 +123,7 @@ const plain = (text: string) => text.replace(/[*_`#>~]/g, '').replace(/\s+/g, ' 
  * "Stopped.", "The loop is stopped.", "I have stopped as requested.", "Done, the build passes."
  */
 export function replySaysDone(reply: string, stated: boolean): boolean {
-  const text = plain(reply);
+  const text = plain(typeof reply === 'string' ? reply : '');
   if (!text) return false;
   if (/\bLOOP[ _-]?(?:DONE|STOPPED|STOP|COMPLETE|FINISHED|ENDED)\b/i.test(text)) return true;
   if (new RegExp(`^${LOOP_DONE_WORD}\\b`).test(text)) return true;
@@ -142,11 +143,11 @@ export type LoopStop = 'count' | 'said-done' | 'time' | 'failures' | 'cap';
 
 /** After an answer: should the loop end, and why? `reply` is the model's text of that run; `failed` is an answer that did not work. */
 export function judgeAnswer(limits: LoopLimits, progress: LoopProgress, reply: { text: string; failed: boolean }, now: number): LoopStop | null {
-  if (reply.failed) return progress.failures >= LOOP_MAX_FAILURES ? 'failures' : null;
+  if (reply.failed) return Number.isFinite(progress.failures) && progress.failures >= LOOP_MAX_FAILURES ? 'failures' : null;
   const stated = limits.maxRuns !== undefined || limits.maxMs !== undefined || !!limits.stopWhen;
   if (replySaysDone(reply.text, stated)) return 'said-done';
-  if (limits.maxRuns !== undefined && progress.answers >= limits.maxRuns) return 'count';
-  if (limits.maxMs !== undefined && now - progress.startedAt >= limits.maxMs) return 'time';
+  if (limits.maxRuns !== undefined && Number.isFinite(limits.maxRuns) && progress.answers >= limits.maxRuns) return 'count';
+  if (limits.maxMs !== undefined && Number.isFinite(limits.maxMs) && Number.isFinite(now) && Number.isFinite(progress.startedAt) && now - progress.startedAt >= limits.maxMs) return 'time';
   if (progress.answers >= LOOP_MAX_RUNS) return 'cap';
   return null;
 }
@@ -165,8 +166,8 @@ export function loopEndNote(why: LoopStop, answers: number): string {
 /** The part of the "Loop started" note that says how it ends by itself ('' when it only ends when the person stops it). */
 export function loopLimitNote(limits: LoopLimits): string {
   const parts: string[] = [];
-  if (limits.maxRuns !== undefined) parts.push(limits.maxRuns === 1 ? tr('It stops by itself after the first answer.') : tr('It stops by itself after {0} answers.', [limits.maxRuns]));
-  if (limits.maxMs !== undefined) parts.push(tr('It stops by itself after {0} minutes.', [Math.max(1, Math.round(limits.maxMs / 60_000))]));
+  if (limits.maxRuns !== undefined && Number.isFinite(limits.maxRuns)) parts.push(limits.maxRuns === 1 ? tr('It stops by itself after the first answer.') : tr('It stops by itself after {0} answers.', [limits.maxRuns]));
+  if (limits.maxMs !== undefined && Number.isFinite(limits.maxMs)) parts.push(tr('It stops by itself after {0} minutes.', [Math.max(1, Math.round(limits.maxMs / 60_000))]));
   if (limits.stopWhen) parts.push(tr('It stops by itself when an answer says the work is done.'));
   return parts.join(' ');
 }

@@ -29,6 +29,8 @@ import os
 import re
 import resource
 import stat
+import shutil
+import signal
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -48,6 +50,8 @@ TARGET_GPU_MARKETING = "AMD Radeon RX 7800 XT"
 AMD_PCI_VENDOR_ID = "0x1002"
 RX7800XT_PCI_DEVICE_ID = "0x747e"
 AMD_IGPU_PCI_DEVICE_IDS: frozenset[str] = frozenset({"0x164e", "0x15bf", "0x15c8"})
+NVIDIA_PCI_VENDOR_ID = "0x10de"
+RTX3060_PCI_DEVICE_IDS: frozenset[str] = frozenset({"0x2503", "0x2504", "0x2487"})
 MEMLOCK_MIN_BYTES = 16 * GIB
 NTFS_FSTYPES: frozenset[str] = frozenset({"ntfs", "ntfs3", "fuseblk"})
 REQUIRED_GPU_GROUPS: tuple[str, ...] = ("render", "video")
@@ -159,9 +163,18 @@ class DrmCardInfo:
     vendor: str
     device: str
     vram_total_bytes: int | None
-    role: str  # "dgpu_rx7800xt", "igpu_amd", "other_gpu"
+    role: str  # "dgpu_rx7800xt", "igpu_amd", "dgpu_nvidia_rtx3060", "dgpu_nvidia", "other_gpu"
     connectors: list[dict[str, str]]
     connected_connectors: list[str]
+
+
+@dataclass
+class NvidiaGpuInfo:
+    index: int
+    name: str
+    vram_total_mib: int | None
+    compute_cap: str
+    sm_arch: str
 
 
 @dataclass
@@ -191,27 +204,79 @@ class AuditConfig:
     mock_kfd_group: str | None = None
     mock_groups: list[str] | None = None
     mock_env: dict[str, str] | None = None
+    mock_nvidia_smi_text: str | None = None
     models_device_substr: str = "nvme1n1"
     models_mount_hint: str | None = None
     strict: bool = False
 
 
-def _run_command(cmd: Sequence[str], timeout: float = 10.0) -> tuple[int, str, str]:
+def _resolve_rocminfo(env: Mapping[str, str] | None = None) -> str:
+    env_map = os.environ if env is None else env
+    candidates: list[Path] = []
+    rocm_env = (env_map.get("ROCM_PATH") or "").strip()
+    if rocm_env:
+        candidates.append(Path(rocm_env) / "bin" / "rocminfo")
+    candidates.append(Path("/opt/rocm/bin/rocminfo"))
     try:
-        proc = subprocess.run(
-            list(cmd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
+        for p in sorted(Path("/opt").glob("rocm-*"), reverse=True):
+            candidates.append(p / "bin" / "rocminfo")
+    except OSError:
+        pass
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
+    return shutil.which("rocminfo") or "rocminfo"
+
+
+def _run_command(cmd: Sequence[str], timeout: float = 10.0, max_bytes: int = 4 << 20) -> tuple[int, str, str]:
+    try:
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(list(cmd), **kwargs)
     except FileNotFoundError:
         return 127, "", f"command not found: {cmd[0]}"
-    except subprocess.TimeoutExpired:
-        return 124, "", f"command timed out: {' '.join(cmd)}"
     except OSError as exc:
         return 1, "", str(exc)
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return 124, "", f"command timed out: {' '.join(cmd)}"
+    except OSError as exc:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return 1, "", str(exc)
+    out_text = (out_b or b"")[:max_bytes].decode("utf-8", errors="replace")
+    err_text = (err_b or b"")[:max_bytes].decode("utf-8", errors="replace")
+    return proc.returncode, out_text, err_text
 
 
 def _read_text_file(path: Path) -> str | None:
@@ -396,9 +461,14 @@ def parse_rocminfo(text: str) -> list[RocmAgent]:
 def _is_rx7800xt_agent(agent: RocmAgent) -> bool:
     if agent.device_type != "GPU":
         return False
-    name_ok = agent.name.lower() == TARGET_GFX_ARCH
-    marketing_ok = "rx 7800 xt" in agent.marketing_name.lower()
-    return name_ok and marketing_ok
+    if agent.name.lower() != TARGET_GFX_ARCH:
+        return False
+    lower_mkt = agent.marketing_name.lower()
+    if "raphael" in lower_mkt or "integrated" in lower_mkt:
+        return False
+    if "7800 xt" in lower_mkt:
+        return True
+    return agent.compute_units == 60
 
 
 def _is_igpu_agent(agent: RocmAgent) -> bool:
@@ -483,7 +553,7 @@ def audit_rocminfo_and_visibility(
             recommended_env,
         )
 
-    rec_idx = str(dgpu.gpu_ordinal)
+    rec_idx = str(dgpu.gpu_ordinal if dgpu.gpu_ordinal is not None else 0)
     recommended_env["ROCR_VISIBLE_DEVICES"] = rec_idx
     recommended_env["HIP_VISIBLE_DEVICES"] = rec_idx
     recommended_env["HSA_OVERRIDE_GFX_VERSION"] = None
@@ -565,7 +635,80 @@ def _classify_drm_card(vendor: str, device: str, vram_total_bytes: int | None) -
                 return "dgpu_rx7800xt"
             if vram_total_bytes <= 4 * GIB:
                 return "igpu_amd"
+    elif vendor_l == NVIDIA_PCI_VENDOR_ID:
+        if device_l in RTX3060_PCI_DEVICE_IDS:
+            return "dgpu_nvidia_rtx3060"
+        return "dgpu_nvidia"
     return "other_gpu"
+
+
+def parse_nvidia_smi_csv(text: str) -> list[NvidiaGpuInfo]:
+    """Parse `nvidia-smi --query-gpu=index,name,memory.total,compute_cap --format=csv,noheader,nounits`."""
+    gpus: list[NvidiaGpuInfo] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            idx = int(parts[0])
+        except ValueError:
+            continue
+        name = parts[1]
+        vram_mib: int | None = None
+        if len(parts) >= 3:
+            m_vram = re.search(r"(\d+(?:\.\d+)?)", parts[2])
+            if m_vram:
+                try:
+                    vram_mib = int(round(float(m_vram.group(1))))
+                except ValueError:
+                    vram_mib = None
+        compute_cap = parts[3] if len(parts) >= 4 else ""
+        sm_arch = ""
+        m_cc = re.match(r"^(\d+)\.(\d+)$", compute_cap)
+        if m_cc:
+            sm_arch = f"sm_{m_cc.group(1)}{m_cc.group(2)}"
+        gpus.append(
+            NvidiaGpuInfo(
+                index=idx,
+                name=name,
+                vram_total_mib=vram_mib,
+                compute_cap=compute_cap,
+                sm_arch=sm_arch,
+            )
+        )
+    return gpus
+
+
+def probe_secondary_nvidia_gpus(timeout: float = 5.0) -> list[NvidiaGpuInfo]:
+    """Non-blocking probe for optional secondary NVIDIA CUDA GPUs (e.g., RTX 3060 12 GiB sm_86)."""
+    nv_bin = shutil.which("nvidia-smi")
+    if not nv_bin:
+        return []
+    rc, out, _ = _run_command(
+        [
+            nv_bin,
+            "--query-gpu=index,name,memory.total,compute_cap",
+            "--format=csv,noheader,nounits",
+        ],
+        timeout=timeout,
+    )
+    if rc != 0 or not out.strip():
+        return []
+    return parse_nvidia_smi_csv(out)
+
+
+def _parse_sysfs_nonneg_int(raw: str) -> int | None:
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        val = int(s, 0)
+        return val if val >= 0 else None
+    except ValueError:
+        return None
 
 
 def scan_drm_cards(drm_root: Path) -> list[DrmCardInfo]:
@@ -573,13 +716,19 @@ def scan_drm_cards(drm_root: Path) -> list[DrmCardInfo]:
     if not drm_root.exists() or not drm_root.is_dir():
         return []
 
+    try:
+        all_entries = list(drm_root.iterdir())
+    except OSError:
+        return []
+
     card_re = re.compile(r"^card(\d+)$")
     card_dirs: list[tuple[int, Path]] = []
-    for entry in drm_root.iterdir():
+    for entry in all_entries:
         m = card_re.match(entry.name)
         if m and entry.is_dir():
             card_dirs.append((int(m.group(1)), entry))
     card_dirs.sort(key=lambda item: item[0])
+    sorted_entries = sorted(all_entries, key=lambda p: p.name)
 
     results: list[DrmCardInfo] = []
     for _, card_dir in card_dirs:
@@ -588,12 +737,12 @@ def scan_drm_cards(drm_root: Path) -> list[DrmCardInfo]:
         vendor = (_read_text_file(dev_dir / "vendor") or "").strip().lower()
         device = (_read_text_file(dev_dir / "device") or "").strip().lower()
         vram_raw = (_read_text_file(dev_dir / "mem_info_vram_total") or "").strip()
-        vram_total_bytes = int(vram_raw) if vram_raw.isdigit() else None
+        vram_total_bytes = _parse_sysfs_nonneg_int(vram_raw)
 
         connectors: list[dict[str, str]] = []
         connected_connectors: list[str] = []
         prefix = f"{card_name}-"
-        for sub in sorted(drm_root.iterdir(), key=lambda p: p.name):
+        for sub in sorted_entries:
             if not sub.name.startswith(prefix) or not sub.is_dir():
                 continue
             status_txt = (_read_text_file(sub / "status") or "unknown").strip().lower()
@@ -683,6 +832,7 @@ def audit_drm_display_profile(
 ) -> tuple[CheckResult, dict[str, Any] | None]:
     dgpu_cards = [c for c in cards if c.role == "dgpu_rx7800xt"]
     igpu_cards = [c for c in cards if c.role == "igpu_amd"]
+    nvidia_cards = [c for c in cards if c.role in ("dgpu_nvidia_rtx3060", "dgpu_nvidia")]
 
     if not dgpu_cards:
         return (
@@ -732,6 +882,7 @@ def audit_drm_display_profile(
         "dgpu_card": dgpu.card,
         "dgpu_connected_connectors": dgpu.connected_connectors,
         "igpu_connected_connectors": igpu_connected,
+        "secondary_nvidia_cards": [asdict(c) for c in nvidia_cards],
         "selected_profile": profile,
         "cards": [asdict(c) for c in cards],
     }
@@ -1097,7 +1248,7 @@ def run_audit(config: AuditConfig) -> dict[str, Any]:
     elif config.hardware_free:
         rocminfo_text = HARDWARE_FREE_ROCMINFO_OUTPUT
     else:
-        rc, out, err = _run_command(["rocminfo"])
+        rc, out, err = _run_command([_resolve_rocminfo(config.mock_env or os.environ)])
         rocminfo_text = out if rc == 0 else None
         rocminfo_err = err.strip() or None
 
@@ -1210,6 +1361,30 @@ def run_audit(config: AuditConfig) -> dict[str, Any]:
     check_memlock = audit_memlock(soft_memlock, hard_memlock)
     check_kfd = audit_kfd_and_groups(kfd_info, user_groups)
 
+    # Optional secondary NVIDIA CUDA GPU detection (e.g. RTX 3060 12 GiB sm_86)
+    if config.mock_nvidia_smi_text is not None:
+        secondary_nvidia_gpus = parse_nvidia_smi_csv(config.mock_nvidia_smi_text)
+    elif config.hardware_free:
+        secondary_nvidia_gpus = []
+    else:
+        secondary_nvidia_gpus = probe_secondary_nvidia_gpus()
+
+    if secondary_nvidia_gpus:
+        recommended_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g.index) for g in secondary_nvidia_gpus)
+
+    secondary_vram_gib = round(
+        sum((g.vram_total_mib or 0) for g in secondary_nvidia_gpus) / 1024.0, 2
+    )
+    primary_vram_gib = 16.0 if strata_profile is not None else 0.0
+    heterogeneous_gpu_pool = {
+        "primary_rocm_gpu": TARGET_GPU_MARKETING if strata_profile is not None else None,
+        "primary_vram_gib": primary_vram_gib,
+        "secondary_cuda_gpus": [asdict(g) for g in secondary_nvidia_gpus],
+        "secondary_vram_gib": secondary_vram_gib,
+        "combined_physical_vram_gib": round(primary_vram_gib + secondary_vram_gib, 2),
+        "dream_team_ready": bool(strata_profile is not None and secondary_nvidia_gpus),
+    }
+
     checks = [
         check_pkg,
         check_rocm,
@@ -1252,6 +1427,7 @@ def run_audit(config: AuditConfig) -> dict[str, Any]:
         },
         "strata_profile": strata_profile,
         "recommended_env": recommended_env,
+        "heterogeneous_gpu_pool": heterogeneous_gpu_pool,
         "checks": [asdict(c) for c in checks],
     }
 
@@ -1317,6 +1493,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mock-rocminfo-file", type=Path, default=None, help="Mock rocminfo output file.")
     parser.add_argument("--mock-drm-root", type=Path, default=None, help="Mock /sys/class/drm directory.")
     parser.add_argument("--mock-proc-mounts-file", type=Path, default=None, help="Mock /proc/mounts file.")
+    parser.add_argument("--mock-nvidia-smi-file", type=Path, default=None, help="Mock nvidia-smi CSV output file.")
     parser.add_argument("--mock-swappiness", type=int, default=None, help="Mock vm.swappiness integer.")
     parser.add_argument("--mock-thp-enabled", type=str, default=None, help="Mock THP enabled sysfs content.")
     parser.add_argument(
@@ -1397,14 +1574,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         ),
         mock_env=_parse_env_overrides(args.mock_env),
+        mock_nvidia_smi_text=_read_text_file(args.mock_nvidia_smi_file) if args.mock_nvidia_smi_file else None,
         models_device_substr=args.models_device,
         models_mount_hint=args.models_mount,
         strict=args.strict,
     )
 
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     report = run_audit(config)
     if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_human_report(report))
     return int(report["exit_code"])

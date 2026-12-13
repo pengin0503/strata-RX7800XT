@@ -3,6 +3,7 @@ with native DSpark speculative drafting, on-demand in-process Vision, `--gpus 2`
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 from pathlib import Path
@@ -86,7 +87,7 @@ def parse_info(text: str) -> dict:
 
 def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 30.0) -> dict | None:
     import subprocess
-    model = next((args[i + 1] for i, a in enumerate(args) if a in ("--native", "--model") and i + 1 < len(args)), None)
+    model = model_of(args)
     if not exe or not model or not Path(str(exe)).is_file():
         return None
     vision = next((args[i + 1] for i, a in enumerate(args) if a == "--vision" and i + 1 < len(args)), None)
@@ -100,18 +101,25 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
         return _PROBES[key]
     from strata_control.childenv import quiet_crash_env
     env = quiet_crash_env(dict(os.environ))
-    dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
+    dirs = [str(d) for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
+    if sys.platform.startswith("linux"):
+        rocm_root = env.get("ROCM_PATH") or "/opt/rocm"
+        for sub in ("lib", "lib64"):
+            cand = str(Path(rocm_root) / sub)
+            if Path(cand).is_dir() and cand not in dirs:
+                dirs.append(cand)
     if dirs:
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
-        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+        existing = [p for p in env.get(var, "").split(os.pathsep) if p]
+        env[var] = os.pathsep.join(dirs + [p for p in existing if p not in dirs])
     cmd = [str(exe), "--info", str(model)]
     if vision:
         cmd += ["--vision", str(vision)]
     if dspark:
         cmd += ["--dspark", str(dspark)]
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                              timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        done = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         info = parse_info(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         info = None
@@ -264,7 +272,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--threads", pw_val]
     # Propagate top-level cfg["parallel"] (1..64) into `--parallel <N>` when not explicitly in args
     par = cfg.get("parallel")
-    if isinstance(par, int) and 1 <= par <= inkling_family.MAX_PARALLEL and "--parallel" not in args:
+    if isinstance(par, int) and not isinstance(par, bool) and 1 <= par <= inkling_family.MAX_PARALLEL and "--parallel" not in args:
         if par > 1:
             args += ["--parallel", str(par)]
     # Propagate 2..4 GPU selection (`cfg["gpu"]` or `gpu_roles`) into Main-first `--gpus` and `--layer-split` (#6592, #6631).
@@ -295,7 +303,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if "--ram-experts-gb" in args and "--ram-experts-gb" not in mine_flags and "--ssd-experts" not in args:
         at = args.index("--ram-experts-gb")
         try:
-            zero = at + 1 < len(args) and float(args[at + 1]) <= 0.0
+            val = float(args[at + 1]) if at + 1 < len(args) else 1.0
+            zero = math.isfinite(val) and val <= 0.0
         except ValueError:
             zero = False
         if zero:
@@ -314,7 +323,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             print(f"[strata] {NO_SIDECAR_NOTE}", flush=True)
             _NOTE["text"] = NO_SIDECAR_NOTE
     if announce and isinstance(cfg.get("drafting_probe"), dict):          # why drafting is on or off here, for /metrics and `strata launch --status`
-        from strata_control import inkling_family, inkling_probe
+        from strata_control import inkling_probe
         text = inkling_probe.note(cfg)
         _NOTE["text"] = text
     if wants_images and (info or {}).get("images") != "1":
@@ -348,7 +357,7 @@ def detected_reader(cfg: dict) -> tuple[str | None, float]:
         total = g.read().get("mem_total") if g.ok() else None
     except Exception:                                   # noqa: BLE001 - a card that cannot be read leaves the decision to the engine
         return None, 0.0
-    if not isinstance(total, (int, float)) or isinstance(total, bool) or total <= 0:
+    if not isinstance(total, (int, float)) or isinstance(total, bool) or not math.isfinite(total) or total <= 0:
         return None, 0.0
     gib = float(total) / 2**30
     return VR.inkling_reader(None, gib), gib
@@ -431,7 +440,7 @@ def image_cap_pixels(cfg: dict | None, environ=None, info: dict | None = None) -
         return DEFAULT_MAX_PIXELS if cpu_picture_reader(cfg, info) else 0
     try:
         mp = float(raw)
-        if isinstance(raw, bool) or mp != mp or mp < 0 or mp > 1e6:
+        if isinstance(raw, bool) or not math.isfinite(mp) or mp < 0 or mp > 1e6:
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError(f'"inkling_image_max_mp" must be a number of megapixels, 0 for no cap, not {raw!r}') from None
@@ -451,11 +460,14 @@ def cap_picture(data: bytes, max_pixels: int):
     try:
         with Image.open(io.BytesIO(data)) as im:
             w, h = im.size
-            if w * h <= max_pixels:
+            if w <= 0 or h <= 0 or w * h <= max_pixels:
                 return data, None
             jpeg = data[:3] == b"\xff\xd8\xff"
             im.load()
             im = ImageOps.exif_transpose(im)
+            w, h = im.size
+            if w <= 0 or h <= 0 or w * h <= max_pixels:
+                return data, None
             scale = (max_pixels / float(w * h)) ** 0.5
             nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
             while nw * nh > max_pixels and nw > 1:               # (a sliver: one pixel high is the least it can be)
@@ -497,11 +509,10 @@ def picture_pixels(data: bytes) -> int:
 
 def picture_read_seconds(pixels: int) -> float:
     """The measured time of the CPU reader for one picture of this many pixels (READ_CURVE)."""
-    import math
-    mp = max(pixels, 0) / 1e6
-    pts = READ_CURVE
-    if mp <= 0:
+    if not isinstance(pixels, (int, float)) or isinstance(pixels, bool) or not math.isfinite(pixels) or pixels <= 0:
         return 0.0
+    mp = pixels / 1e6
+    pts = READ_CURVE
     if mp <= pts[0][0]:
         return pts[0][1] * mp / pts[0][0]
     for (x0, t0), (x1, t1) in zip(pts, pts[1:]):
@@ -516,8 +527,10 @@ def picture_allowance_s(pixel_counts, cap: int = 0) -> float:
     """How long the engine may stay silent while it reads these pictures (the sizes the engine will get).  A picture whose size could not be read
     counts as the cap in pixels, or 4096 x 4096 (the engine's own limit) when there is no cap."""
     total = 0.0
+    fallback_px = cap if (isinstance(cap, (int, float)) and not isinstance(cap, bool) and math.isfinite(cap) and cap > 0) else 4096 * 4096
     for px in pixel_counts:
-        total += picture_read_seconds(px if px > 0 else (cap or 4096 * 4096))
+        valid_px = isinstance(px, (int, float)) and not isinstance(px, bool) and math.isfinite(px) and px > 0
+        total += picture_read_seconds(px if valid_px else fallback_px)
     return min(ALLOW_MAX_S, ALLOW_MARGIN * total + ALLOW_BASE_S) if total > 0 else 0.0
 
 
@@ -537,7 +550,18 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
             data = normalize(src if isinstance(src, bytes) else load(src))
             ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg" if data[:3] == b"\xff\xd8\xff" else ".bmp" if data[:2] == b"BM" else ".gif" if data[:3] == b"GIF" else ".img"
             p = base / f"{hashlib.sha256(data).hexdigest()[:24]}-{nonce}-{idx}{ext}"
-            p.write_bytes(data)
+            fd, tmp_name = tempfile.mkstemp(prefix=".img_", suffix=".tmp", dir=str(base))
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.replace(tmp_name, p)
+            except BaseException:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                raise
             out.append(str(p))
     except Exception:
         for p in out:
@@ -570,6 +594,8 @@ def end_ids(tokenizer) -> set[int]:
 def model_path(cfg: dict) -> Path | None:
     args = cfg.get("args") or []
     for key in ("--native", "--model"):
-        if key in args and args.index(key) + 1 < len(args):
-            return Path(args[args.index(key) + 1])
+        if key in args:
+            idx = args.index(key) + 1
+            if idx < len(args):
+                return Path(args[idx])
     return None

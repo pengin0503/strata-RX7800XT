@@ -10,6 +10,7 @@ import getpass
 import glob
 import hashlib
 import json
+import math
 import os
 import platform
 from strata_control import sysinfo
@@ -169,9 +170,11 @@ def ram_bytes() -> int | None:
     except Exception:                                   # noqa: BLE001
         pass
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) * 1024
     except OSError:
         pass
     if sys.platform == "darwin":
@@ -182,8 +185,8 @@ def ram_bytes() -> int | None:
 
 def cpu_name() -> str | None:
     try:
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
-            if line.lower().startswith("model name"):
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name") and ":" in line:
                 return line.split(":", 1)[1].strip()
     except OSError:
         pass
@@ -210,12 +213,13 @@ def nvidia_gpus() -> tuple[list[dict], str | None, str | None]:
 
         def number(text):
             try:
-                return float(text)
+                v = float(text)
+                return v if math.isfinite(v) else None
             except ValueError:
                 return None
         mib, watts = number(part[2]), number(part[3])
         cards.append({"device_index": int(part[0]), "name": part[1],
-                      "memory_bytes": int(mib * 1024 * 1024) if mib else None,
+                      "memory_bytes": int(mib * 1024 * 1024) if mib and mib > 0 else None,
                       "memory_kind": "dedicated", "power_limit_w": watts, "driver": part[4]})
     cuda = None
     if cards:
@@ -252,11 +256,14 @@ def other_gpus() -> tuple[list[dict], str | None]:
         # from `amd-smi list`; the VRAM size is the amdgpu driver's sysfs file for that address.
         def amd_json(args):
             try:
-                return json.loads(run_cmd(["amd-smi", "static"] + args + ["--json"]).strip() or "{}").get("gpu_data") or []
+                parsed = json.loads(run_cmd(["amd-smi", "static"] + args + ["--json"]).strip() or "{}")
+                rows = parsed.get("gpu_data") if isinstance(parsed, dict) else parsed
+                return [r for r in (rows or []) if isinstance(r, dict)] if isinstance(rows, list) else []
             except (ValueError, OSError):
                 return []
         try:
-            bdf = {e.get("gpu"): (e.get("bdf") or "") for e in json.loads(run_cmd(["amd-smi", "list", "--json"]).strip() or "[]")}
+            raw_list = json.loads(run_cmd(["amd-smi", "list", "--json"]).strip() or "[]")
+            bdf = {e.get("gpu"): (e.get("bdf") or "") for e in raw_list if isinstance(e, dict)} if isinstance(raw_list, list) else {}
         except (ValueError, OSError):
             bdf = {}
         drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
@@ -267,14 +274,18 @@ def other_gpus() -> tuple[list[dict], str | None]:
             d = drv.get(e.get("gpu"), "")
             driver = driver or (d if d.upper() not in ("", "N/A") else None)
             vram = None
-            for dev in glob.glob("/sys/class/drm/card[0-9]*/device"):
-                try:
-                    if bdf.get(e.get("gpu")) and os.path.basename(os.path.realpath(dev)).lower() == bdf[e["gpu"]].lower():
-                        with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8") as f:
-                            total = f.read().strip()
-                        vram = int(total) if total.isdigit() else None
-                except OSError:
-                    pass
+            gpu_bdf = bdf.get(e.get("gpu"))
+            if gpu_bdf:
+                gpu_bdf_low = gpu_bdf.lower()
+                for dev in glob.glob("/sys/class/drm/card[0-9]*/device"):
+                    try:
+                        if os.path.basename(os.path.realpath(dev)).lower() == gpu_bdf_low:
+                            with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8") as f:
+                                total = f.read().strip()
+                            vram = int(total) if total.isdigit() else None
+                            break
+                    except OSError:
+                        pass
             cards.append({"device_index": i, "name": name, "memory_bytes": vram, "memory_kind": "dedicated",
                           "power_limit_w": None})
     elif sys.platform == "darwin":
@@ -307,7 +318,12 @@ def rocm_version() -> str | None:
 def lsblk_disk(data: dict) -> list[dict] | None:
     """The first physical disk in `lsblk -J -s` output. `-s` lists the parents of a device as nested children: an LVM volume
     is lvm -> partition -> disk, two levels down, so the walk goes all the way down."""
+    if not isinstance(data, dict):
+        return None
+
     def disks(item):
+        if not isinstance(item, dict):
+            return
         if item.get("type") == "disk":
             yield item
         for child in item.get("children") or []:
@@ -430,7 +446,7 @@ def os_info() -> dict:
         return {"name": "macOS", "version": platform.mac_ver()[0] or sysinfo.release()}
     name = None
     try:
-        for line in Path("/etc/os-release").read_text().splitlines():
+        for line in Path("/etc/os-release").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("PRETTY_NAME="):
                 name = line.split("=", 1)[1].strip().strip('"')
     except OSError:
@@ -517,10 +533,11 @@ def model_files_from(paths: list[str]) -> list[Path]:
         match = SHARD.match(path.name)
         if match:
             total = int(match.group(3))
-            for index in range(1, total + 1):
-                sibling = path.with_name(f"{match.group(1)}-{index:05d}-of-{match.group(3)}{match.group(4)}")
-                if sibling.is_file():
-                    found[str(sibling.resolve())] = sibling
+            if 0 < total <= 1024:
+                for index in range(1, total + 1):
+                    sibling = path.with_name(f"{match.group(1)}-{index:05d}-of-{match.group(3)}{match.group(4)}")
+                    if sibling.is_file():
+                        found[str(sibling.resolve())] = sibling
     return sorted(found.values(), key=lambda p: p.name)
 
 
@@ -612,14 +629,15 @@ def configuration(why: Why, *, options: dict | None, env: dict | None, props: di
     for name, value in sorted((env or {}).items()):
         if name.startswith("STRATA_") and not SECRET_KEY.search(name):
             grouped["experimental_options"][name] = base_if_path(str(value))
-    n_ctx = ((props.get("default_generation_settings") or {}).get("n_ctx"))
-    slots = props.get("total_slots")
+    dgs = props.get("default_generation_settings") if isinstance(props, dict) else None
+    n_ctx = dgs.get("n_ctx") if isinstance(dgs, dict) else None
+    slots = props.get("total_slots") if isinstance(props, dict) else None
     block = {"track": declared["track"], "track_notes": declared["track_notes"],
              "context_tokens": n_ctx if isinstance(n_ctx, int) and not isinstance(n_ctx, bool) else None,
              "server_capacity": slots if isinstance(slots, int) and not isinstance(slots, bool) else None,
              **({name: grouped[name] for name, _ in GROUPS} if options is not None else {name: None for name, _ in GROUPS}),
-             "template": template_ref, "sampling": dict(sampling["sampling"]),
-             "chat_template_kwargs": dict(sampling["chat_template_kwargs"])}
+             "template": template_ref, "sampling": dict(sampling.get("sampling") or {}),
+             "chat_template_kwargs": dict(sampling.get("chat_template_kwargs") or {})}
     if block["context_tokens"] is None:
         why.add("/configuration/context_tokens", "the server's /props reported no context size")
     if block["server_capacity"] is None:

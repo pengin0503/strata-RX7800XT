@@ -18,6 +18,7 @@ if sys.platform == "win32":
 
 import hashlib
 import json
+import math
 import os
 import queue
 import statistics
@@ -49,7 +50,10 @@ _PLACEMENT_FLAGS = ("--native", "--max-context", "--vram-experts-gb", "--ram-exp
 
 def mixed_gain(gains: dict) -> float:
     """Geometric mean of the per-prompt gains (code and chat weigh the same)."""
-    vals = [float(v) for v in gains.values() if v and v > 0]
+    if not isinstance(gains, dict):
+        return 0.0
+    vals = [float(v) for v in gains.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0]
     if not vals:
         return 0.0
     return statistics.geometric_mean(vals)
@@ -99,12 +103,16 @@ def note(cfg: dict) -> str:
     p = cfg.get("drafting_probe")
     if not isinstance(p, dict) or p.get("decision") not in ("on", "off"):
         return ""
-    g = p.get("gains") or {}
+    raw_g = p.get("gains")
+    g = {k: float(v) for k, v in raw_g.items()
+         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))} if isinstance(raw_g, dict) else {}
     parts = ", ".join(f"{k} {v:.2f}x" for k, v in g.items())
-    plain = p.get("plain_tps") or {}
+    raw_plain = p.get("plain_tps")
+    plain_vals = [float(v) for v in raw_plain.values()
+                  if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))] if isinstance(raw_plain, dict) else []
     speed = ""
-    if plain:
-        speed = f" (plain decoding {statistics.mean(plain.values()):.0f} tok/s)"
+    if plain_vals:
+        speed = f" (plain decoding {statistics.mean(plain_vals):.0f} tok/s)"
     stale = "" if p.get("key") == placement_key(cfg) else " This was measured for another placement and will be measured again."
     verdict = "on" if p["decision"] == "on" else "off"
     return (f"Drafting {verdict}: a {p.get('tokens', TOKENS)}-token probe on this card measured {mixed_gain(g):.2f}x with drafting ({parts}){speed}; "
@@ -129,6 +137,12 @@ class Engine:
         except ImportError:                                                      # run by hand as a script outside the package
             env = dict(os.environ if env is None else env)
             env.setdefault("GGML_NO_BACKTRACE", "1")
+        if sys.platform.startswith("linux"):
+            rocm_root = env.get("ROCM_PATH") or "/opt/rocm"
+            rocm_dirs = [os.path.join(rocm_root, sub) for sub in ("lib", "lib64") if os.path.isdir(os.path.join(rocm_root, sub))]
+            if rocm_dirs:
+                existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+                env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
         self.p = subprocess.Popen([exe, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   env=env, cwd=cwd, bufsize=0)
         self.q: queue.Queue = queue.Queue()
@@ -136,15 +150,19 @@ class Engine:
 
     def _pump(self):
         buf = b""
-        while True:
-            ch = self.p.stdout.read(65536)
-            if not ch:
-                break
-            buf += ch
-            while b"\n" in buf:
-                ln, buf = buf.split(b"\n", 1)
-                self.q.put(ln.decode("utf8", "replace").rstrip("\r"))
-        self.q.put(None)
+        try:
+            while True:
+                ch = self.p.stdout.read(65536)
+                if not ch:
+                    break
+                buf += ch
+                while b"\n" in buf:
+                    ln, buf = buf.split(b"\n", 1)
+                    self.q.put(ln.decode("utf8", "replace").rstrip("\r"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.q.put(None)
 
     def send(self, line: str):
         self.p.stdin.write((line + "\n").encode())
@@ -157,14 +175,32 @@ class Engine:
 
     def close(self):
         try:
-            self.send("QUIT")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.p.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-            self.p.wait()
+            if self.p.poll() is None:
+                try:
+                    self.send("QUIT")
+                except (OSError, ValueError):
+                    pass
+                try:
+                    self.p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self.p.terminate()
+                        self.p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            self.p.kill()
+                            self.p.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    except OSError:
+                        pass
+        finally:
+            for stream in (self.p.stdin, self.p.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
 
 def _strip_draft_args(args: list[str]) -> list[str]:
@@ -195,15 +231,21 @@ def _arm(open_engine, args: list[str], prompts: dict, tokens: int, reps: int) ->
         speeds: dict[str, list[float]] = {k: [] for k in prompts}
         plan = [("warm", next(iter(prompts.values())), 16)] + [(k, v, tokens) for k in prompts for v in [prompts[k]] for _ in range(reps)]
         for name, ids, n in plan:
-            eng.send("GEN %d %s %s" % (n, GEN_OPTS.get(name, "temperature=0"), ",".join(str(x) for x in ids)))
+            try:
+                eng.send("GEN %d %s %s" % (n, GEN_OPTS.get(name, "temperature=0"), ",".join(str(x) for x in ids)))
+            except (BrokenPipeError, OSError, ValueError):
+                return None
             while True:
                 ln = eng.readline(STEP_TIMEOUT)
                 if ln is None or ln == "TIMEOUT" or ln.startswith("ERR"):
                     return None
                 if ln.startswith("DONE"):
                     f = ln.split()
-                    gen, dec_ms = int(f[1]), float(f[4])
-                    if name != "warm" and dec_ms > 0 and gen > 0:
+                    try:
+                        gen, dec_ms = int(f[1]), float(f[4])
+                    except (IndexError, ValueError):
+                        return None
+                    if name != "warm" and math.isfinite(dec_ms) and dec_ms > 0 and gen > 0:
                         speeds[name].append(gen / dec_ms * 1000.0)
                     break
         if any(not v for v in speeds.values()):

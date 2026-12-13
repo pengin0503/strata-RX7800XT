@@ -7,6 +7,7 @@ is downloaded again. Nothing here reads more than a run config and file existenc
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,8 @@ class ModelState:
 
     def _names(self) -> str:
         names = [f"{p.label} ({p.gb:.1f} GB)" for p in self.parts]
+        if not names:
+            return ""
         return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
     def headline(self) -> str:
@@ -158,7 +161,8 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     pool = (rows if rows is not None else catalog.rows()) if (family and model) else []
     row = (next((r for r in pool if custom_id and getattr(r, "custom", False) and r.id == custom_id), None)
            or next((r for r in pool if r.family == family and r.model == model and not getattr(r, "custom", False)), None))
-    st.total_gb = float(row.download_gb) if row else 0.0
+    raw_gb = float(row.download_gb) if (row and row.download_gb is not None) else 0.0
+    st.total_gb = raw_gb if math.isfinite(raw_gb) and raw_gb >= 0.0 else 0.0
     wants_pictures = vision not in ("off", "no") and (row is None or row.images)
     data = Path(data_dir) if data_dir else None
     if model_path:
@@ -167,7 +171,10 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             from strata_control import hy4_family, inkling_family
             fam_mod = inkling_family if family == "inkling-2-mini" else hy4_family
             p = Path(model_path)
-            own_dir = p if p.is_dir() else p.parent
+            try:
+                own_dir = p if p.is_dir() else p.parent
+            except OSError:
+                own_dir = p.parent
             if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
                 st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
             return st
@@ -186,7 +193,8 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     if config is not None:
         try:
             import json
-            cfg = json.loads(Path(config).read_text(encoding="utf-8-sig"))
+            loaded = json.loads(Path(config).read_text(encoding="utf-8-sig"))
+            cfg = loaded if isinstance(loaded, dict) else None
         except (OSError, ValueError):
             cfg = None
     if cfg is not None:
@@ -219,7 +227,7 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             else:
                 base = st.folder / "models" if st.folder else data
                 have = (base / mmproj_name(catalog, family)) if base else None
-                if have is None or not have.exists():
+                if have is None or not _is_file(have):
                     st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
         return st
     # not installed: whatever of the weights is in the model's folder counts
@@ -240,8 +248,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                     if p.is_file() and p.stat().st_size == expected and not part.exists():
                         got_weights += expected
                     elif part.is_file():
-                        got_weights += min(part.stat().st_size, expected)
-                        missing_weights += max(0, expected - part.stat().st_size)
+                        part_size = part.stat().st_size
+                        got_weights += min(part_size, expected)
+                        missing_weights += max(0, expected - part_size)
                     else:
                         missing_weights += expected
                 except OSError:
@@ -266,7 +275,14 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             return st
         got = 0
         try:
-            got = sum(f.stat().st_size for f in folder.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
+            for f in folder.glob("*.gguf"):
+                if f.name.lower().startswith("mmproj"):
+                    continue
+                try:
+                    if f.is_file():
+                        got += f.stat().st_size
+                except OSError:
+                    continue
         except OSError:
             pass
         st.on_disk_gb = got / 1e9

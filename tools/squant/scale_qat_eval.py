@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -55,31 +57,36 @@ class StrataHy4Runner:
         self.strata_path = Path(strata_path)
         self.device = device
         self.fp = open(self.strata_path, "rb")
-        frame = self.fp.read(PAGE_SIZE)
-        _, self.profile, self.sections, self.engram_sha = parse_header_frame(frame)
-        # Read ZSTD manifest
-        s0 = self.sections[0]
-        self.fp.seek(s0.file_offset)
-        manifest_raw = zstd.ZstdDecompressor().decompress(self.fp.read(s0.byte_length))
-        self.manifest = json.loads(manifest_raw.decode("utf-8"))
-        self.cfg = self.manifest["config"]
-        self.tc = self.cfg["text_config"]
-        self.trunk_map = {t["name"]: t for t in self.manifest["trunk_tensors"]}
-        self.sec1_off = self.sections[1].file_offset
-        self.sec4_off = self.sections[4].file_offset
+        self.engram: Optional[EngramTableReader] = None
+        try:
+            frame = self.fp.read(PAGE_SIZE)
+            _, self.profile, self.sections, self.engram_sha = parse_header_frame(frame)
+            # Read ZSTD manifest
+            s0 = self.sections[0]
+            self.fp.seek(s0.file_offset)
+            manifest_raw = zstd.ZstdDecompressor().decompress(self.fp.read(s0.byte_length))
+            self.manifest = json.loads(manifest_raw.decode("utf-8"))
+            self.cfg = self.manifest["config"]
+            self.tc = self.cfg["text_config"]
+            self.trunk_map = {t["name"]: t for t in self.manifest["trunk_tensors"]}
+            self.sec1_off = self.sections[1].file_offset
+            self.sec4_off = self.sections[4].file_offset
 
-        # Load Section 3 expert directory [41][512] -> map by (moe_layer, expert_id)
-        s3 = self.sections[3]
-        self.fp.seek(s3.file_offset)
-        s3_bytes = self.fp.read(s3.byte_length)
-        n_ent = len(s3_bytes) // EXPERT_ENTRY_SIZE
-        self.expert_dir: Dict[Tuple[int, int], StrataExpertEntry] = {}
-        for i in range(n_ent):
-            ent = StrataExpertEntry.unpack(s3_bytes[i * EXPERT_ENTRY_SIZE : (i + 1) * EXPERT_ENTRY_SIZE])
-            moe_l = i // 512
-            self.expert_dir[(moe_l, ent.expert_id)] = ent
+            # Load Section 3 expert directory [41][512] -> map by (moe_layer, expert_id)
+            s3 = self.sections[3]
+            self.fp.seek(s3.file_offset)
+            s3_bytes = self.fp.read(s3.byte_length)
+            n_ent = len(s3_bytes) // EXPERT_ENTRY_SIZE
+            self.expert_dir: Dict[Tuple[int, int], StrataExpertEntry] = {}
+            for i in range(n_ent):
+                ent = StrataExpertEntry.unpack(s3_bytes[i * EXPERT_ENTRY_SIZE : (i + 1) * EXPERT_ENTRY_SIZE])
+                moe_l = i // 512
+                self.expert_dir[(moe_l, ent.expert_id)] = ent
 
-        self.engram = EngramTableReader(model_dir, engram_q8_path=engram_q8_path)
+            self.engram = EngramTableReader(model_dir, engram_q8_path=engram_q8_path)
+        except Exception:
+            self.close()
+            raise
         self.engram_layers = {l: i for i, l in enumerate(self.engram.ple_layers)}
         self.n_layers = int(self.tc["num_hidden_layers"])
         self.hidden_size = int(self.tc["hidden_size"])
@@ -102,6 +109,30 @@ class StrataHy4Runner:
         self.top_k = int(self.tc["num_experts_per_tok"])
         self.layer_types = list(self.tc["layer_types"])
         self._trunk_cache: Optional[Dict[Tuple[str, torch.dtype], torch.Tensor]] = None
+
+    def close(self) -> None:
+        if getattr(self, "engram", None) is not None:
+            try:
+                self.engram.close()
+            finally:
+                self.engram = None
+        if getattr(self, "fp", None) is not None:
+            try:
+                self.fp.close()
+            finally:
+                self.fp = None
+
+    def __enter__(self) -> "StrataHy4Runner":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def get_trunk(self, name: str, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         key = (name, dtype)
@@ -253,7 +284,8 @@ class StrataHy4Runner:
                     g, u = gu[:, :1536].to(torch.float32), gu[:, 1536:].to(torch.float32)
                     h = torch.clamp(F.silu(g), max=self.swiglu_limit) * torch.clamp(u, min=-self.swiglu_limit, max=self.swiglu_limit)
                     # Apply inverse MACaQ down scale sq_xd_dn (W_dn_t = W_dn * s_dn -> h / s_dn)
-                    h_scaled = (h / sq_xd_dn.unsqueeze(0)).to(torch.bfloat16)
+                    sq_safe = torch.where(torch.isfinite(sq_xd_dn) & (sq_xd_dn.abs() > 1e-8), sq_xd_dn, torch.ones_like(sq_xd_dn))
+                    h_scaled = (h / sq_safe.unsqueeze(0)).to(torch.bfloat16)
                     ye = F.linear(h_scaled, w_dn).to(torch.float32)
                     z_out.index_add_(0, tm, ye * we)
 
@@ -375,7 +407,8 @@ class StrataHy4Runner:
                     gu = F.linear(ze, w_gu)
                     g, u = gu[:, :1536].to(torch.float32), gu[:, 1536:].to(torch.float32)
                     h = torch.clamp(F.silu(g), max=self.swiglu_limit) * torch.clamp(u, min=-self.swiglu_limit, max=self.swiglu_limit)
-                    ye = F.linear((h / sq_xd_dn.unsqueeze(0)).to(torch.bfloat16), w_dn).to(torch.float32)
+                    sq_safe = torch.where(torch.isfinite(sq_xd_dn) & (sq_xd_dn.abs() > 1e-8), sq_xd_dn, torch.ones_like(sq_xd_dn))
+                    ye = F.linear((h / sq_safe.unsqueeze(0)).to(torch.bfloat16), w_dn).to(torch.float32)
                     z_out_all.index_add_(0, tm, ye * we)
 
                 off = 0
@@ -439,58 +472,64 @@ def evaluate_strata(
         ref_logits_list = [r.to(torch.float32) for r in ref_logits_list[: len(seqs)]]
         print(f"  [{strata_path.name}] Loaded cached BF16 reference logits from {ref_cache.name}", flush=True)
     else:
-        ref_model = Hy4FlashStreamedModel(model_dir, engram_q8_path=engram_q8_path, device=device)
-        ref_logits_list = [ref_model.forward(arr)["logits"].cpu() for arr in seqs]
-        del ref_model
-        torch.cuda.empty_cache()
+        with Hy4FlashStreamedModel(model_dir, engram_q8_path=engram_q8_path, device=device) as ref_model:
+            ref_logits_list = [ref_model.forward(arr)["logits"].cpu() for arr in seqs]
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    cand_model = StrataHy4Runner(strata_path, engram_q8_path, model_dir, device=device)
-    cand_logits_list = cand_model.forward_batch_logits(seqs)
+    with StrataHy4Runner(strata_path, engram_q8_path, model_dir, device=device) as cand_model:
+        cand_logits_list = cand_model.forward_batch_logits(seqs)
 
-    per_seq = []
-    kls, top1s, ppl_refs, ppl_cands = [], [], [], []
-    for i, arr in enumerate(seqs):
-        l_ref = ref_logits_list[i]
-        l_cand = cand_logits_list[i]
-        kl_m, kl_x, t1 = kl_divergence(l_ref, l_cand)
-        tgt = torch.from_numpy(arr[1:])
-        nll_r = float(F.cross_entropy(l_ref[:-1].float(), tgt).item())
-        nll_c = float(F.cross_entropy(l_cand[:-1].float(), tgt).item())
-        kls.append(kl_m)
-        top1s.append(t1)
-        ppl_refs.append(math.exp(min(nll_r, 20.0)))
-        ppl_cands.append(math.exp(min(nll_c, 20.0)))
-        per_seq.append({"idx": i, "segment": segs[i], "mean_kl": kl_m, "max_kl": kl_x, "top1": t1, "ppl_ref": ppl_refs[-1], "ppl_cand": ppl_cands[-1]})
-        print(f"  [{strata_path.name}] seq {i} ({segs[i]}): KL={kl_m:.5f}, top1={t1*100:.2f}%, PPL={ppl_cands[-1]:.3f} (ref={ppl_refs[-1]:.3f})", flush=True)
+        per_seq = []
+        kls, top1s, ppl_refs, ppl_cands = [], [], [], []
+        for i, arr in enumerate(seqs):
+            l_ref = ref_logits_list[i]
+            l_cand = cand_logits_list[i]
+            kl_m, kl_x, t1 = kl_divergence(l_ref, l_cand)
+            if len(arr) >= 2:
+                tgt = torch.from_numpy(arr[1:])
+                nll_r = float(F.cross_entropy(l_ref[:-1].float(), tgt).item())
+                nll_c = float(F.cross_entropy(l_cand[:-1].float(), tgt).item())
+            else:
+                nll_r = 0.0
+                nll_c = 0.0
+            ppl_r = math.exp(min(nll_r, 20.0)) if math.isfinite(nll_r) else float("inf")
+            ppl_c = math.exp(min(nll_c, 20.0)) if math.isfinite(nll_c) else float("inf")
+            kls.append(kl_m)
+            top1s.append(t1)
+            ppl_refs.append(ppl_r)
+            ppl_cands.append(ppl_c)
+            per_seq.append({"idx": i, "segment": segs[i], "mean_kl": kl_m, "max_kl": kl_x, "top1": t1, "ppl_ref": ppl_refs[-1], "ppl_cand": ppl_cands[-1]})
+            print(f"  [{strata_path.name}] seq {i} ({segs[i]}): KL={kl_m:.5f}, top1={t1*100:.2f}%, PPL={ppl_cands[-1]:.3f} (ref={ppl_refs[-1]:.3f})", flush=True)
 
-    summary = {
-        "strata_file": strata_path.name,
-        "size_gb": round(strata_path.stat().st_size / 1e9, 3),
-        "split": split_name,
-        "n_seqs": len(seqs),
-        "mean_kl": float(np.mean(kls)),
-        "mean_top1_agree": float(np.mean(top1s)),
-        "mean_ppl_ref": float(np.mean(ppl_refs)),
-        "mean_ppl_cand": float(np.mean(ppl_cands)),
-        "elapsed_s": round(time.time() - t0, 1),
-        "per_seq": per_seq,
-    }
-    # Quick greedy coherence & loop-free sanity check (16 tokens on a coding/tool prompt)
-    try:
-        tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
-        prompt = "Write a Python function `def fib(n):` that returns the nth Fibonacci number:\n```python\n"
-        ids = tok.encode(prompt, add_special_tokens=True)
-        gen = list(ids)
-        for _ in range(16):
-            l_step = cand_model.forward_logits(np.array(gen, dtype=np.int64))
-            nxt = int(l_step[-1].argmax().item())
-            gen.append(nxt)
-            if nxt == (tok.eos_token_id or 120025):
-                break
-        summary["sample_generation"] = tok.decode(gen[len(ids):])
-        print(f"  [Sample Gen] {summary['sample_generation']!r}", flush=True)
-    except Exception as e:
-        summary["sample_generation_err"] = str(e)
+        summary = {
+            "strata_file": strata_path.name,
+            "size_gb": round(strata_path.stat().st_size / 1e9, 3),
+            "split": split_name,
+            "n_seqs": len(seqs),
+            "mean_kl": float(np.mean(kls)) if kls else 0.0,
+            "mean_top1_agree": float(np.mean(top1s)) if top1s else 0.0,
+            "mean_ppl_ref": float(np.mean(ppl_refs)) if ppl_refs else 0.0,
+            "mean_ppl_cand": float(np.mean(ppl_cands)) if ppl_cands else 0.0,
+            "elapsed_s": round(time.time() - t0, 1),
+            "per_seq": per_seq,
+        }
+        # Quick greedy coherence & loop-free sanity check (16 tokens on a coding/tool prompt)
+        try:
+            tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+            prompt = "Write a Python function `def fib(n):` that returns the nth Fibonacci number:\n```python\n"
+            ids = tok.encode(prompt, add_special_tokens=True)
+            gen = list(ids)
+            for _ in range(16):
+                l_step = cand_model.forward_logits(np.array(gen, dtype=np.int64))
+                nxt = int(l_step[-1].argmax().item())
+                gen.append(nxt)
+                if nxt == (tok.eos_token_id or 120025):
+                    break
+            summary["sample_generation"] = tok.decode(gen[len(ids):])
+            print(f"  [Sample Gen] {summary['sample_generation']!r}", flush=True)
+        except Exception as e:
+            summary["sample_generation_err"] = str(e)
 
     print(
         f"\n[EVAL SUMMARY] {strata_path.name} ({summary['size_gb']:.2f} GB): "
@@ -500,7 +539,18 @@ def evaluate_strata(
     )
     if out_json:
         out_json.parent.mkdir(parents=True, exist_ok=True)
-        out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        payload = json.dumps(summary, indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(out_json.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+                tmp_f.write(payload)
+            os.replace(tmp_name, out_json)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     return summary
 
 

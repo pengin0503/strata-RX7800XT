@@ -49,6 +49,12 @@ mod fontguard;
 mod renderer_choice;
 #[cfg(target_os = "linux")]
 mod supervisor;
+mod http_client;
+mod self_test;
+use http_client::{health_answer, http_get_body, http_post, http_request_body, ureq_get, ureq_get_ok};
+mod win_job;
+use self_test::{run_self_test, self_test_path};
+use win_job::{app_is_contained, contain_app};
 
 /// Opens a separate, ordinary operating-system window for one helper. The page
 /// owns the data; the shell only gives it a movable native surface on the same
@@ -80,152 +86,6 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
         .build()
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-/// The kill-on-close Job Object that holds everything this app starts (Windows). Its only handle is this process's,
-/// which the system closes however the process ends; closing the last handle ends every process in the job.
-#[cfg(windows)]
-mod job {
-    use std::ffi::c_void;
-
-    type Handle = *mut c_void;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-    /// A process may ask to start a child outside the job (CREATE_BREAKAWAY_FROM_JOB). Only the app updater does, for the
-    /// installer that replaces this app: it must outlive the app, which the kill-on-close job would otherwise prevent.
-    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct BasicLimits {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCounters {
-        counts: [u64; 6],
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct ExtendedLimits {
-        basic: BasicLimits,
-        io: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
-        fn SetInformationJobObject(job: Handle, class: i32, info: *mut c_void, len: u32) -> i32;
-        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-        fn GetCurrentProcess() -> Handle;
-        fn CloseHandle(handle: Handle) -> i32;
-        fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
-    }
-
-    /// Is this process inside any job object? (The self-test asks, so an installed build proves it is contained.)
-    pub fn current_process_in_a_job() -> bool {
-        let mut result = 0i32;
-        unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut result) != 0 && result != 0 }
-    }
-
-    pub struct Job(Handle);
-
-    // The handle is a plain kernel object handle, usable from any thread.
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
-
-    impl Job {
-        /// A new job that ends all of its processes when its last handle closes. None if the system refuses.
-        pub fn kill_on_close() -> Option<Job> {
-            unsafe {
-                let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-                if handle.is_null() {
-                    return None;
-                }
-                let mut info = ExtendedLimits::default();
-                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-                let ok = SetInformationJobObject(
-                    handle,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                    &mut info as *mut ExtendedLimits as *mut c_void,
-                    std::mem::size_of::<ExtendedLimits>() as u32,
-                );
-                if ok == 0 {
-                    CloseHandle(handle);
-                    return None;
-                }
-                Some(Job(handle))
-            }
-        }
-
-        /// Put a process (by handle) in the job; everything it starts later joins too.
-        pub fn assign_raw(&self, process: *mut c_void) -> bool {
-            unsafe { AssignProcessToJobObject(self.0, process) != 0 }
-        }
-
-        /// Put this very process in the job, so the host and everything below it are contained.
-        pub fn assign_current(&self) -> bool {
-            self.assign_raw(unsafe { GetCurrentProcess() })
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-/// Held for the life of the process. The handle is deliberately never closed by us: the system closes it when the
-/// process ends, by any route, and that is the moment the job ends what is left in it.
-#[cfg(windows)]
-static APP_JOB: std::sync::OnceLock<job::Job> = std::sync::OnceLock::new();
-
-/// Is the app inside a job object right now? Always false off Windows.
-fn app_is_contained() -> bool {
-    #[cfg(windows)]
-    {
-        job::current_process_in_a_job()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Put this process (and so everything it starts) in a kill-on-close job. True if it is contained now.
-fn contain_app() -> bool {
-    #[cfg(windows)]
-    {
-        if let Some(job) = job::Job::kill_on_close() {
-            if job.assign_current() {
-                let _ = APP_JOB.set(job);
-                return true;
-            }
-        }
-        eprintln!("[strata] could not put the app in a job object; engines are stopped by the host and their owners instead");
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 
 /// The running App Host, kept so it can be stopped on exit.
@@ -266,12 +126,56 @@ fn control_dir(res: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Preserve and prepend `$ROCM_PATH/lib` and `$ROCM_PATH/lib64` (falling back to `/opt/rocm`)
+/// into `LD_LIBRARY_PATH` so the App Host and spawned `strata-serve` processes always resolve
+/// ROCm 10.2 shared libraries on Ubuntu 24.04.5 LTS even inside an AppImage or desktop launcher.
+#[cfg(target_os = "linux")]
+pub(crate) fn rocm_ld_library_path(rocm_path: Option<&str>, existing_ld: Option<&str>) -> Option<String> {
+    let root = rocm_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
+    let mut merged: Vec<String> = Vec::new();
+    for sub in ["lib", "lib64"] {
+        let dir = root.join(sub);
+        if dir.is_dir() {
+            let text = dir.to_string_lossy().into_owned();
+            if !merged.iter().any(|p| p == &text) {
+                merged.push(text);
+            }
+        }
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    if let Some(existing) = existing_ld {
+        for entry in existing.split(':').filter(|e| !e.is_empty()) {
+            if !merged.iter().any(|p| p == entry) {
+                merged.push(entry.to_string());
+            }
+        }
+    }
+    Some(merged.join(":"))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_rocm_library_path(cmd: &mut Command) {
+    let rocm_path = std::env::var("ROCM_PATH").ok();
+    let existing_ld = std::env::var("LD_LIBRARY_PATH").ok();
+    if let Some(ld) = rocm_ld_library_path(rocm_path.as_deref(), existing_ld.as_deref()) {
+        cmd.env("LD_LIBRARY_PATH", ld);
+    }
+}
+
 /// What every host start gets, packaged or self-test: acquiring is forbidden, Control is where the bundle put it.
 fn apply_runtime_policy(cmd: &mut Command, res: &Path) {
     cmd.env("STRATA_NO_ACQUIRE", "1");
     if let Some(dir) = control_dir(res) {
         cmd.env("STRATA_CONTROL_DIR", dir);
     }
+    #[cfg(target_os = "linux")]
+    apply_rocm_library_path(cmd);
 }
 
 /// Ask the OS for an unused loopback port.
@@ -318,7 +222,7 @@ fn port_conflict_notice(wanted: u16, used: u16, bind_kind: std::io::ErrorKind) -
 fn pick_stable_port() -> Result<u16, String> {
     // The person may have chosen a port in Settings (shell-prefs.json); otherwise the app's usual one.
     let wanted = shell::wanted_port(&shell::read_prefs(), PREFERRED_PORT);
-    *PORT_NOTICE.lock().unwrap() = None;
+    *PORT_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     match TcpListener::bind(("127.0.0.1", wanted)) {
         Ok(listener) => {
             drop(listener);
@@ -337,7 +241,7 @@ fn pick_stable_port() -> Result<u16, String> {
                 }
             };
             let notice = port_conflict_notice(wanted, used, bind_err.kind());
-            *PORT_NOTICE.lock().unwrap() = Some(notice);
+            *PORT_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
             Ok(used)
         }
     }
@@ -384,16 +288,45 @@ fn dev_node_candidate(res: &Path) -> PathBuf {
     if cfg!(windows) {
         // the Windows zip has node.exe at the top of the folder, not under bin/
         root.join("node-v24.12.0-win-x64").join("node.exe")
+    } else if cfg!(target_os = "macos") {
+        let arch = if cfg!(target_arch = "aarch64") { "darwin-arm64" } else { "darwin-x64" };
+        root.join(format!("node-v24.12.0-{arch}")).join("bin").join("node")
     } else {
-        root.join("node-v24.12.0-darwin-arm64").join("bin").join("node")
+        let arch = if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" };
+        root.join(format!("node-v24.12.0-{arch}")).join("bin").join("node")
     }
 }
 
+/// Resolve the App Host directory from packaged resources (`<res>/host`) or local repo layout
+/// (`app/desktop/src-tauri` -> `../../host`, with legacy `../host` fallback).
+pub(crate) fn resolve_host_dir(res: &Path) -> PathBuf {
+    let packaged = res.join("host");
+    if packaged.join("server").join("index.mjs").exists() {
+        return packaged;
+    }
+    let repo_host = res.join("..").join("..").join("host");
+    if repo_host.join("server").join("index.mjs").exists() {
+        return repo_host;
+    }
+    res.join("..").join("host")
+}
+
 /// The private Node runtime that ships with the bundle.
-fn node_binary(res: &Path) -> Result<PathBuf, String> {
+pub(crate) fn node_binary(res: &Path) -> Result<PathBuf, String> {
+    if let Some(override_bin) = std::env::var_os("STRATA_NODE_BIN").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(override_bin);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
     let bundled = res.join("node").join(NODE_EXE);
     if bundled.exists() {
         return Ok(bundled);
+    }
+    // Local build / `tauri dev` checkout where `fetch-node.sh` stages into `src-tauri/resources/node/`.
+    let staged = res.join("resources").join("node").join(NODE_EXE);
+    if staged.exists() {
+        return Ok(staged);
     }
     // development fallback: the sidecar prepared alongside the checkout
     let dev = dev_node_candidate(res);
@@ -401,8 +334,9 @@ fn node_binary(res: &Path) -> Result<PathBuf, String> {
         return Ok(dev);
     }
     Err(format!(
-        "the bundled Node runtime is missing (looked for {} and {})",
+        "the bundled Node runtime is missing (looked for {}, {}, and {})",
         bundled.display(),
+        staged.display(),
         dev.display()
     ))
 }
@@ -463,94 +397,10 @@ fn wait_for_health(
     Err(format!("the Strata App Host did not become healthy at {url}: {last}"))
 }
 
-/// A minimal blocking HTTP POST with no body (the shell's one clean-stop request). Returns the status line.
-fn http_post(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
-    http_request("POST", url, headers).map(|(status, _)| status)
-}
-
-/// GET returning the response body (the self-test reads `/api/control/status`).
-fn http_get_body(url: &str) -> Result<(String, String), String> {
-    http_request("GET", url, &[])
-}
-
-fn http_request(method: &str, url: &str, headers: &[(&str, &str)]) -> Result<(String, String), String> {
-    http_request_body(method, url, headers, None)
-}
-
-/// Like `http_request`, with an optional body (sent as given; the caller sets content-type in `headers`).
-fn http_request_body(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> Result<(String, String), String> {
-    use std::io::{Read, Write};
-    let rest = url.strip_prefix("http://").ok_or("only http:// is supported")?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let mut stream = std::net::TcpStream::connect_timeout(
-        &authority.parse().map_err(|e| format!("bad authority {authority}: {e}"))?,
-        Duration::from_millis(800),
-    )
-    .map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
-    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
-    stream
-        .write_all(format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}", body.map(str::len).unwrap_or(0), body.unwrap_or("")).as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut buf = String::new();
-    stream.read_to_string(&mut buf).map_err(|e| e.to_string())?;
-    let status = buf.lines().next().unwrap_or_default().to_string();
-    let response = buf.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
-    Ok((status, response))
-}
-
-/// Who answers `/api/health` on this loopback port: the App Host, a Strata model server from the Terminal, or something else / nothing.
-pub(crate) fn health_answer(port: u16) -> identity::Answer {
-    match ureq_get(&format!("http://127.0.0.1:{port}/api/health")) {
-        Ok((status, body)) => identity::classify_health(&status, &body),
-        Err(_) => identity::Answer::Other,
-    }
-}
-
-/// A minimal blocking HTTP GET, so the shell needs no async runtime for one health probe.
-fn ureq_get_ok(url: &str) -> Result<bool, String> {
-    ureq_get(url).map(|(status, _)| status.contains(" 200") || status.contains(" 204"))
-}
-
-/// The same GET with a short read timeout, returning the status line and the body.
-fn ureq_get(url: &str) -> Result<(String, String), String> {
-    use std::io::{Read, Write};
-    let rest = url.strip_prefix("http://").ok_or("only http:// is supported")?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let mut stream = std::net::TcpStream::connect_timeout(
-        &authority
-            .parse()
-            .map_err(|e| format!("bad authority {authority}: {e}"))?,
-        Duration::from_millis(800),
-    )
-    .map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(1500)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .write_all(format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut buf = String::new();
-    stream.read_to_string(&mut buf).map_err(|e| e.to_string())?;
-    let status = buf.lines().next().unwrap_or_default().to_string();
-    let body = buf.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
-    Ok((status, body))
-}
-
 /// The App Host's command, ready to start: the bundled Node runs the host on `port`, serving the built UI, on 127.0.0.1 only.
 /// `shutdown_token` is the secret that lets the shell (and nothing else) ask the host for a clean stop.
 fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, String> {
-    let host_dir = if res.join("host").join("server").join("index.mjs").exists() {
-        res.join("host")
-    } else {
-        res.join("..").join("host")
-    };
+    let host_dir = resolve_host_dir(res);
     let entry = host_dir.join("server").join("index.mjs");
     if !entry.exists() {
         return Err(format!("the App Host entry is missing at {}", entry.display()));
@@ -585,7 +435,12 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         .stderr(Stdio::inherit());
     apply_runtime_policy(&mut cmd, res);
     hide_console(&mut cmd);
-    if let Some(notice) = PORT_NOTICE.lock().unwrap().clone() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    if let Some(notice) = PORT_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         cmd.env("STRATA_PORT_NOTICE", notice);
     }
     // A user with the Strata API worker on a different port sets this; unset means the worker's
@@ -610,7 +465,7 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge.
     let bridge = updater::start(app, random_token(), port);
     updater::apply_env(&mut cmd, app, bridge.as_ref());
-    *app.state::<ShutdownToken>().0.lock().unwrap() = Some(token);
+    *app.state::<ShutdownToken>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
 
     let node = node_binary(&res)?;
     // The host's lines go to the run log (a packaged Windows app has no console, so they were lost before).
@@ -633,8 +488,8 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     } else {
         None
     };
-    *app.state::<HostProcess>().0.lock().unwrap() = Some(child);
-    *app.state::<HostPort>().0.lock().unwrap() = Some(port);
+    *app.state::<HostProcess>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    *app.state::<HostPort>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
 
     // Give Node ~60 ms to initialize and bind (or wake immediately once it prints its ready line) before probing.
     match ready_rx {
@@ -647,7 +502,7 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     let state_app = app.clone();
     wait_for_health(port, Duration::from_secs(60), move || {
         let state = state_app.state::<HostProcess>();
-        let mut guard = state.0.lock().unwrap();
+        let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut().map(|c| c.try_wait()) {
             Some(Ok(Some(status))) => Some(format!("exit status {status}")),
             _ => None,
@@ -667,10 +522,10 @@ const HOST_STOP_SECONDS: u64 = 60;
 /// engines are ended by the job object (Windows) or by their owners following the host (`--die-with-pid`).
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn stop_host(app: &tauri::AppHandle) {
-    let port = app.try_state::<HostPort>().and_then(|s| *s.0.lock().unwrap());
-    let token = app.try_state::<ShutdownToken>().and_then(|s| s.0.lock().unwrap().clone());
+    let port = app.try_state::<HostPort>().and_then(|s| *s.0.lock().unwrap_or_else(|e| e.into_inner()));
+    let token = app.try_state::<ShutdownToken>().and_then(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
     if let Some(state) = app.try_state::<HostProcess>() {
-        if let Some(mut child) = state.0.lock().unwrap().take() {
+        if let Some(mut child) = state.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
             stop_host_child(&mut child, port, token.as_deref());
         }
     }
@@ -689,6 +544,40 @@ fn kill_host(app: &tauri::AppHandle) {
     }
 }
 
+/// Linux: terminate a child's entire process group (`process_group(0)`) with SIGTERM -> brief grace -> SIGKILL,
+/// then always reap with `wait()` so neither zombie children nor orphaned `strata-serve` / WebKit processes leak.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate_child_process_group(child: &mut Child) {
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGTERM: std::ffi::c_int = 15;
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    let pid = child.id();
+    if pid > 1 && pid <= i32::MAX as u32 {
+        let pgid = -(pid as std::ffi::c_int);
+        // SAFETY: `pgid` is strictly negative (< -1), targeting only the child's own process group.
+        unsafe {
+            let _ = kill(pgid, SIGTERM);
+        }
+        let grace = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < grace {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        unsafe {
+            let _ = kill(pgid, SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// A clean stop first: the host stops, through Control, the engines this app started, then exits. Engines another client
 /// started (the Terminal) are not touched. If it does not finish in time the process is ended.
 fn stop_host_child(child: &mut Child, port: Option<u16>, token: Option<&str>) {
@@ -702,8 +591,13 @@ fn stop_host_child(child: &mut Child, port: Option<u16>, token: Option<&str>) {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    #[cfg(target_os = "linux")]
+    terminate_child_process_group(child);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Where a packaged build keeps `bundle.resources`, found from the executable's own path.
@@ -721,237 +615,6 @@ fn packaged_resource_dir(exe: &Path) -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|p| p.join("host").join("server").join("index.mjs").exists())
-}
-
-/// Parse `--self-test[=path]`; returns the report path when the flag is present.
-fn self_test_path(args: &[String]) -> Option<String> {
-    for a in args.iter().skip(1) {
-        if a == "--self-test" {
-            return Some(
-                std::env::temp_dir()
-                    .join("strata-desktop-self-test.json")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-        if let Some(rest) = a.strip_prefix("--self-test=") {
-            return Some(rest.to_string());
-        }
-    }
-    None
-}
-
-/// Run `strata.py --version` on the bundle's own interpreter with a scrubbed environment.
-fn control_runs(dir: &Path) -> (bool, String) {
-    let python = if cfg!(windows) { dir.join("python").join("python.exe") } else { dir.join("python").join("bin").join("python3") };
-    let mut cmd = Command::new(&python);
-    cmd.arg(dir.join("strata.py")).arg("--version").current_dir(dir)
-        .env_remove("PYTHONHOME").env_remove("PYTHONPATH").env_remove("VIRTUAL_ENV")
-        .env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1").env("STRATA_NO_ACQUIRE", "1");
-    hide_console(&mut cmd);
-    match cmd.output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let ok = out.status.success() && text.contains("python 3.12") && text.contains(&dir.display().to_string());
-            (ok, if text.is_empty() { String::from_utf8_lossy(&out.stderr).trim().to_string() } else { text })
-        }
-        Err(e) => (false, format!("could not start {}: {e}", python.display())),
-    }
-}
-
-/// With an empty component folder Control must say there is no engine and name the explicit command, exit 5,
-/// and must not create or fetch anything.
-fn control_engine_notice(dir: &Path) -> (bool, String) {
-    let python = if cfg!(windows) { dir.join("python").join("python.exe") } else { dir.join("python").join("bin").join("python3") };
-    let empty = std::env::temp_dir().join(format!("strata-self-test-components-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&empty);
-    let mut cmd = Command::new(&python);
-    cmd.arg(dir.join("strata.py")).args(["components", "engine", "--backend", "cuda", "--output", "json"])
-        .arg("--components-dir").arg(&empty).current_dir(dir)
-        .env_remove("PYTHONHOME").env_remove("PYTHONPATH")
-        .env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1").env("STRATA_NO_ACQUIRE", "1");
-    hide_console(&mut cmd);
-    let result = match cmd.output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout).to_string();
-            let notice = text.contains("never downloads an engine");
-            let created = empty.exists();
-            (out.status.code() == Some(5) && notice && !created, format!("exit {:?}; notice={notice}; folder created={created}", out.status.code()))
-        }
-        Err(e) => (false, e.to_string()),
-    };
-    let _ = std::fs::remove_dir_all(&empty);
-    result
-}
-
-/// Start the host from the packaged resources and report what actually happened.
-fn run_self_test(report_path: &str) -> i32 {
-    let mut steps: Vec<(String, bool, String)> = Vec::new();
-    let mut record = |name: &str, ok: bool, detail: String| {
-        steps.push((name.to_string(), ok, detail));
-    };
-
-    // Resolve resources the same way the real app does: `Contents/Resources` next to the
-    // executable when packaged, the repository layout otherwise.
-    let exe = std::env::current_exe().unwrap_or_default();
-    let packaged_res = packaged_resource_dir(&exe);
-
-    let res = match packaged_res {
-        Some(p) => {
-            record("resources-packaged", true, p.display().to_string());
-            p
-        }
-        None => {
-            let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            record(
-                "resources-packaged",
-                false,
-                format!("not a packaged layout; using development root {}", dev.display()),
-            );
-            dev
-        }
-    };
-
-    let host_dir = if res.join("host").join("server").join("index.mjs").exists() {
-        res.join("host")
-    } else {
-        res.join("..").join("host")
-    };
-    let entry = host_dir.join("server").join("index.mjs");
-    let dist = host_dir.join("dist");
-    record("host-entry-present", entry.exists(), entry.display().to_string());
-    record("ui-dist-present", dist.join("index.html").exists(), dist.display().to_string());
-
-    let node = match node_binary(&res) {
-        Ok(n) => {
-            let mut probe = Command::new(&n);
-            probe.arg("--version");
-            hide_console(&mut probe);
-            let version_ok = probe
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            record("private-node-runtime", version_ok, n.display().to_string());
-            n
-        }
-        Err(e) => {
-            record("private-node-runtime", false, e.clone());
-            return write_self_test_report(report_path, steps, &e);
-        }
-    };
-
-    // Closing must always end what the app started: on Windows the shell sits in a kill-on-close job object.
-    if cfg!(windows) {
-        record("shell-contained-in-kill-on-close-job", app_is_contained(), "IsProcessInJob".into());
-    }
-
-    let port = match pick_port() {
-        Ok(p) => p,
-        Err(e) => return write_self_test_report(report_path, steps, &e),
-    };
-
-    let mut cmd = Command::new(&node);
-    cmd.arg(&entry)
-        .current_dir(&host_dir)
-        .env("STRATA_PORT", port.to_string())
-        .env("STRATA_DIST", &dist)
-        .env("STRATA_PACKAGED", "1")
-        .env("STRATA_REAL_ENGINE", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    apply_runtime_policy(&mut cmd, &res);
-    hide_console(&mut cmd);
-    let mut child = match cmd.spawn() {
-        Ok(c) => {
-            record("host-spawned", true, format!("pid {}", c.id()));
-            c
-        }
-        Err(e) => {
-            let msg = format!("spawn failed: {e}");
-            record("host-spawned", false, msg.clone());
-            return write_self_test_report(report_path, steps, &msg);
-        }
-    };
-
-    let healthy = wait_for_health(port, Duration::from_secs(45), || match child.try_wait() {
-        Ok(Some(status)) => Some(format!("exit status {status}")),
-        _ => None,
-    });
-    record("host-healthy", healthy.is_ok(), match &healthy {
-        Ok(()) => format!("http://127.0.0.1:{port}/api/health answered 2xx"),
-        Err(e) => e.clone(),
-    });
-
-    // The UI must actually be served from the bundle, not merely present on disk.
-    let ui_ok = ureq_get_ok(&format!("http://127.0.0.1:{port}/")).unwrap_or(false);
-    record("ui-served", ui_ok, format!("http://127.0.0.1:{port}/"));
-
-    // The API the renderer will call must be reachable on the same origin.
-    let api_ok = ureq_get_ok(&format!("http://127.0.0.1:{port}/api/health")).unwrap_or(false);
-    record("api-reachable-on-same-origin", api_ok, "GET /api/health".into());
-
-    // The bundled Control component: present, runs on its own interpreter, and the host sees it with acquiring forbidden.
-    match control_dir(&res) {
-        Some(dir) => {
-            record("control-component-present", true, dir.display().to_string());
-            let (ok, detail) = control_runs(&dir);
-            record("control-runs-on-bundled-python", ok, detail);
-            let (ok, detail) = control_engine_notice(&dir);
-            record("engine-missing-is-a-notice-not-a-download", ok, detail);
-        }
-        None => record("control-component-present", false, format!("no control component under {}", res.display())),
-    }
-    let status = http_get_body(&format!("http://127.0.0.1:{port}/api/control/status"));
-    let (status_ok, status_detail) = match &status {
-        Ok((line, body)) => {
-            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
-            let forbidden = parsed["acquisition"]["forbidden"] == serde_json::Value::Bool(true);
-            let control = parsed["control"]["python"].is_string();
-            (line.contains(" 200") && forbidden && control, format!("{line}; acquisition.forbidden={forbidden}; control={control}"))
-        }
-        Err(e) => (false, e.clone()),
-    };
-    record("host-sees-control-and-forbids-acquiring", status_ok, status_detail);
-
-    let _ = child.kill();
-    let _ = child.wait();
-
-    let msg = if steps.iter().all(|(_, ok, _)| *ok) {
-        String::new()
-    } else {
-        "one or more steps failed".into()
-    };
-    write_self_test_report(report_path, steps, &msg)
-}
-
-/// Write the JSON report and return the process exit code.
-fn write_self_test_report(path: &str, steps: Vec<(String, bool, String)>, error: &str) -> i32 {
-    let ok = !steps.is_empty() && steps.iter().all(|(_, o, _)| *o);
-    let steps_json: Vec<serde_json::Value> = steps
-        .iter()
-        .map(|(name, ok, detail)| {
-            serde_json::json!({ "name": name, "ok": ok, "detail": detail })
-        })
-        .collect();
-    let report = serde_json::json!({
-        "schemaVersion": 1,
-        "kind": "strata-desktop-self-test",
-        "carrier": "tauri",
-        "ok": ok,
-        "error": error,
-        "steps": steps_json,
-    });
-    let text = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
-    if let Err(e) = std::fs::write(path, &text) {
-        eprintln!("[strata] could not write the self-test report to {path}: {e}");
-    }
-    println!("{text}");
-    if ok {
-        0
-    } else {
-        1
-    }
 }
 
 fn main() {
@@ -973,7 +636,17 @@ fn main() {
         // WebKitGTK's DMA-BUF renderer shows a blank window on several NVIDIA + Wayland desktops (and some virtual GPUs); the plain
         // renderer always works but paints on the CPU, which made typing and scrolling crawl on a 4K Radeon desktop (#5417). It
         // is chosen only where it is needed (renderer_choice.rs). Anyone who set the variable themselves keeps their choice.
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && renderer_choice::disable_dmabuf_here(std::path::Path::new("/sys")) {
+        let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+        let display = std::env::var("DISPLAY").ok();
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+            && renderer_choice::disable_dmabuf_for_session(
+                std::path::Path::new("/sys"),
+                session_type.as_deref(),
+                wayland_display.as_deref(),
+                display.as_deref(),
+            )
+        {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
     }
@@ -1089,7 +762,7 @@ fn devtools_wanted(value: Option<&str>) -> bool {
 #[cfg_attr(windows, allow(unused_variables))]
 fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box<dyn std::error::Error>> {
     let origin = format!("http://127.0.0.1:{port}");
-    let url = origin.parse().expect("a valid loopback URL");
+    let url = origin.parse().map_err(|e| format!("invalid loopback URL {origin}: {e}"))?;
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Strata").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
         .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()));
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
@@ -1243,8 +916,12 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
             view.connect_drag_data_received(move |_, _, _, _, data, _, _| {
                 let list: Vec<String> = data.uris().iter().filter_map(|u| file_uri_to_path(u.as_str())).collect();
                 if list.is_empty() { return; }
-                *paths.borrow_mut() = list;
-                generation.set(generation.get() + 1);
+                if let Ok(mut guard) = paths.try_borrow_mut() {
+                    *guard = list;
+                } else {
+                    return;
+                }
+                generation.set(generation.get().wrapping_add(1));
                 if !hovering.replace(true) { let _ = target.eval(&drag_script("enter")); }
             });
         }
@@ -1253,7 +930,7 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
             // the shell accepts it (as a copy) itself, so GTK goes on to deliver the drop.
             let paths = paths.clone();
             view.connect_drag_motion(move |_, ctx, _, _, time| {
-                if paths.borrow().is_empty() { return false; }
+                if paths.try_borrow().map(|p| p.is_empty()).unwrap_or(true) { return false; }
                 ctx.drag_status(gtk::gdk::DragAction::COPY, time);
                 true
             });
@@ -1262,8 +939,11 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
             let (paths, hovering, generation, target) = (paths.clone(), hovering.clone(), generation.clone(), target.clone());
             let token = token.clone();
             view.connect_drag_drop(move |_, ctx, _, _, time| {
-                generation.set(generation.get() + 1);
-                let list = std::mem::take(&mut *paths.borrow_mut());
+                generation.set(generation.get().wrapping_add(1));
+                let list = match paths.try_borrow_mut() {
+                    Ok(mut guard) => std::mem::take(&mut *guard),
+                    Err(_) => return false,
+                };
                 if list.is_empty() { return false; }   // not a file: the page deals with it
                 hovering.set(false);
                 ctx.drop_finish(true, time);
@@ -1278,8 +958,13 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
                 // WebKit's own handling of a drop never reaches this widget's drop signal, but GTK does say "leave" at the moment of the drop:
                 // a leave with every mouse button already up (and a file drag known) is the drop. A leave with the button still down is the
                 // pointer going out of the window.
-                if hovering.get() && !paths.borrow().is_empty() && pointer_buttons_up(widget) {
-                    let list = std::mem::take(&mut *paths.borrow_mut());
+                let has_paths = paths.try_borrow().map(|p| !p.is_empty()).unwrap_or(false);
+                if hovering.get() && has_paths && pointer_buttons_up(widget) {
+                    let list = match paths.try_borrow_mut() {
+                        Ok(mut guard) => std::mem::take(&mut *guard),
+                        Err(_) => return,
+                    };
+                    if list.is_empty() { return; }
                     hovering.set(false);
                     let _ = target.eval(&drag_script("leave"));
                     hand_over_drop(target.clone(), port, token.clone(), list);
@@ -1292,7 +977,9 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
             let (paths, hovering, generation, target) = (paths.clone(), hovering.clone(), generation.clone(), target.clone());
             gtk::glib::idle_add_local_once(move || {
                 if generation.get() == seen && hovering.replace(false) {
-                    paths.borrow_mut().clear();
+                    if let Ok(mut guard) = paths.try_borrow_mut() {
+                        guard.clear();
+                    }
                     let _ = target.eval(&drag_script("leave"));
                 }
             });
@@ -1385,18 +1072,21 @@ fn run_window_process() -> ! {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge; tell the host where it is.
+            // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge; tell the host off the GTK main thread.
             let bridge_token = random_token();
             if let Some(bridge) = updater::start(app.handle(), bridge_token, port) {
                 let body = serde_json::json!({ "bridge": { "url": bridge.url, "token": bridge.token } }).to_string();
-                if let Err(e) = http_request_body(
-                    "POST",
-                    &format!("http://127.0.0.1:{port}/api/control/ui"),
-                    &[("x-strata-shutdown", token.as_str()), ("content-type", "application/json")],
-                    Some(&body),
-                ) {
-                    eprintln!("[strata] the app updater could not be registered with the host: {e}");
-                }
+                let reg_token = token.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = http_request_body(
+                        "POST",
+                        &format!("http://127.0.0.1:{port}/api/control/ui"),
+                        &[("x-strata-shutdown", reg_token.as_str()), ("content-type", "application/json")],
+                        Some(&body),
+                    ) {
+                        eprintln!("[strata] the app updater could not be registered with the host: {e}");
+                    }
+                });
             }
             open_window(app, port, &token)
         })
@@ -1406,234 +1096,13 @@ fn run_window_process() -> ! {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building the Strata application")
+        .unwrap_or_else(|e| {
+            eprintln!("[strata] error while building the Strata application: {e}");
+            std::process::exit(1);
+        })
         .run(|_app, _event| {});
     std::process::exit(0)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn developer_tools_are_off_unless_asked_for() {
-        assert!(!devtools_wanted(None));
-        for off in ["", "0", "true", "yes", "on", "11"] { assert!(!devtools_wanted(Some(off)), "{off}"); }
-        assert!(devtools_wanted(Some("1")));
-        assert!(devtools_wanted(Some(" 1 ")));
-    }
-
-    #[test]
-    fn dropped_file_addresses_become_paths_and_nothing_else_does() {
-        assert_eq!(file_uri_to_path("file:///home/me/My%20Pictures/a%2Bb.png").as_deref(), Some("/home/me/My Pictures/a+b.png"));
-        assert_eq!(file_uri_to_path("file://localhost/tmp/x.txt").as_deref(), Some("/tmp/x.txt"));
-        assert_eq!(file_uri_to_path("  file:///tmp/%C4%8C.txt\r\n").as_deref(), Some("/tmp/\u{10C}.txt"));
-        for bad in ["http://example.com/a.png", "file://otherhost/tmp/x", "mailto:a@b.c", "/tmp/plain", "file://", "file:///tmp/a%00b"] { assert_eq!(file_uri_to_path(bad), None, "{bad}"); }
-        assert_eq!(file_uri_to_path("file:///100%").as_deref(), Some("/100%"));
-    }
-
-    #[test]
-    fn the_scripts_the_shell_sends_the_page_for_a_file_drop() {
-        assert_eq!(drag_script("enter"), "window.dispatchEvent(new CustomEvent('strata:native-drag', { detail: 'enter' }));");
-        let files = r#"[{"id":"a","name":"x.png","type":"image/png","size":3}]"#;
-        let script = drop_script(files);
-        assert!(script.starts_with("window.dispatchEvent(new CustomEvent('strata:native-drop', { detail: [{"));
-        assert!(script.contains("x.png") && script.ends_with("}));"));
-    }
-
-    /// A loopback server that answers every request with `body` as a 200 (what a Strata model server or the App Host does on /api/health).
-    fn answer_with(body: &'static str) -> u16 {
-        use std::io::{Read, Write};
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes());
-            }
-        });
-        port
-    }
-
-    #[test]
-    fn a_terminal_model_server_on_the_port_is_not_taken_for_the_host() {
-        // #6278: `strata launch`'s server answers 200 on /api/health too; only the App Host's own answer counts.
-        let server = answer_with(r#"{"status": "ok", "model": "swift-1.5-iq3_xxs", "api_key": true, "service": "strata"}"#);
-        assert_eq!(health_answer(server), identity::Answer::ModelServer);
-        assert!(wait_for_health(server, Duration::from_millis(600), || None).is_err());
-        let host = answer_with(r#"{"ok":true,"uptimeSec":2,"backend":"none","engine":null,"clients":0}"#);
-        assert_eq!(health_answer(host), identity::Answer::AppHost);
-        assert!(wait_for_health(host, Duration::from_secs(5), || None).is_ok());
-    }
-
-    #[test]
-    fn the_window_origin_is_stable_unless_the_port_is_taken() {
-        // free (or already ours from a previous run): the same port every launch, so browser storage survives a restart
-        let first = pick_stable_port().unwrap();
-        let second = pick_stable_port().unwrap();
-        if first == PREFERRED_PORT {
-            // (when another program already holds the preferred port, as an installed Strata does on a dev PC, every call falls back to a fresh port)
-            assert_eq!(first, second);
-        }
-        // held by another program: a different free port, not a failure
-        if first == PREFERRED_PORT {
-            let held = TcpListener::bind(("127.0.0.1", PREFERRED_PORT)).unwrap();
-            let fallback = pick_stable_port().unwrap();
-            assert_ne!(fallback, PREFERRED_PORT);
-            drop(held);
-        }
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("strata-desktop-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn bundled_node_uses_the_platform_file_name() {
-        let res = scratch("node");
-        assert!(node_binary(&res).is_err());
-        let dir = res.join("node");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(NODE_EXE), b"").unwrap();
-        assert_eq!(node_binary(&res).unwrap(), dir.join(NODE_EXE));
-        assert_eq!(NODE_EXE, if cfg!(windows) { "node.exe" } else { "node" });
-        let _ = std::fs::remove_dir_all(&res);
-    }
-
-    #[test]
-    fn verbatim_windows_paths_are_made_plain() {
-        assert_eq!(plain_path(PathBuf::from(r"\\?\C:\a\b")), PathBuf::from(r"C:\a\b"));
-        assert_eq!(
-            plain_path(PathBuf::from(r"\\?\UNC\srv\share\x")),
-            PathBuf::from(r"\\srv\share\x")
-        );
-        assert_eq!(plain_path(PathBuf::from("/usr/lib/Strata")), PathBuf::from("/usr/lib/Strata"));
-    }
-
-    #[test]
-    fn control_is_found_only_when_whole() {
-        let res = scratch("control");
-        assert!(control_dir(&res).is_none());
-        let dir = res.join("control");
-        let py = if cfg!(windows) { dir.join("python").join("python.exe") } else { dir.join("python").join("bin").join("python3") };
-        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
-        std::fs::write(&py, b"").unwrap();
-        assert!(control_dir(&res).is_none(), "no strata.py yet");
-        std::fs::write(dir.join("strata.py"), b"").unwrap();
-        assert_eq!(control_dir(&res), Some(dir));
-        let _ = std::fs::remove_dir_all(&res);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_process_in_the_job_ends_when_the_job_is_closed() {
-        use std::os::windows::io::AsRawHandle;
-        let job = job::Job::kill_on_close().expect("a job object");
-        let mut child = Command::new("ping").args(["-n", "120", "127.0.0.1"]).stdout(Stdio::null()).spawn().expect("ping");
-        assert!(job.assign_raw(child.as_raw_handle() as *mut std::ffi::c_void), "the child joins the job");
-        assert!(child.try_wait().unwrap().is_none(), "it runs while the job is open");
-        drop(job); // what the system does when the app ends, by any route
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let ended = child.try_wait().unwrap().is_some();
-        if !ended {
-            let _ = child.kill();
-        }
-        assert!(ended, "closing the job must end its processes");
-    }
-
-    #[test]
-    fn the_shells_wait_for_the_host_exceeds_the_hosts_own_deadline_and_stays_bounded() {
-        // the host ends itself after 45 s (server/index.mjs); the shell must wait longer than that, but not for ever
-        assert!(HOST_STOP_SECONDS > 45 && HOST_STOP_SECONDS <= 90);
-    }
-
-    #[test]
-    fn shutdown_tokens_are_long_and_different() {
-        let (a, b) = (random_token(), random_token());
-        assert_eq!(a.len(), 64);
-        assert_ne!(a, b);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn a_bare_node_is_not_taken_for_the_windows_runtime() {
-        if !cfg!(windows) {
-            return;
-        }
-        let res = scratch("bare");
-        let dir = res.join("node");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("node"), b"").unwrap();
-        assert!(node_binary(&res).is_err());
-        let _ = std::fs::remove_dir_all(&res);
-    }
-
-    #[test]
-    fn packaged_resources_are_found_for_each_platform_layout() {
-        let root = scratch("layout");
-        for (exe_rel, res_rel) in [
-            ("Contents/MacOS/strata-desktop", "Contents/Resources"),
-            ("install/strata-desktop.exe", "install"),
-            ("usr/bin/strata-desktop", "usr/lib/Strata"),
-        ] {
-            let exe = root.join(exe_rel);
-            let res = root.join(res_rel);
-            assert!(packaged_resource_dir(&exe).is_none(), "{exe_rel}");
-            let server = res.join("host").join("server");
-            std::fs::create_dir_all(&server).unwrap();
-            std::fs::write(server.join("index.mjs"), b"").unwrap();
-            assert_eq!(packaged_resource_dir(&exe), Some(res), "{exe_rel}");
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_host_command_listens_on_loopback_only_and_carries_the_shutdown_secret() {
-        let res = scratch("hostcmd");
-        let server = res.join("host").join("server");
-        std::fs::create_dir_all(&server).unwrap();
-        std::fs::write(server.join("index.mjs"), b"").unwrap();
-        std::fs::create_dir_all(res.join("host").join("dist")).unwrap();
-        std::fs::create_dir_all(res.join("node")).unwrap();
-        std::fs::write(res.join("node").join(NODE_EXE), b"").unwrap();
-        // a caller's environment must not widen the bind address: the command sets it itself
-        std::env::set_var("STRATA_BIND", "0.0.0.0");
-        let cmd = host_command(&res, 47831, "s3cret").expect("a host command");
-        std::env::remove_var("STRATA_BIND");
-        let env: std::collections::HashMap<String, String> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(env.get("STRATA_BIND").map(String::as_str), Some("127.0.0.1"));
-        assert_eq!(env.get("STRATA_PORT").map(String::as_str), Some("47831"));
-        assert_eq!(env.get("STRATA_SHUTDOWN_TOKEN").map(String::as_str), Some("s3cret"));
-        assert_eq!(env.get("STRATA_PACKAGED").map(String::as_str), Some("1"));
-        assert_eq!(env.get("STRATA_NO_ACQUIRE").map(String::as_str), Some("1"));
-        assert!(env.get("STRATA_DIST").unwrap().ends_with("dist"));
-        // a layout without the built UI or the host is refused in plain words
-        assert!(host_command(&scratch("empty"), 1, "x").unwrap_err().contains("App Host entry is missing"));
-        let _ = std::fs::remove_dir_all(&res);
-    }
-
-    #[test]
-    fn permission_denied_port_skips_tcp_probes_and_fast_occupancy_check_works() {
-        let t0 = Instant::now();
-        let notice = port_conflict_notice(47831, 51234, std::io::ErrorKind::PermissionDenied);
-        assert_eq!(notice, "reserved:47831:51234");
-        assert!(t0.elapsed() < Duration::from_millis(20));
-
-        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = held.local_addr().unwrap().port();
-        assert!(port_is_bound(port));
-        drop(held);
-        assert!(!port_is_bound(port));
-    }
-}
+mod main_tests;

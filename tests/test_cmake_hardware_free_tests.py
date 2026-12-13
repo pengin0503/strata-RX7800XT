@@ -1,0 +1,97 @@
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+EXPECTED_TESTS = [
+    "test_mix_composite_drafter",
+    "test_mix_longctx_yarn_leansparse",
+    "test_mix_lossless_sampler",
+    "test_mix_quality_guards",
+    "test_mix_serve_session",
+    "test_mix_track1_4_runtime_facade",
+    "test_adversarial_cpp_edge_cases",
+    "test_adversarial_mix_numerical_safety",
+]
+
+
+class TestCMakeHardwareFreeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tests_dir = pathlib.Path(__file__).resolve().parent
+        cls.repo_root = cls.tests_dir.parent
+        cls.cmakelists_path = cls.repo_root / "engine" / "CMakeLists.txt"
+        cls.module_path = cls.repo_root / "engine" / "cmake" / "HardwareFreeTests.cmake"
+        cls.cmakelists_text = cls.cmakelists_path.read_text(encoding="utf-8")
+        cls.module_text = cls.module_path.read_text(encoding="utf-8")
+
+    def test_files_exist(self) -> None:
+        self.assertTrue(self.cmakelists_path.is_file(), f"Missing {self.cmakelists_path}")
+        self.assertTrue(self.module_path.is_file(), f"Missing {self.module_path}")
+        for name in EXPECTED_TESTS:
+            cpp_path = self.tests_dir / f"{name}.cpp"
+            self.assertTrue(cpp_path.is_file(), f"Missing C++ test source: {cpp_path}")
+
+    def test_cmakelists_gates_hardware_free_tests_off_by_default(self) -> None:
+        self.assertRegex(
+            self.cmakelists_text,
+            r'option\(\s*STRATA_BUILD_HARDWARE_FREE_TESTS\s+"[^"]*"\s+OFF\s*\)',
+        )
+        self.assertRegex(
+            self.cmakelists_text,
+            r"if\(\s*STRATA_BUILD_HARDWARE_FREE_TESTS\s*\)\s*"
+            r"include\(\s*\$\{CMAKE_CURRENT_SOURCE_DIR\}/cmake/HardwareFreeTests\.cmake\s*\)\s*"
+            r"endif\(\)",
+        )
+
+    def test_module_registers_all_seven_cpp17_tests(self) -> None:
+        self.assertIn("include_guard(GLOBAL)", self.module_text)
+        self.assertIn("if(STRATA_BUILD_HARDWARE_FREE_TESTS)", self.module_text)
+        self.assertIn("enable_testing()", self.module_text)
+        self.assertIn("cxx_std_17", self.module_text)
+        self.assertIn("CXX_EXTENSIONS OFF", self.module_text)
+        self.assertIn("add_executable(", self.module_text)
+        self.assertIn("add_test(", self.module_text)
+
+        for name in EXPECTED_TESTS:
+            self.assertRegex(
+                self.module_text,
+                rf"(?m)^\s*{re.escape(name)}\s*$",
+                f"{name} is not listed in HardwareFreeTests.cmake",
+            )
+
+    def test_cmake_configure_if_available(self) -> None:
+        cmake_bin = shutil.which("cmake")
+        if cmake_bin is None:
+            self.skipTest("cmake is not installed in this environment")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = subprocess.run(
+                [
+                    cmake_bin,
+                    "-S",
+                    str(self.repo_root / "engine"),
+                    "-B",
+                    tmpdir,
+                    "-DSTRATA_BUILD_TESTS=OFF",
+                    "-DSTRATA_BUILD_INKLING=OFF",
+                    "-DSTRATA_BUILD_HARDWARE_FREE_TESTS=ON",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"cmake configure failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

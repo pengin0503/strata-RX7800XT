@@ -124,10 +124,11 @@ def cell_text(cap, fam, col):
 
 
 def summary(cap, fam):
-    yes = ["%s%s" % (label(cap, c["id"]), " (%s)" % fam["cells"][c["id"]]["hardware"] if fam["cells"][c["id"]]["hardware"] else "")
-           for c in cap["columns"] if fam["cells"][c["id"]]["supported"] == "yes"]
-    untested = [label(cap, c["id"]) for c in cap["columns"] if fam["cells"][c["id"]]["supported"] == "untested"]
-    no = [label(cap, c["id"]) for c in cap["columns"] if fam["cells"][c["id"]]["supported"] == "no"]
+    cells = fam["cells"]
+    yes = ["%s%s" % (c["label"], " (%s)" % cells[c["id"]]["hardware"] if cells[c["id"]]["hardware"] else "")
+           for c in cap["columns"] if cells[c["id"]]["supported"] == "yes"]
+    untested = [c["label"] for c in cap["columns"] if cells[c["id"]]["supported"] == "untested"]
+    no = [c["label"] for c in cap["columns"] if cells[c["id"]]["supported"] == "no"]
     s = "%s runs in the desktop app and in the Terminal. Hardware: %s." % (fam["name"], "; ".join(yes))
     if untested:
         s += " Package present but not tested: %s." % ", ".join(untested)
@@ -139,9 +140,9 @@ def summary(cap, fam):
 def block(cap, release, key):
     parts = key.split(":")
     fams = {f["id"]: f for f in cap["families"]}
-    if parts[0] == "summary":
+    if parts[0] == "summary" and len(parts) == 2:
         return summary(cap, fams[parts[1]])
-    if parts[0] == "cell":
+    if parts[0] == "cell" and len(parts) == 3:
         return cell_text(cap, fams[parts[1]], parts[2])
     raise KeyError(key)
 
@@ -161,7 +162,7 @@ def page(cap, release):
            "| --- |" + " --- |" * len(cols)]
     for fam in cap["families"]:
         out.append("| [%s](#%s) | %s |" % (fam["name"], fam["id"], " | ".join(
-            {"yes": "yes", "untested": "untested", "no": "no"}[fam["cells"][c["id"]]["supported"]] for c in cols)))
+            fam["cells"][c["id"]]["supported"] for c in cols)))
     for fam in cap["families"]:
         pk = packages(release, fam)
         out += ["", '<a id="%s"></a>' % fam["id"], "", "## " + fam["name"], "", "Model guide: [%s](%s)." % (fam["guide"].split("#")[0], fam["guide"]), "",
@@ -182,8 +183,19 @@ def read(rel_path):
 
 
 def write_file(rel_path, text):
-    with open(os.path.join(ROOT, rel_path), "w", encoding="utf-8", newline="") as f:
-        f.write(text)
+    dst = os.path.join(ROOT, rel_path)
+    tmp = "%s.%d.tmp" % (dst, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def render(cap, release, text):

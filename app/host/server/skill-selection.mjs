@@ -55,19 +55,25 @@ function matchesSkillSemantically(skill, msgInfo) {
 
 /** Match enabled instructions within their saved workspace scope (exact trigger substring first, then deterministic semantic+lexical overlap). */
 export function selectSkills(skills, message, workspaceId) {
+  if (!Array.isArray(skills) || !skills.length) return [];
   const text = String(message ?? '').toLowerCase();
   const msgInfo = contentFeatures(text);
   return skills.filter(skill => {
-    if (!skill.enabled || (skill.onlyIn && skill.onlyIn !== workspaceId)) return false;
+    if (!skill || typeof skill !== 'object' || !skill.enabled || (skill.onlyIn && skill.onlyIn !== workspaceId)) return false;
     if (typeof skill.body !== 'string' || !skill.body.trim()) return false;
-    const exactTrigger = skill.triggers?.some(trigger => trigger && text.includes(String(trigger).toLowerCase()));
+    const exactTrigger = Array.isArray(skill.triggers)
+      && skill.triggers.some(trigger => trigger != null && String(trigger) !== '' && text.includes(String(trigger).toLowerCase()));
     if (exactTrigger) return true;
     return matchesSkillSemantically(skill, msgInfo);
   });
 }
 
 export function skillInstructions(skills) {
-  return skills.map(skill => `Skill: ${skill.name}\n${skill.body.trim()}`).join('\n\n');
+  if (!Array.isArray(skills) || !skills.length) return '';
+  return skills
+    .filter(skill => skill && typeof skill === 'object' && typeof skill.body === 'string' && skill.body.trim())
+    .map(skill => `Skill: ${skill.name ?? ''}\n${skill.body.trim()}`)
+    .join('\n\n');
 }
 
 /**
@@ -83,6 +89,6 @@ export function withSkills(skills, message, workspaceId) {
 }
 
 export function historyWithSkills(skills, history, workspaceId) {
-  if (!Array.isArray(history) || !skills?.length) return history;
+  if (!Array.isArray(history) || !Array.isArray(skills) || !skills.length) return history;
   return history.map(m => (m && m.role === 'user' && typeof m.content === 'string' ? { ...m, content: withSkills(skills, m.content, workspaceId) } : m));
 }

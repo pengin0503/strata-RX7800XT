@@ -1,0 +1,122 @@
+{
+  "schema_version": "2.0.0",
+  "updated_at": "2026-12-12T22:35:00+09:00",
+  "purpose": "Lightweight live checkpoint updated for agy (Antigravity) handoff on PR #27 so compacted or fresh sessions stay 100% grounded without re-reading large logs.",
+  "branch": "feat/phase-c-track1-4-hardware-free-pack",
+  "base_branch": "rx7800xt-opt",
+  "open_pr": 27,
+  "head_commit_at_handoff": "4954b5d02eb3c21f30b91b9107b04d9b32b9581e",
+  "authoritative_handoff_docs": [
+    "docs/agy/HANDOFF_PR27_PACK27_28_2026_12_12.md",
+    "docs/agy/MASTER_EXHAUSTIVE_IMPROVEMENT_DESIGN_2026_12_10.md",
+    "docs/agy/USER_OPERATING_PREFERENCES.json",
+    "docs/agy/WAVE11_ROOFLINE_AND_ADVERSARIAL_REVIEW_2026_12_10.md"
+  ],
+  "target_hardware_and_os": {
+    "primary_os": "Ubuntu 24.04.5 LTS (Tauri / WebKitGTK desktop app primary; preserve Windows 11 compatibility)",
+    "primary_gpu": "AMD Radeon RX 7800 XT (gfx1101, 16 GiB VRAM, 60 CUs, Wave32, 64 MiB MALL / 52 MiB safe pin cap, ROCm 10.2 / HIP)",
+    "cpu_and_ram": "AMD Ryzen 7 9700X (Zen 5 AVX-512, 8C/16T) + 32 GiB DDR5-5600 (20 GiB pinned safe cap)",
+    "storage_policy": "Read-Only NVMe SSD (0-SSD PASS: zero swap / zero SSD spill)",
+    "optional_secondary_gpu": "NVIDIA RTX 3060 (sm_86 Ampere, 12 GiB VRAM, 28 SMs, 3 MiB L2 / 2.4 MiB safe pin cap) -> 28 GiB dual-vendor; NEVER delete, stub, or weaken CUDA/sm_86 code paths"
+  },
+  "provisional_cumulative_kld_cap": 0.01,
+  "hard_invariants": [
+    "STRATA_HC_Q8=0",
+    "STRATA_KV_FP8=0",
+    "0-SSD PASS (zero swap / zero NVMe scratch writes)",
+    "GDN Linear-Only",
+    "All STRATA_* env toggles default OFF and evaluated dynamically (never static-const cached)",
+    "Preserve 100% of existing CUDA / NVIDIA sm_86 code paths",
+    "Zero-regression code reduction only (never break existing tests, ODR, or functionality)"
+  ],
+  "protected_paths_do_not_modify": [
+    "engine/src/split/",
+    "engine/src/inkling2/",
+    ".github/workflows/*",
+    "tools/*.ps1",
+    "terminal/setup.py",
+    "terminal/strata_control/models.py",
+    "engine/src/core/conversation_disk.cpp"
+  ],
+  "completed_milestones_on_pr27": [
+    "WAVE1_TO_11A_RX7800XT_FOUNDATION",
+    "PACKS_6_TO_26_SOTA_MODULES_AND_DESKTOP_BRIDGE (8948cf1: 57 headers, Wave 1-8, universal profile bridge, Linux ROCm telemetry, Rx7800Xt UI components)",
+    "PACK_27_COMMITTED_381774cd (Pack 26 adversarial 37/37 + sota_common_primitives.hpp & Wave 1-7 dedup -9,270 lines + arch_defaults.cpp STRATA_SOTA_UNIVERSAL_PROFILE real wiring + Wave 9 4 model-agnostic modules Novel #19-#20 = 62 total headers, 44/53=83% model-agnostic)",
+    "PACK_28_COMMITTED_4954b5d0 (Pack 27 adversarial 19/19 + orchestrator/hooks dedup -1,398 lines + 4 RX 7800 XT UI components harmonized to upstream kit/tokens.css --st-* light/dark tokens + Rx7800XtHeaderPill idle polling halved + linux-rocm-telemetry.mjs 30s failed-CLI cooldown with 7/7 tests PASS)",
+    "PACK_28_REAL_HW_BUILD_AND_AB_VERIFIED (ROCm 10.2 clang++ -march=znver5 build fixes + PLE-Q8_0 A/B: 16K Prefill 3,012.9 tok/s / 2,784.0 no-wmma-router, 16K+LoRA 2,817.6, 96K k8v4 1,893.2, Code Decode 139.42 / +LoRA 138.08, JA Decode 92.47 -> +LoRA 101.49 PASS, Decode cumulative dKLD=0.000012 PASS, RDNA3_DPP=-6.1% dead-end, 0-SSD PASS)",
+    "PR27_KNOB_AB_MATRIX_VERIFIED (WINNERS: STRATA_MIX_BM64_TEMPLATE_SPLIT=1 +5.5% 16K 2,846.1 / 3,085.9 RECORD bit-exact dKLD=0.000000, HIP_FORCE_DEV_KERNARG=1 +8.2% 134.20, HSA_NO_SCRATCH_RECLAIM=1 +5.3% 130.55, STRATA_MIX_ENABLE_COMPOSITE_DRAFTER=1 +8.0% 139.16, STRATA_MIX_PLE_ROW_CACHE=1 +3.8% 133.77, STRATA_MIX_ENABLE_QUALITY_GUARDS=1 +0.6%, 256K 100%-VRAM q4_0 101.70 tok/s 0-SSD PASS; DEAD ENDS: MOE_DEDUP_VGPR128=-11.4%, DPP_ARGMAX=-3.0%, AUTOSAM=-8.6%, HSA_ENABLE_SDMA=0 -1.2%)",
+    "PR27_LONGCTX_YARN_AND_256K_Q4_NEEDLE_PASS (STRATA_MIX_ENABLE_YARN_LEANSPARSE=1 512K Hybrid k8v4 109.09->111.30 tok/s +2.0% & 1M ColdQ4 87.81 tok/s 0-SSD PASS; REAL 256K 259,998-tok 100%-VRAM --kv q4_0 Needle-in-a-Haystack 3/3 PASS '7392, 4816, 9524' at 871.0 tok/s Prefill +16.2% vs Wave 10B, 14,594 MiB VRAM / 1,774 MiB free, 99.9% experts VRAM, 0-SSD PASS)",
+    "PR27_SOTA_PLANNERS_WIRED_TO_STRATA_MIX (mix_pr27_sota_bridge.hpp + mix_main.cpp: wired 6 opt-in PR #27 SOTA planners — EntropyAdaptiveSpecController, HipGraphBucketPlanner, AdvancedSamplerPipeline, DynamicRopeNtkYarnPlanner, ThermalSustainGovernor, ChunkedPrefillScheduler; final PLE-Q8_0 verified: Code 138.89-139.42, JA+LoRA 102.47, 16K Safe 2,840.5-2,851.6 / Peak 3,069.4-3,085.9, 512K Hybrid 122.84, 0-SSD PASS, CI 8/8 PASS)",
+    "DEFAULT_ON_GOLD_WINNERS_PROMOTED (Promoted zero-loss/Gold <=0.001 dKLD real-HW winners to default-ON with =0 opt-out: STRATA_MIX_BM64_TEMPLATE_SPLIT dynamic, STRATA_MIX_PF_HIPBLASLT_F16, STRATA_MIX_PF_WMMA_V3, STRATA_MIX_ENABLE_COMPOSITE_DRAFTER, STRATA_MIX_ENABLE_QUALITY_GUARDS, HIP_FORCE_DEV_KERNARG=1 & HSA_NO_SCRATCH_RECLAIM=1 via setdefault/${VAR:-1}; disabled confirmed dead ends STRATA_MIX_MOE_DEDUP_VGPR128=0 & STRATA_ATTN_RDNA3_DPP=0 in SERVE-RX7800XT-LINUX.sh; PLE row cache already default ON at 1<<20 rows in PleIoOptions; lossy MoE pruning stays default OFF)",
+    "DEFAULT_ON_GOLD_WINNERS_ROUND2_PROMOTED (Promoted 13 additional proven real-HW zero-loss/Gold <=0.001 dKLD winners to default-ON with dynamic =0 opt-out: STRATA_MIX_DEDUP_MOE, STRATA_MIX_FUSE_DENSE_PROJ, STRATA_MIX_MICRO_FUSE, STRATA_MIX_PF_FUSE, STRATA_MIX_PF_COMBINE, STRATA_MIX_PF_WMMA_V2, STRATA_MIX_DPP_REDUCE, STRATA_MIX_MOE_DOWN_W2, STRATA_MTP_FRSPEC_48K, STRATA_Q4_ROUTER_N, STRATA_Q4_SPEC_WAVE32, STRATA_Q4_GDN_CONV_FOLD, STRATA_Q4_EAGER_VERIFY_OPT; kept lossy STRATA_MIX_PF_WMMA_ROUTER [dKLD=0.00471], conditional STRATA_SPEC_PROB, dead ends, and unmeasured flags default OFF)"
+  ],
+  "active_node": "AGY_REAL_HW_AND_DESKTOP_STABILIZATION_ON_PR27",
+  "next_ready_real_hw_nodes": [
+    "P0_DESKTOP_UBUNTU2404_TAURI_WEBKITGTK_STABILIZE_AND_LIGHTWEIGHT: Fix startup/daemon connection instability, model load & Chat/SSE streaming stalls, Monitor/Tuning/Serving/Settings tab/button failures, and WebKitGTK CPU/RAM/GPU rendering jank while keeping custom RX 7800 XT UI harmonized with upstream --st-* design system",
+    "P1_REAL_HW_ROCM102_BUILD_AND_UNIVERSAL_PROFILE_AB: Build with ROCm 10.2 (gfx1101) + Zen 5 (-march=znver5) and run real-hardware A/B benchmarks (STRATA_SOTA_UNIVERSAL_PROFILE=universal_fast / universal_long_ctx, cumulative ΔKLD <= 0.01, 0-SSD PASS, optional RTX 3060 sm_86 dual-GPU verification)",
+    "P2_TRACK1_TO_4_REAL_HW_EXECUTION: Execute approved Track 1 -> Track 2 -> Track 3 -> Track 4 real-HW milestones from MASTER_EXHAUSTIVE_IMPROVEMENT_DESIGN_2026_12_10.md",
+    "P3_WAVE8_ZERO_REGRESSION_HEADER_DEDUP: Deduplicate remaining Wave 8 headers onto sota_common_primitives.hpp with zero regressions"
+  ],
+  "approved_execution_order": [
+    "Priority A (User Immediate Pain Point): Ubuntu 24.04.5 LTS Strata Desktop App (Tauri/WebKitGTK) stability + lightweighting + upstream UI harmony",
+    "Priority B (Real-HW Validation): Build & A/B verify PR #27 (Packs 1-28) on RX 7800 XT ROCm 10.2 + Ryzen 7 9700X (ΔKLD <= 0.01, 0-SSD PASS)",
+    "Track 1: P0/P1 Hardening + Single-Shot Cumulative ΔKLD + Zero-Code A/B",
+    "Track 2: Prefill 3,000+ tok/s (conv_l2, bm64<B>, BF16 prefill intermediates, phase-aliased VRAM lending)",
+    "Track 3: Fundamental Quality & Decode JA/UX (min-p/top-p/T/DRY + lossless T>0 spec decode, <think> loop guard, --lora-auto-lang, suffix-v3, --serve persistent)",
+    "Track 4: True Filled-512K/1M Production (YaRN RoPE, LeanSparse ix_pooled compression, filled 512K bilingual Needle 3/3)"
+  ],
+  "default_on_gold_promotions": {
+    "promoted_at": "2026-12-12T22:15:00+09:00",
+    "policy": "Zero-loss / Gold (dKLD <= 0.001) real-HW winners default ON, dynamically evaluated, explicit =0 opt-out; lossy MoE pruning and dead ends strictly OFF",
+    "promoted_flags": [
+      "STRATA_MIX_BM64_TEMPLATE_SPLIT",
+      "STRATA_MIX_PF_HIPBLASLT_F16",
+      "STRATA_MIX_PF_WMMA_V3",
+      "STRATA_MIX_ENABLE_COMPOSITE_DRAFTER",
+      "STRATA_MIX_ENABLE_QUALITY_GUARDS",
+      "HIP_FORCE_DEV_KERNARG",
+      "HSA_NO_SCRATCH_RECLAIM"
+    ],
+    "already_default_on": [
+      "PleIoOptions::cache_rows (1<<20 rows, 0 disables; CLI --ple-row-cache / STRATA_Q4_PLE_ROW_CACHE)"
+    ],
+    "disabled_dead_ends_in_serve_launcher": [
+      "STRATA_MIX_MOE_DEDUP_VGPR128=0",
+      "STRATA_ATTN_RDNA3_DPP=0"
+    ],
+    "kept_default_off": [
+      "STRATA_MIX_TOPK_MID",
+      "STRATA_MIX_TOPK_CAP",
+      "STRATA_MIX_TOPK_MASS",
+      "STRATA_MIX_PF_WMMA_ROUTER",
+      "STRATA_SPEC_PROB",
+      "STRATA_MIX_L2_PF",
+      "STRATA_MIX_PF_ASYNC_PLE",
+      "STRATA_MIX_PF_GPU_ROUTER",
+      "STRATA_MIX_PF_GPU_ROUTE_PLAN",
+      "STRATA_Q4_CONV_TILE",
+      "STRATA_MIX_ENABLE_YARN_LEANSPARSE",
+      "STRATA_MIX_WMMA_64X32",
+      "STRATA_MIX_PF_HC_FUSE",
+      "STRATA_MIX_MOE_DEDUP_VGPR128",
+      "STRATA_ATTN_RDNA3_DPP",
+      "STRATA_MTP_AUTOSAM"
+    ],
+    "round2_promoted_at": "2026-12-12T22:35:00+09:00",
+    "round2_promoted_flags": [
+      "STRATA_MIX_DEDUP_MOE",
+      "STRATA_MIX_FUSE_DENSE_PROJ",
+      "STRATA_MIX_MICRO_FUSE",
+      "STRATA_MIX_PF_FUSE",
+      "STRATA_MIX_PF_COMBINE",
+      "STRATA_MIX_PF_WMMA_V2",
+      "STRATA_MIX_DPP_REDUCE",
+      "STRATA_MIX_MOE_DOWN_W2",
+      "STRATA_MTP_FRSPEC_48K",
+      "STRATA_Q4_ROUTER_N",
+      "STRATA_Q4_SPEC_WAVE32",
+      "STRATA_Q4_GDN_CONV_FOLD",
+      "STRATA_Q4_EAGER_VERIFY_OPT"
+    ]
+  }
+}

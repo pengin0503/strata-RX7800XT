@@ -56,8 +56,10 @@ def apply_h64_sym(H: torch.Tensor) -> torch.Tensor:
 
 def compute_macaq_smooth_scale(H_diag: torch.Tensor, W_absmax: torch.Tensor, alpha: float = 0.5) -> torch.Tensor:
     """MACaQ per-channel smoothing s_j = (sqrt(H_jj)^alpha) / (W_absmax_j^(1-alpha)), normalized to geom-mean 1."""
-    act_s = torch.sqrt(H_diag.clamp(min=1e-8))
-    w_s = W_absmax.clamp(min=1e-6)
+    h_clean = torch.nan_to_num(H_diag.to(torch.float32), nan=1e-8, posinf=1e8, neginf=1e-8)
+    w_clean = torch.nan_to_num(W_absmax.to(torch.float32), nan=1e-6, posinf=1e6, neginf=1e-6)
+    act_s = torch.sqrt(h_clean.clamp(min=1e-8))
+    w_s = w_clean.clamp(min=1e-6)
     s = (act_s.pow(alpha) / w_s.pow(1.0 - alpha)).clamp(min=0.1, max=10.0)
     s = s / torch.exp(torch.log(s).mean())
     return s.to(torch.float32)
@@ -69,11 +71,15 @@ def damped_cholesky_inv(H: torch.Tensor, damp_frac: float = 0.01) -> Tuple[torch
     """
     K = H.shape[0]
     Hd = H.to(torch.float32).clone()
+    if not torch.isfinite(Hd).all():
+        Hd = torch.nan_to_num(Hd, nan=0.0, posinf=0.0, neginf=0.0)
     diag = torch.diag(Hd)
     dead = diag <= 1e-12
     Hd[dead, dead] = 1.0
     mean_d = diag[~dead].mean() if (~dead).any() else torch.tensor(1.0, device=H.device)
-    damp = max(float(mean_d) * damp_frac, 1e-5)
+    damp = float(mean_d) * damp_frac
+    if not math.isfinite(damp) or damp < 1e-5:
+        damp = 1e-5
     idx = torch.arange(K, device=H.device)
     Hd[idx, idx] += damp
 
@@ -82,6 +88,8 @@ def damped_cholesky_inv(H: torch.Tensor, damp_frac: float = 0.01) -> Tuple[torch
             L = torch.linalg.cholesky(Hd)
             Hinv = torch.cholesky_inverse(L)
             Hinv_U = torch.linalg.cholesky(Hinv, upper=True)
+            if not torch.isfinite(Hinv_U).all():
+                raise RuntimeError("non-finite Cholesky inverse factor")
             return Hd, Hinv_U
         except RuntimeError:
             Hd[idx, idx] += damp * mult
@@ -115,8 +123,9 @@ def _optimal_subscales_gpu(
     weight_h = h_diag_sb if h_diag_sb is not None else None
     for r in grid:
         cand = amax_sub * r
+        cand_safe = torch.where(cand > 0.0, cand, torch.ones_like(cand))
         s = torch.where(cand > 0.0, cand / half, torch.ones_like(cand)).unsqueeze(-1)
-        inv = torch.where(cand > 0.0, half / cand, torch.zeros_like(cand)).unsqueeze(-1)
+        inv = torch.where(cand > 0.0, half / cand_safe, torch.zeros_like(cand)).unsqueeze(-1)
         q = torch.clamp(torch.floor(W_sb * inv + half + 0.5), 0, levels - 1) - half
         diff2 = (W_sb - q * s).pow(2)
         if weight_h is not None:
@@ -127,7 +136,7 @@ def _optimal_subscales_gpu(
         best_clip = torch.where(better, cand, best_clip)
 
     amax_sb = best_clip.amax(dim=1)  # [N_sb]
-    D_f16 = (amax_sb / half).to(torch.float16)
+    D_f16 = (amax_sb / half).clamp(max=65504.0).to(torch.float16)
     D_eff = D_f16.to(torch.float32)
     denom = torch.where(amax_sb > 0.0, amax_sb, torch.ones_like(amax_sb)).unsqueeze(-1)
     u = torch.clamp(torch.round(best_clip / denom * 255.0), 0, 255).to(torch.uint8)
@@ -171,15 +180,16 @@ def gptq_flip_quantize_sk_gpu(
                 mask = abs_w > (0.7 * abs_w.mean(dim=2, keepdim=True))
                 opt_s = (abs_w * mask).sum(dim=2) / mask.sum(dim=2).clamp(min=1)
                 amax_s = opt_s.amax(dim=1, keepdim=True).clamp(min=1e-12)
-                D_f16 = amax_s.to(torch.float16).to(torch.float32)
+                D_f16 = amax_s.clamp(max=65504.0).to(torch.float16).to(torch.float32)
                 u = torch.clamp(torch.round(opt_s / amax_s * 255.0), 1, 255)
                 eff = (D_f16 * (u / 255.0)).unsqueeze(-1)  # [M, 4, 1]
-                inv = torch.where(eff > 0, 1.0 / eff, torch.zeros_like(eff))
+                eff_safe = torch.where(eff > 0, eff, torch.ones_like(eff))
+                inv = torch.where(eff > 0, 1.0 / eff_safe, torch.zeros_like(eff))
                 Err = torch.zeros_like(W_blk)
                 for j in range(QK_S):
                     g = j // 64
                     wj = W_blk[:, j]
-                    d = Hinv_blk[j, j]
+                    d = Hinv_blk[j, j].clamp(min=1e-12)
                     qj = torch.clamp(torch.round(wj * inv[:, g, 0]), -1.0, 1.0) * eff[:, g, 0]
                     Q_out[:, i1 + j] = qj
                     err_j = (wj - qj) / d
@@ -191,7 +201,7 @@ def gptq_flip_quantize_sk_gpu(
                 wb = W_blk.reshape(M, 4, 64)
                 rms = torch.sqrt((wb * wb).mean(dim=2) + 1e-12)
                 amax_s = rms.amax(dim=1, keepdim=True).clamp(min=1e-12)
-                D_f16 = amax_s.to(torch.float16).to(torch.float32)
+                D_f16 = amax_s.clamp(max=65504.0).to(torch.float16).to(torch.float32)
                 u = torch.clamp(torch.round(rms / amax_s * 255.0), 1, 255)
                 eff = (D_f16 * (u / 255.0))  # [M, 4]
                 Err = torch.zeros_like(W_blk)
@@ -207,7 +217,7 @@ def gptq_flip_quantize_sk_gpu(
                     # Propagate 4-col error using diagonal Cholesky approx within the 4-col block
                     for k4 in range(4):
                         j = g4 + k4
-                        err_j = (W_blk[:, j] - q4[:, k4]) / Hinv_blk[j, j]
+                        err_j = (W_blk[:, j] - q4[:, k4]) / Hinv_blk[j, j].clamp(min=1e-12)
                         Err[:, j] = err_j
                         if j + 1 < QK_S:
                             W_blk[:, j + 1 :] -= err_j.unsqueeze(1) * Hinv_blk[j, j + 1 :].unsqueeze(0)
@@ -232,7 +242,7 @@ def gptq_flip_quantize_sk_gpu(
     if is_s8:
         amax_sub = W_sb.abs().amax(dim=2)
         amax_sb = amax_sub.amax(dim=1)
-        D_f16 = (amax_sb / 127.0).to(torch.float16)
+        D_f16 = (amax_sb / 127.0).clamp(max=65504.0).to(torch.float16)
         D_eff = D_f16.to(torch.float32)
         denom = torch.where(amax_sb > 0.0, amax_sb, torch.ones_like(amax_sb)).unsqueeze(-1)
         u = torch.clamp(torch.round(amax_sub / denom * 255.0), 0, 255).to(torch.uint8)
@@ -243,7 +253,8 @@ def gptq_flip_quantize_sk_gpu(
 
     # Expand per-column scale S_col [M, K]
     S_col = eff.reshape(M, n_sb_row, 4, 1).expand(M, n_sb_row, 4, 64).reshape(M, K)
-    inv_S = torch.where(S_col > 0.0, 1.0 / S_col, torch.zeros_like(S_col))
+    S_col_safe = torch.where(S_col > 0.0, S_col, torch.ones_like(S_col))
+    inv_S = torch.where(S_col > 0.0, 1.0 / S_col_safe, torch.zeros_like(S_col))
 
     # Step B: In-HBM Block-LDL (GPTQ) column error propagation
     Q_int = torch.zeros((M, K), device=W.device, dtype=torch.int16)
@@ -266,7 +277,7 @@ def gptq_flip_quantize_sk_gpu(
                 qi = torch.clamp(torch.floor(wj * inv_c + half + 0.5), 0, levels - 1)
                 qj = (qi - half) * sc
             Q_int[:, col] = qi.to(torch.int16)
-            err = (wj - qj) / Hinv1[j, j]
+            err = (wj - qj) / Hinv1[j, j].clamp(min=1e-12)
             Err1[:, j] = err
             if j + 1 < cnt:
                 W1[:, j + 1 :] -= err.unsqueeze(1) * Hinv1[j, j + 1 :].unsqueeze(0)
@@ -359,6 +370,8 @@ def damped_cholesky_inv_batch(H: torch.Tensor, damp_frac: float = 0.01) -> Tuple
     """Batched damped Hessian + upper-triangular Cholesky inverse factor for H [B, K, K] on GPU."""
     B, K, _ = H.shape
     Hd = H.to(torch.float32).clone()
+    if not torch.isfinite(Hd).all():
+        Hd = torch.nan_to_num(Hd, nan=0.0, posinf=0.0, neginf=0.0)
     diag = Hd.diagonal(dim1=-2, dim2=-1)  # [B, K]
     dead = diag <= 1e-12
     idx = torch.arange(K, device=H.device)
@@ -374,6 +387,8 @@ def damped_cholesky_inv_batch(H: torch.Tensor, damp_frac: float = 0.01) -> Tuple
         L = torch.linalg.cholesky(Hd)
         Hinv = torch.cholesky_inverse(L)
         Hinv_U = torch.linalg.cholesky(Hinv, upper=True)
+        if not torch.isfinite(Hinv_U).all():
+            raise RuntimeError("non-finite batched Cholesky inverse factor")
         return Hd, Hinv_U
     except RuntimeError:
         hd_list, hu_list = [], []
@@ -498,7 +513,7 @@ def gptq_flip_quantize_sk_batch_gpu(
             mask = abs_w > (0.7 * abs_w.mean(dim=2, keepdim=True))
             opt_s = (abs_w * mask).sum(dim=2) / mask.sum(dim=2).clamp(min=1)
             amax_s = opt_s.amax(dim=1)
-            D_f16 = amax_s.to(torch.float16)
+            D_f16 = amax_s.clamp(max=65504.0).to(torch.float16)
             D_eff = D_f16.to(torch.float32)
             denom = torch.where(amax_s > 0.0, amax_s, torch.ones_like(amax_s)).unsqueeze(-1)
             u = torch.clamp(torch.round(opt_s / denom * 255.0), 0, 255).to(torch.uint8)
@@ -506,7 +521,8 @@ def gptq_flip_quantize_sk_batch_gpu(
             eff = (D_eff.unsqueeze(-1) * (u.to(torch.float32) / 255.0)).view(B, M, 4)
             D_list.append(D_f16.view(B, M))
             u_list.append(u.view(B, M, 4))
-            inv_eff = torch.where(eff > 0.0, 1.0 / eff, torch.zeros_like(eff))
+            eff_safe = torch.where(eff > 0.0, eff, torch.ones_like(eff))
+            inv_eff = torch.where(eff > 0.0, 1.0 / eff_safe, torch.zeros_like(eff))
 
             Err = torch.zeros_like(W_blk)
             Hinv_blk = Hinv_U[:, i1:i2, i1:i2]
@@ -516,7 +532,7 @@ def gptq_flip_quantize_sk_batch_gpu(
                 qi = torch.clamp(torch.round(wj * inv_eff[:, :, g]), -1.0, 1.0)
                 qj = qi * eff[:, :, g]
                 Q_int[:, :, i1 + j] = qi.to(torch.int16)
-                err = (wj - qj) / Hinv_blk[:, j, j].unsqueeze(1)
+                err = (wj - qj) / Hinv_blk[:, j, j].clamp(min=1e-12).unsqueeze(1)
                 Err[:, :, j] = err
                 if j + 1 < QK_S:
                     W_blk[:, :, j + 1 :] -= err.unsqueeze(2) * Hinv_blk[:, j, j + 1 :].unsqueeze(1)
@@ -539,7 +555,7 @@ def gptq_flip_quantize_sk_batch_gpu(
             wb = W_blk.reshape(B * M, 4, 64)
             rms = torch.sqrt((wb * wb).mean(dim=2) + 1e-12)
             amax_s = rms.amax(dim=1)
-            D_f16 = amax_s.to(torch.float16)
+            D_f16 = amax_s.clamp(max=65504.0).to(torch.float16)
             D_eff = D_f16.to(torch.float32)
             denom = torch.where(amax_s > 0.0, amax_s, torch.ones_like(amax_s)).unsqueeze(-1)
             u = torch.clamp(torch.round(rms / denom * 255.0), 0, 255).to(torch.uint8)
@@ -561,7 +577,7 @@ def gptq_flip_quantize_sk_batch_gpu(
                 q4 = cb[idx] * s_g  # [B, M, 4]
                 for k4 in range(4):
                     j = g4 + k4
-                    err_j = (W_blk[:, :, j] - q4[:, :, k4]) / Hinv_blk[:, j, j].unsqueeze(1)
+                    err_j = (W_blk[:, :, j] - q4[:, :, k4]) / Hinv_blk[:, j, j].clamp(min=1e-12).unsqueeze(1)
                     Err[:, :, j] = err_j
                     if j + 1 < QK_S:
                         W_blk[:, :, j + 1 :] -= err_j.unsqueeze(2) * Hinv_blk[:, j, j + 1 :].unsqueeze(1)
@@ -596,7 +612,7 @@ def gptq_flip_quantize_sk_batch_gpu(
     if is_s8:
         amax_sub = W_sb.abs().amax(dim=2)
         amax_sb = amax_sub.amax(dim=1)
-        D_f16 = (amax_sb / 127.0).to(torch.float16)
+        D_f16 = (amax_sb / 127.0).clamp(max=65504.0).to(torch.float16)
         D_eff = D_f16.to(torch.float32)
         denom = torch.where(amax_sb > 0.0, amax_sb, torch.ones_like(amax_sb)).unsqueeze(-1)
         u = torch.clamp(torch.round(amax_sub / denom * 255.0), 0, 255).to(torch.uint8)
@@ -606,7 +622,8 @@ def gptq_flip_quantize_sk_batch_gpu(
         D_f16, u, eff = _optimal_subscales_gpu(W_sb, bits, h_diag_sb=h_sb)
 
     S_col = eff.reshape(B, M, n_sb_row, 4, 1).expand(B, M, n_sb_row, 4, 64).reshape(B, M, K)
-    inv_S = torch.where(S_col > 0.0, 1.0 / S_col, torch.zeros_like(S_col))
+    S_col_safe = torch.where(S_col > 0.0, S_col, torch.ones_like(S_col))
+    inv_S = torch.where(S_col > 0.0, 1.0 / S_col_safe, torch.zeros_like(S_col))
 
     Q_int = torch.zeros((B, M, K), device=dev, dtype=torch.int16)
     for i1 in range(0, K, block_size):
@@ -627,7 +644,7 @@ def gptq_flip_quantize_sk_batch_gpu(
                 qi = torch.clamp(torch.floor(wj * inv_c + half + 0.5), 0, levels - 1)
                 qj = (qi - half) * sc
             Q_int[:, :, col] = qi.to(torch.int16)
-            err = (wj - qj) / Hinv1[:, j, j].unsqueeze(1)
+            err = (wj - qj) / Hinv1[:, j, j].clamp(min=1e-12).unsqueeze(1)
             Err1[:, :, j] = err
             if j + 1 < cnt:
                 W1[:, :, j + 1 :] -= err.unsqueeze(2) * Hinv1[:, j, j + 1 :].unsqueeze(1)

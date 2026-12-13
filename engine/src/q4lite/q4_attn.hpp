@@ -24,12 +24,18 @@
 
 namespace strata::q4lite {
 
+#if defined(STRATA_USE_HIP)
+// RX 7800 XT (gfx1101) Wave32 and L1/Infinity Cache line alignment constants for QSA attention.
+inline constexpr int kAttnHipWaveSize = 32;
+inline constexpr size_t kAttnHipCacheLineBytes = 128;
+#endif
+
 struct AttnShape {
     int nh = 16, nkv = 2, hd = 256, n_rot = 64;
     int ixh = 4, ixd = 128, ixb = 4, ix_budget = 2048;
-    int q_width() const { return nh * hd; }
-    int kv_width() const { return nkv * hd; }
-    int ix_width() const { return (ixh + 1) * ixd; }
+    constexpr int q_width() const noexcept { return nh * hd; }
+    constexpr int kv_width() const noexcept { return nkv * hd; }
+    constexpr int ix_width() const noexcept { return (ixh + 1) * ixd; }
 };
 
 inline constexpr int kAttnVerifyMax = 16;
@@ -54,10 +60,10 @@ struct AttnState {
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q4 = nullptr;           // q4_0: K and V both rotated q4_0 (k_q4, v_q4), queries rotated, output rotated back
 };
-inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr; }   // a carved attention layer (any KV format)
+inline bool attn_state_present(const AttnState& s) noexcept { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr; }   // a carved attention layer (any KV format)
 enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4 };
 // the process-wide KV format of every attention layer (set once before attn_state_bytes / attn_state_assign; default fp16 = the code as it was).  fp8 also flips the
-// kernels' E4M3 switch.  Returns false for an unknown value.
+// kernels' E4M3 switch (respects STRATA_KV_FP8=0).  Returns false for an unknown value.
 bool attn_set_kv_format(int fmt);
 int attn_kv_format();
 bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4 | q4_0
@@ -112,8 +118,8 @@ size_t attn_verify_bytes(const AttnShape& s);
 bool attn_verify_assign(const AttnShape& s, void* base, AttnVerifyBuf& out);
 
 struct AttnOptions {
-    bool score_tc = true;              // tensor-core group scores on sm_80+ (3xTF32) when available; false: the FP32 warp kernel everywhere
-    bool prompt_tc = true;             // tensor-core prompt attention on sm_80+ when available; false: the split-K decode kernel (any arch)
+    bool score_tc = true;              // tensor-core group scores on sm_80+ (3xTF32) / gfx1101 WMMA when available; false: the FP32 warp/wave kernel everywhere
+    bool prompt_tc = true;             // tensor-core prompt attention on sm_80+ / gfx1101 WMMA when available; false: the split-K decode kernel (any arch)
     bool ix_native = true;             // F16 raw-key native indexer append (llama-style rounding); false: per-token FP32 append (no rounding)
     bool dump_sel = false;             // keep sel_ids of the last call readable in sc.sel_ids (they always are; this only skips nothing)
 };
@@ -153,9 +159,9 @@ void attn_win_set_pos(const AttnShape& s, const AttnWinDev& d, int pos0, int n, 
 // same, the first position being *pos0_dev + add (device memory; launch-only, capturable)
 void attn_win_set_pos_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, int add, int n, cudaStream_t stream);
 bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const float* q_proj,
-                     const float* k_proj, const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err);
+                     const float* k_proj, const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err, bool preserve_tail = false);
 bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const int32_t* keep_dev,
-                            cudaStream_t stream, std::string& err);
+                            cudaStream_t stream, std::string& err, bool tail_preserved = false);
 
 // the state after the first n_keep tokens of the window attn_run(..., vb) processed (0 <= n_keep <= vb.n): KV needs nothing (positions are overwritten), the indexer's
 // tail is restored and the kept tokens' raw keys re-appended

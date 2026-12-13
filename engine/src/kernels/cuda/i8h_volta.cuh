@@ -25,7 +25,11 @@ constexpr int I8H_BM = 64;            // entries of a tile
 constexpr int I8H_LDH = 136;          // halves per shared row: 128 + 8 (bank spread)
 constexpr int I8H_RS = 16;            // words per row of the scale records: 4 sub-blocks x {m0, m1, base, 0}
 // formats of the Volta form: the decodes with no per-32 minimum (the minimum formats Q4_K / Q5_K / Q5_1 keep the dp4a kernels)
+#if defined(__HIP_PLATFORM_AMD__)
+__host__ __device__ constexpr bool i8h_type(int) { return false; }
+#else
 __host__ __device__ constexpr bool i8h_type(int t) { return !i8_min_type(t) && (i8_gu_type(t) || i8_d_type(t)); }
+#endif
 
 template <int T>
 struct I8HSmem {
@@ -261,6 +265,8 @@ i8h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                 if (col < nv) out[(size_t) ent_idx[e_lo + col] * L.n_embd + (size_t) blockIdx.y * 64 + row] = acc[j][i];
             }
     }
+#elif defined(__HIP_PLATFORM_AMD__)
+    (void) grp_ptr; (void) grp_start; (void) n_groups; (void) tile_off; (void) ent_idx; (void) A; (void) hq; (void) out; (void) L;
 #else
     (void) grp_ptr; (void) grp_start; (void) n_groups; (void) tile_off; (void) ent_idx; (void) A; (void) hq; (void) out; (void) L;
     __trap();

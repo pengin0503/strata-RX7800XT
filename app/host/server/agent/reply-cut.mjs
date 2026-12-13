@@ -14,7 +14,8 @@
 /** Half the window, at most 64K tokens, and never less than the budget compaction reserves. The Harness clamps it to the room left (window minus prompt). */
 export function replyCap(window, reserved = 0) {
   const w = Number.isFinite(window) && window > 0 ? Math.floor(window) : 32768;
-  return Math.max(Math.floor(reserved) || 0, Math.min(Math.floor(w / 2), 65536));
+  const r = Number.isFinite(reserved) && reserved > 0 ? Math.floor(reserved) : 0;
+  return Math.max(r, Math.min(Math.floor(w / 2), 65536));
 }
 
 const ESCAPES = { n: '\n', t: '\t', r: '', '"': '"', '\\': '\\', '/': '/', b: '', f: '' };
@@ -22,8 +23,12 @@ const ESCAPES = { n: '\n', t: '\t', r: '', '"': '"', '\\': '\\', '/': '/', b: ''
 /** A tail of a JSON string body, read back to text: `\n` becomes a newline, `\"` a quote. A half-written escape at the end is dropped. */
 export function unescapeJsonTail(raw) {
   let text = String(raw ?? '');
-  const cut = /\\(u[0-9a-fA-F]{0,3})?$/.exec(text);
-  if (cut) text = text.slice(0, cut.index);
+  const cut = /\\(?:u[0-9a-fA-F]{0,3})?$/.exec(text);
+  if (cut) {
+    let slashes = 0;
+    for (let i = cut.index - 1; i >= 0 && text[i] === '\\'; i -= 1) slashes += 1;
+    if (slashes % 2 === 0) text = text.slice(0, cut.index);
+  }
   return text.replace(/\\(u[0-9a-fA-F]{4}|[nrtbf"\\/])/g, (_, e) => (e[0] === 'u' ? String.fromCharCode(parseInt(e.slice(1), 16)) : ESCAPES[e] ?? e));
 }
 
@@ -47,6 +52,7 @@ export class ToolDraft {
   add(piece) {
     const text = String(piece ?? '');
     if (!text) return;
+    if (this.tail.endsWith('\\') && text.startsWith('n')) this.lines += 1;
     this.bytes += text.length;
     for (let i = text.indexOf('\\n'); i >= 0; i = text.indexOf('\\n', i + 2)) this.lines += 1;
     if (this.head.length < 4000) this.head += text.slice(0, 4000 - this.head.length);
@@ -54,8 +60,12 @@ export class ToolDraft {
     if (!this.where) {
       const seen = this.carry + text;
       const raw = (TARGET.exec(seen) ?? URL_ARG.exec(seen))?.[1];
-      if (raw !== undefined) { try { this.where = JSON.parse(`"${raw}"`); } catch { this.where = unescapeJsonTail(raw); } }
-      this.carry = seen.slice(-300);
+      if (raw !== undefined) {
+        try { this.where = JSON.parse(`"${raw}"`); } catch { this.where = unescapeJsonTail(raw); }
+        this.carry = '';
+      } else {
+        this.carry = seen.slice(-300);
+      }
     }
   }
 
@@ -78,17 +88,21 @@ export class ToolDraft {
   }
 }
 
-const kb = n => (n >= 10_000 ? `${Math.round(n / 1000)} KB` : `${(n / 1000).toFixed(1)} KB`);
+const kb = n => {
+  const v = Number.isFinite(n) && n > 0 ? n : 0;
+  return v >= 10_000 ? `${Math.round(v / 1000)} KB` : `${(v / 1000).toFixed(1)} KB`;
+};
 
 /** Calls the model was still writing when its reply was cut: [{ name, target, bytes }]. */
 export function cutCalls(drafts) {
-  return [...drafts].filter(d => d.bytes > 0).map(d => ({ name: d.name, target: d.target, bytes: d.bytes }));
+  if (!drafts) return [];
+  return [...drafts].filter(d => d && d.bytes > 0).map(d => ({ name: d.name, target: d.target, bytes: d.bytes }));
 }
 
-const withTokens = tokens => (tokens > 0 ? ` (${Number(tokens).toLocaleString('en-US')} tokens)` : '');
+const withTokens = tokens => (Number.isFinite(tokens) && tokens > 0 ? ` (${Math.round(tokens).toLocaleString('en-US')} tokens)` : '');
 
-/** The sentence for the person, with the catalog slots it needs: { text, key, values }. `again` is true when the agent was already asked to carry on. */
-export function cutNotice({ calls = [], tokens = 0, again = false, retrying = false } = {}) {
+/** The sentence for the person, with the catalog slots it needs: { text, key, values }. */
+export function cutNotice({ calls = [], tokens = 0, retrying = false } = {}) {
   const call = calls.find(c => c.target) ?? calls[0] ?? null;
   const file = call?.target ? String(call.target).split(/[\\/]/).filter(Boolean).at(-1) : '';
   const what = file || (/^(write|edit)$/.test(call?.name ?? '') ? 'a file' : call?.name);
@@ -102,15 +116,16 @@ export function cutNotice({ calls = [], tokens = 0, again = false, retrying = fa
     const values = [withTokens(tokens), what, kb(call.bytes)];
     return { key, values, text: fill(key, values) };
   }
+  const tok = withTokens(tokens);
   if (retrying) {
     const key = 'That reply reached its length limit{0} and was cut off. I asked the assistant to carry on.';
-    return { key, values: [withTokens(tokens)], text: fill(key, [withTokens(tokens)]) };
+    return { key, values: [tok], text: fill(key, [tok]) };
   }
   const key = 'The reply reached its length limit{0} and was cut off. Say “continue” to go on.';
-  return { key, values: [withTokens(tokens)], text: fill(key, [withTokens(tokens)]) };
+  return { key, values: [tok], text: fill(key, [tok]) };
 }
 
-export function fill(template, values) { return String(template).replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? '')); }
+export function fill(template, values = []) { return String(template).replace(/\{(\d+)\}/g, (_, i) => String(values?.[Number(i)] ?? '')); }
 
 /** The message sent to the assistant so it carries on. It is not shown as the person's message. */
 export function cutNudge({ calls = [], tokens = 0 } = {}) {
@@ -119,5 +134,5 @@ export function cutNudge({ calls = [], tokens = 0 } = {}) {
     return 'Your last reply was cut off by the output limit before it was finished. Carry on from where it stopped without repeating what you already wrote, and keep your thinking short.';
   }
   const file = call.target || 'the file';
-  return `Your last reply was cut off by the output limit${tokens > 0 ? ` (${Number(tokens).toLocaleString('en-US')} tokens)` : ''} while you were writing ${file} in one tool call, so that call did not run and nothing was changed by it. First look at what is on disk now (list the folder, read the end of the file). Do not delete or start over a file that is already complete. If it is not complete, write what is missing in several smaller parts (about 150 lines or fewer each) with edits or appends, and read the end of the file back when you are done. Keep your thinking short.`;
+  return `Your last reply was cut off by the output limit${withTokens(tokens)} while you were writing ${file} in one tool call, so that call did not run and nothing was changed by it. First look at what is on disk now (list the folder, read the end of the file). Do not delete or start over a file that is already complete. If it is not complete, write what is missing in several smaller parts (about 150 lines or fewer each) with edits or appends, and read the end of the file back when you are done. Keep your thinking short.`;
 }

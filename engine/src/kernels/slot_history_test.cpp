@@ -84,6 +84,40 @@ int main() {
         slot_penalty_rows(rows, toks, 1, tails, n_tails, 4, out);
         check(out[0] == -1 && out[1] == -1 && out[2] == -1 && out[3] == 42, "empty tail");
     }
+    // Mixed lengths and interleaved draft rows. Slot 1 has a configured
+    // window but all three penalties neutral, so it must consume no storage.
+    {
+        using namespace strata::kernels;
+        const int rows[] = {0, 1, 2, 0, 3, 0, 2};
+        const int32_t toks[] = {10, 11, 12, 13, 14, 15, 16};
+        SamplerParams params[4]{};
+        params[0].penalty_last_n = 2;
+        params[0].penalty_repeat = 1.1f;
+        params[1].penalty_last_n = 128;
+        params[2].penalty_last_n = 7;
+        params[2].penalty_freq = 0.01f;
+        params[3].penalty_last_n = 8192;
+        params[3].penalty_present = 0.5f;
+        size_t offsets[8]{};
+        check(slot_penalty_offsets(rows, 7, params, offsets) == 4096, "capped maximum width");
+        const size_t expected[] = {0, 2, 2, 9, 11, 4107, 4109, 4116};
+        check(std::equal(offsets, offsets + 8, expected), "packed row boundaries");
+        std::vector<int32_t> packed(offsets[7] + 1, 12345);
+        const std::vector<std::vector<int32_t>> tails = {{8, 9}, {}, {}, {77}};
+        auto reference = tails;
+        for (int t = 0; t < 7; ++t) {
+            const int slot = rows[t];
+            const int len = (int) (offsets[t + 1] - offsets[t]);
+            const auto& tail = tails[slot];
+            slot_penalty_row(rows, toks, t, tail.data(), (int64_t) tail.size(), len, packed.data() + offsets[t]);
+            check(packed[offsets[t + 1]] == 12345, "no write into next row");
+            reference[slot].push_back(toks[t]);
+            for (int j = 0; j < len; ++j) {
+                const int idx = (int) reference[slot].size() - len + j;
+                check(packed[offsets[t] + j] == (idx < 0 ? -1 : reference[slot][idx]), "packed slot history");
+            }
+        }
+    }
     std::printf("slot_history_test: %d checks passed\n", checks);
     return 0;
 }

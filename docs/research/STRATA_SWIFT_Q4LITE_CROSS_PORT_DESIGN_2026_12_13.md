@@ -218,7 +218,7 @@ strata / q4_lite 経路を対象とする。ソースにスイッチがあって
 | 項目 | 本線上の扱い | Swift で残る確認 |
 |---|---|---|
 | T1-1 GDN rolling / history | 既存 HIP 経路。分割、rolling、履歴融合を個別の比較にした。 | グループ化・履歴融合が発火したこと、採択後の状態と速度。 |
-| T1-2 guard / sampler | HIP fused guard を、row argmax と guard をそろえて比較。sampler の plain / split は greedy と別の経路。 | greedy の guard と確率サンプリングの検証を混同しない。 |
+| T1-2 guard / sampler | HIP fused guard は row argmax と guard をそろえて比較。CUDA 専用だった通常 greedy の multi-CTA に、gfx1101 の別経路を追加。 | 通常 verify は既に multi-CTA。新経路は capture 外・ペナルティなしの sampler。確率サンプリングとも分けて測る。 |
 | T1-3 commit / wait | 既存 mapped commit、multi copy、wait/hit、one-token、early PLE を各々比較。 | 対応する窓での発火・ビット一致。既定 ON 項目は切り分け試験。 |
 | T1-4 shared / mixer | 既存 shared stream、side mixer、HC 量子化融合を比較。 | 単一 GPU の対象 verify 窓でイベント依存と実時間を測定。 |
 | T1-5 resident router | 従来の 512×10 とは別に、Swift 256×8 の常駐優先を実装。7・8位だけを近接 logit の未選択常駐 expert と交換。 | 出力が変わるため KLD・Needle・CPU miss 数。 |

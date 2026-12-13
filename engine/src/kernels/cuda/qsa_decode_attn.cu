@@ -371,18 +371,18 @@ static inline bool rdna3_dpp_attn() {
     }
     return yes;
 }
-#define STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, NT) (rdna3_dpp_attn() ? attn_chunk_kernel_pre75<M, 4, true, NT> : ((PRE) ? attn_chunk_kernel_pre75<M, 8, true, NT> : ((PL) ? attn_chunk_kernel<M, false, false, false, true, NT> : attn_chunk_kernel<M, false, false, false, false, NT>)))
+#include "qsa_hip_chunk_dispatch.cuh"
 #else
 static inline bool rdna3_dpp_attn() { return false; }
-#define STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, NT) ((PRE) ? attn_chunk_kernel_pre75<M, 2, false, NT> : attn_chunk_kernel<M, false, false, false, false, NT>)
+#define STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, NT, DPP) ((PRE) ? attn_chunk_kernel_pre75<M, 2, false, NT> : attn_chunk_kernel<M, false, false, false, false, NT>)
 #endif
-#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL, NT) ((NT) ? STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, true) : STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, false))
-#define STRATA_ATTN_CHUNK(M, NT) STRATA_ATTN_CHUNK_SEL(M, pre75_attn(), decode_permlane_on(), NT)
+#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL, NT, DPP) ((NT) ? STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, true, DPP) : STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, false, DPP))
+#define STRATA_ATTN_CHUNK(M, NT) STRATA_ATTN_CHUNK_SEL(M, pre75_attn(), decode_permlane_on(), NT, rdna3_dpp_attn())
 #else
 static inline bool decode_permlane_on() { return false; }
 static inline bool rdna3_dpp_attn() { return false; }
-#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL, NT) ((NT) ? attn_chunk_kernel<M, false, false, false, false, true> : attn_chunk_kernel<M, false, false, false, false, false>)
-#define STRATA_ATTN_CHUNK(M, NT) STRATA_ATTN_CHUNK_SEL(M, false, false, NT)
+#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL, NT, DPP) ((NT) ? attn_chunk_kernel<M, false, false, false, false, true> : attn_chunk_kernel<M, false, false, false, false, false>)
+#define STRATA_ATTN_CHUNK(M, NT) STRATA_ATTN_CHUNK_SEL(M, false, false, NT, false)
 #endif
 
 #if defined(STRATA_ATTN_PRE75_BUILT)
@@ -555,12 +555,14 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                      use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
     }
 #endif
-#define STRATA_ATTN_LC(M) attn_chunk_kernel<M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #if defined(__HIPCC__) && defined(STRATA_ATTN_PRE75_BUILT)
-    if (lane_cell && !rdna3_dpp_attn()) {
+    const bool use_rdna3_dpp = qsa_use_rdna3_dpp(kernel);
 #else
-    if (lane_cell) {
+    constexpr bool use_rdna3_dpp = false;
+#define STRATA_ATTN_LANE_SEL(M, NT) attn_chunk_kernel<M, true>
 #endif
+#define STRATA_ATTN_LC(M) STRATA_ATTN_LANE_SEL(M, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+    if (lane_cell && !use_rdna3_dpp) {
         if (kv_mode == 4) STRATA_ATTN_LC(4);
         else if (kv_mode == 3) STRATA_ATTN_LC(3);
         else if (kv_mode == 2) STRATA_ATTN_LC(2);
@@ -568,6 +570,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         else STRATA_ATTN_LC(0);
     } else
 #undef STRATA_ATTN_LC
+#undef STRATA_ATTN_LANE_SEL
 #if defined(STRATA_HIP_GFX906)
     // Opt-in INT8 batched attention: prefill, verification and MTP (including n_q=1).
     // Other pool formats and lane-cell scoring keep their paths; qsa_decode_attn_step is unchanged.
@@ -599,23 +602,23 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     else
 #endif
     if (kv_mode == 4)
-        STRATA_ATTN_CHUNK_SEL(4, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(4, pre, use_permlane, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
     else if (kv_mode == 3)
-        STRATA_ATTN_CHUNK_SEL(3, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(3, pre, use_permlane, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
     else if (kv_mode == 2)
-        STRATA_ATTN_CHUNK_SEL(2, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(2, pre, use_permlane, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
     else if (kv_mode == 1)
-        STRATA_ATTN_CHUNK_SEL(1, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(1, pre, use_permlane, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
     else
-        STRATA_ATTN_CHUNK_SEL(0, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(0, pre, use_permlane, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
 }

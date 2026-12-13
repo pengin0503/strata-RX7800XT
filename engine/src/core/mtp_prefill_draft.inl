@@ -578,6 +578,22 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (g_mp.n[0] % 300 == 0) g_mp.report();
         }
     }
+    if (mtp_distill::capture_path() && n > 0) {
+        // --spec 2 performs exactly one projection. xq_ still holds its Q8_1
+        // input, including the independent FP16 sum used by the Q4_0 dot.
+        auto& c = mtp_distill::capture();
+        if (!c.file || c.pending() || n != 1 || c.xq.size() != size_t(g_->n_embd / 32) * 36) {
+            err = "mtp distill: missing or unpaired capture (use serial --spec 2)";
+            return false;
+        }
+        if (cudaMemcpyAsync(c.xq.data(), xq_, c.xq.size(), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+            cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "mtp distill: draft activation copy failed";
+            return false;
+        }
+        c.position = p + a + 1;
+        c.anchor = tokens[a];
+    }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     if (result) *result = {n, max_steps};

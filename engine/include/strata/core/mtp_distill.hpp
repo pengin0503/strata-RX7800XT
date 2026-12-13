@@ -1,0 +1,137 @@
+// Swift T4-8: optional, offline, single-sequence draft-output calibration.
+// Host-only, little endian. See terminal/tools/mtp_distill.py for the paired reader.
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata::core::mtp_distill {
+
+inline const char* setting(const char* key) {
+    const char* v = std::getenv(key);
+    return v && *v ? v : nullptr;
+}
+inline const char* capture_path() {
+    static const auto path = setting("STRATA_MTP_DISTILL_CAPTURE");
+    return path;
+}
+inline const char* head_path() {
+    static const auto path = setting("STRATA_MTP_DISTILL_HEAD");
+    return path;
+}
+
+// CRC32/IEEE matches Python zlib.crc32. Detect stale base bytes, a different
+// subset order, truncated/trailing data and accidental damage; not authentication.
+inline uint32_t crc(const void* data, size_t bytes, uint32_t previous = 0) {
+    static const auto table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < t.size(); ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) c = (c >> 1) ^ ((c & 1) ? 0xedb88320u : 0u);
+            t[i] = c;
+        }
+        return t;
+    }();
+    auto p = static_cast<const uint8_t*>(data);
+    uint32_t c = ~previous;
+    for (size_t i = 0; i < bytes; ++i) c = (c >> 8) ^ table[(c ^ p[i]) & 255];
+    return ~c;
+}
+
+using Header = std::array<uint32_t, 5>; // width, rows, full vocab, base+IDs CRC, payload CRC
+inline Header header(int width, int vocab, const std::vector<int32_t>& ids, const std::vector<uint8_t>& q4) {
+    return {uint32_t(width), uint32_t(ids.size()), uint32_t(vocab),
+            crc(q4.data(), q4.size(), crc(ids.data(), ids.size() * sizeof(int32_t))), 0};
+}
+
+inline bool load(const char* path, const Header& expected, std::vector<uint8_t>& q4, std::string& err) {
+    std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path, "rb"), &std::fclose);
+    char magic[8];
+    Header h;
+    if (q4.empty() || q4.size() % 18 || !f || std::fread(magic, 1, 8, f.get()) != 8 || std::memcmp(magic, "SMTPOUT1", 8) ||
+        std::fread(h.data(), 4, 5, f.get()) != 5 || !std::equal(h.begin(), h.begin() + 4, expected.begin())) {
+        err = "mtp distill: missing sidecar or incompatible geometry, vocabulary order or base Q4_0 weights";
+        return false;
+    }
+    std::vector<uint8_t> payload(q4.size());
+    if (std::fread(payload.data(), 1, payload.size(), f.get()) != payload.size() ||
+        std::fgetc(f.get()) != EOF || std::ferror(f.get()) || crc(payload.data(), payload.size()) != h[4]) {
+        err = "mtp distill: invalid sidecar size or CRC";
+        return false;
+    }
+    for (size_t off = 0; off < payload.size(); off += 18) {
+        // This version is scale-only; reject changed codes and non-finite FP16 scales.
+        if ((payload[off + 1] & 0x7c) == 0x7c || std::memcmp(payload.data() + off + 2, q4.data() + off + 2, 16)) {
+            err = "mtp distill: invalid scale or altered 4-bit codes";
+            return false;
+        }
+    }
+    q4.swap(payload);
+    return true;
+}
+
+struct Capture {
+    std::unique_ptr<FILE, int (*)(FILE*)> file{nullptr, &std::fclose};
+    std::vector<int32_t> ids;
+    std::vector<uint8_t> xq;
+    std::vector<float> target, subset;
+    int64_t position = -1;
+    int32_t anchor = -1;
+    int written = 0;
+    bool pending() const { return position >= 0; }
+    bool write(const void* src, size_t bytes) {
+        return std::fwrite(src, 1, bytes, file.get()) == bytes;
+    }
+    bool open(const char* path, const Header& h, const std::vector<int32_t>& tokens,
+              const std::vector<uint8_t>& base, std::string& err) {
+        if (file) { err = "mtp distill: capture requires a single drafter"; return false; }
+        if (!h[0] || h[0] % 32 || h[1] < 2 || h[1] != tokens.size() || h[1] > h[2] ||
+            uint64_t(h[0] / 32) * 18 * h[1] != base.size() ||
+            std::any_of(tokens.begin(), tokens.end(), [&](int32_t id) { return id < 0 || uint32_t(id) >= h[2]; })) {
+            err = "mtp distill: invalid draft shape or token IDs";
+            return false;
+        }
+        file.reset(std::fopen(path, "wbx"));  // never replace a previous capture
+        if (!file || !write("SMTPCAP1", 8) || !write(h.data(), 20) ||
+            !write(tokens.data(), tokens.size() * 4) || !write(base.data(), base.size()) || std::fflush(file.get())) {
+            err = "mtp distill: cannot create a fresh capture file";
+            return false;
+        }
+        ids = tokens;
+        xq.resize(h[0] / 32 * 36);
+        target.resize(h[2]);
+        subset.resize(ids.size());
+        return true;
+    }
+    bool commit(int64_t pos, int32_t token, std::string& err) {
+        if (!pending() || pos != position || token != anchor) {
+            err = "mtp distill: verifier position/anchor does not match the pending draft";
+            return false;
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            subset[i] = target[ids[i]];
+            if (!std::isfinite(subset[i])) { err = "mtp distill: nonfinite teacher"; return false; }
+        }
+        if (!write(&position, 8) || !write(&anchor, 4) || !write(xq.data(), xq.size()) ||
+            !write(subset.data(), 4 * subset.size()) || std::fflush(file.get())) {
+            err = "mtp distill: capture write failed";
+            return false;
+        }
+        position = -1;
+        ++written;
+        return true;
+    }
+};
+
+// The generator's serial draft() and Verifier::run() share a host thread.
+// Do not allocate, query a GPU, or write anything for ordinary inference.
+inline Capture& capture() { static thread_local Capture c; return c; }
+
+}  // namespace strata::core::mtp_distill

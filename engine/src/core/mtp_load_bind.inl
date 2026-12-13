@@ -52,6 +52,10 @@ bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
     std::vector<uint8_t> src((size_t) chunk * in_row), dst((size_t) n_dvocab_ * out_row);
     std::vector<float> row((size_t) N);
     std::vector<uint8_t> q4(packed ? out_row : 0);
+    // The distillation format is canonical Q4_0. Optionally repack only
+    // after recording or validating the sidecar against the canonical base.
+    const bool distill = mtp_distill::capture_path() || mtp_distill::head_path();
+    const bool pack_now = packed && !distill;
     for (int64_t first = 0; first < n_dvocab_; first += chunk) {
         const int64_t count = std::min(chunk, n_dvocab_ - first);
         // Packed: dhead_ is sized for Q4 only, not the wider source. Reuse it
@@ -69,8 +73,24 @@ bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
             auto* target = dst.data() + (size_t) (first + r) * out_row;
             const auto* source = src.data() + (size_t) r * in_row;
             if (!mtp_to_float(head_->type(), source, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
-            mtp_quant_q4_0(row.data(), packed ? q4.data() : target, N);
-            if (packed) pack::pack_row(q4.data(), target);
+            mtp_quant_q4_0(row.data(), pack_now ? q4.data() : target, N);
+            if (pack_now) pack::pack_row(q4.data(), target);
+        }
+    }
+    if (distill) {
+        const auto h = mtp_distill::header((int) N, (int) n_vocab_, dvocab_host_, dst);
+        if (const auto* out = mtp_distill::capture_path()) {
+            if (!mtp_distill::capture().open(out, h, dvocab_host_, dst, err)) return false;
+            std::fprintf(stderr, "strata mtp: capturing draft input and teacher logits (serial windows only)\n");
+        } else {
+            if (!mtp_distill::load(mtp_distill::head_path(), h, dst, err)) return false;
+            std::fprintf(stderr, "strata mtp: loaded distilled Q4_0 draft head (%zu rows)\n", dvocab_host_.size());
+        }
+        if (packed) {
+            for (size_t off = 0; off < dst.size(); off += out_row) {
+                std::memcpy(q4.data(), dst.data() + off, out_row);
+                pack::pack_row(q4.data(), dst.data() + off);
+            }
         }
     }
     if (cudaMemcpyAsync(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
@@ -782,6 +802,13 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         err = "mtp: the draft logits do not fit";
         return false;
     }
+    if (mtp_distill::capture_path() || mtp_distill::head_path()) {
+        if (!q4_head_ || full_head_env() || head->is_split() || head->device() != device_ ||
+            (mtp_distill::capture_path() && (mtp_distill::head_path() || shared || max_t_ != 2))) {
+            err = "mtp distill: use a same-device --mtp-q4 head subset; capture requires --spec 2 and no sidecar";
+            return false;
+        }
+    }
     if (shared != nullptr) {
         if (shared->head_ != head || shared->device_ != device_ ||
             shared->n_vocab_ != n_vocab_) {
@@ -912,6 +939,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 std::fprintf(stderr, "strata mtp: the draft head on the Q8_0 packed GEMV (STRATA_MTP_Q8_SM60=1)\n");
             }
         }
+    }
+    if ((mtp_distill::capture_path() || mtp_distill::head_path()) && (dhead_ == nullptr || dhead_type_ != GGML_Q4_0)) {
+        err = "mtp distill: a Q4_0 draft subset is required";
+        return false;
     }
     if (q4_head_ && dhead_ == nullptr) {
         // (#4333: a warning, not a refusal - the setup config of some machines passes --mtp-q4 all, and a pack without a subset

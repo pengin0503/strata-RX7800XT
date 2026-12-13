@@ -30,6 +30,7 @@
 #endif
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/mtp_distill.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -556,6 +557,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
     note_nonfinite(T, nullptr);
+    if (mtp_distill::capture_path() && mtp_distill::capture().pending()) {
+        // Row 0 predicts the draft immediately after this window's anchor.
+        // Record rejected proposals too; never train on a rejected prefix.
+        auto& c = mtp_distill::capture();
+        if (batch_rec_ || !tokens || !head_logits_ || c.target.size() != size_t(n_vocab_) ||
+            !head_ || head_->is_split()) {
+            err = "mtp distill: expected a serial, single-device verifier";
+            return false;
+        }
+        ensure_head_logits(T);
+        if (!copy_logits(0, c.target.data())) { err = "mtp distill: teacher copy failed"; return false; }
+        if (!c.commit(pos0, tokens[0], err)) return false;
+    }
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
     // the same place STRATA_DBG_NAN copies from).  One record is

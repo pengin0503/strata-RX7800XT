@@ -14,7 +14,9 @@ and cache settings for all three runs:
 The flag only applies to the gathered draft subset on the same gfx1101
 Wave32 device (width 2048, no peer split). It does not modify the target
 head, verifier, or the on-disk model. The subset is quantized once at bind
-using the existing Q4_0 conversion; native Q4_0 rows are merely reordered.
+using the existing Q4_0 conversion. If the main head itself is Q4_0, keep
+the generic path: preserving its original codes need not reproduce its
+existing dequantization/requantization behavior.
 A chunked gather reuses the final allocation. The subset matrix alone takes
 `95324 * 64 * 18 = 109813248` bytes (104.7 MiB), versus 152.7 MiB for Q6_K.
 This is a layout calculation, not a measured increase in available VRAM.

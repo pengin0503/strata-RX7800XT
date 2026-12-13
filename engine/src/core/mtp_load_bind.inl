@@ -68,10 +68,6 @@ bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
         for (int64_t r = 0; r < count; ++r) {
             auto* target = dst.data() + (size_t) (first + r) * out_row;
             const auto* source = src.data() + (size_t) r * in_row;
-            if (packed && head_->type() == GGML_Q4_0) {
-                pack::pack_row(source, target);
-                continue;
-            }
             if (!mtp_to_float(head_->type(), source, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
             mtp_quant_q4_0(row.data(), packed ? q4.data() : target, N);
             if (packed) pack::pack_row(q4.data(), target);
@@ -820,7 +816,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             bool packed = false;
 #if defined(STRATA_USE_HIP) && defined(STRATA_MTP_Q4)
             const char* flag = std::getenv("STRATA_MTP_Q4_PACKED");
-            if (q4_head_ && flag && !head->is_split() && head->device() == device_) {
+            // For an already-Q4_0 head the generic conversion can requantize
+            // the original codes. Do not silently replace that with a byte copy.
+            if (q4_head_ && flag && head->type() != GGML_Q4_0 && !head->is_split() && head->device() == device_) {
                 cudaDeviceProp prop{};
                 if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess)
                     packed = strata::kernels::mtp_q4_packed::eligible(flag, prop.gcnArchName, prop.warpSize,

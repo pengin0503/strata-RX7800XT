@@ -46,7 +46,8 @@ __global__ void native_q4_0_packed_mtp_kernel(const uint8_t* __restrict__ packed
 void project(const uint8_t* packed, const void* xq, float* y, int rows, int cols, void* stream) {
     validate_shape(width, cols, 32);
     if (rows <= 0 || cols > 65535) throw std::invalid_argument("invalid packed MTP head shape");
-    validate_pointer(packed);
+    if (!packed || reinterpret_cast<std::uintptr_t>(packed) % 16)
+        throw std::invalid_argument("packed MTP weights must be 16-byte aligned");
     validate_pointer(xq);
     validate_pointer(y);
     validate_stream(stream);

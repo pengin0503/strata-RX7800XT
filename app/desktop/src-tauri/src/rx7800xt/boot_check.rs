@@ -12,10 +12,7 @@ pub const ENV_STRATA_HIP_GRAPH: &str = "STRATA_HIP_GRAPH";
 pub const ENV_STRATA_HIP_VMM: &str = "STRATA_HIP_VMM";
 pub const ENV_STRATA_VERIFY_ASYNC_LAUNCH: &str = "STRATA_VERIFY_ASYNC_LAUNCH";
 pub const ENV_PAL_DISABLE_SDMA: &str = "PAL_DISABLE_SDMA";
-pub const ENV_STRATA_RDNA23_NO_PLE_MMAP: &str = "STRATA_RDNA23_NO_PLE_MMAP";
-pub const ENV_STRATA_RDNA23_SPEC: &str = "STRATA_RDNA23_SPEC";
 pub const ENV_STRATA_DRIVE_TEMP: &str = "STRATA_DRIVE_TEMP";
-pub const ENV_STRATA_NO_QWEN4_MEMORY_GUARD: &str = "STRATA_NO_QWEN4_MEMORY_GUARD";
 
 // PR #8737 blocked MTP flags on Win11 gfx1101 HIP
 pub const ENV_STRATA_MTP_COND_GRAPH: &str = "STRATA_MTP_COND_GRAPH";
@@ -150,22 +147,6 @@ where
             lookup(ENV_PAL_DISABLE_SDMA),
             "CP-DMA 16 GB/s 経路維持 (#12571) のため PAL_DISABLE_SDMA=1 を設定してください。",
         ),
-        check_exact_value(
-            ENV_STRATA_NO_QWEN4_MEMORY_GUARD,
-            "1",
-            lookup(ENV_STRATA_NO_QWEN4_MEMORY_GUARD),
-            "誤検知ガード回避 (#8676/#8413) のため STRATA_NO_QWEN4_MEMORY_GUARD=1 を設定してください。",
-        ),
-        check_unset_with_reason(
-            ENV_STRATA_RDNA23_NO_PLE_MMAP,
-            lookup(ENV_STRATA_RDNA23_NO_PLE_MMAP),
-            "0-SSD 維持（SSD フォールバック防止）のため未設定にしてください。",
-        ),
-        check_unset_with_reason(
-            ENV_STRATA_RDNA23_SPEC,
-            lookup(ENV_STRATA_RDNA23_SPEC),
-            "--spec-min-p が 0.20 へ暗黙クランプされるのを防ぐため未設定にしてください。",
-        ),
         check_unset_with_reason(
             ENV_STRATA_DRIVE_TEMP,
             lookup(ENV_STRATA_DRIVE_TEMP),
@@ -207,22 +188,6 @@ where
             "0",
             lookup(ENV_STRATA_VERIFY_ASYNC_LAUNCH),
             "ROCm 10.2 (rocm-systems#17667) では STRATA_VERIFY_ASYNC_LAUNCH=0 を設定してください。",
-        ),
-        check_exact_value(
-            ENV_STRATA_NO_QWEN4_MEMORY_GUARD,
-            "1",
-            lookup(ENV_STRATA_NO_QWEN4_MEMORY_GUARD),
-            "誤検知ガード回避 (#8676/#8413) のため STRATA_NO_QWEN4_MEMORY_GUARD=1 を設定してください。",
-        ),
-        check_unset_with_reason(
-            ENV_STRATA_RDNA23_NO_PLE_MMAP,
-            lookup(ENV_STRATA_RDNA23_NO_PLE_MMAP),
-            "0-SSD 維持（SSD フォールバック防止）のため未設定にしてください。",
-        ),
-        check_unset_with_reason(
-            ENV_STRATA_RDNA23_SPEC,
-            lookup(ENV_STRATA_RDNA23_SPEC),
-            "--spec-min-p が 0.20 へ暗黙クランプされるのを防ぐため未設定にしてください。",
         ),
         check_unset_with_reason(
             ENV_STRATA_DRIVE_TEMP,
@@ -472,7 +437,6 @@ mod tests {
         env.insert(ENV_STRATA_HIP_VMM, "0");
         env.insert(ENV_STRATA_VERIFY_ASYNC_LAUNCH, "0");
         env.insert(ENV_PAL_DISABLE_SDMA, "1");
-        env.insert(ENV_STRATA_NO_QWEN4_MEMORY_GUARD, "1");
         env
     }
 
@@ -485,8 +449,8 @@ mod tests {
         let ok_env = nominal_v0229_env();
         let rep = run_map(&ok_env);
         assert!(rep.ok, "expected pass, got errors: {:?}", rep.errors());
-        assert_eq!(rep.items.len(), 14);
-        assert!(rep.summary_ja().contains("全14項目正常"));
+        assert_eq!(rep.items.len(), 11);
+        assert!(rep.summary_ja().contains("全11項目正常"));
         assert!(verify_env_with(|k| ok_env.get(k).map(|v| (*v).to_string())).ok);
         assert!(verify_p0_extended_env_with(|k| ok_env.get(k).map(|v| (*v).to_string())).ok);
     }
@@ -499,7 +463,6 @@ mod tests {
             ENV_STRATA_HIP_VMM,
             ENV_STRATA_VERIFY_ASYNC_LAUNCH,
             ENV_PAL_DISABLE_SDMA,
-            ENV_STRATA_NO_QWEN4_MEMORY_GUARD,
         ] {
             let mut env = nominal_v0229_env();
             env.remove(required_key);
@@ -515,8 +478,6 @@ mod tests {
             (ENV_GPU_MAX_HW_QUEUES, "1"),
             (ENV_GPU_MAX_HW_QUEUES, "6"),
             (ENV_HSA_OVERRIDE_GFX_VERSION, "11.0.1"),
-            (ENV_STRATA_RDNA23_NO_PLE_MMAP, "1"),
-            (ENV_STRATA_RDNA23_SPEC, "1"),
             (ENV_STRATA_DRIVE_TEMP, "1"),
         ] {
             let mut env = nominal_v0229_env();
@@ -590,7 +551,6 @@ mod tests {
         let mut env = nominal_v0229_env();
         env.insert(ENV_GPU_MAX_HW_QUEUES, "   ");
         env.insert(ENV_STRATA_DRIVE_TEMP, "\t");
-        env.insert(ENV_STRATA_RDNA23_SPEC, "");
         assert!(run_map(&env).ok);
     }
 
@@ -599,7 +559,6 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert(ENV_STRATA_HC_Q8, "0");
         env.insert(ENV_STRATA_VERIFY_ASYNC_LAUNCH, "0");
-        env.insert(ENV_STRATA_NO_QWEN4_MEMORY_GUARD, "1");
         env.insert(ENV_ROCM_PATH, "/opt/rocm-10.2");
         env.insert(ENV_LD_LIBRARY_PATH, "/opt/rocm-10.2/lib:/usr/local/lib");
         let rep = verify_linux_rocm102_env_with(|k| env.get(k).map(|v| (*v).to_string()));

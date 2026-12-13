@@ -177,13 +177,18 @@ inline long test_slow_copy_us() {
     return v;
 }
 
-template<class T>
-inline std::vector<T> copy_beating(const std::vector<T>& src) {
-    std::vector<T> out;
-    if (src.empty()) return out;
+/// copy_beating into `out`'s storage (its capacity kept: a vector whose pages are in takes the copy without faults)
+template<class V>
+inline void assign_beating(V& out, const V& src) {
+    using T = typename V::value_type;
+    if (&out == &src) return;
+    if (src.empty()) { out.clear(); return; }
     const size_t step = std::max<size_t>(1, ((size_t) 1 << 20) / sizeof(T));
     const long slow_us = test_slow_copy_us();
-    if constexpr (std::is_trivially_copyable_v<T>) {
+    // The large byte and token vectors can be constructed directly by range
+    // insert. resize would zero-touch the entire new extent before the first
+    // watchdog beat. Preserve padding for trivially copyable record types.
+    if constexpr (std::is_trivially_copyable_v<T> && !std::is_integral_v<T>) {
         out.resize(src.size());
         for (size_t at = 0; at < src.size(); at += step) {
             const size_t cnt = std::min(src.size() - at, step);
@@ -192,6 +197,7 @@ inline std::vector<T> copy_beating(const std::vector<T>& src) {
             core::progress_beat();
         }
     } else {
+        out.clear();
         out.reserve(src.size());
         for (size_t at = 0; at < src.size(); at += step) {
             out.insert(out.end(), src.begin() + (std::ptrdiff_t) at,
@@ -200,6 +206,12 @@ inline std::vector<T> copy_beating(const std::vector<T>& src) {
             core::progress_beat();
         }
     }
+}
+
+template<class T>
+inline std::vector<T> copy_beating(const std::vector<T>& src) {
+    std::vector<T> out;
+    assign_beating(out, src);
     return out;
 }
 
@@ -219,33 +231,6 @@ inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoi
     o.stage_parts.reserve(c.stage_parts.size());
     for (const auto& part : c.stage_parts) o.stage_parts.push_back(copy_checkpoint_beating(part));
     return o;
-}
-
-/// copy_beating into `out`'s storage (its capacity kept: a vector whose pages are in takes the copy without faults)
-template<class V>
-inline void assign_beating(V& out, const V& src) {
-    using T = typename V::value_type;
-    if (src.empty()) { out.clear(); return; }
-    const size_t step = std::max<size_t>(1, ((size_t) 1 << 20) / sizeof(T));
-    const long slow_us = test_slow_copy_us();
-    if constexpr (std::is_trivially_copyable_v<T>) {
-        out.resize(src.size());
-        for (size_t at = 0; at < src.size(); at += step) {
-            const size_t cnt = std::min(src.size() - at, step);
-            std::memcpy(out.data() + at, src.data() + at, cnt * sizeof(T));
-            if (slow_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(slow_us));
-            core::progress_beat();
-        }
-    } else {
-        out.clear();
-        out.reserve(src.size());
-        for (size_t at = 0; at < src.size(); at += step) {
-            out.insert(out.end(), src.begin() + (std::ptrdiff_t) at,
-                       src.begin() + (std::ptrdiff_t) std::min(src.size(), at + step));
-            if (slow_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(slow_us));
-            core::progress_beat();
-        }
-    }
 }
 
 /// copy_checkpoint_beating into `o`, a dropped checkpoint's storage (STRATA_CKPT_POOL): the same bytes

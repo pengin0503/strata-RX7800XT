@@ -1,6 +1,6 @@
 // Split from verify.cpp: batch staging/execution, slot sampling, NaN guard, and logits helpers.
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
-                           std::string& err) {
+                           std::string& err, bool immediate_commit) {
     using namespace strata::kernels;
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
@@ -61,17 +61,20 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         }
         if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
-    // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
-    // decoding may change the prefix length after comparing the draft with these picks.
-    const int64_t CB = 2 + max_t_;
-    for (int t = 0; t < S;) {
-        const int first = t;
-        while (t < S && rows[t] == rows[first]) ++t;
-        int32_t* c = h_commitb_ + (size_t) rows[first] * CB;
-        c[0] = t - first;
-        c[1] = t - first - 1;
-        for (int64_t j = 0; j < max_t_; ++j)
-            c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
+    // Only batch_launch queues an immediate commit graph. Deferred windows
+    // have separate storage, and run_slot_rows stages the accepted prefix
+    // in commit_slot_prefixes after sampling. Self-commit reads no table.
+    if (immediate_commit && !batch_self_commits(rows, S)) {
+        const int64_t CB = 2 + max_t_;
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            int32_t* c = h_commitb_ + (size_t) rows[first] * CB;
+            c[0] = t - first;
+            c[1] = t - first - 1;
+            for (int64_t j = 0; j < max_t_; ++j)
+                c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
+        }
     }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -228,6 +231,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     const int S = last_t_;
     const Clock::time_point t0 = Clock::now();
     const int64_t CB = 2 + max_t_;
+    const bool self_commit = batch_self_commits(last_rows_, S);
     // One prefix per slot: rejected draft rows must not enter recurrent state.
     for (int t = 0; t < S;) {
         const int first = t;
@@ -241,6 +245,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
             err = "verify: accepted prefix is outside its slot group";
             return false;
         }
+        if (self_commit) continue;  // still validate every verdict above
         int32_t* c = h_commitb_ + (size_t) last_rows_[first] * CB;
         c[0] = n;
         c[1] = n - 1;
@@ -248,7 +253,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
             c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
+    if (!self_commit) {   // (else the window has kept its rows)
         const auto commit_it = commit_bm_.find(bkey(last_rows_, S, row_base_));
         if (commit_it == commit_bm_.end() || commit_it->second == nullptr) {
             err = "verify: missing batch commit graph";
@@ -391,7 +396,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    if (!stage_batch(rows, S, base, tokens, pos, err, true)) return false;
     const auto key = bkey(rows, S, base);
     const auto exec_it = exec_bm_.find(key);
     if (exec_it == exec_bm_.end() || exec_it->second == nullptr) {

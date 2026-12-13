@@ -498,13 +498,15 @@ namespace {
 // STRATA_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
 // rt/draft_vocab.bin's subset - the reference head, to measure what the subset costs in acceptance
 bool full_head_env() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_FULL_HEAD"); return v && v[0] == '1'; }();
+    const char* v = std::getenv("STRATA_MTP_FULL_HEAD");
+    const bool on = (v != nullptr && v[0] == '1');
     return on;
 }
 }  // namespace
 
 bool MtpDrafter::top2_env() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TOP2"); return v && v[0] == '1'; }();
+    const char* v = std::getenv("STRATA_MTP_TOP2");
+    const bool on = (v != nullptr && v[0] == '1');
     return on;
 }
 

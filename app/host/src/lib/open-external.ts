@@ -14,7 +14,23 @@ export interface ExternalDeps {
  * in" is read once at start, so the click can open the tab at once (a popup opened late can be blocked); if it has not arrived yet, the
  * click waits for it.
  */
+/** Returns a validated http/https URL string, or null for disallowed/malformed schemes (javascript:, data:, file:, etc.). */
+export function safeExternalUrl(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export async function openExternal(url: string, deps: Partial<ExternalDeps> = {}): Promise<void> {
+  const safe = safeExternalUrl(url);
+  if (!safe) return;
   const d: ExternalDeps = {
     known: appModeKnown,
     load: loadAppMode,
@@ -24,8 +40,8 @@ export async function openExternal(url: string, deps: Partial<ExternalDeps> = {}
   };
   const mode = d.known() ?? await d.load();
   if (mode.mode === 'window') {
-    try { await d.post('/api/artifacts/open', { action: 'open', url }); return; }
+    try { await d.post('/api/artifacts/open', { action: 'open', url: safe }); return; }
     catch { /* the host could not: the page tries as well */ }
   }
-  d.open(url);
+  d.open(safe);
 }

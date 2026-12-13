@@ -693,7 +693,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   const started = performance.now();
   const imageSlots = photoHistorySlots(prior, pictures.length);
   const applyReasoning = (text: string) => patchAssistant((m) => ({ ...m, reasoning: (m.reasoning ?? '') + text, reasoningStartedAt: m.reasoningStartedAt ?? Date.now() }));
-  const applyDelta = (text: string) => patchAssistant((m) => { const content=tidyAnswer(m.content+text); if (m.reasoningStartedAt && m.reasoningMs === undefined) m = { ...m, reasoningMs: Math.max(0, Date.now() - m.reasoningStartedAt) }; const count=Math.max(1,Math.ceil((content.length+(m.reasoning?.length??0))/4)); return {...m,content,...(m.blocks?{blocks:appendText(m.blocks,text)}:{}),tokens:m.usageSource==='estimated'&&m.tps?m.tokens:count,inputTokens:m.inputTokens??Math.ceil((body.length+prior.reduce((n,p)=>n+p.content.length,0))/4),usageSource:'estimated'}; });
+  const estimatedInputTokens = Math.ceil((body.length + prior.reduce((n, p) => n + p.content.length, 0)) / 4);
+  const applyDelta = (text: string) => patchAssistant((m) => { const content=tidyAnswer(m.content+text); if (m.reasoningStartedAt && m.reasoningMs === undefined) m = { ...m, reasoningMs: Math.max(0, Date.now() - m.reasoningStartedAt) }; const count=Math.max(1,Math.ceil((content.length+(m.reasoning?.length??0))/4)); return {...m,content,...(m.blocks?{blocks:appendText(m.blocks,text)}:{}),tokens:m.usageSource==='estimated'&&m.tps?m.tokens:count,inputTokens:m.inputTokens??estimatedInputTokens,usageSource:'estimated'}; });
   const coalescer = createStreamCoalescer({
     onDelta: applyDelta,
     onReasoning: applyReasoning,

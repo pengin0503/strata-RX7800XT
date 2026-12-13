@@ -919,7 +919,10 @@ class StrataEngine:
                 self._update_info(line)
             if line.startswith("READY"):
                 f = line.split()
-                self.max_context = int(f[1])
+                try:
+                    self.max_context = int(f[1])
+                except (IndexError, ValueError):
+                    break
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
@@ -951,6 +954,7 @@ class StrataEngine:
                     pass
             except OSError:
                 pass
+            lifeline.release(proc)
             for handle in (getattr(proc, "stdin", None), getattr(proc, "stdout", None),
                            self.log if log and self.log not in (None, subprocess.DEVNULL) else None):
                 if handle is not None:
@@ -1119,64 +1123,69 @@ class StrataEngine:
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
-        for line in proc.stdout:
-            # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
-            if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
-                try:
-                    log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} native {line.rstrip()}\n")
-                    log.flush()
-                except (OSError, ValueError):          # a closed/full log must not prevent EOF publication
-                    pass
-            # checked before batch routing: a fatal line is never a slot's own
-            if line.startswith(FATAL_PREFIXES):
-                # release_gpu_waits invalidates the verifier, even if the native
-                # process stays alive and prints DONE afterwards.
-                if self.proc is proc:
-                    self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
-                    self.ended = True
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                break                           # publish EOF, never the trailing DONE
-            if line.startswith("INFO expert_slots="):
-                if self.proc is proc:
-                    self._update_info(line)
-                continue
-            if line.startswith("BSTAT"):
-                sample = parse_batch_window_sample(line)
-                if sample is not None and self.proc is proc:
-                    self.terminal_batch_sample = {**sample, "observed_monotonic": time.monotonic()}
-                continue                        # control telemetry never enters a request's token stream
-            if line.startswith("PSTAT"):
-                sample = parse_stage_in_flight_sample(line)
-                if sample is not None and self.proc is proc:
-                    self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
-                continue
-            if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
-                try:
-                    b = int(line.split()[1])
-                    if 0 <= b < len(slot_q) and not slot_busy[b]:
-                        # #4451: a frame for a slot that no request has claimed belongs to a request that is over (its
-                        # slot was given back too early, or never claimed): the next request on the slot must not read it
-                        self.stale_frames = getattr(self, "stale_frames", 0) + 1
-                        btrace("stale frame dropped", line.strip()[:60])
-                        continue
-                    slot_q[b].put(line)
+        try:
+            for line in proc.stdout:
+                # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
+                if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
+                    try:
+                        log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} native {line.rstrip()}\n")
+                        log.flush()
+                    except (OSError, ValueError):          # a closed/full log must not prevent EOF publication
+                        pass
+                # checked before batch routing: a fatal line is never a slot's own
+                if line.startswith(FATAL_PREFIXES):
+                    # release_gpu_waits invalidates the verifier, even if the native
+                    # process stays alive and prints DONE afterwards.
+                    if self.proc is proc:
+                        self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
+                        self.ended = True
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    break                           # publish EOF, never the trailing DONE
+                if line.startswith("INFO expert_slots="):
+                    if self.proc is proc:
+                        self._update_info(line)
                     continue
-                except (IndexError, ValueError):
-                    pass
-            lines.put(line)
-        if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
-            self.ended = True                           # its output closed: it is gone, even before the OS says so
-            rc = proc.poll() if hasattr(proc, "poll") else getattr(proc, "returncode", None)
-            if rc is not None:
-                self._last_exit_code = rc
-            if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
-                self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
-        lines.put(None)
-        for q in slot_q:
-            q.put(None)
+                if line.startswith("BSTAT"):
+                    sample = parse_batch_window_sample(line)
+                    if sample is not None and self.proc is proc:
+                        self.terminal_batch_sample = {**sample, "observed_monotonic": time.monotonic()}
+                    continue                        # control telemetry never enters a request's token stream
+                if line.startswith("PSTAT"):
+                    sample = parse_stage_in_flight_sample(line)
+                    if sample is not None and self.proc is proc:
+                        self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                    continue
+                if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
+                    try:
+                        b = int(line.split()[1])
+                        if 0 <= b < len(slot_q):
+                            if not slot_busy[b]:
+                                # #4451: a frame for a slot that no request has claimed belongs to a request that is over (its
+                                # slot was given back too early, or never claimed): the next request on the slot must not read it
+                                self.stale_frames = getattr(self, "stale_frames", 0) + 1
+                                btrace("stale frame dropped", line.strip()[:60])
+                                continue
+                            slot_q[b].put(line)
+                            continue
+                    except (IndexError, ValueError):
+                        pass
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
+                self.ended = True                           # its output closed: it is gone, even before the OS says so
+                rc = proc.poll() if hasattr(proc, "poll") else getattr(proc, "returncode", None)
+                if rc is not None:
+                    self._last_exit_code = rc
+                if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
+                    self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
+            lines.put(None)
+            for q in slot_q:
+                q.put(None)
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
@@ -3194,6 +3203,7 @@ class StrataEngine:
                             handle.close()              # buffered data may flush again after the engine has exited
                         except (OSError, ValueError):
                             pass
+                lifeline.release(self.proc)
                 self.proc = None
                 self.ended = True
                 self.progress, self.last = None, {}
@@ -3497,6 +3507,9 @@ class Vision:
         try:
             return got.get(timeout=timeout)
         except queue.Empty:
+            if self.proc is proc:
+                self.proc = None
+                self.stopped = True
             self._reap_proc(proc)
             raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
 
@@ -3535,6 +3548,7 @@ class Vision:
                 proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        lifeline.release(proc)
         for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
             if pipe is not None:
                 try:
@@ -3551,33 +3565,54 @@ class Vision:
         self._start()
 
     @staticmethod
-    def _validate_public_http_url(url: str) -> None:
+    def _validate_public_http_url(url: str) -> tuple[str, int, list[str]]:
         import ipaddress
         import socket
         import urllib.parse
+        if any(c in url for c in ("\r", "\n", "\0")):
+            raise ValueError("an image URL must not contain control characters")
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("an image URL must use http:// or https:// with a valid host")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("an image URL must not contain embedded credentials")
         host = parsed.hostname
         try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            raise ValueError("an image URL has an invalid port") from None
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as e:
             raise ValueError(f"the image URL host could not be resolved: {e}") from None
         if not infos:
             raise ValueError("the image URL host resolved to no addresses")
+        addresses: list[str] = []
         for info in infos:
             addr_str = info[4][0]
+            clean_addr = addr_str.split("%", 1)[0]
             try:
-                ip = ipaddress.ip_address(addr_str.split("%", 1)[0])
+                ip = ipaddress.ip_address(clean_addr)
             except ValueError:
                 raise ValueError(f"invalid IP address for image URL host: {addr_str}") from None
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-                raise ValueError("image URLs targeting private, loopback, or link-local addresses are not allowed")
+            check_ips = [ip]
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                check_ips.append(ip.ipv4_mapped)
+            for candidate in check_ips:
+                if (not candidate.is_global or candidate.is_private or candidate.is_loopback
+                        or candidate.is_link_local or candidate.is_reserved
+                        or candidate.is_multicast or candidate.is_unspecified):
+                    raise ValueError("image URLs targeting private, loopback, or link-local addresses are not allowed")
+            if clean_addr not in addresses:
+                addresses.append(clean_addr)
+        return host, port, addresses
 
     @staticmethod
     def load(source: str) -> bytes:
         too_big = f"the image is over {IMAGE_URL_MAX >> 20} MiB"
-        if source.startswith("data:"):
+        low = source.lower()
+        if low.startswith("data:"):
             try:
                 payload = source.split(",", 1)[1]
                 if len(payload) > ((IMAGE_URL_MAX * 4) // 3) + 16:
@@ -3592,12 +3627,13 @@ class Vision:
             if len(data) > IMAGE_URL_MAX:
                 raise ValueError(too_big)
             return data
-        if source.startswith(("http://", "https://")):
+        if low.startswith(("http://", "https://")):
             return Vision.download(source)
-        path = source[7:] if source.startswith("file://") else source
+        is_file_uri = low.startswith("file://")
+        path = source[7:] if is_file_uri else source
         # refused before anything looks at the path: file://host/share/x.png is \\host\share\x.png ("file://C:/x.png",
         # a drive, is a client's spelling of file:///C:/x.png)
-        host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
+        host = re.split(r"[/\\]", path, maxsplit=1)[0] if is_file_uri else ""
         if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
             raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
                              "file://host/...) are not read")
@@ -3617,16 +3653,83 @@ class Vision:
     @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
-        filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
+        filled the memory.  Connects directly to the pre-validated public IP(s) to prevent DNS rebinding TOCTOU.
+        One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
+        import http.client
+        import socket
+        import ssl
+        import urllib.parse
+
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
-        Vision._validate_public_http_url(url)
+        host, port, addresses = Vision._validate_public_http_url(url)
+        pinned = {"host": host, "port": port, "addrs": addresses, "hops": 0}
+
+        class _PinnedImageConnection(http.client.HTTPConnection):
+            def __init__(self, target_host, target_port, addrs, tls_ctx, timeout=60):
+                super().__init__(target_host, port=target_port, timeout=timeout)
+                self._addrs = addrs
+                self._tls_ctx = tls_ctx
+
+            def connect(self):
+                last_err = OSError("no address")
+                sock = None
+                for ip in self._addrs:
+                    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+                    s = socket.socket(family, socket.SOCK_STREAM)
+                    try:
+                        s.settimeout(self.timeout)
+                        s.connect((ip, self.port))
+                        sock = s
+                        break
+                    except OSError as e:
+                        s.close()
+                        last_err = e
+                if sock is None:
+                    raise last_err
+                try:
+                    self.sock = self._tls_ctx.wrap_socket(sock, server_hostname=self.host) if self._tls_ctx else sock
+                except BaseException:
+                    sock.close()
+                    raise
+
+        class _PinnedImageHandler(urllib.request.AbstractHTTPHandler):
+            def _open_pinned(self, req, tls_ctx):
+                parsed = urllib.parse.urlsplit(req.full_url)
+                req_host = parsed.hostname or ""
+                req_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+                if req_host != pinned["host"] or req_port != pinned["port"]:
+                    nh, np, na = Vision._validate_public_http_url(req.full_url)
+                    pinned["host"], pinned["port"], pinned["addrs"] = nh, np, na
+                cur_host, cur_port, cur_addrs = pinned["host"], pinned["port"], list(pinned["addrs"])
+
+                def _factory(_h, **kw):
+                    return _PinnedImageConnection(cur_host, cur_port, cur_addrs, tls_ctx, timeout=kw.get("timeout", 60))
+
+                return self.do_open(_factory, req)
+
+            def http_open(self, req):
+                return self._open_pinned(req, None)
+
+            def https_open(self, req):
+                return self._open_pinned(req, ssl.create_default_context())
+
+            http_request = urllib.request.AbstractHTTPHandler.do_request_
+            https_request = urllib.request.AbstractHTTPHandler.do_request_
 
         class _SafeImageRedirectHandler(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
-                Vision._validate_public_http_url(newurl)
+                pinned["hops"] += 1
+                if pinned["hops"] > 5:
+                    raise ValueError("the image URL redirected too many times")
+                nh, np, na = Vision._validate_public_http_url(newurl)
+                pinned["host"], pinned["port"], pinned["addrs"] = nh, np, na
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-        opener = urllib.request.build_opener(_SafeImageRedirectHandler)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _PinnedImageHandler(),
+            _SafeImageRedirectHandler(),
+        )
         try:
             with opener.open(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
@@ -3792,6 +3895,7 @@ class Vision:
                     proc.wait(timeout=10)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
+        lifeline.release(proc)
         for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
             if pipe is not None:
                 try:
@@ -7720,6 +7824,8 @@ def make_handler(svc: Service):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             # the headers the preflight asks for (SDKs add their own; "*" does not cover Authorization)
             asked = self.headers.get("Access-Control-Request-Headers")
+            if asked:
+                asked = asked.replace("\r", "").replace("\n", "").strip()[:1024]
             self.send_header("Access-Control-Allow-Headers",
                              asked or "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta")
             self.send_header("Access-Control-Max-Age", "600")
@@ -8278,7 +8384,7 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
-                req = json.loads(self._body() or b"{}")
+                req = json.loads(self._body() or b"{}", parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'invalid JSON constant {c!r}')))
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
@@ -8560,7 +8666,7 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "this server was started without a run config"}})
                 return
             try:
-                req = json.loads(body or b"{}")
+                req = json.loads(body or b"{}", parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'invalid JSON constant {c!r}')))
                 with svc.config_lock:
                     cfg = runconfig.load(svc.config_path)
                     new, changed = runconfig.apply(cfg, req.get("set") if isinstance(req, dict) else None)
@@ -8591,7 +8697,7 @@ def make_handler(svc: Service):
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
-            has_local_img = any(not src.startswith(("data:", "http://", "https://")) for src in images_of(messages))
+            has_local_img = any(not src.lower().startswith(("data:", "http://", "https://")) for src in images_of(messages))
             peer_ip = (self.client_address[0] if getattr(self, "client_address", None) else "") or ""
             is_loopback_peer = peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
             if has_local_img and not is_loopback_peer:
@@ -8607,7 +8713,7 @@ def make_handler(svc: Service):
             if not self._own_page("settings can be changed"):
                 return
             try:
-                req = json.loads(body or b"{}")
+                req = json.loads(body or b"{}", parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'invalid JSON constant {c!r}')))
                 if not isinstance(req, dict) or "defaults" not in req:
                     self._json(400, {"error": {"type": "invalid_request_error",
                                               "message": 'the body must be {"defaults": {...}} to set them, '
@@ -8629,6 +8735,10 @@ def make_handler(svc: Service):
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
             self._cors()
             self.end_headers()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except (OSError, AttributeError):
+                pass
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
@@ -8809,11 +8919,12 @@ def make_handler(svc: Service):
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
                         for part in (head, tail):
-                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -8859,7 +8970,7 @@ def make_handler(svc: Service):
             try:
                 for e in events:
                     self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                     json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -8945,7 +9056,7 @@ def make_handler(svc: Service):
 
             def send(e):
                 self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                 json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
 
             try:
                 for e in items:
@@ -9120,25 +9231,25 @@ def make_handler(svc: Service):
                     else:
                         name, e = item
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                         json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
-                err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._anthropic_failed(died_note(e), "api_error")
             except QueueWaitExpired as e:
                 err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
                                                    "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                try:
+                    self.wfile.write(b"event: error\ndata: " + json.dumps(err, separators=(",", ":")).encode() + b"\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    self._note(outcome="disconnected")
             except ValueError as e:                          # the engine's ERR after the stream started
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._anthropic_failed(str(e), "api_error")
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
                 self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
             except ClientGone:
@@ -9150,7 +9261,8 @@ def make_handler(svc: Service):
             err = {"type": "error", "error": {"type": kind, "message": message}}
             self._note(error=err["error"])
             try:
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err, separators=(",", ":")).encode() + b"\n\n")
+                self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
 

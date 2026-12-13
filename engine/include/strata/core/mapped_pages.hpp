@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -22,9 +23,9 @@
 
 namespace strata::core {
 
-inline bool keep_mapped_pages() {
-    static const bool keep = [] { const char* e = std::getenv("STRATA_INK_KEEP_MAPPED_PAGES"); return e && e[0] == '1'; }();
-    return keep;
+inline bool keep_mapped_pages() noexcept {
+    const char* e = std::getenv("STRATA_INK_KEEP_MAPPED_PAGES");
+    return e != nullptr && e[0] == '1';
 }
 
 // Only whole pages inside [p, p + n) are released (rounded inward, so a neighbour's page that is still to be read is never dropped).
@@ -32,8 +33,11 @@ inline bool keep_mapped_pages() {
 inline size_t release_mapped_pages(const void* p, size_t n) noexcept {
     if (!p || n == 0 || keep_mapped_pages()) return 0;
     constexpr uintptr_t kPage = 4096;
-    const uintptr_t b = (reinterpret_cast<uintptr_t>(p) + kPage - 1) & ~(kPage - 1);
-    const uintptr_t e = (reinterpret_cast<uintptr_t>(p) + n) & ~(kPage - 1);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    constexpr uintptr_t kMaxAddr = std::numeric_limits<uintptr_t>::max();
+    if (addr > kMaxAddr - (kPage - 1) || n > kMaxAddr - addr) return 0;
+    const uintptr_t b = (addr + kPage - 1) & ~(kPage - 1);
+    const uintptr_t e = (addr + n) & ~(kPage - 1);
     if (e <= b) return 0;
 #ifdef _WIN32
     // VirtualUnlock on pages that are not locked trims them from the working set (and reports ERROR_NOT_LOCKED, which is expected here).

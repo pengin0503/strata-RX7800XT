@@ -20,6 +20,8 @@ namespace {
 
 #if !defined(_WIN32)
 bool pread_exact(int fd, void* dst, size_t bytes, uint64_t off) noexcept {
+    const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (off > max_off || static_cast<uint64_t>(bytes) > max_off - off) return false;
     uint8_t* p = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < bytes) {
@@ -54,7 +56,10 @@ void advise_mapped_payload(const strata::GgufFile& g, bool sequential) noexcept 
     if (payload < (2ULL << 20)) return;
     const uint8_t* p0 = g.tensor_data(tensors.front());
     if (p0 == nullptr || tensors.front().offset > payload) return;
-    const uintptr_t data_base = reinterpret_cast<uintptr_t>(p0) - static_cast<uintptr_t>(tensors.front().offset);
+    const uintptr_t p0_addr = reinterpret_cast<uintptr_t>(p0);
+    if (tensors.front().offset > static_cast<uint64_t>(p0_addr)) return;
+    const uintptr_t data_base = p0_addr - static_cast<uintptr_t>(tensors.front().offset);
+    if (payload > static_cast<uint64_t>((std::numeric_limits<uintptr_t>::max)() - data_base)) return;
     const uintptr_t a0 = data_base & ~uintptr_t{4095u};
     const size_t len = static_cast<size_t>((data_base + static_cast<uintptr_t>(payload)) - a0);
 #if defined(MADV_HUGEPAGE)
@@ -146,14 +151,16 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 uint64_t nb = 0;
-                if (!safe_tensor_bytes(*t, el, by, nb) || t->offset > payload_bytes) {
+                if (!safe_tensor_bytes(*t, el, by, nb) || t->offset > payload_bytes || nb > payload_bytes - t->offset) {
                     ++bad;
                     continue;
                 }
                 // The bracket is on the GAP to the next tensor's offset, not on that offset itself -
                 // offsets are relative to data_start, so the gap is a difference. Overflow-safe check.
-                const uint64_t end = (i + 1 < ordered.size()) ? (ordered[i + 1]->offset - t->offset)
-                                                              : (payload_bytes - t->offset);
+                const uint64_t next_off = (i + 1 < ordered.size() && ordered[i + 1]->offset <= payload_bytes)
+                                              ? ordered[i + 1]->offset
+                                              : payload_bytes;
+                const uint64_t end = next_off - t->offset;
                 if (end < nb || (end - nb) >= align) ++bad;
             }
             std::printf("  geometry bracket: %zu out of range, %zu types unknown\n", bad, unknown);

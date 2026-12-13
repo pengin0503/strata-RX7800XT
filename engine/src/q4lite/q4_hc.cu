@@ -121,19 +121,22 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     }
 #endif
     // default on for CUDA sm_75+, opt-in default-OFF on HIP (STRATA_Q4_D_HC=1 saves 81 launches/step at N=1, Delta-KLD=0)
-    static const bool nd = [] {
+    const bool nd = [] {
         const char* e = std::getenv("STRATA_Q4_D_HC");
         if (e && e[0] == '0') return false;
         if (e && e[0] == '1') return true;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
         return false;
 #else
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-            return major * 10 + minor >= 75;
-        (void) cudaGetLastError();
-        return true;
+        static const bool sm75_plus = [] {
+            int dev = 0, major = 0, minor = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
+                return major * 10 + minor >= 75;
+            (void) cudaGetLastError();
+            return true;
+        }();
+        return sm75_plus;
 #endif
     }();
     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)

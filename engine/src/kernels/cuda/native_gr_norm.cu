@@ -77,9 +77,9 @@ __device__ __forceinline__ void norm_lds_barrier() {
 }
 
 template<int BlockSize>
-__global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const float* __restrict__ input,
+__global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const float* input,
                                    const float* __restrict__ gamma,
-                                   float* __restrict__ output, int n_cols, float epsilon) {
+                                   float* output, int n_cols, float epsilon) {
     const int tid = threadIdx.x;
     const std::size_t row = std::size_t(blockIdx.y) * gridDim.x + blockIdx.x;
     const std::size_t row_offset = row * n_cols;
@@ -95,6 +95,7 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
     if (cached) {
 #pragma unroll
         for (int r = 0; r < kRegCap; ++r) {
+            if (r * BlockSize >= n_cols) break;
             const int col = tid + r * BlockSize;
             const float value = (col < n_cols) ? input[col] : 0.0f;
             vals[r] = value;
@@ -123,6 +124,7 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
     if (cached) {
 #pragma unroll
         for (int r = 0; r < kRegCap; ++r) {
+            if (r * BlockSize >= n_cols) break;
             const int col = tid + r * BlockSize;
             if (col < n_cols) output[col] = scale * vals[r] * __ldg(gamma + col);
         }
@@ -153,14 +155,21 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
     check_pointer(gamma);
     check_pointer(output);
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
-    const dim3 grid{unsigned(n_rows), unsigned(n_tok), 1u};
-    if (n_cols < 1024)
-        weighted_rms_norm<256><<<grid, 256, 0, cuda_stream>>>(input, gamma, output, n_cols, epsilon);
-    else
-        weighted_rms_norm<1024><<<grid, 1024, 0, cuda_stream>>>(input, gamma, output, n_cols, epsilon);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        throw std::runtime_error(std::string("native GR RMSNorm launch: ") + cudaGetErrorString(error));
+    constexpr int kMaxGridY = 65535;
+    const std::size_t tok_stride = std::size_t(n_rows) * std::size_t(n_cols);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+        const dim3 grid{unsigned(n_rows), unsigned(chunk), 1u};
+        const float* in_ptr = input + std::size_t(t0) * tok_stride;
+        float* out_ptr = output + std::size_t(t0) * tok_stride;
+        if (n_cols < 1024)
+            weighted_rms_norm<256><<<grid, 256, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);
+        else
+            weighted_rms_norm<1024><<<grid, 1024, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);
+        const auto error = cudaGetLastError();
+        if (error != cudaSuccess)
+            throw std::runtime_error(std::string("native GR RMSNorm launch: ") + cudaGetErrorString(error));
+    }
 }
 
 } // namespace strata::kernels

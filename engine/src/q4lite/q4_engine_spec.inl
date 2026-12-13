@@ -136,10 +136,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
-            static const bool legacy_seg_gather = []() {
-                const char* e = std::getenv("STRATA_Q4_SEG_GATHER_LEGACY_COPY");
-                return e && e[0] == '1';
-            }();
+            const char* seg_gather_env = std::getenv("STRATA_Q4_SEG_GATHER_LEGACY_COPY");
+            const bool legacy_seg_gather = seg_gather_env && seg_gather_env[0] == '1';
             if (!legacy_seg_gather) {
                 // Wave 8: zero-copy when segment rows are contiguous (including n_logits == 1), else single batched gather kernel
                 bool contig = true;
@@ -243,10 +241,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!I.mix->window_graph_ok(N)) { err = "window graphs are not available for N = " + std::to_string(N); return false; }
         if (N < 2 || N > 16 || n_logits != N) { err = "window: N must be 2..16 with logits for every row"; return false; }
         I.h_p0 = pos_;
-        static const bool legacy_p0_h2d = []() {
-            const char* e = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
-            return e != nullptr && e[0] == '1';
-        }();
+        const char* p0_h2d_env = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
+        const bool legacy_p0_h2d = p0_h2d_env != nullptr && p0_h2d_env[0] == '1';
         if (!legacy_p0_h2d) {
             // Wave 11: write pos_ via kernarg launch instead of tiny 4B H2D DMA copy (bit-identical)
             gpu::write_scalar_i32(I.d_p0, pos_, s);
@@ -612,10 +608,8 @@ bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     const Q4Cfg& c = m_->cfg;
     if (N < 2 || N > 16 || keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
     cudaStream_t s = I.s;
-    static const bool legacy_scalar_h2d = []() {
-        const char* e = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
-        return e && e[0] == '1';
-    }();
+    const char* scalar_h2d_env = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
+    const bool legacy_scalar_h2d = scalar_h2d_env && scalar_h2d_env[0] == '1';
     if (!legacy_scalar_h2d) {
         // Wave 8: coalesce 2 tiny 4B H2D DMA copies into 1 kernarg launch (no pinned host staging needed)
         gpu::spec_commit_init(I.d_keep, I.d_argmax + (keep - 1), keep, next_tok, s);

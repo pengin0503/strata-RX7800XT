@@ -139,11 +139,8 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
     const int lane = tid & 31;
     if (lane == 0) sums[tid >> 5] = partial;
     rope_lds_barrier();
-    // Fixed-order warp sum for deterministic HIP Wave32 / CUDA parity (exact: zero-padded warps are +0.0f)
-    float total = 0.0f;
-#pragma unroll
-    for (int w = 0; w < kWarps; ++w) total += sums[w];
-    partial = total;
+    // Bit-identical warp_sum tree reduction matching native_qsa.cu norm_kernel<256> (zero-padded warps are +0.0f)
+    partial = warp_sum(lane < kWarps ? sums[lane] : 0.0f);
     const float denom = (isfinite(partial) && partial >= 0.0f) ? (partial / n_cols + epsilon) : epsilon;
     const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
     if (tid >= n_rot && tid < n_cols) {

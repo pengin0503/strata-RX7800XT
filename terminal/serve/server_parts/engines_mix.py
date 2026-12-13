@@ -50,10 +50,11 @@ class ByteTokenizer:
 
 
 def is_mix_serve_config(cfg: dict, exe: str | None = None) -> bool:
-    """Return True when the run config targets ``strata-mix`` (MIX1 v1 / qwen4exp_mix1)."""
+    """Return True when the run config targets ``strata-mix`` (any MIX1 v1 ``*_mix1`` arch or binary)."""
     if not isinstance(cfg, dict):
         return False
-    if cfg.get("arch") == "qwen4exp_mix1" or cfg.get("engine_kind") == "strata-mix":
+    arch = str(cfg.get("arch") or "").strip().lower()
+    if arch == "qwen4exp_mix1" or arch.endswith("_mix1") or cfg.get("engine_kind") == "strata-mix":
         return True
     candidate = str(exe or cfg.get("exe") or "")
     return os.path.basename(candidate).lower().startswith("strata-mix")
@@ -69,7 +70,7 @@ def prepare_mix_serve_launch(
 
     model_path = str(cfg.get("model") or cfg.get("mix_model") or "")
     ple_path = str(cfg.get("ple") or cfg.get("ple_path") or "")
-    n_ctx = int(cfg.get("n_ctx") or cfg.get("ctx") or 32768)
+    n_ctx = int(cfg.get("n_ctx") or cfg.get("ctx") or cfg.get("max_context") or 32768)
     kv_format = str(cfg.get("kv_format") or cfg.get("kv") or "auto")
     os_profile = str(
         cfg.get("os_profile")
@@ -80,7 +81,7 @@ def prepare_mix_serve_launch(
     raw_temp = sampling.get("temperature", cfg.get("temperature", 0.6))
     try:
         temperature = float(raw_temp) if raw_temp is not None else 0.6
-        if not math.isfinite(temperature):
+        if not math.isfinite(temperature) or temperature < 0.0:
             temperature = 0.6
     except (TypeError, ValueError):
         temperature = 0.6
@@ -318,7 +319,7 @@ def ensure_rocm_ld_library_path(env: dict[str, str], exe: str | None = None) -> 
         return out
     rocm_path = (out.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip()
     candidates: list[str] = []
-    if rocm_path:
+    if rocm_path and ":" not in rocm_path and "\0" not in rocm_path and os.path.isabs(rocm_path):
         candidates.append(os.path.join(rocm_path, "lib"))
         lib64 = os.path.join(rocm_path, "lib64")
         if os.path.isdir(lib64):

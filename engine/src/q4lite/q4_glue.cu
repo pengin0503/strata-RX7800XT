@@ -301,13 +301,13 @@ __global__ void __launch_bounds__(1024, 1) route_topk_kernel(const float* __rest
     m = -INFINITY;
     for (int i = 0; i < ((blockDim.x + 31) >> 5); ++i) m = fmaxf(m, redv[i]);
     glue_lds_barrier();
-    const float ex = e < E ? expf(v - m) : 0.0f;
+    const float ex = (e < E && isfinite(v) && isfinite(m)) ? expf(v - m) : 0.0f;
     float ssum = w32_reduce_sum(ex);
     if ((e & 31) == 0) redv[e >> 5] = ssum;
     glue_lds_barrier();
     ssum = 0.0f;
     for (int i = 0; i < ((blockDim.x + 31) >> 5); ++i) ssum += redv[i];
-    if (e < E) p[e] = ex / ssum;
+    if (e < E) p[e] = (ssum > 0.0f && isfinite(ssum)) ? (ex / ssum) : 0.0f;
     glue_lds_barrier();
     float chosen_sum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
@@ -360,7 +360,7 @@ __global__ void __launch_bounds__(MAX_THR, MAX_THR <= 256 ? 4 : 1) route_topk_w3
     }
 
     // softmax sum
-    const float ex = e < E ? expf(v - m) : 0.0f;
+    const float ex = (e < E && isfinite(v) && isfinite(m)) ? expf(v - m) : 0.0f;
     float ssum = w32_reduce_sum(ex);
     if (nw > 1) {
         if (lane == 0) redv[warp] = ssum;
@@ -373,7 +373,7 @@ __global__ void __launch_bounds__(MAX_THR, MAX_THR <= 256 ? 4 : 1) route_topk_w3
         glue_lds_barrier();
         ssum = redv[0];
     }
-    if (e < E) p[e] = ex / ssum;
+    if (e < E) p[e] = (ssum > 0.0f && isfinite(ssum)) ? (ex / ssum) : 0.0f;
     glue_lds_barrier();
 
     float chosen_sum = 0.0f;

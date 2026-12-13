@@ -681,15 +681,19 @@ static bool try_hipblaslt_f16_gemm_to_f32(
                 if (layC_dyn) (void)hipblasLtMatrixLayoutDestroy(layC_dyn);
             }
         });
-        if (hit) {
-            if (!matmul_ok) {
-                if (exact_m_hit && !capturing) {
+        bool need_fresh = !hit;
+        if (hit && !matmul_ok) {
+            (void)hipGetLastError();
+            if (exact_m_hit) {
+                if (!capturing) {
                     (void)st.lru_cache.erase(lru_key, evict_plan);
                 }
-                (void)hipGetLastError();
                 return false;
             }
-        } else {
+            // Bucket-hit algo was incompatible with this exact M: build an exact-M plan.
+            need_fresh = true;
+        }
+        if (need_fresh) {
             if (capturing) return false;
             LtState::CachedPlan fresh{};
             if (!build_plan(fresh)) {
@@ -722,9 +726,21 @@ static bool try_hipblaslt_f16_gemm_to_f32(
                 return false;
             }
             if (it != st.cache.end()) {
+                if (st.has_last_evt && st.last_evt) {
+                    (void)hipEventSynchronize(st.last_evt);
+                }
                 it->second.destroy_layouts();
                 it->second = fresh;
             } else {
+                if (st.cache.size() >= strata::core::kHipblasLtAlgoCacheDefaultCap) {
+                    if (st.has_last_evt && st.last_evt) {
+                        (void)hipEventSynchronize(st.last_evt);
+                    }
+                    for (auto& kv : st.cache) {
+                        kv.second.destroy_layouts();
+                    }
+                    st.cache.clear();
+                }
                 it = st.cache.emplace(key, fresh).first;
             }
         }

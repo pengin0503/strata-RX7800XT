@@ -569,10 +569,8 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
 
 // #879: STRATA_NAN_GUARD=0 turns the guard off (no kernel is recorded; the graphs are captured once, so it is read once)
 bool Verifier::nan_guard_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_NAN_GUARD");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    const char* v = std::getenv("STRATA_NAN_GUARD");
+    const bool on = (v == nullptr || std::atoi(v) != 0);
     return on;
 }
 

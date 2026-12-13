@@ -584,7 +584,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
         }
     }
-    if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
+    if (const char* dbg_env = std::getenv("STRATA_DBG_NAN"); dbg_env != nullptr && dbg_env[0] != '\0' && dbg_env[0] != '0') {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported && head_logits_ != nullptr && n_vocab_ > 0) {
             ensure_full_logits(T, false);

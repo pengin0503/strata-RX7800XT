@@ -107,10 +107,8 @@ constexpr float EPS = 1e-6f;
 
 // #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
+    const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
+    const bool on = (v != nullptr && v[0] != '\0' && v[0] != '0');
     return on;
 }
 // STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
@@ -120,10 +118,8 @@ bool mtp_catchup_all() {
 constexpr bool mtp_q8_sm60() noexcept { return false; }
 #else
 bool mtp_q8_sm60() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_Q8_SM60");
-        return v != nullptr && v[0] == '1';
-    }();
+    const char* v = std::getenv("STRATA_MTP_Q8_SM60");
+    const bool on = (v != nullptr && v[0] == '1');
     return on;
 }
 #endif

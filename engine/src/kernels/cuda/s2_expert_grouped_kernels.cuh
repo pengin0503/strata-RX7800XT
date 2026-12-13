@@ -501,7 +501,7 @@ hit_select_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ r
     const unsigned hit = (unsigned) __ballot(s >= 0);
 #elif defined(__HIP_PLATFORM_AMD__)
     const unsigned long long hit64 = static_cast<unsigned long long>(__ballot(s >= 0));
-    const unsigned hit = static_cast<unsigned>((warp & 1) ? (hit64 >> 32) : (hit64 & 0xffffffffull));
+    const unsigned hit = static_cast<unsigned>(hit64 & 0xffffffffull);
 #else
     const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);
 #endif
@@ -529,6 +529,9 @@ hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restri
     }
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
     const unsigned hit = (unsigned) __ballot(s >= 0);
+#elif defined(__HIP_PLATFORM_AMD__)
+    const unsigned long long hit64 = static_cast<unsigned long long>(__ballot(s >= 0));
+    const unsigned hit = static_cast<unsigned>((warp & 1) ? (hit64 >> 32) : (hit64 & 0xffffffffull));
 #else
     const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);
 #endif

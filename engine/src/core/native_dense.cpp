@@ -329,10 +329,32 @@ NativeDense::~NativeDense() {
 
 void NativeDense::release() {
     // what the destructor always did first: no HC scratch pointer and no packed-Q8 registry key may outlive the memory
-    for (auto& dev : g_hc_scratch)
-        for (auto& cl : dev)
-            for (void*& b : cl)
-                if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
+    for (int d = 0; d < 64; ++d) {
+        bool cleared_any = false;
+        for (auto& cl : g_hc_scratch[d]) {
+            for (void*& b : cl) {
+                if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) {
+                    b = nullptr;
+                    cleared_any = true;
+                }
+            }
+        }
+        if (cleared_any) {
+            bool any_left = false;
+            for (const auto& cl : g_hc_scratch[d])
+                for (void* b : cl)
+                    if (b != nullptr) any_left = true;
+            if (!any_left) {
+                for (int i = 0; i < 2; ++i) {
+                    if (g_hc_ev[d][i] != nullptr) {
+                        (void) cudaEventDestroy(g_hc_ev[d][i]);
+                        g_hc_ev[d][i] = nullptr;
+                    }
+                    g_hc_ev_set[d][i] = false;
+                }
+            }
+        }
+    }
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
@@ -694,6 +716,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
                 for (int i = 0; i < 2; ++i)
                     if (g_hc_ev[dev][i] == nullptr && cudaEventCreateWithFlags(&g_hc_ev[dev][i], cudaEventDisableTiming) != cudaSuccess) {
+                        for (int j = 0; j < i; ++j) {
+                            if (g_hc_ev[dev][j] != nullptr) {
+                                (void) cudaEventDestroy(g_hc_ev[dev][j]);
+                                g_hc_ev[dev][j] = nullptr;
+                            }
+                            g_hc_ev_set[dev][j] = false;
+                        }
                         err = "native dense (STRATA_HC_Q8): scratch event"; return false;
                     }
             }

@@ -144,15 +144,22 @@ __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits);
 #define STRATA_QSA_DPP_W32 0
 #endif
 
-// RDNA3 Wave32 DPP butterfly primitives (gfx1101: permlanex16 + row_xmask mov_dpp, zero LDS traffic) with CUDA __shfl_xor_sync fallback.
+// Wave32 butterfly primitives (RDNA3/4 gfx11/gfx12: permlanex16 + row_xmask mov_dpp; other Wave32: ds_swizzle;
+// HIP Wave64: __shfl_xor(..., 32); CUDA: __shfl_xor_sync).
 template <int O>
 __device__ __forceinline__ int shfl_xor_i32(int v) {
 #if STRATA_QSA_DPP_W32
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) ||     defined(__gfx1200__) || defined(__gfx1201__)
         return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+#else
+        return __builtin_amdgcn_ds_swizzle(v, (O << 10) | 0x1F);
+#endif
     }
+#elif defined(__HIP_PLATFORM_AMD__)
+    return __shfl_xor(v, O, 32);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -162,6 +169,8 @@ template <int O>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
 #if STRATA_QSA_DPP_W32
     return __int_as_float(shfl_xor_i32<O>(__float_as_int(v)));
+#elif defined(__HIP_PLATFORM_AMD__)
+    return __shfl_xor(v, O, 32);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -170,13 +179,11 @@ __device__ __forceinline__ float shfl_xor_f32(float v) {
 template <int O>
 __device__ __forceinline__ double shfl_xor_f64(double v) {
 #if STRATA_QSA_DPP_W32
-    int halves[2];
-    memcpy(halves, &v, sizeof(double));
-    halves[0] = shfl_xor_i32<O>(halves[0]);
-    halves[1] = shfl_xor_i32<O>(halves[1]);
-    double out;
-    memcpy(&out, halves, sizeof(double));
-    return out;
+    const int lo = shfl_xor_i32<O>(__double2loint(v));
+    const int hi = shfl_xor_i32<O>(__double2hiint(v));
+    return __hiloint2double(hi, lo);
+#elif defined(__HIP_PLATFORM_AMD__)
+    return __shfl_xor(v, O, 32);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -193,7 +200,7 @@ __device__ __forceinline__ int warp_sum_i32(int v) {
 
 // ================= 1. kv_append =================
 
-template <bool VEC4>
+template <int VEC_ELEMS>
 __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                  const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
@@ -202,7 +209,40 @@ __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(uint16_t* __restr
     if (pos < 0) return;
     const long long page = (long long) __ldg(table + (pos / page_size));
     const long long pos_in_page = pos % page_size;
-    if constexpr (VEC4) {
+    if constexpr (VEC_ELEMS == 8) {
+        const int per = head_dim >> 3;
+        const int i8 = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i8 >= kv_heads * per) return;
+        const int h = i8 / per, q = i8 - h * per;
+        const float4* k4 = reinterpret_cast<const float4*>(kcur);
+        const float4* v4 = reinterpret_cast<const float4*>(vcur);
+        const float4 kf0 = __ldg(k4 + (i8 << 1));
+        const float4 kf1 = __ldg(k4 + (i8 << 1) + 1);
+        const float4 vf0 = __ldg(v4 + (i8 << 1));
+        const float4 vf1 = __ldg(v4 + (i8 << 1) + 1);
+        const uint4 kpack = make_uint4(
+            (uint32_t) f16_from_f32(kf0.x) | ((uint32_t) f16_from_f32(kf0.y) << 16),
+            (uint32_t) f16_from_f32(kf0.z) | ((uint32_t) f16_from_f32(kf0.w) << 16),
+            (uint32_t) f16_from_f32(kf1.x) | ((uint32_t) f16_from_f32(kf1.y) << 16),
+            (uint32_t) f16_from_f32(kf1.z) | ((uint32_t) f16_from_f32(kf1.w) << 16));
+        const uint4 vpack = make_uint4(
+            (uint32_t) f16_from_f32(vf0.x) | ((uint32_t) f16_from_f32(vf0.y) << 16),
+            (uint32_t) f16_from_f32(vf0.z) | ((uint32_t) f16_from_f32(vf0.w) << 16),
+            (uint32_t) f16_from_f32(vf1.x) | ((uint32_t) f16_from_f32(vf1.y) << 16),
+            (uint32_t) f16_from_f32(vf1.z) | ((uint32_t) f16_from_f32(vf1.w) << 16));
+        if (page >= 0) {
+            const long long row = (page * kv_heads + h) * page_size + pos_in_page;
+            const long long dst = row * per + q;
+            reinterpret_cast<uint4*>(k_pool)[dst] = kpack;
+            reinterpret_cast<uint4*>(v_pool)[dst] = vpack;
+        }
+        if (host.k_pool != nullptr) {
+            const long long row = ((pos / page_size) * kv_heads + h) * page_size + pos_in_page;
+            const long long dst = row * per + q;
+            reinterpret_cast<uint4*>(host.k_pool)[dst] = kpack;
+            reinterpret_cast<uint4*>(host.v_pool)[dst] = vpack;
+        }
+    } else if constexpr (VEC_ELEMS == 4) {
         const int per = head_dim >> 2;
         const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
         if (i4 >= kv_heads * per) return;
@@ -515,13 +555,13 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __re
 
 // ================= 5. kv_gather =================
 
-template <bool VEC4, bool NT_STREAM = false>
+template <int VEC_ELEMS, bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 4) kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                 const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                 uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
-    const int per = VEC4 ? (head_dim >> 3) : (head_dim >> 2);  // 8 halfs/uint4 or 4 halfs/uint2
+    const int per = (VEC_ELEMS == 8) ? (head_dim >> 3) : ((VEC_ELEMS == 4) ? (head_dim >> 2) : head_dim);
     const long long total = n_ids * kv_heads * per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= total) return;
@@ -532,22 +572,28 @@ __global__ void __launch_bounds__(256, 4) kv_gather_kernel(const uint16_t* __res
     const long long dst = (id * kv_heads + h) * (long long) per + q;
     const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
     if (cell < 0 || page < 0) {
-        if constexpr (VEC4) {
+        if constexpr (VEC_ELEMS == 8) {
             reinterpret_cast<uint4*>(k_scratch)[dst] = make_uint4(0u, 0u, 0u, 0u);
             reinterpret_cast<uint4*>(v_scratch)[dst] = make_uint4(0u, 0u, 0u, 0u);
-        } else {
+        } else if constexpr (VEC_ELEMS == 4) {
             reinterpret_cast<uint2*>(k_scratch)[dst] = make_uint2(0u, 0u);
             reinterpret_cast<uint2*>(v_scratch)[dst] = make_uint2(0u, 0u);
+        } else {
+            k_scratch[dst] = 0u;
+            v_scratch[dst] = 0u;
         }
         return;
     }
     const long long src = ((page * kv_heads + h) * page_size + (cell % page_size)) * (long long) per + q;
-    if constexpr (VEC4) {
+    if constexpr (VEC_ELEMS == 8) {
         reinterpret_cast<uint4*>(k_scratch)[dst] = kv_load_u4<NT_STREAM>(reinterpret_cast<const uint4*>(k_pool) + src);
         reinterpret_cast<uint4*>(v_scratch)[dst] = kv_load_u4<NT_STREAM>(reinterpret_cast<const uint4*>(v_pool) + src);
-    } else {
+    } else if constexpr (VEC_ELEMS == 4) {
         reinterpret_cast<uint2*>(k_scratch)[dst] = kv_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(k_pool) + src);
         reinterpret_cast<uint2*>(v_scratch)[dst] = kv_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(v_pool) + src);
+    } else {
+        k_scratch[dst] = kv_load_u16<NT_STREAM>(k_pool + src);
+        v_scratch[dst] = kv_load_u16<NT_STREAM>(v_pool + src);
     }
 }
 
@@ -599,7 +645,8 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(const float* __rest
     const bool q16_ok = (reinterpret_cast<uintptr_t>(qh) & 15u) == 0u;
     const bool vec8_ok = q16_ok && ((head_dim & 7) == 0) &&
                          ((reinterpret_cast<uintptr_t>(k_scratch) & 15u) == 0u);
-    const bool vec4_ok = q16_ok && ((reinterpret_cast<uintptr_t>(k_scratch) & 7u) == 0u);
+    const bool vec4_ok = q16_ok && ((head_dim & 3) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(k_scratch) & 7u) == 0u);
     float mx = -FLT_MAX;
     for (long long j = d; j < n_ids; j += blockDim.x) {
         const uint16_t* krow = k_scratch + (j * n_head_kv + kv) * head_dim;
@@ -801,18 +848,24 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - `kv_append` writes one cell.
     const KvHostPools hp = host ? *host : KvHostPools{};
-    const bool vec4 = (s.head_dim % 4 == 0) &&
-                      (((reinterpret_cast<uintptr_t>(kcur) | reinterpret_cast<uintptr_t>(vcur)) & 15u) == 0u) &&
-                      (((reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool)) & 7u) == 0u) &&
-                      (hp.k_pool == nullptr ||
-                       (((reinterpret_cast<uintptr_t>(hp.k_pool) | reinterpret_cast<uintptr_t>(hp.v_pool)) & 7u) == 0u));
-    if (vec4) {
+    const uintptr_t cur_mask = reinterpret_cast<uintptr_t>(kcur) | reinterpret_cast<uintptr_t>(vcur);
+    const uintptr_t pool_mask = reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool) |
+                                (hp.k_pool != nullptr
+                                     ? (reinterpret_cast<uintptr_t>(hp.k_pool) | reinterpret_cast<uintptr_t>(hp.v_pool))
+                                     : uintptr_t{0});
+    const bool vec8 = (s.head_dim % 8 == 0) && ((cur_mask & 15u) == 0u) && ((pool_mask & 15u) == 0u);
+    const bool vec4 = !vec8 && (s.head_dim % 4 == 0) && ((cur_mask & 15u) == 0u) && ((pool_mask & 7u) == 0u);
+    if (vec8) {
+        const long long n8 = s.n_head_kv * (s.head_dim / 8);
+        kv_append_kernel<8><<<grid_for(n8, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp);
+    } else if (vec4) {
         const long long n4 = s.n_head_kv * (s.head_dim / 4);
-        kv_append_kernel<true><<<grid_for(n4, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
+        kv_append_kernel<4><<<grid_for(n4, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
             k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp);
     } else {
         const long long n = s.n_head_kv * s.head_dim;
-        kv_append_kernel<false><<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
+        kv_append_kernel<1><<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
             k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp);
     }
     check_launch("kv_append");
@@ -860,30 +913,42 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
     if (max_ids <= 0) return;
     // THE GRID IS THE CAPACITY.  The kernel reads the real `n_ids` from `step` and its `if (i >= total) return;`
     // guard leaves the surplus threads idle.
-    const bool vec4 = (s.head_dim % 8 == 0) &&
-                      (((reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool) |
-                         reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
+    const uintptr_t ptr_mask = reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool) |
+                               reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch);
+    const bool vec8 = (s.head_dim % 8 == 0) && ((ptr_mask & 15u) == 0u);
+    const bool vec4 = !vec8 && (s.head_dim % 4 == 0) && ((ptr_mask & 7u) == 0u);
     const uint64_t kv_bytes = estimate_kv_working_set_bytes(1, max_ids, s.n_head_kv, (uint64_t) s.head_dim * 4ULL);
     const bool nt_stream = (select_kv_mall_policy(kv_bytes) == KvMallPolicy::ColdStreamNT);
-    if (vec4) {
+    if (vec8) {
         const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
         if (nt_stream) {
-            kv_gather_kernel<true, true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+            kv_gather_kernel<8, true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
                 k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
                 k_scratch, v_scratch);
         } else {
-            kv_gather_kernel<true, false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+            kv_gather_kernel<8, false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+                k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_scratch, v_scratch);
+        }
+    } else if (vec4) {
+        const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
+        if (nt_stream) {
+            kv_gather_kernel<4, true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+                k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_scratch, v_scratch);
+        } else {
+            kv_gather_kernel<4, false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
                 k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
                 k_scratch, v_scratch);
         }
     } else {
-        const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
+        const long long total = max_ids * s.n_head_kv * s.head_dim;
         if (nt_stream) {
-            kv_gather_kernel<false, true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+            kv_gather_kernel<1, true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
                 k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
                 k_scratch, v_scratch);
         } else {
-            kv_gather_kernel<false, false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+            kv_gather_kernel<1, false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
                 k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
                 k_scratch, v_scratch);
         }

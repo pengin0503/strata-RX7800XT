@@ -350,7 +350,7 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
 #if defined(_WIN32)
     // PR #11 Wave 4 (opt-in, default OFF): STRATA_WIN32_PVM_BLOB=1 enables coalesced PrefetchVirtualMemory
     // for packed experts.bin on Windows 11 (where Linux io_pf_ threads are disabled).
-    static const bool win32_pvm_blob = []() { const char* v = std::getenv("STRATA_WIN32_PVM_BLOB"); return v && v[0] == '1'; }();
+    const bool win32_pvm_blob = []() { const char* v = std::getenv("STRATA_WIN32_PVM_BLOB"); return v && v[0] == '1'; }();
     const bool allow_win32_blob = win32_pvm_blob && role_ptr_.empty() && !unmapped_ && base_ != nullptr &&
                                   (size_t) layer < layer_offsets_.size() && (size_t) layer < layer_blob_bytes_.size();
     const bool allow_linux_blob = false;
@@ -875,10 +875,8 @@ const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) cons
 
 uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 #if defined(_WIN32)
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_FILE_RELEASE");
-        return v != nullptr && std::strcmp(v, "1") == 0;
-    }();
+    const char* v = std::getenv("STRATA_FILE_RELEASE");
+    const bool enabled = (v != nullptr && std::strcmp(v, "1") == 0);
     if (!enabled || base_ == nullptr || unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return 0;
     static const uint64_t page = [] {

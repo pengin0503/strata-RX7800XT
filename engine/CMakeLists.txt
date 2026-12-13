@@ -8,7 +8,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.70 LANGUAGES CXX)
+project(strata VERSION 0.1.72 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -75,16 +75,25 @@ if(STRATA_HOST_ZEN5)
   else()
     include(CheckCXXCompilerFlag)
     check_cxx_compiler_flag("-march=znver5" STRATA_CXX_HAS_ZNVER5)
+    check_cxx_compiler_flag("-march=znver4" STRATA_CXX_HAS_ZNVER4)
+    check_cxx_compiler_flag("-mavx512bf16" STRATA_CXX_HAS_AVX512BF16)
     check_cxx_compiler_flag("-mprefer-vector-width=512" STRATA_CXX_HAS_PREFER_VW512)
     set(_strata_zen5_cc_flags "")
     if(STRATA_CXX_HAS_ZNVER5)
       list(APPEND _strata_zen5_cc_flags "-march=znver5" "-mtune=znver5")
       set(_strata_zen5_desc "-march=znver5 -mtune=znver5")
+    elseif(STRATA_CXX_HAS_ZNVER4)
+      # Ubuntu 24.04 default GCC 13.3 predates -march=znver5; znver4 enables Zen 4/5 scheduling + AVX-512/BF16/VNNI.
+      list(APPEND _strata_zen5_cc_flags "-march=znver4" "-mtune=znver4")
+      set(_strata_zen5_desc "-march=znver4 -mtune=znver4 (Zen 5 fallback)")
     else()
-      # Ubuntu 24.04 default GCC 13.3 predates -march=znver5; emit explicit Zen 5 ISA flags instead.
+      # Older compilers predating znver4/znver5: emit explicit Zen 5 ISA flags instead.
       list(APPEND _strata_zen5_cc_flags
         "-mavx512f" "-mavx512bw" "-mavx512vl" "-mavx512dq" "-mavx512vnni"
         "-mavx512vbmi" "-mavx512vpopcntdq" "-mf16c" "-mbmi2" "-mfma")
+      if(STRATA_CXX_HAS_AVX512BF16)
+        list(APPEND _strata_zen5_cc_flags "-mavx512bf16")
+      endif()
       set(_strata_zen5_desc "explicit Zen 5 AVX-512/VNNI/F16C/BMI2/FMA fallback")
     endif()
     if(STRATA_CXX_HAS_PREFER_VW512)

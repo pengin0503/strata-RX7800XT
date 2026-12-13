@@ -31,6 +31,8 @@ template <int M> __device__ __forceinline__ float shfl_wave32_xor(float v) {
         return __int_as_float(__builtin_amdgcn_ds_swizzle(x, (M << 10) | 0x1F));          // bitmode XOR:M
 #endif
     }
+#elif defined(__HIP_PLATFORM_AMD__)
+    return __shfl_xor(v, M, 32);
 #else
     return __shfl_xor_sync(kWarpFullMask, v, M);
 #endif
@@ -41,6 +43,9 @@ template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     (void) DPP;
     return shfl_wave32_xor<M>(v);
+#elif defined(__HIP_PLATFORM_AMD__)
+    (void) DPP;
+    return __shfl_xor(v, M, 32);
 #else
     (void) DPP;
     return __shfl_xor_sync(kWarpFullMask, v, M);
@@ -73,6 +78,9 @@ template <bool PERMLANE, int M> __device__ __forceinline__ float shfl_permlane_x
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     (void) PERMLANE;
     return shfl_wave32_xor<M>(v);
+#elif defined(__HIP_PLATFORM_AMD__)
+    (void) PERMLANE;
+    return __shfl_xor(v, M, 32);
 #else
     (void) PERMLANE;
     return __shfl_xor_sync(kWarpFullMask, v, M);
@@ -363,7 +371,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     constexpr bool kSqSwizzle = QUERY_SWIZZLE;
 #endif
     const float* q_kvh = q + (size_t) (kvh * G) * HD;
-    if ((reinterpret_cast<uintptr_t>(q_kvh) & 15u) == 0u) {
+    if ((HD % 4 == 0) && ((reinterpret_cast<uintptr_t>(q_kvh) & 15u) == 0u)) {
         const float4* q4 = reinterpret_cast<const float4*>(q_kvh);
         constexpr int kHd4 = HD / 4;
         for (int i4 = t; i4 < G * kHd4; i4 += THREADS) {
@@ -529,7 +537,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel(cons
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
-template <int KV_MODE, bool LANE_CELL, bool PERMLANE = false>
+template <int KV_MODE, bool LANE_CELL, bool PERMLANE = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_slots_kernel(const float* __restrict__ q, QsaAttnSlotPools ps,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
@@ -538,13 +546,13 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_slots_kerne
                                                                    float* __restrict__ part_m,
                                                                    float* __restrict__ part_l, int n_chunks, int cap,
                                                                    long long scratch_stride) {
-    attn_chunk_body<KV_MODE, LANE_CELL, false, false, PERMLANE>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size,
-                                                                scale, part_acc, part_m, part_l, n_chunks, cap,
-                                                                scratch_stride);
+    attn_chunk_body<KV_MODE, LANE_CELL, false, false, PERMLANE, NT_KV>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size,
+                                                                       scale, part_acc, part_m, part_l, n_chunks, cap,
+                                                                       scratch_stride);
 }
 
 // Batch windows: query blockIdx.z attends over its own slot's pools (rows.p[z]); the default kernel otherwise.
-template <int KV_MODE, bool PERMLANE = false>
+template <int KV_MODE, bool PERMLANE = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows,
                                                                   const int32_t* __restrict__ ids,
                                                                   const int32_t* __restrict__ step, int n_kv_heads,
@@ -553,9 +561,9 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_kernel
                                                                   float* __restrict__ part_m,
                                                                   float* __restrict__ part_l, int n_chunks, int cap,
                                                                   long long scratch_stride) {
-    attn_chunk_body<KV_MODE, false, false, false, PERMLANE>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size,
-                                                            scale, part_acc, part_m, part_l, n_chunks, cap,
-                                                            scratch_stride);
+    attn_chunk_body<KV_MODE, false, false, false, PERMLANE, NT_KV>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size,
+                                                                   scale, part_acc, part_m, part_l, n_chunks, cap,
+                                                                   scratch_stride);
 }
 
 #if !defined(__HIPCC__)
@@ -718,7 +726,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     }
     // RDNA3 Wave32: bijective float4-half XOR eliminates 2-way ds_read_b128 LDS bank conflicts on sq[h][lane*8].
     const float* q_kvh = q + (size_t) (kvh * G) * HD;
-    if ((reinterpret_cast<uintptr_t>(q_kvh) & 15u) == 0u) {
+    if ((HD % 4 == 0) && ((reinterpret_cast<uintptr_t>(q_kvh) & 15u) == 0u)) {
         const float4* q4 = reinterpret_cast<const float4*>(q_kvh);
         constexpr int kHd4 = HD / 4;
         for (int i4 = t; i4 < G * kHd4; i4 += THREADS) {
@@ -872,22 +880,22 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel_pre7
 
 // Multi-slot batched form of attn_chunk_kernel_pre75: query blockIdx.z attends over ps.p[blockIdx.z]
 // with the exact pre75 arithmetic and accumulation order (bitwise identical to per-query attn_chunk_kernel_pre75).
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_slots_pre75_kernel(
     const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
-                                              part_m, part_l, n_chunks, cap, scratch_stride);
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
+                                                     part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
 // Per-row batched form of attn_chunk_kernel_pre75 (STRATA_BATCH_ATTN_ROWS=1 with STRATA_ATTN_DAILY=1).
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_pre75_kernel(
     const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
-                                              part_m, part_l, n_chunks, cap, scratch_stride);
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
+                                                     part_m, part_l, n_chunks, cap, scratch_stride);
 }
 #endif  // STRATA_ATTN_PRE75_BUILT

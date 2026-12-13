@@ -15,8 +15,9 @@ namespace strata {
 namespace mix {
 
 struct MixL2PfConfig {
+    static constexpr uint64_t kMaxMallCapBytes = 52ull << 20;  // RX 7800 XT <= 52 MiB MALL invariant
     int mode = 0;          // STRATA_MIX_L2_PF: 0=OFF (default), 1=strided, 2=coalesced 128B
-    uint64_t cap_bytes = 4ull << 20;  // STRATA_L2_PF_MIB (default 4 MiB/layer)
+    uint64_t cap_bytes = 4ull << 20;  // STRATA_L2_PF_MIB (default 4 MiB/layer, clamped <= 52 MiB)
 
     static MixL2PfConfig from_env() {
         MixL2PfConfig c;
@@ -25,7 +26,10 @@ struct MixL2PfConfig {
         }
         if (const char* v = std::getenv("STRATA_L2_PF_MIB")) {
             const long mib = std::atol(v);
-            if (mib > 0) c.cap_bytes = static_cast<uint64_t>(mib) << 20;
+            if (mib > 0) {
+                const uint64_t clamped_mib = std::min<uint64_t>(static_cast<uint64_t>(mib), 52ull);
+                c.cap_bytes = clamped_mib << 20;
+            }
         }
         return c;
     }
@@ -45,13 +49,16 @@ inline strata::kernels::L2PrefetchSet build_mix_l2_prefetch_set(
     uint64_t cap_bytes) {
     strata::kernels::L2PrefetchSet out{};
     if (!ranges || count <= 0) return out;
+    const uint64_t eff_cap = (cap_bytes > 0)
+        ? std::min(cap_bytes, MixL2PfConfig::kMaxMallCapBytes)
+        : MixL2PfConfig::kMaxMallCapBytes;
     uint64_t kept = 0;
     for (int i = 0; i < count; ++i) {
         if (!ranges[i].ptr || ranges[i].bytes < 16) continue;
-        if (cap_bytes > 0 && kept >= cap_bytes) break;
+        if (kept >= eff_cap) break;
         uint64_t b = ranges[i].bytes;
-        if (cap_bytes > 0 && kept + b > cap_bytes) {
-            b = cap_bytes - kept;
+        if (b > eff_cap - kept) {
+            b = eff_cap - kept;
         }
         if (b < 16) break;
         out.add(ranges[i].ptr, b);

@@ -304,6 +304,8 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int]) -> ElementTree.Element
     if len(raw) > remaining:
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     state[0] += len(raw)
+    if b"<!entity" in raw.lower():
+        raise ValueError("an Office XML part contains forbidden DTD entity declarations")
     return ElementTree.fromstring(raw)
 
 

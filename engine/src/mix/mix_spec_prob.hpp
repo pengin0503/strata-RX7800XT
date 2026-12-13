@@ -9,6 +9,7 @@
 #include "mix_lossless_sampler.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -185,7 +186,7 @@ inline int32_t sample_spec_prob_draft(
         if (c.id < 0 || c.id >= draft_rows) continue;
         const int32_t full_id = frspec_ids ? frspec_ids[c.id] : c.id;
         if (full_id >= 0 && full_id < full_vocab) {
-            out_q[static_cast<size_t>(full_id)] = c.prob;
+            out_q[static_cast<size_t>(full_id)] += c.prob;
             touched_ids.push_back(full_id);
         }
     }
@@ -193,7 +194,7 @@ inline int32_t sample_spec_prob_draft(
     if (frspec_ids && local_tok >= 0 && local_tok < draft_rows) {
         return frspec_ids[local_tok];
     }
-    return local_tok;
+    return (local_tok >= 0 && local_tok < full_vocab) ? local_tok : 0;
 }
 
 // Backward-compatible overload without explicit touched-index tracking.
@@ -227,14 +228,14 @@ inline int32_t sample_spec_prob_draft(
         if (c.id < 0 || c.id >= draft_rows) continue;
         const int32_t full_id = frspec_ids ? frspec_ids[c.id] : c.id;
         if (full_id >= 0 && full_id < full_vocab) {
-            out_q[static_cast<size_t>(full_id)] = c.prob;
+            out_q[static_cast<size_t>(full_id)] += c.prob;
         }
     }
     const int32_t local_tok = LosslessSampler::sample_from_candidates(cands, rng);
     if (frspec_ids && local_tok >= 0 && local_tok < draft_rows) {
         return frspec_ids[local_tok];
     }
-    return local_tok;
+    return (local_tok >= 0 && local_tok < full_vocab) ? local_tok : 0;
 }
 
 namespace detail {
@@ -488,6 +489,111 @@ inline SpeculativeResult verify_sparse_rows_exact(
 
 }  // namespace detail
 
+namespace detail {
+
+// Lazily compute target_p[row_idx] on demand inside the Leviathan/Chen rejection loop:
+// bit-for-bit identical RNG draws & outputs, while skipping wasted full-vocab scans
+// for all positions strictly after the first rejected draft token.
+template <typename Rng>
+inline SpeculativeResult verify_lazy_exact(
+    const int32_t* draft_ids,
+    int K,
+    const std::vector<std::vector<float>>& draft_q_rows,
+    SpecProbScratch& scratch,
+    const float* target_logits_flat,
+    int full_vocab,
+    std::vector<int32_t>& mutable_history,
+    const SamplerConfig& target_cfg,
+    Rng& rng) {
+    if (K < 0 || K > INT_MAX - 1 || full_vocab <= 0 || target_logits_flat == nullptr ||
+        (K > 0 && draft_ids == nullptr)) {
+        throw std::invalid_argument("invalid arguments to verify_spec_prob_round");
+    }
+    const size_t ku = static_cast<size_t>(K);
+    if (draft_q_rows.size() < ku) {
+        throw std::invalid_argument("draft_probs.size() must be >= K");
+    }
+    for (size_t i = 0; i < ku; ++i) {
+        if (draft_q_rows[i].size() != static_cast<size_t>(full_vocab)) {
+            throw std::invalid_argument("Mismatched or empty vocab size in speculative verification");
+        }
+        if (draft_ids[i] < 0 || draft_ids[i] >= full_vocab) {
+            throw std::out_of_range("Draft token index out of range");
+        }
+    }
+
+    const int N = K + 1;
+    scratch.ensure_target_rows(N, full_vocab);
+    const size_t base_hist_len = mutable_history.size();
+    mutable_history.reserve(base_hist_len + ku);
+    struct HistoryGuard {
+        std::vector<int32_t>& h;
+        size_t n;
+        ~HistoryGuard() { h.resize(n); }
+    } hist_guard{mutable_history, base_hist_len};
+
+    auto populate_target_row = [&](size_t idx) {
+        auto& dense = scratch.target_p[idx];
+        auto& touched = scratch.target_p_touched[idx];
+        for (int32_t id : touched) {
+            if (id >= 0 && id < full_vocab) {
+                dense[static_cast<size_t>(id)] = 0.0f;
+            }
+        }
+        touched.clear();
+        const float* row = target_logits_flat + idx * static_cast<size_t>(full_vocab);
+        LosslessSampler::compute_candidates_into(
+            row, static_cast<size_t>(full_vocab), mutable_history, target_cfg, scratch.cands);
+        for (const auto& c : scratch.cands) {
+            if (c.id >= 0 && c.id < full_vocab) {
+                dense[static_cast<size_t>(c.id)] = c.prob;
+                touched.push_back(c.id);
+            }
+        }
+    };
+
+    SpeculativeResult result;
+    result.tokens.reserve(ku + 1);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    for (size_t i = 0; i < ku; ++i) {
+        populate_target_row(i);
+        const int32_t x_i = draft_ids[i];
+        const auto& q_i = draft_q_rows[i];
+        const auto& p_i = scratch.target_p[i];
+
+        const float raw_px = p_i[static_cast<size_t>(x_i)];
+        const float raw_qx = q_i[static_cast<size_t>(x_i)];
+        const double px = (std::isfinite(raw_px) && raw_px > 0.0f) ? static_cast<double>(raw_px) : 0.0;
+        const double qx = (std::isfinite(raw_qx) && raw_qx > 0.0f) ? static_cast<double>(raw_qx) : 0.0;
+
+        const double accept_prob = (qx <= 0.0) ? ((px > 0.0) ? 1.0 : 0.0) : std::min(1.0, px / qx);
+        const double u = uni(rng);
+        if (u < accept_prob) {
+            result.tokens.push_back(x_i);
+            ++result.num_accepted;
+            mutable_history.push_back(x_i);
+        } else {
+            const int32_t resampled = sample_residual_sparse_exact(
+                p_i, q_i, scratch.target_p_touched[i], scratch.sorted_touched, scratch.sparse_residual, rng);
+            result.tokens.push_back(resampled);
+            result.all_accepted = false;
+            result.rejected_index = static_cast<int>(i);
+            return result;
+        }
+    }
+
+    populate_target_row(ku);
+    const int32_t bonus = sample_categorical_sparse_exact(
+        scratch.target_p[ku], scratch.target_p_touched[ku], scratch.sorted_touched, rng);
+    result.tokens.push_back(bonus);
+    result.all_accepted = true;
+    result.rejected_index = -1;
+    return result;
+}
+
+}  // namespace detail
+
 // Zero-allocation exact Leviathan/Chen probabilistic verification using reusable SpecProbScratch
 // and in-place push/pop rollback on mutable_history (no per-round history or dense-row allocs).
 template <typename Rng>
@@ -500,44 +606,9 @@ inline SpeculativeResult verify_spec_prob_round(
     std::vector<int32_t>& mutable_history,
     const SamplerConfig& target_cfg,
     Rng& rng) {
-    if (K < 0 || full_vocab <= 0 || target_logits_flat == nullptr || (K > 0 && draft_ids == nullptr)) {
-        throw std::invalid_argument("invalid arguments to verify_spec_prob_round");
-    }
-    const int N = K + 1;
-    scratch.ensure_target_rows(N, full_vocab);
-    const size_t base_hist_len = mutable_history.size();
-    mutable_history.reserve(base_hist_len + static_cast<size_t>(K));
-    struct HistoryGuard {
-        std::vector<int32_t>& h;
-        size_t n;
-        ~HistoryGuard() { h.resize(n); }
-    } hist_guard{mutable_history, base_hist_len};
-
-    for (int i = 0; i < N; ++i) {
-        auto& dense = scratch.target_p[static_cast<size_t>(i)];
-        auto& touched = scratch.target_p_touched[static_cast<size_t>(i)];
-        for (int32_t id : touched) {
-            if (id >= 0 && id < full_vocab) {
-                dense[static_cast<size_t>(id)] = 0.0f;
-            }
-        }
-        touched.clear();
-
-        const float* row = target_logits_flat + static_cast<size_t>(i) * static_cast<size_t>(full_vocab);
-        LosslessSampler::compute_candidates_into(
-            row, static_cast<size_t>(full_vocab), mutable_history, target_cfg, scratch.cands);
-        for (const auto& c : scratch.cands) {
-            if (c.id >= 0 && c.id < full_vocab) {
-                dense[static_cast<size_t>(c.id)] = c.prob;
-                touched.push_back(c.id);
-            }
-        }
-        if (i < K) mutable_history.push_back(draft_ids[i]);
-    }
-
-    return detail::verify_sparse_rows_exact(
-        draft_ids, K, scratch.draft_q, scratch.target_p, scratch.target_p_touched,
-        scratch.sorted_touched, scratch.sparse_residual, rng);
+    return detail::verify_lazy_exact(
+        draft_ids, K, scratch.draft_q, scratch, target_logits_flat, full_vocab,
+        mutable_history, target_cfg, rng);
 }
 
 // Backward-compatible exact Leviathan/Chen probabilistic verification on flat target_logits[N * full_vocab]
@@ -552,41 +623,12 @@ inline SpeculativeResult verify_spec_prob_round(
     const std::vector<int32_t>& base_history,
     const SamplerConfig& target_cfg,
     Rng& rng) {
-    if (K < 0 || full_vocab <= 0 || target_logits_flat == nullptr || (K > 0 && draft_ids == nullptr)) {
-        throw std::invalid_argument("invalid arguments to verify_spec_prob_round");
-    }
-    const int N = K + 1;
     thread_local SpecProbScratch tl_scratch;
     thread_local std::vector<int32_t> tl_history;
-    tl_scratch.ensure_target_rows(N, full_vocab);
     tl_history.assign(base_history.begin(), base_history.end());
-    tl_history.reserve(base_history.size() + static_cast<size_t>(K));
-
-    for (int i = 0; i < N; ++i) {
-        auto& dense = tl_scratch.target_p[static_cast<size_t>(i)];
-        auto& touched = tl_scratch.target_p_touched[static_cast<size_t>(i)];
-        for (int32_t id : touched) {
-            if (id >= 0 && id < full_vocab) {
-                dense[static_cast<size_t>(id)] = 0.0f;
-            }
-        }
-        touched.clear();
-
-        const float* row = target_logits_flat + static_cast<size_t>(i) * static_cast<size_t>(full_vocab);
-        LosslessSampler::compute_candidates_into(
-            row, static_cast<size_t>(full_vocab), tl_history, target_cfg, tl_scratch.cands);
-        for (const auto& c : tl_scratch.cands) {
-            if (c.id >= 0 && c.id < full_vocab) {
-                dense[static_cast<size_t>(c.id)] = c.prob;
-                touched.push_back(c.id);
-            }
-        }
-        if (i < K) tl_history.push_back(draft_ids[i]);
-    }
-
-    return detail::verify_sparse_rows_exact(
-        draft_ids, K, draft_q_rows, tl_scratch.target_p, tl_scratch.target_p_touched,
-        tl_scratch.sorted_touched, tl_scratch.sparse_residual, rng);
+    return detail::verify_lazy_exact(
+        draft_ids, K, draft_q_rows, tl_scratch, target_logits_flat, full_vocab,
+        tl_history, target_cfg, rng);
 }
 
 }  // namespace mix

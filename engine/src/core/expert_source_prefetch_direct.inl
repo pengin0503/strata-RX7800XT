@@ -237,7 +237,7 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     prefetch_end();
     async_todo_.clear();
     async_fill_us_ = 0;
-    static const int mode_env = [] {   // as the dispatch reads it (0.2.0: unset = 4 for the GGUF read in place on Linux)
+    const int mode_env = [] {   // as the dispatch reads it (0.2.0: unset = 4 for the GGUF read in place on Linux)
         const char* v = std::getenv("STRATA_COLD_OVERLAP");
         return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v);
     }();
@@ -488,7 +488,7 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     // Linux/POSIX parity with Windows PrefetchVirtualMemory: coalesce page-aligned slices and advise MADV_WILLNEED
     // so the kernel queues large contiguous readahead before the worker threads touch the mapped pages.
     if (!unmapped_) {
-        static const bool madv_on = [] {
+        const bool madv_on = [] {
             const char* v = std::getenv("STRATA_FETCH_PVM");
             return v == nullptr || std::atoi(v) != 0;
         }();

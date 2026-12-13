@@ -25,6 +25,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
 
+#include <cmath>
 #include <cstdlib>
 
 namespace strata {
@@ -122,7 +123,11 @@ inline float route_prior_default(bool /*hip*/, bool /*integrated*/, double /*tot
 /// The lambda the engine uses given the text of STRATA_ROUTE_PRIOR (nullptr = unset): any set value is the user's own and wins on every card
 /// (atof; "0" and text that reads as 0 are off; "1.5" is what the Expert-settings row writes), unset is route_prior_default (0).
 inline float route_prior_resolve(const char* env, bool hip, bool integrated, double total_bytes, bool v026 = false) {
-    return env != nullptr ? (float) std::atof(env) : route_prior_default(hip, integrated, total_bytes, v026);
+    if (env != nullptr) {
+        const float parsed = static_cast<float>(std::atof(env));
+        return std::isfinite(parsed) ? parsed : 0.0f;
+    }
+    return route_prior_default(hip, integrated, total_bytes, v026);
 }
 
 /// The window warm-up before READY (generate.cpp, lane DRAFT-COSTS): one dummy window per width on token id 1, whose misses page that token's experts into the GPU expert

@@ -283,6 +283,18 @@ export function ChatScreen() {
     const el = scroller.current;
     const inner = el?.querySelector('.chat__inner');
     if (!el || !inner || typeof ResizeObserver === 'undefined') return undefined;
+    let promptRaf = 0;
+    const schedulePromptOffset = () => {
+      if (promptRaf) return;
+      if (typeof requestAnimationFrame === 'function') {
+        promptRaf = requestAnimationFrame(() => {
+          promptRaf = 0;
+          if (el.isConnected) setLastPromptOff(computePromptOffset(el));
+        });
+      } else {
+        setLastPromptOff(computePromptOffset(el));
+      }
+    };
     const ro = new ResizeObserver(() => {
       if (!el.isConnected) return;
       if (pinned.current && readerHasSelection(el)) {
@@ -292,11 +304,14 @@ export function ChatScreen() {
       }
       if (pinned.current)
         el.scrollTop = el.scrollHeight;
-      setLastPromptOff(computePromptOffset(el));
+      schedulePromptOffset();
     });
     ro.observe(inner);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (promptRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(promptRaf);
+    };
   }, [session?.id, messageCount === 0]);
 
   const remote = useStore(s => s.remoteModel);

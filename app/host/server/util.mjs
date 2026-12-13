@@ -108,6 +108,7 @@ export async function which(binary, { env = process.env, platform = process.plat
  * event may queue up to this much, then the client is let go: the page reconnects by itself and asks for the state again.
  */
 export const EVENT_BACKLOG_MAX = 4 * 1024 * 1024;
+export const EVENT_CLIENTS_MAX = 64;
 /** Events that are a full snapshot of the current state: a client that is behind loses nothing by missing one. */
 const REPLACEABLE = new Set(['monitor']);
 
@@ -115,6 +116,7 @@ const REPLACEABLE = new Set(['monitor']);
 export class EventHub {
   #clients = new Set();
   #pings = new Map();
+  #cleanups = new Map();
 
   #drop(res) {
     const ping = this.#pings.get(res);
@@ -122,10 +124,24 @@ export class EventHub {
       clearInterval(ping);
       this.#pings.delete(res);
     }
+    const cleanup = this.#cleanups.get(res);
+    if (cleanup) {
+      res.off?.('close', cleanup);
+      res.off?.('error', cleanup);
+      this.#cleanups.delete(res);
+    }
     this.#clients.delete(res);
   }
 
   add(res) {
+    if (!res || res.destroyed || res.writableEnded) return;
+    if (this.#clients.size >= EVENT_CLIENTS_MAX) {
+      const oldest = this.#clients.values().next().value;
+      if (oldest) {
+        this.#drop(oldest);
+        try { oldest.destroy?.(); } catch {}
+      }
+    }
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -133,6 +149,7 @@ export class EventHub {
       'x-accel-buffering': 'no',
     });
     res.write(': connected\n\n');
+    if (res.destroyed || res.writableEnded) return;
     this.#clients.add(res);
     const ping = setInterval(() => {
       if (res.destroyed || res.writableEnded) { this.#drop(res); return; }
@@ -142,6 +159,7 @@ export class EventHub {
     ping.unref?.();
     this.#pings.set(res, ping);
     const cleanup = () => this.#drop(res);
+    this.#cleanups.set(res, cleanup);
     res.once('close', cleanup);
     res.once('error', cleanup);
   }
@@ -149,7 +167,7 @@ export class EventHub {
   send(event, payload) {
     if (!this.#clients.size) return;
     const safeEvent = String(event).replace(/[\r\n]+/g, '');
-    const frame = `event: ${safeEvent}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const frame = `event: ${safeEvent}\ndata: ${JSON.stringify(payload ?? null)}\n\n`;
     for (const res of this.#clients) {
       try {
         if (res.destroyed || res.writableEnded) { this.#drop(res); continue; }

@@ -174,7 +174,10 @@ def unload_wait(value, default: float) -> float:
     if v in ("1", "true", "yes", "on"):
         return default
     try:
-        return min(3600.0, max(0.0, float(v)))
+        val = float(v)
+        if not math.isfinite(val):
+            return default
+        return min(3600.0, max(0.0, val))
     except ValueError:
         return default
 
@@ -222,8 +225,8 @@ def start_failure_hint(log: str | None, offset: int) -> str:
         return ""
     try:
         with open(log, "rb") as f:
-            f.seek(offset)
-            text = f.read().decode("utf-8", "replace")
+            f.seek(max(0, offset))
+            text = f.read(1 << 20).decode("utf-8", "replace")
     except (OSError, ValueError):
         return ""
     if DRAFT_HEAD_FAIL not in text:

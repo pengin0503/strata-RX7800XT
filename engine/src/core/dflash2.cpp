@@ -335,8 +335,8 @@ void Dflash2Drafter::prof_free() {
 
 // STRATA_DF2_SKIP=attn,head,ctx,mlp,qkvo (measurement only): leaves those parts out of the round, so the graph's GPU time without them can be read
 static bool skip_part(const char* what) {
-    static const std::string list = [] { const char* e = std::getenv("STRATA_DF2_SKIP"); return std::string(e ? e : ""); }();
-    return !list.empty() && list.find(what) != std::string::npos;
+    const char* e = std::getenv("STRATA_DF2_SKIP");
+    return e != nullptr && e[0] != '\0' && std::strstr(e, what) != nullptr;
 }
 
 void Dflash2Drafter::stamp(const char* name) {
@@ -497,12 +497,12 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     int prio_lo = 0, prio_hi = 0;
     bool stream_err = false;
 #if defined(STRATA_USE_HIP)
-    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
+    const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
     if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
     stream_err = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
                  hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess;
 #else
-    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
+    const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
     cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
     stream_err = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
                  cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess;
@@ -519,8 +519,8 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     }
     for (int l = 0; l < 8; ++l)
         if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
-    static const bool prof_on = [] { const char* e = std::getenv("STRATA_DF2_PROFILE"); return e && e[0] == '1'; }();
-    static const bool timing_on = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e && e[0] == '1'; }();
+    const bool prof_on = [] { const char* e = std::getenv("STRATA_DF2_PROFILE"); return e && e[0] == '1'; }();
+    const bool timing_on = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e && e[0] == '1'; }();
     if (prof_on) prof_ = new Prof();
     if (timing_on) {
         if (cudaEventCreate(&ev_a_) == cudaSuccess && cudaEventCreate(&ev_b_) == cudaSuccess) {
@@ -654,7 +654,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
         }
     }
-    static const bool share_head_off = (std::getenv("STRATA_DF2_SHARE_HEAD_OFF") != nullptr);
+    const char* share_head_off_env = std::getenv("STRATA_DF2_SHARE_HEAD_OFF");
+    const bool share_head_off = (share_head_off_env != nullptr && share_head_off_env[0] != '\0' && share_head_off_env[0] != '0');
     if (!vocab.empty() && shared_.rows != nullptr && !share_head_off && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them

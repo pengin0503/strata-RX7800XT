@@ -402,11 +402,18 @@ struct MixMtpDrafter {
         if (use_frspec_48k) {
             const auto& head = target->lm_head();
             const auto& vocab = target->reader().vocab_tokens();
-            // Stage 2 JA-focused MALL profiles (clamped to actual model vocab size head.N):
-            //   "default"  : 48K (49,152 rows = 49.5 MiB), 36K EN/Code + 100% Kana + ~6.7K Kanji
-            //   "48k-ja"   : 48K (49,152 rows = 49.5 MiB), 20K EN/Code + 100% Kana + ~23.1K Kanji (3.4x)
-            //   "ja"       : 56K (57,344 rows = 57.8 MiB < 64 MiB MALL), 20K EN/Code + 100% Kana + ~31.2K Kanji (4.6x)
-            const int kFrRows = std::min((fr_profile == "ja") ? 57344 : 49152, head.N);
+            // Stage 2 JA-focused MALL profiles (model-agnostic clamp to <= 52 MiB MALL budget & head.N):
+            //   "default"  : up to 48K (49,152 rows), 36K EN/Code + 100% Kana + Kanji
+            //   "48k-ja"   : up to 48K (49,152 rows), 20K EN/Code + 100% Kana + Kanji
+            //   "ja"       : up to 52 MiB MALL cap (~51,439 rows at K=2048), 20K EN/Code + 100% Kana + Kanji
+            constexpr size_t kMallBudgetBytes = 52ull * 1024ull * 1024ull;
+            const size_t bytes_per_row = sizeof(int32_t) + static_cast<size_t>(head.K / 2) +
+                                         static_cast<size_t>(head.K / 128) * sizeof(uint16_t);
+            const int max_mall_rows = (bytes_per_row > 0)
+                ? static_cast<int>(std::min<size_t>(kMallBudgetBytes / bytes_per_row, static_cast<size_t>(head.N)))
+                : 0;
+            const int req_rows = (fr_profile == "ja") ? 57344 : 49152;
+            const int kFrRows = std::min({req_rows, max_mall_rows, head.N});
             const int kBaseEnLimit = std::min((fr_profile == "ja" || fr_profile == "48k-ja") ? 20480 : 36864, kFrRows);
             std::vector<int32_t> fr_ids;
             fr_ids.reserve(static_cast<size_t>(kFrRows));
@@ -478,10 +485,12 @@ struct MixMtpDrafter {
     }
 
     void add_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
-        if (eff_scale == 0.0f) return;
+        if (!std::isfinite(eff_scale) || eff_scale == 0.0f) return;
         if (!d_A || !d_B || rank <= 0) return;
         const char* env_ml = std::getenv("STRATA_MTP_LORA");
         if (env_ml && std::atoi(env_ml) == 0) return;
+
+        invalidate_graphs();
 
         int max_rank = rank;
         for (const auto& lp : lm_head_loras) {
@@ -492,7 +501,7 @@ struct MixMtpDrafter {
         }
         const int need_cap = std::max(64, max_rank);
         if (!d_lora_z || need_cap > lora_z_cap) {
-            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
+            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; lora_z_cap = 0; }
             check(hipMalloc(&d_lora_z, static_cast<size_t>(need_cap) * sizeof(float)), "mtp d_lora_z");
             lora_z_cap = need_cap;
         }
@@ -521,10 +530,12 @@ struct MixMtpDrafter {
     }
 
     void add_lora_q8_0(const void* d_A_q8, const void* d_B_q8, int rank, float eff_scale) {
-        if (eff_scale == 0.0f) return;
+        if (!std::isfinite(eff_scale) || eff_scale == 0.0f) return;
         if (!d_A_q8 || !d_B_q8 || rank <= 0) return;
         const char* env_ml = std::getenv("STRATA_MTP_LORA");
         if (env_ml && std::atoi(env_ml) == 0) return;
+
+        invalidate_graphs();
 
         int max_rank = rank;
         for (const auto& lp : lm_head_loras) {
@@ -535,7 +546,7 @@ struct MixMtpDrafter {
         }
         const int need_cap = std::max(64, max_rank);
         if (!d_lora_z || need_cap > lora_z_cap) {
-            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
+            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; lora_z_cap = 0; }
             check(hipMalloc(&d_lora_z, static_cast<size_t>(need_cap) * sizeof(float)), "mtp d_lora_z");
             lora_z_cap = need_cap;
         }
@@ -545,6 +556,7 @@ struct MixMtpDrafter {
     }
 
     void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
+        invalidate_graphs();
         for (uint16_t* p : lm_head_lora_B_fr) {
             if (p) (void)hipFree(p);
         }
@@ -558,12 +570,11 @@ struct MixMtpDrafter {
         d_lora_B_fr = nullptr;
         lora_rank = 0;
         lora_eff_scale = 0.0f;
-        invalidate_graphs();
         add_lora(d_A, d_B, rank, eff_scale);
     }
 
     void update_lora_scale(size_t idx, float eff_scale) {
-        if (idx >= lm_head_loras.size()) return;
+        if (!std::isfinite(eff_scale) || idx >= lm_head_loras.size()) return;
         lm_head_loras[idx].scale = eff_scale;
         if (idx == 0) {
             lora_eff_scale = eff_scale;
@@ -739,12 +750,7 @@ struct MixMtpDrafter {
                 chain_warmed = true;
             } else {
                 if (!chain_graph) {
-                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp cgraph begin");
-                    enqueue_body(d_Rsel, 1, false, true, pos0, true);
-                    hipGraph_t g = nullptr;
-                    check(hipStreamEndCapture(stream, &g), "mtp cgraph end");
-                    check(hipGraphInstantiate(&chain_graph, g, nullptr, nullptr, 0), "mtp cgraph inst");
-                    (void)hipGraphDestroy(g);
+                    capture_graph_safe(chain_graph, [&]() { enqueue_body(d_Rsel, 1, false, true, pos0, true); }, "mtp cgraph");
                 }
                 check(hipGraphLaunch(chain_graph, stream), "mtp cgraph launch");
             }
@@ -756,12 +762,7 @@ struct MixMtpDrafter {
                 ref_warmed[n] = true;
             } else {
                 if (!ref_graph[n]) {
-                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rgraph begin");
-                    enqueue_body(d_R_in, n, true, true, pos0, true);
-                    hipGraph_t g = nullptr;
-                    check(hipStreamEndCapture(stream, &g), "mtp rgraph end");
-                    check(hipGraphInstantiate(&ref_graph[n], g, nullptr, nullptr, 0), "mtp rgraph inst");
-                    (void)hipGraphDestroy(g);
+                    capture_graph_safe(ref_graph[n], [&]() { enqueue_body(d_R_in, n, true, true, pos0, true); }, "mtp rgraph");
                 }
                 check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
             }
@@ -773,12 +774,7 @@ struct MixMtpDrafter {
                 ref_nohead_warmed[n] = true;
             } else {
                 if (!ref_nohead_graph[n]) {
-                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rnhgraph begin");
-                    enqueue_body(d_R_in, n, true, true, pos0, false);
-                    hipGraph_t g = nullptr;
-                    check(hipStreamEndCapture(stream, &g), "mtp rnhgraph end");
-                    check(hipGraphInstantiate(&ref_nohead_graph[n], g, nullptr, nullptr, 0), "mtp rnhgraph inst");
-                    (void)hipGraphDestroy(g);
+                    capture_graph_safe(ref_nohead_graph[n], [&]() { enqueue_body(d_R_in, n, true, true, pos0, false); }, "mtp rnhgraph");
                 }
                 check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
             }
@@ -804,7 +800,31 @@ struct MixMtpDrafter {
 
     double total_mib() const { return (w_bytes + expert_bytes + arena_bytes + q4_lm_bytes) / 1048576.0; }
 
+    template <typename Fn>
+    void capture_graph_safe(hipGraphExec_t& dst, Fn&& fn, const char* tag) {
+        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), tag);
+        hipGraph_t g = nullptr;
+        try {
+            fn();
+        } catch (...) {
+            (void)hipStreamEndCapture(stream, &g);
+            if (g) (void)hipGraphDestroy(g);
+            throw;
+        }
+        const hipError_t end_err = hipStreamEndCapture(stream, &g);
+        if (end_err != hipSuccess) {
+            if (g) (void)hipGraphDestroy(g);
+            check(end_err, tag);
+        }
+        hipGraphExec_t inst = nullptr;
+        const hipError_t inst_err = hipGraphInstantiate(&inst, g, nullptr, nullptr, 0);
+        if (g) (void)hipGraphDestroy(g);
+        check(inst_err, tag);
+        dst = inst;
+    }
+
     ~MixMtpDrafter() {
+        if (stream) (void)hipStreamSynchronize(stream);
         if (chain_graph) (void)hipGraphExecDestroy(chain_graph);
         for (int i = 0; i <= kMaxN; ++i) {
             if (ref_graph[i]) (void)hipGraphExecDestroy(ref_graph[i]);

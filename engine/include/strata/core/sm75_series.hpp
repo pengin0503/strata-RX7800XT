@@ -25,11 +25,10 @@
 
 namespace strata {
 
-/// the series is on: STRATA_SM75_PERF unset (the default since 0.2.23) or non-zero; =0 turns it off (read once)
+/// the series is on: STRATA_SM75_PERF unset (the default since 0.2.23) or non-zero; =0 turns it off (dynamic)
 inline bool sm75_series_from(const char* e) { return e == nullptr || std::atoi(e) != 0; }
 inline bool sm75_series() {
-    static const bool on = sm75_series_from(std::getenv("STRATA_SM75_PERF"));
-    return on;
+    return sm75_series_from(std::getenv("STRATA_SM75_PERF"));
 }
 
 /// the device (raw cudaDevAttrComputeCapabilityMajor / Minor) is a Turing card, or emulates one (STRATA_EMULATE_CC=75)

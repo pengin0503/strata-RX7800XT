@@ -108,6 +108,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         err = "verify batch: missing captured execution graph";
         return false;
     }
+    const VerifyRange window_range("strata.batch.window");
     const cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -297,6 +298,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
 }
 
 bool Verifier::sample_rows(int S, std::string& err) {
+    const VerifyRange sample_range("strata.batch.sample");
     if (S < 0 || S > strata::kernels::kWindowMaxT) {
         err = "verify batch: invalid sample window size";
         return false;

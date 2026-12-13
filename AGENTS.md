@@ -1,8 +1,18 @@
 # Strata — RX 7800 XT (`gfx1101`) Agent Operating Guide
 
-- **Repository**: `pengin0503/Strata` (Ubuntu default clone: `~/Strata`)
-- **Primary Branch**: `rx7800xt-opt` | **Active Stacked PR**: `#24` (`docs/reorganize-rx7800xt-blueprint`, 2026-12-09)
+- **Repository**: `pengin0503/strata-RX7800XT` (Ubuntu default clone: `~/Strata`)
+- **Primary Branch**: `rx7800xt-opt`
 - **Build Scope**: HIP/ROCm `gfx1101` only (`GGML_CUDA=OFF`, `GGML_SYCL=OFF`, `GGML_METAL=OFF`). No GitHub Releases or tags.
+
+## Mission and operating principles
+
+- Maximize local LLM inference performance on the owner's specific PC, primarily Ubuntu 24.04 LTS and gfx1101. Portability and general-user features are not goals.
+- Optimize prefill, decode, latency, sustained throughput, memory capacity and efficiency while preserving correctness, quality and stability. Use CPU, GPU, RAM, VRAM and deliberate SSD placement as a coordinated system.
+- Large architectural experiments are permitted within protected-path and quality constraints. Measure against reproducible baselines; record failed experiments and avoid repeating confirmed dead ends without new evidence.
+- Work autonomously within scope: profile, implement, build, measure, analyze and iterate without routine confirmation. Escalate destructive, irreversible or scope-changing decisions.
+- Minimize owner management burden. Keep current priorities in NEXT_ACTION and measured evidence in the ledger; keep this guide focused on durable policy. Reuse and consolidate tooling rather than expanding it without demonstrated benefit.
+- These rules apply to all agents, not only Antigravity. Slash commands are optional conveniences; underlying scripts are the portable interface.
+- Windows is a historical comparison/fallback environment, not a coequal optimization target.
 
 ## Target Hardware (Stock-Clocked)
 
@@ -16,7 +26,7 @@
 2. Read `docs/NEXT_ACTION.md` and `docs/RX7800XT_MEASURED_LEDGER.md`.
 3. Run `bash tools/ROCM-ENV-DOCTOR-LINUX.sh`, `bash tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, and `bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh`.
 4. Hunt bottlenecks via `tools/agy_bottleneck_hunter.py` (`/linux-bottleneck-hunt`) and screen ideas via `tools/agy_dead_end_checker.py` — **never retry confirmed dead ends**.
-5. Run Priority 1→5 via `tools/agy_priority_pipeline_runner.py` (`/linux-day1-pipeline`), validate KLD/Needle/0-SSD with `tools/agy_kld_regression_guard.py`, and log via `tools/agy_session_logger.py`.
+5. Run Priority 1→5 via `tools/agy_priority_pipeline_runner.py` (`/linux-day1-pipeline`), validate KLD/Needle/zero unintended SSD spill with `tools/agy_kld_regression_guard.py`, and log via `tools/agy_session_logger.py`.
 
 ## Dual-OS Operating Summary (Strictly Separated)
 
@@ -32,7 +42,7 @@ Never merge or cross-apply numeric caps between OSes. See `.agents/rules/dual-os
 
 ## Shared Hard Invariants
 
-- **Zero SSD Spill**: Strict `0 B` SSD spill; keep `STRATA_DRIVE_TEMP` UNSET.
+- **Zero unintended SSD spill**: Keep OS swap and unintended memory-pressure spill at `0 B`; keep `STRATA_DRIVE_TEMP` UNSET for the existing spill mechanism. Explicit PLE placement across RAM and SSD is permitted to free RAM. Treat intentional placement separately from spill in measurements; benchmark capacity, latency, throughput and quality before adoption. Do not weaken existing spill or quality gates.
 - **Precision Locks**: `STRATA_HC_Q8=0` and `STRATA_KV_FP8=0`.
 - **Gated Optimizations**: Default **OFF** until proven faster on `gfx1101` and passing KLD (`<= 0.006`) + Needle `3/3`.
 - **Protected Paths**: Leave `engine/src/split/` and `engine/src/inkling2/` untouched. Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.

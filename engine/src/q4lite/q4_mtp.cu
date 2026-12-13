@@ -280,33 +280,29 @@ void make_dist_from_logits(const float* lg, int V, const SpecSampling& q, Dist& 
     if (!lg || V <= 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
     if (!(eff_temp > 0.0f) || !std::isfinite(eff_temp)) {
         int best = 0;
-        for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+        float best_v = -INFINITY;
+        bool have = false;
+        for (int i = 0; i < V; ++i) {
+            const float x = lg[i];
+            if (std::isnan(x)) continue;
+            if (!have || x > best_v) { best = i; best_v = x; have = true; }
+        }
         d.n = 1; d.idx[0] = best; d.pr[0] = 1.0;
         return;
     }
     const int K = std::min(std::max(1, q.top_k), 64);
     float val[64]{};
     int n = 0;
-    const int init_n = std::min(K, V);
-    for (int i = 0; i < init_n; ++i) {
+    for (int i = 0; i < V; ++i) {
         const float x = lg[i];
-        int p = n++;
+        if (std::isnan(x)) continue;
+        if (n == K && !(x > val[K - 1])) continue;
+        int p = (n < K) ? n++ : (K - 1);
         while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; d.idx[p] = d.idx[p - 1]; --p; }
         val[p] = x;
         d.idx[p] = i;
     }
-    if (V > K) {
-        float thresh = val[K - 1];
-        for (int i = K; i < V; ++i) {
-            const float x = lg[i];
-            if (!(x > thresh)) continue;
-            int p = K - 1;
-            while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; d.idx[p] = d.idx[p - 1]; --p; }
-            val[p] = x;
-            d.idx[p] = i;
-            thresh = val[K - 1];
-        }
-    }
+    if (n == 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
     finalize_dist(val, n, q, d, eff_temp);
 }
 
@@ -336,12 +332,14 @@ void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q
     const int cnt = row.count;
     if (cnt <= 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
     if (!(eff_temp > 0.0f) || !std::isfinite(eff_temp)) {
-        int best_id = row.ids[0];
-        float best_v = row.vals[0];
-        for (int i = 1; i < cnt; ++i) {
+        int best_id = 0;
+        float best_v = -INFINITY;
+        bool have = false;
+        for (int i = 0; i < cnt; ++i) {
             const float v = row.vals[i];
+            if (std::isnan(v)) continue;
             const int id = row.ids[i];
-            if (v > best_v || (v == best_v && id < best_id)) { best_v = v; best_id = id; }
+            if (!have || v > best_v || (v == best_v && id < best_id)) { best_v = v; best_id = id; have = true; }
         }
         d.n = 1; d.idx[0] = best_id; d.pr[0] = 1.0;
         return;
@@ -351,6 +349,7 @@ void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q
     int n = 0;
     for (int i = 0; i < cnt; ++i) {
         const float x = row.vals[i];
+        if (std::isnan(x)) continue;
         const int id = row.ids[i];
         if (n == K && (x < val[n - 1] || (x == val[n - 1] && id >= d.idx[n - 1]))) continue;
         int p = n < K ? n++ : n - 1;
@@ -362,6 +361,7 @@ void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q
         val[p] = x;
         d.idx[p] = id;
     }
+    if (n == 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
     finalize_dist(val, n, q, d, eff_temp);
 }
 }  // namespace

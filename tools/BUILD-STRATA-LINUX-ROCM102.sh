@@ -80,7 +80,7 @@ CMAKE_ARGS=(
   -DCMAKE_PREFIX_PATH="${ROCM_PATH}"
 )
 
-if [[ "${USE_CCACHE}" -eq 1 ]]; then
+if [[ "${USE_CCACHE}" -eq 1 ]] && command -v ccache >/dev/null 2>&1; then
   CMAKE_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 fi
 

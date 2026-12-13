@@ -145,7 +145,10 @@ inline bool meminfo_free_and_droppable(const std::string& meminfo_text, uint64_t
 /// W = 0 is the behaviour before the setting existed: the arena whenever it fits, and the safety headroom.  The safety headroom is not
 /// optional: on Windows the copy is read through a mapped view whose pages are counted in the process, and the page trim that gives them
 /// back needs room (available RAM fell to 0.9 GiB during the copy of a 34.6 GiB budget with less).  8 GiB on Windows, 4 GiB elsewhere.
+#ifndef STRATA_CORE_KGIB_DEFINED
+#define STRATA_CORE_KGIB_DEFINED
 inline constexpr uint64_t kGiB = 1073741824ull;
+#endif
 inline constexpr uint64_t kRamKeepMax = 1024ull * kGiB;   // a typo cannot ask for more than any PC has
 
 inline uint64_t ram_keep_from_gib(double gib) {

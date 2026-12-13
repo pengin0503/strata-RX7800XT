@@ -57,7 +57,7 @@ mix_pf_router_hist_scan_kernel(
 
     for (int s = tid; s < M_slots; s += 256) {
         int e = p_ridx[s];
-        if (e < 0 || e >= E) e = 0;
+        if (e < 0 || e >= E) continue;
         atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
@@ -114,7 +114,10 @@ mix_pf_router_scatter_slots_kernel(
     const int s = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (s >= M_slots) return;
     int e = p_ridx[s];
-    if (e < 0 || e >= E) e = 0;
+    if (e < 0 || e >= E) {
+        if (p_tok_slots) p_tok_slots[s] = -1;
+        return;
+    }
     const int dst = atomicAdd(&d_exp_cur[e], 1);
     p_gather[dst] = s / top_k;
     if (p_tok_slots) p_tok_slots[s] = dst;

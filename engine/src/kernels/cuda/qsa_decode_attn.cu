@@ -115,15 +115,15 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_kernel(const flo
     const int kvh = h / G, hl = h % G;
     const int d = threadIdx.x;
     float M = -FLT_MAX;
-    for (int c = 0; c < n_chunks; ++c) M = fmaxf(M, part_m[((size_t) kvh * (size_t) n_chunks + (size_t) c) * G + hl]);
+    for (int c = 0; c < n_chunks; ++c) M = fmaxf(M, __ldg(part_m + ((size_t) kvh * (size_t) n_chunks + (size_t) c) * G + hl));
     float L = 0.0f, acc = 0.0f;
     for (int c = 0; c < n_chunks; ++c) {
         const size_t slot = (size_t) kvh * (size_t) n_chunks + (size_t) c;
-        const float m = part_m[slot * G + hl];
+        const float m = __ldg(part_m + slot * G + hl);
         if (m == -FLT_MAX || !isfinite(m)) continue;
         const float w = safe_expf_fast(m - M);
-        L = fmaf(part_l[slot * G + hl], w, L);
-        acc = fmaf(part_acc[(slot * G + hl) * HD + d], w, acc);
+        L = fmaf(__ldg(part_l + slot * G + hl), w, L);
+        acc = fmaf(__ldg(part_acc + (slot * G + hl) * HD + d), w, acc);
     }
     attn[(size_t) h * HD + d] = (L > 0.0f && isfinite(L)) ? (acc / L) : 0.0f;
 }
@@ -153,7 +153,7 @@ template <int U, bool TAIL>
 __device__ __forceinline__ void merge_max_block(const float* __restrict__ pm, int c0, int n_act, float& M) {
     float mm[U];
 #pragma unroll
-    for (int u = 0; u < U; ++u) mm[u] = (!TAIL || c0 + u < n_act) ? pm[(size_t) (c0 + u) * G] : -FLT_MAX;
+    for (int u = 0; u < U; ++u) mm[u] = (!TAIL || c0 + u < n_act) ? __ldg(pm + (size_t) (c0 + u) * G) : -FLT_MAX;
 #pragma unroll
     for (int u = 0; u < U; ++u)
         if (!TAIL || c0 + u < n_act) M = fmaxf(M, mm[u]);
@@ -167,9 +167,9 @@ __device__ __forceinline__ void merge_sum_block(const float* __restrict__ pm, co
 #pragma unroll
     for (int u = 0; u < U; ++u) {
         const bool in = !TAIL || c0 + u < n_act;
-        mm[u] = in ? pm[(size_t) (c0 + u) * G] : -FLT_MAX;
-        ll[u] = in ? pl[(size_t) (c0 + u) * G] : 0.0f;
-        aa[u] = in ? pa[(size_t) (c0 + u) * G * HD] : 0.0f;
+        mm[u] = in ? __ldg(pm + (size_t) (c0 + u) * G) : -FLT_MAX;
+        ll[u] = in ? __ldg(pl + (size_t) (c0 + u) * G) : 0.0f;
+        aa[u] = in ? __ldg(pa + (size_t) (c0 + u) * G * HD) : 0.0f;
     }
 #pragma unroll
     for (int u = 0; u < U; ++u) {
@@ -372,17 +372,18 @@ static inline bool rdna3_dpp_attn() {
     }();
     return on;
 }
-#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL) (rdna3_dpp_attn() ? attn_chunk_kernel_pre75<M, 4, true> : ((PRE) ? attn_chunk_kernel_pre75<M, 8, true> : ((PL) ? attn_chunk_kernel<M, false, false, false, true> : attn_chunk_kernel<M>)))
+#define STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, NT) (rdna3_dpp_attn() ? attn_chunk_kernel_pre75<M, 4, true, NT> : ((PRE) ? attn_chunk_kernel_pre75<M, 8, true, NT> : ((PL) ? attn_chunk_kernel<M, false, false, false, true, NT> : attn_chunk_kernel<M, false, false, false, false, NT>)))
 #else
 static inline bool rdna3_dpp_attn() { return false; }
-#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL) ((PRE) ? attn_chunk_kernel_pre75<M> : attn_chunk_kernel<M>)
+#define STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, NT) ((PRE) ? attn_chunk_kernel_pre75<M, 2, false, NT> : attn_chunk_kernel<M, false, false, false, false, NT>)
 #endif
-#define STRATA_ATTN_CHUNK(M) STRATA_ATTN_CHUNK_SEL(M, pre75_attn(), decode_permlane_on())
+#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL, NT) ((NT) ? STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, true) : STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, false))
+#define STRATA_ATTN_CHUNK(M, NT) STRATA_ATTN_CHUNK_SEL(M, pre75_attn(), decode_permlane_on(), NT)
 #else
 static inline bool decode_permlane_on() { return false; }
 static inline bool rdna3_dpp_attn() { return false; }
-#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL) attn_chunk_kernel<M>
-#define STRATA_ATTN_CHUNK(M) attn_chunk_kernel<M>
+#define STRATA_ATTN_CHUNK_SEL(M, PRE, PL, NT) ((NT) ? attn_chunk_kernel<M, false, false, false, false, true> : attn_chunk_kernel<M, false, false, false, false, false>)
+#define STRATA_ATTN_CHUNK(M, NT) STRATA_ATTN_CHUNK_SEL(M, false, false, NT)
 #endif
 
 #if defined(STRATA_ATTN_PRE75_BUILT)
@@ -416,6 +417,25 @@ int attn_kv_mode(const QsaAttnPools& p) {
     if (p.k_q4 != nullptr) return 2;
     if (p.k_q != nullptr && p.v_q4 != nullptr) return kv_v_tq4_enabled() ? 4 : 3;
     return p.k_q != nullptr ? 1 : 0;
+}
+
+// Dynamic STRATA_UNIVERSAL_KV_MALL_HINT (default OFF): returns true to stream cold KV pools via
+// non-temporal loads only when the active KV working set exceeds the 52 MiB MALL safe cap.
+inline bool attn_nt_kv_stream(int kv_mode, int64_t n_q, int64_t cap, const QsaShapes& s) noexcept {
+    if (!universal_kv_mall_hint_enabled()) return false;
+    uint64_t bytes_per_cell = 0u;
+    if (kv_mode == 0) {
+        bytes_per_cell = static_cast<uint64_t>(HD) * 4ULL;  // FP16 K + FP16 V
+    } else if (kv_mode == 1) {
+        bytes_per_cell = 2ULL * (static_cast<uint64_t>(HD) + static_cast<uint64_t>(HD / KV_Q8_GROUP) * 2ULL);
+    } else if (kv_mode == 2) {
+        bytes_per_cell = 2ULL * static_cast<uint64_t>(HD / QK4_0) * sizeof(block_q4_0);
+    } else {
+        bytes_per_cell = (static_cast<uint64_t>(HD) + static_cast<uint64_t>(HD / KV_Q8_GROUP) * 2ULL) +
+                         static_cast<uint64_t>(HD / QK4_0) * sizeof(block_q4_0);
+    }
+    const uint64_t active_bytes = estimate_kv_working_set_bytes(n_q, cap, s.n_head_kv, bytes_per_cell);
+    return select_kv_mall_policy(active_bytes) == KvMallPolicy::ColdStreamNT;
 }
 
 // STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
@@ -532,6 +552,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
     const bool lane_cell = kernel < 0 && lane_cell_attn();
     [[maybe_unused]] const bool use_permlane = kernel < 0 && decode_permlane_on();
+    const bool nt_kv = (kernel < 0) && attn_nt_kv_stream(kv_mode, n_q, cap, s);
 #if defined(STRATA_HIP_GFX906)
     const bool use_query_swizzle = kernel < 0 && query_swizzle_env() && !lane_cell && kv_mode == 1 &&
                                    query_swizzle_gfx906_device();
@@ -587,23 +608,23 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     else
 #endif
     if (kv_mode == 4)
-        STRATA_ATTN_CHUNK_SEL(4, pre, use_permlane)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(4, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
     else if (kv_mode == 3)
-        STRATA_ATTN_CHUNK_SEL(3, pre, use_permlane)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(3, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
     else if (kv_mode == 2)
-        STRATA_ATTN_CHUNK_SEL(2, pre, use_permlane)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(2, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
     else if (kv_mode == 1)
-        STRATA_ATTN_CHUNK_SEL(1, pre, use_permlane)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(1, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
     else
-        STRATA_ATTN_CHUNK_SEL(0, pre, use_permlane)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        STRATA_ATTN_CHUNK_SEL(0, pre, use_permlane, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
 }
@@ -843,6 +864,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
+    const bool nt_kv = attn_nt_kv_stream(kv_mode, 1, cap, s);
     cudaStream_t st = (cudaStream_t) stream;
 #if !defined(__HIPCC__)
     if (kv_mode == 1 && attn_v3_on())
@@ -851,19 +873,19 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     else
 #endif
     if (kv_mode == 4)
-        STRATA_ATTN_CHUNK(4)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        STRATA_ATTN_CHUNK(4, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 3)
-        STRATA_ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        STRATA_ATTN_CHUNK(3, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 2)
-        STRATA_ATTN_CHUNK(2)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        STRATA_ATTN_CHUNK(2, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 1)
-        STRATA_ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        STRATA_ATTN_CHUNK(1, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else
-        STRATA_ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        STRATA_ATTN_CHUNK(0, nt_kv)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st);
     const cudaError_t e = cudaGetLastError();

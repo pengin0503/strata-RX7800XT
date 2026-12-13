@@ -646,6 +646,14 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
+    if (!vocab.empty()) {
+        for (int32_t id : vocab) {
+            if (id < 0 || (int64_t) id >= head_rows) {
+                err = "dflash2: vocab_file token id out of range";
+                return false;
+            }
+        }
+    }
     static const bool share_head_off = (std::getenv("STRATA_DF2_SHARE_HEAD_OFF") != nullptr);
     if (!vocab.empty() && shared_.rows != nullptr && !share_head_off && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {

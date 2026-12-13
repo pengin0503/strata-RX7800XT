@@ -239,6 +239,13 @@ void release_alias_claims(std::vector<void*>& claims) {
 // every range start registered here, for unregister_arena_ranges (kfd_quiet.hpp, EXIT); bookkeeping only
 std::mutex g_reg_mu;
 std::vector<void*> g_reg_starts;
+void forget_registered_range(void* p) {
+    if (!p) return;
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    g_reg_starts.erase(std::remove(g_reg_starts.begin(), g_reg_starts.end(), p), g_reg_starts.end());
+}
+#else
+void forget_registered_range(void*) {}
 #endif
 
 cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
@@ -623,7 +630,11 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
 PinnedArena::~PinnedArena() {
     if (base && by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
-        for (const auto& r : pin_ranges) pin_unregister((uint8_t*) base + r.first);
+        for (const auto& r : pin_ranges) {
+            void* rp = (uint8_t*) base + r.first;
+            pin_unregister(rp);
+            forget_registered_range(rp);
+        }
         release_alias_claims(alias_claims);
         release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
         base = nullptr;
@@ -634,9 +645,14 @@ PinnedArena::~PinnedArena() {
     if (base) {
         if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
         if (slice_bytes) {
-            for (uint64_t off : slice_starts) pin_unregister((uint8_t*) base + off);
-        } else {
+            for (uint64_t off : slice_starts) {
+                void* sp = (uint8_t*) base + off;
+                pin_unregister(sp);
+                forget_registered_range(sp);
+            }
+        } else if (registered_bytes > 0) {
             pin_unregister(base);
+            forget_registered_range(base);
         }
         release_alias_claims(alias_claims);
         release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
@@ -941,12 +957,88 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
     return st;
 }
 
+namespace {
+
+// Lane 5: Quantization-agnostic Zen 5 64-byte cache-line alignment & <= 52 MiB MALL-capped
+// double-buffered async H2D streaming helper, guarded by dynamic STRATA_UNIVERSAL_ASYNC_PREFETCH.
+constexpr uint64_t kPinnedZen5CacheLine = 64ULL;
+constexpr uint64_t kPinnedMallCapBytes = 52ULL * 1024ULL * 1024ULL;
+
+inline bool pinned_universal_async_prefetch_enabled() {
+    const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
+    if (!v || !*v) return false;
+    return (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+            std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+            std::strcmp(v, "ON") == 0);
+}
+
+inline uint64_t align_down_zen5_cl(uint64_t n) {
+    return n & ~(kPinnedZen5CacheLine - 1ULL);
+}
+
+}  // namespace
+
 StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk, int iters) {
     StreamStats st;
     st.bytes = bytes * (uint64_t) iters;
     st.chunk = chunk;
     if (!src || chunk == 0 || bytes < chunk || iters <= 0) {
         st.seconds = -1.0;
+        return st;
+    }
+    if (pinned_universal_async_prefetch_enabled()) {
+        // Double-buffered async H2D copy-stream overlap with event handoff, capped at <= 52 MiB total device window
+        // (2 x <= 26 MiB) and 64-byte Zen 5 cache-line aligned transfer chunks; format-agnostic byte accounting.
+        const uint64_t half_mall = kPinnedMallCapBytes / 2ULL;
+        const uint64_t eff_chunk = std::max<uint64_t>(
+            kPinnedZen5CacheLine,
+            align_down_zen5_cl(std::min<uint64_t>(chunk, half_mall)));
+        uint8_t* dst[2] = {nullptr, nullptr};
+        cudaStream_t streams[2] = {nullptr, nullptr};
+        cudaEvent_t events[2] = {nullptr, nullptr};
+        cudaError_t e = cudaSuccess;
+        for (int i = 0; i < 2 && e == cudaSuccess; ++i) {
+            e = cudaMalloc(&dst[i], (size_t) eff_chunk);
+            if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking);
+            if (e == cudaSuccess) e = cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming);
+        }
+        if (e != cudaSuccess) {
+            for (int i = 0; i < 2; ++i) {
+                if (events[i]) cudaEventDestroy(events[i]);
+                if (streams[i]) cudaStreamDestroy(streams[i]);
+                if (dst[i]) cudaFree(dst[i]);
+            }
+            st.seconds = -1.0;
+            return st;
+        }
+        // Warmup pass
+        int idx = 0;
+        for (uint64_t off = 0; off < bytes && e == cudaSuccess; off += eff_chunk) {
+            const uint64_t step = std::min<uint64_t>(eff_chunk, bytes - off);
+            e = cudaMemcpyAsync(dst[idx], src + off, (size_t) step, cudaMemcpyHostToDevice, streams[idx]);
+            if (e == cudaSuccess) e = cudaEventRecord(events[idx], streams[idx]);
+            idx ^= 1;
+        }
+        for (int i = 0; i < 2 && e == cudaSuccess; ++i) e = cudaStreamSynchronize(streams[i]);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < iters && e == cudaSuccess; ++it) {
+            for (uint64_t off = 0; off < bytes && e == cudaSuccess; off += eff_chunk) {
+                const uint64_t step = std::min<uint64_t>(eff_chunk, bytes - off);
+                e = cudaMemcpyAsync(dst[idx], src + off, (size_t) step, cudaMemcpyHostToDevice, streams[idx]);
+                if (e == cudaSuccess) e = cudaEventRecord(events[idx], streams[idx]);
+                idx ^= 1;
+            }
+        }
+        for (int i = 0; i < 2 && e == cudaSuccess; ++i) e = cudaStreamSynchronize(streams[i]);
+        st.seconds = (e == cudaSuccess)
+            ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
+            : -1.0;
+        for (int i = 0; i < 2; ++i) {
+            cudaEventDestroy(events[i]);
+            cudaStreamDestroy(streams[i]);
+            cudaFree(dst[i]);
+        }
         return st;
     }
     uint8_t* dst = nullptr;

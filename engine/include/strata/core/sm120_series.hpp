@@ -31,7 +31,7 @@ namespace strata {
 
 /// STRATA_SM120_PERF (read once): unset or anything but "0" = on
 inline bool sm120_series() {
-    static const bool on = [] {
+    const bool on = [] {
         const char* e = std::getenv("STRATA_SM120_PERF");
         return e == nullptr || std::atoi(e) != 0;
     }();
@@ -65,7 +65,7 @@ inline bool is_sm121(int major, int minor) { return cc_major_of(major) == 12 && 
 
 /// STRATA_SM121_PERF (read once): unset or anything but "0" = on.  The GB10 table of nv_defaults.cpp reads the same variable.
 inline bool sm121_series() {
-    static const bool on = [] {
+    const bool on = [] {
         const char* e = std::getenv("STRATA_SM121_PERF");
         return e == nullptr || std::atoi(e) != 0;
     }();

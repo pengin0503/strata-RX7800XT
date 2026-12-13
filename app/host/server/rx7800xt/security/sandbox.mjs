@@ -179,11 +179,11 @@ function resolveRealPathOnDisk(candidatePath, hop = 0) {
         }
       }
       const parent = path.dirname(current);
-      if (parent === current) break;
+      if (parent === current) return { path: null, symlinkError: false };
       trailing.push(path.basename(current));
       current = parent;
     }
-    return { path: null, symlinkError: false };
+    return { path: null, symlinkError: true };
   }
 }
 
@@ -291,7 +291,7 @@ const RED_COMMAND_RULES = Object.freeze([
   { id: 'privilege_escalation', re: /\b(?:sudo|su|runas|doas|icacls\s+[^\n]*\/grant|takeown)\b/i },
   { id: 'remote_exfil_http', re: /\b(?:curl|wget)\b[^\n;&|]*(?:\s(?:-X|--request)\s*(?:POST|PUT|DELETE|PATCH)\b|\s(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form|-T|--upload-file)\b)/i },
   { id: 'remote_exfil_ps', re: /\b(?:invoke-webrequest|iwr|invoke-restmethod|irm)\b[^\n;&|]*\s-(?:Method\s+(?:Post|Put|Delete|Patch)|Body|InFile)\b/i },
-  { id: 'command_substitution', re: /(?:\$\(|`)/ },
+  { id: 'command_substitution', re: /(?:\$\(|`|[<>]\()/ },
   { id: 'raw_dd_write', re: /\bdd\b[^\n;&|]*\bof=/i },
   { id: 'lolbin_download', re: /\b(?:certutil(?:\.exe)?\s+[^\n;&|]*-urlcache|bitsadmin(?:\.exe)?\s+[^\n;&|]*\/transfer)\b/i },
 ]);
@@ -379,7 +379,7 @@ export function classifyCommandRisk(command) {
   let highest = { risk: 'GREEN', reason: 'read_only_command', matchedRule: null };
   for (const seg of segments) {
     let segResult = null;
-    const hasOutputRedirect = /(?:^|[^0-9&])>{1,2}\s*\S/.test(seg);
+    const hasOutputRedirect = /(?:>|>>)\s*(?!&\d+(?:\s|$))\S/.test(seg);
     for (const rule of AMBER_COMMAND_RULES) {
       if (rule.re.test(seg)) {
         segResult = { risk: 'AMBER', reason: 'workspace_mutation_command', matchedRule: rule.id };

@@ -115,6 +115,11 @@ inline void finish_launch(const char* what, void* stream) {
     sync_if_needed(stream, what);
 }
 
+inline bool universal_fused_act_enabled() {
+    const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
 embedding_gather_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
                         const float* __restrict__ offsets, int64_t n, int code_bits, int code_bias,
@@ -137,11 +142,11 @@ __device__ __forceinline__ float softplus_dev(float x) {
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
 gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
-                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t h_v) {
+                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t n, int64_t h_v) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= h_v) return;
-    const int64_t h = i % h_v;
-    gate[i] = softplus_dev(alpha[i] + dt[h]) * ssm_a[h];
+    if (i >= n) return;
+    const int64_t h = (n == h_v) ? i : (i % h_v);
+    gate[i] = softplus_dev(alpha[i] + __ldg(dt + h)) * __ldg(ssm_a + h);
 }
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
@@ -232,8 +237,32 @@ silu_f4_kernel(float4* __restrict__ x, int64_t n4) {
                        (float) (vw / (1.0 + exp(-vw))));
 }
 
+/// Finite-safe FP32 fast SiLU (opt-in via STRATA_UNIVERSAL_FUSED_ACT=1): avoids 1/32-rate FP64 exp on
+/// gfx1101 and sm_86 while clamping |v| >= 88 to prevent expf overflow/NaN.
+__device__ __forceinline__ float silu_fast_safe(float v) {
+    if (!isfinite(v)) return v > 0.0f ? v : 0.0f;
+    if (v >= 88.0f) return v;
+    if (v <= -88.0f) return 0.0f;
+    return __fdividef(v, 1.0f + __expf(-v));
+}
+
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+silu_fast_kernel(float* __restrict__ x, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = silu_fast_safe(x[i]);
+}
+
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+silu_fast_f4_kernel(float4* __restrict__ x, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = x[i];
+    x[i] = make_float4(silu_fast_safe(v.x), silu_fast_safe(v.y), silu_fast_safe(v.z), silu_fast_safe(v.w));
+}
+
 /// One Wave32 warp per row, reduced through shuffles (no shared memory, no block barrier).
-/// Guards against zero-norm division and NaN/Inf sums while remaining bit-exact on valid inputs (dKLD=0).
+/// Caches rows up to 256 floats (8 VGPRs/lane) in registers to halve global VRAM reads while staying
+/// 100% bit-exact with the two-pass loop (dKLD=0). Guards against zero-norm division and NaN/Inf sums.
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
 rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t rows,
                          int64_t cols, float eps) {
@@ -241,8 +270,24 @@ rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int
     const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     if (row >= rows) return;
     float* r = x + row * cols;
+    constexpr int kRegCap = 8;  // 8 * 32 = 256 floats/row (covers attn_q/k 256, indexer 128)
+    float reg[kRegCap];
     float acc = 0.0f;
-    for (int64_t c = lane; c < cols; c += kWarpSize) acc += r[c] * r[c];
+    const bool cached = (cols <= (int64_t) (kRegCap * kWarpSize));
+    if (cached) {
+#pragma unroll
+        for (int k = 0; k < kRegCap; ++k) {
+            const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
+            const float v = (c < cols) ? r[c] : 0.0f;
+            reg[k] = v;
+            acc += v * v;
+        }
+    } else {
+        for (int64_t c = lane; c < cols; c += kWarpSize) {
+            const float v = r[c];
+            acc += v * v;
+        }
+    }
     acc = wave32_sum(acc);
 #if STRATA_EW_DPP_WAVE32
     const float mean_sq = acc / (float) cols + (eps > 0.0f ? eps : 0.0f);
@@ -255,7 +300,56 @@ rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int
     }
     inv = __shfl_sync(kWarpFullMask, inv, 0);
 #endif
-    for (int64_t c = lane; c < cols; c += kWarpSize) r[c] = (w ? r[c] * __ldg(w + c) : r[c]) * inv;
+    if (cached) {
+#pragma unroll
+        for (int k = 0; k < kRegCap; ++k) {
+            const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
+            if (c < cols) r[c] = (w ? reg[k] * __ldg(w + c) : reg[k]) * inv;
+        }
+    } else {
+        for (int64_t c = lane; c < cols; c += kWarpSize) r[c] = (w ? r[c] * __ldg(w + c) : r[c]) * inv;
+    }
+}
+
+/// Opt-in 128-bit float4 vectorized RMSNorm for wide rows (cols > 256, 16-byte aligned) under
+/// STRATA_UNIVERSAL_FUSED_ACT=1: 4x fewer global load/store instructions on gfx1101 and sm_86.
+__global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
+rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w, int64_t rows,
+                            int64_t cols4, float eps) {
+    const int lane = (int) (threadIdx.x & (kWarpSize - 1));
+    const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    float4* r = x + row * cols4;
+    float acc = 0.0f;
+    for (int64_t c = lane; c < cols4; c += kWarpSize) {
+        const float4 v = r[c];
+        acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    acc = wave32_sum(acc);
+    const float cols_f = (float) (cols4 << 2);
+#if STRATA_EW_DPP_WAVE32
+    const float mean_sq = acc / cols_f + (eps > 0.0f ? eps : 0.0f);
+    const float inv = (mean_sq > 0.0f && isfinite(mean_sq)) ? rsqrtf(mean_sq) : 0.0f;
+#else
+    float inv = 0.0f;
+    if (lane == 0) {
+        const float mean_sq = acc / cols_f + (eps > 0.0f ? eps : 0.0f);
+        inv = (mean_sq > 0.0f && isfinite(mean_sq)) ? rsqrtf(mean_sq) : 0.0f;
+    }
+    inv = __shfl_sync(kWarpFullMask, inv, 0);
+#endif
+    if (w != nullptr) {
+        for (int64_t c = lane; c < cols4; c += kWarpSize) {
+            const float4 v = r[c];
+            const float4 wc = __ldg(w + c);
+            r[c] = make_float4((v.x * wc.x) * inv, (v.y * wc.y) * inv, (v.z * wc.z) * inv, (v.w * wc.w) * inv);
+        }
+    } else {
+        for (int64_t c = lane; c < cols4; c += kWarpSize) {
+            const float4 v = r[c];
+            r[c] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+        }
+    }
 }
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
@@ -281,7 +375,7 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
               int64_t h_v, void* stream) {
     if (n_tokens <= 0 || h_v <= 0) return;
     const int64_t n = n_tokens * h_v;
-    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, h_v);
+    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, n, h_v);
     finish_launch("gdn_gate", stream);
 }
 
@@ -331,11 +425,20 @@ void f32_to_bf16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
 
 void silu_inplace(float* x, int64_t n, void* stream) {
     if (n <= 0) return;
+    const bool fast_act = universal_fused_act_enabled();
     if (is_aligned_f4(x, x, n)) {
         const int64_t n4 = n >> 2;
-        silu_f4_kernel<<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4);
+        if (fast_act) {
+            silu_fast_f4_kernel<<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4);
+        } else {
+            silu_f4_kernel<<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4);
+        }
     } else {
-        silu_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n);
+        if (fast_act) {
+            silu_fast_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n);
+        } else {
+            silu_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n);
+        }
     }
     finish_launch("silu_inplace", stream);
 }
@@ -598,7 +701,13 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     if (rows <= 0 || cols <= 0) return;
     constexpr unsigned warps_per_block = 4;
     const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
-    rms_norm_weighted_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(x, w, rows, cols, eps);
+    if (cols > 256 && universal_fused_act_enabled() && is_aligned_f4(x, w ? w : x, cols)) {
+        rms_norm_weighted_f4_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
+            (float4*) x, (const float4*) w, rows, cols >> 2, eps);
+    } else {
+        rms_norm_weighted_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
+            x, w, rows, cols, eps);
+    }
     finish_launch("rms_norm_weighted", stream);
 }
 

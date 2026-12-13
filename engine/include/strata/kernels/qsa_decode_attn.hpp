@@ -16,6 +16,7 @@
 #pragma once
 
 #include "strata/kernels/kv_fp8.hpp"
+#include "strata/kernels/kv_mall_hint.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include <cstdint>
@@ -32,7 +33,7 @@ struct QsaAttnPools {
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
     bool fp8 = kv_fp8_enabled();        ///< codes in k_q / v_q are E4M3 (`kv_fp8.hpp`), not int8
 #endif
 };

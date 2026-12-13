@@ -566,9 +566,16 @@ private:
             tensors_.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment"))
-            if (a->u) align = a->u;
+        if (const MetaValue* a = get("general.alignment")) {
+            if (a->u != 0) {
+                if ((a->u & (a->u - 1)) != 0 || a->u > (1ULL << 30))
+                    throw std::runtime_error("GGUF: invalid general.alignment");
+                align = a->u;
+            }
+        }
         alignment_ = align;
+        if (c.pos() > (std::numeric_limits<uint64_t>::max)() - (align - 1))
+            throw std::runtime_error("GGUF: data_start alignment overflow");
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) {
             // A file with tensors needs its data section.  One without (a split model's metadata-only first

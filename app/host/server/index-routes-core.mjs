@@ -149,6 +149,7 @@ export function createCoreApiRoutes(ctx) {
         'content-type': 'text/html; charset=utf-8',
         'content-length': htmlBuf.byteLength,
         'cache-control': 'no-store',
+        'content-security-policy': "sandbox allow-scripts allow-forms; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
         'cross-origin-opener-policy': 'same-origin',
         'referrer-policy': 'no-referrer',
       });

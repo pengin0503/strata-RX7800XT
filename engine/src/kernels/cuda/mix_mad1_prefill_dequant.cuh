@@ -3,6 +3,10 @@
 // router top-k, GPU router plan, BM64 template split, and LoRA prefill kernels.
 // Included exclusively by mix_mad1_gfx1101.cu at file scope.
 
+#include "strata/core/hipblaslt_algo_cache.hpp"
+
+#include <atomic>
+
 namespace strata::kernels {
 
 // ============================================================================
@@ -36,6 +40,7 @@ mix_scatter_add_weighted_kernel(
     if (d >= dim) return;
     const int tok = tok_idx[row_in];
     const float w = weights[row_in];
+    if (tok < 0 || w == 0.0f) return;
     atomicAdd(&dst[static_cast<size_t>(tok) * dim + d], w * src[static_cast<size_t>(row_in) * dim + d]);
 }
 
@@ -429,6 +434,9 @@ static bool try_hipblaslt_f16_gemm_to_f32(
     float* d_y_f32,
     int M, int N, int K,
     hipStream_t s) {
+    if (M <= 0 || N <= 0 || K <= 0 || !d_x_f16 || !d_w_f16 || !d_y_f32) return false;
+    if (static_cast<size_t>(N) > (SIZE_MAX / sizeof(uint16_t)) / static_cast<size_t>(M)) return false;
+
     struct ShapeKey {
         int M;
         int N;
@@ -453,12 +461,16 @@ static bool try_hipblaslt_f16_gemm_to_f32(
         size_t ws_bytes = 32u * 1024u * 1024u;
         uint16_t* tmp_f16 = nullptr;
         size_t tmp_elems = 0;
+        hipStream_t last_stream = nullptr;
+        hipEvent_t last_evt = nullptr;
+        bool has_last_evt = false;
         bool ok = false;
         struct CachedPlan {
             hipblasLtMatrixLayout_t layA = nullptr;
             hipblasLtMatrixLayout_t layB = nullptr;
             hipblasLtMatrixLayout_t layC = nullptr;
             hipblasLtMatmulAlgo_t algo{};
+            int cached_m = 0;
             bool valid = false;
             void destroy_layouts() noexcept {
                 if (layA) { (void)hipblasLtMatrixLayoutDestroy(layA); layA = nullptr; }
@@ -467,6 +479,7 @@ static bool try_hipblaslt_f16_gemm_to_f32(
             }
         };
         std::unordered_map<ShapeKey, CachedPlan, ShapeKeyHash> cache;
+        strata::core::HipblasLtAlgoCache<CachedPlan> lru_cache;
         LtState() {
             if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) {
                 handle = nullptr;
@@ -489,15 +502,28 @@ static bool try_hipblaslt_f16_gemm_to_f32(
                 handle = nullptr;
                 return;
             }
+            if (hipMalloc(&ws, ws_bytes) != hipSuccess) {
+                (void)hipGetLastError();
+                ws = nullptr;
+                ws_bytes = 0;
+            }
             (void)hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-            if (hipMalloc(&ws, ws_bytes) != hipSuccess) { ws = nullptr; ws_bytes = 0; }
+            if (hipEventCreateWithFlags(&last_evt, hipEventDisableTiming) != hipSuccess) {
+                (void)hipGetLastError();
+                last_evt = nullptr;
+            }
             ok = true;
         }
         ~LtState() {
+            if (has_last_evt && last_evt) { (void)hipEventSynchronize(last_evt); }
+            lru_cache.clear([](const strata::core::HipblasLtShapeKey&, CachedPlan& p) {
+                p.destroy_layouts();
+            });
             for (auto& kv : cache) {
                 kv.second.destroy_layouts();
             }
             cache.clear();
+            if (last_evt) { (void)hipEventDestroy(last_evt); last_evt = nullptr; }
             if (pref) { (void)hipblasLtMatmulPreferenceDestroy(pref); pref = nullptr; }
             if (desc) { (void)hipblasLtMatmulDescDestroy(desc); desc = nullptr; }
             if (handle) { (void)hipblasLtDestroy(handle); handle = nullptr; }
@@ -515,22 +541,31 @@ static bool try_hipblaslt_f16_gemm_to_f32(
         (hipStreamIsCapturing(s, &cap_status) == hipSuccess) &&
         (cap_status != hipStreamCaptureStatusNone);
 
+    if (st.has_last_evt && st.last_evt && st.last_stream != s) {
+        if (capturing) return false;
+        (void)hipStreamWaitEvent(s, st.last_evt, 0);
+    }
+
     const size_t mn = static_cast<size_t>(M) * static_cast<size_t>(N);
     if (mn > st.tmp_elems) {
         if (capturing) return false;
         if (st.tmp_f16) {
+            if (st.has_last_evt && st.last_evt) {
+                (void)hipEventSynchronize(st.last_evt);
+            }
             (void)hipStreamSynchronize(s);
             (void)hipFree(st.tmp_f16);
         }
         st.tmp_f16 = nullptr;
         st.tmp_elems = 0;
-        if (hipMalloc(&st.tmp_f16, mn * sizeof(uint16_t)) != hipSuccess) return false;
+        if (hipMalloc(&st.tmp_f16, mn * sizeof(uint16_t)) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
         st.tmp_elems = mn;
     }
 
-    const ShapeKey key{M, N, K};
-    auto& plan = st.cache[key];
-    if (!plan.valid) {
+    auto build_plan = [&](LtState::CachedPlan& plan) -> bool {
         if (hipblasLtMatrixLayoutCreate(&plan.layA, HIP_R_16F, K, N, K) != HIPBLAS_STATUS_SUCCESS ||
             hipblasLtMatrixLayoutCreate(&plan.layB, HIP_R_16F, K, M, K) != HIPBLAS_STATUS_SUCCESS ||
             hipblasLtMatrixLayoutCreate(&plan.layC, HIP_R_16F, N, M, N) != HIPBLAS_STATUS_SUCCESS) {
@@ -593,19 +628,125 @@ static bool try_hipblaslt_f16_gemm_to_f32(
             if (found_idx >= 0) best_idx = found_idx;
         }
         plan.algo = heur[best_idx].algo;
+        plan.cached_m = M;
         plan.valid = true;
-    }
+        return true;
+    };
+
     const float alpha = 1.0f, beta = 0.0f;
-    if (hipblasLtMatmul(st.handle, st.desc, &alpha,
-                        d_w_f16, plan.layA, d_x_f16, plan.layB,
-                        &beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
-                        &plan.algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
-        plan.valid = false;
-        plan.destroy_layouts();
-        return false;
+
+    // Quantization-agnostic & model-agnostic bounded LRU shape-keyed cache
+    // (M_bucket, N, K, dtype, transA, transB), guarded by dynamic STRATA_HIPBLASLT_ALGO_CACHE (default OFF).
+    if (strata::core::hipblaslt_algo_cache_enabled()) {
+        auto evict_plan = [&](const strata::core::HipblasLtShapeKey&, LtState::CachedPlan& p) {
+            if (!capturing && st.has_last_evt && st.last_evt) {
+                (void)hipEventSynchronize(st.last_evt);
+            }
+            p.destroy_layouts();
+        };
+        if (!capturing) {
+            st.lru_cache.set_capacity(strata::core::hipblaslt_algo_cache_capacity(), evict_plan);
+        }
+        const strata::core::HipblasLtShapeKey lru_key = strata::core::make_hipblaslt_shape_key(
+            M, N, K,
+            strata::core::HipblasLtDtype::FP16,
+            strata::core::HipblasLtTranspose::OpT,
+            strata::core::HipblasLtTranspose::OpN);
+
+        bool matmul_ok = false;
+        bool exact_m_hit = false;
+        const bool hit = st.lru_cache.with_hit(lru_key, [&](LtState::CachedPlan& plan) {
+            if (!plan.valid || !plan.layA) return;
+            if (plan.cached_m == M && plan.layB && plan.layC) {
+                exact_m_hit = true;
+                matmul_ok = (hipblasLtMatmul(
+                    st.handle, st.desc, &alpha,
+                    d_w_f16, plan.layA, d_x_f16, plan.layB,
+                    &beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
+                    &plan.algo, st.ws, st.ws_bytes, s) == HIPBLAS_STATUS_SUCCESS);
+            } else {
+                // Bucket hit for a different exact M: reuse cached layA and heuristic algo
+                // with lightweight per-call layB/layC descriptors.
+                hipblasLtMatrixLayout_t layB_dyn = nullptr;
+                hipblasLtMatrixLayout_t layC_dyn = nullptr;
+                if (hipblasLtMatrixLayoutCreate(&layB_dyn, HIP_R_16F, K, M, K) == HIPBLAS_STATUS_SUCCESS &&
+                    hipblasLtMatrixLayoutCreate(&layC_dyn, HIP_R_16F, N, M, N) == HIPBLAS_STATUS_SUCCESS) {
+                    matmul_ok = (hipblasLtMatmul(
+                        st.handle, st.desc, &alpha,
+                        d_w_f16, plan.layA, d_x_f16, layB_dyn,
+                        &beta, st.tmp_f16, layC_dyn, st.tmp_f16, layC_dyn,
+                        &plan.algo, st.ws, st.ws_bytes, s) == HIPBLAS_STATUS_SUCCESS);
+                }
+                if (layB_dyn) (void)hipblasLtMatrixLayoutDestroy(layB_dyn);
+                if (layC_dyn) (void)hipblasLtMatrixLayoutDestroy(layC_dyn);
+            }
+        });
+        if (hit) {
+            if (!matmul_ok) {
+                if (exact_m_hit && !capturing) {
+                    (void)st.lru_cache.erase(lru_key, evict_plan);
+                }
+                (void)hipGetLastError();
+                return false;
+            }
+        } else {
+            if (capturing) return false;
+            LtState::CachedPlan fresh{};
+            if (!build_plan(fresh)) {
+                (void)hipGetLastError();
+                return false;
+            }
+            if (hipblasLtMatmul(
+                    st.handle, st.desc, &alpha,
+                    d_w_f16, fresh.layA, d_x_f16, fresh.layB,
+                    &beta, st.tmp_f16, fresh.layC, st.tmp_f16, fresh.layC,
+                    &fresh.algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
+                fresh.destroy_layouts();
+                (void)hipGetLastError();
+                return false;
+            }
+            st.lru_cache.put(lru_key, fresh, evict_plan);
+        }
+    } else {
+        const ShapeKey key{M, N, K};
+        auto it = st.cache.find(key);
+        if (it == st.cache.end() || !it->second.valid) {
+            if (capturing) return false;
+            LtState::CachedPlan fresh{};
+            if (!build_plan(fresh)) {
+                if (it != st.cache.end()) {
+                    it->second.destroy_layouts();
+                    st.cache.erase(it);
+                }
+                (void)hipGetLastError();
+                return false;
+            }
+            if (it != st.cache.end()) {
+                it->second.destroy_layouts();
+                it->second = fresh;
+            } else {
+                it = st.cache.emplace(key, fresh).first;
+            }
+        }
+        auto& plan = it->second;
+        if (hipblasLtMatmul(st.handle, st.desc, &alpha,
+                            d_w_f16, plan.layA, d_x_f16, plan.layB,
+                            &beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
+                            &plan.algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
+            plan.valid = false;
+            plan.destroy_layouts();
+            st.cache.erase(it);
+            (void)hipGetLastError();
+            return false;
+        }
     }
+
     const unsigned blocks = static_cast<unsigned>((mn + 2047u) / 2048u);
     hipLaunchKernelGGL(mix_f16_to_f32_from_tail_kernel, dim3(blocks), dim3(256), 0, s, st.tmp_f16, d_y_f32, mn);
+    if (!capturing && st.last_evt && hipEventRecord(st.last_evt, s) == hipSuccess) {
+        st.last_stream = s;
+        st.has_last_evt = true;
+    }
     return true;
 }
 
@@ -911,11 +1052,11 @@ mix_f16_wmma_gemm_64x32_v2_kernel(
     const bool vn0 = (gn0 < N);
 
     *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) =
-        vm0 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vm0 ? mix_wmma_load_u4_checked(X, gm0, K, ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) =
-        vm1 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vm1 ? mix_wmma_load_u4_checked(X, gm1, K, ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) =
-        vn0 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+        vn0 ? mix_wmma_load_u4_checked(W, gn0, K, ld_col) : make_uint4(0, 0, 0, 0);
     mix_lds_barrier();
 
     for (int k0 = 0; k0 < K; k0 += BK) {
@@ -923,9 +1064,9 @@ mix_f16_wmma_gemm_64x32_v2_kernel(
         uint4 nx0 = make_uint4(0, 0, 0, 0), nx1 = make_uint4(0, 0, 0, 0);
         uint4 nw0 = make_uint4(0, 0, 0, 0);
         if (kn < K) {
-            if (vm0) nx0 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + kn + ld_col);
-            if (vm1) nx1 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + kn + ld_col);
-            if (vn0) nw0 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + kn + ld_col);
+            if (vm0) nx0 = mix_wmma_load_u4_checked(X, gm0, K, kn + ld_col);
+            if (vm1) nx1 = mix_wmma_load_u4_checked(X, gm1, K, kn + ld_col);
+            if (vn0) nw0 = mix_wmma_load_u4_checked(W, gn0, K, kn + ld_col);
         }
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
@@ -976,12 +1117,20 @@ mix_hc_norm_f32_f16_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const size_t base = (static_cast<size_t>(blockIdx.x) * hc + blockIdx.y) * D;
-    const float4* h4 = reinterpret_cast<const float4*>(h + base);
-    const float4* w4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(blockIdx.y) * D);
-    float4* hn4 = reinterpret_cast<float4*>(hn_f32 + base);
-    uint2* h16_4 = reinterpret_cast<uint2*>(hn_f16 + base);
+    const float* hp = h + base;
+    const float* wp = w + static_cast<size_t>(blockIdx.y) * D;
+    float* hnp = hn_f32 + base;
+    uint16_t* h16p = hn_f16 + base;
+    const bool vec_aligned =
+        (((reinterpret_cast<uintptr_t>(hp) | reinterpret_cast<uintptr_t>(wp) |
+           reinterpret_cast<uintptr_t>(hnp)) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(h16p) & 7u) == 0u);
+    const float4* h4 = reinterpret_cast<const float4*>(hp);
+    const float4* w4 = reinterpret_cast<const float4*>(wp);
+    float4* hn4 = reinterpret_cast<float4*>(hnp);
+    uint2* h16_4 = reinterpret_cast<uint2*>(h16p);
 
-    if (D == 2048) {
+    if (vec_aligned && D == 2048) {
         const float4 v0 = h4[tid];
         const float4 v1 = h4[tid + 256];
         float ss = v0.x * v0.x;
@@ -1015,7 +1164,8 @@ mix_hc_norm_f32_f16_kernel(
         return;
     }
 
-    const int d4 = D >> 2;
+    const int d4 = vec_aligned ? (D >> 2) : 0;
+    const int tail_start = d4 << 2;
     float ss = 0.0f;
     for (int i = tid; i < d4; i += 256) {
         const float4 v = h4[i];
@@ -1023,6 +1173,10 @@ mix_hc_norm_f32_f16_kernel(
         ss = fmaf(v.y, v.y, ss);
         ss = fmaf(v.z, v.z, ss);
         ss = fmaf(v.w, v.w, ss);
+    }
+    for (int i = tail_start + tid; i < D; i += 256) {
+        const float v = hp[i];
+        ss = fmaf(v, v, ss);
     }
     ss = wave32_sum_dpp(ss);
     if (lane == 0) sh[warp] = ss;
@@ -1041,6 +1195,14 @@ mix_hc_norm_f32_f16_kernel(
                                      v.z * r * (1.0f + wv.z), v.w * r * (1.0f + wv.w));
         hn4[i] = o;
         h16_4[i] = make_uint2(f32x2_to_f16x2(o.x, o.y), f32x2_to_f16x2(o.z, o.w));
+    }
+    for (int i = tail_start + tid; i < D; i += 256) {
+        const float o = hp[i] * r * (1.0f + wp[i]);
+        hnp[i] = o;
+        const __half oh = __float2half_rn(o);
+        uint16_t u;
+        __builtin_memcpy(&u, &oh, sizeof(uint16_t));
+        h16p[i] = u;
     }
 }
 
@@ -1180,6 +1342,24 @@ void mix_f32_to_f16_f32(const float* d_in, uint16_t* d_out, int n, void* stream)
         d_in, d_out, n);
 }
 
+namespace {
+inline int mix_active_gpu_cu_count() noexcept {
+    static std::atomic<int> cached_cus[64]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        return 60;
+    }
+    int cus = cached_cus[dev].load(std::memory_order_relaxed);
+    if (cus > 0) return cus;
+    int queried = 0;
+    if (hipDeviceGetAttribute(&queried, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && queried > 0) {
+        cached_cus[dev].store(queried, std::memory_order_relaxed);
+        return queried;
+    }
+    return 60;
+}
+}  // namespace
+
 void mix_f16_wmma_gemm_f32(
     const uint16_t* d_x_f16,
     const uint16_t* d_w_f16,
@@ -1190,10 +1370,12 @@ void mix_f16_wmma_gemm_f32(
     void* stream) {
     if (M <= 0 || N <= 0 || K <= 0 || !d_x_f16 || !d_w_f16 || !d_y_f32) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    if (env_mix_wmma_64x32() && (N & 31) == 0 && (K & 31) == 0) {
+    if (env_mix_wmma_64x32()) {
         const int wg_128 = ((N + 127) / 128) * ((M + 127) / 128);
-        // Dispatch 64x32 v4 tile whenever 128x128 underfills 60 CUs or hits the 61..95 WG Tail Effect band
-        if (M < 128 || N < 128 || wg_128 < 96) {
+        // Model- and GPU-agnostic tail-effect threshold: 1.6x active CU count (96 on 60-CU gfx1101).
+        const int cu_count = mix_active_gpu_cu_count();
+        const int tail_wg_thresh = (cu_count * 8 + 4) / 5;
+        if (M < 128 || N < 128 || wg_128 < tail_wg_thresh) {
             const dim3 grid(static_cast<unsigned>((N + 31) / 32), static_cast<unsigned>((M + 63) / 64));
             hipLaunchKernelGGL(
                 mix_f16_wmma_gemm_64x32_v2_kernel,

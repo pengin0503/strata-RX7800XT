@@ -873,6 +873,56 @@ def estimate_roofline(
 # ---------------------------------------------------------------------------
 # Core Model-Agnostic Auto-Packer
 # ---------------------------------------------------------------------------
+def estimate_quant_bpw(quant: str) -> float:
+    """Quantization-agnostic bits-per-weight estimator for arbitrary GGUF/MIX/custom quant names."""
+    q = quant.strip().upper()
+    import re as _re
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*BPW", q)
+    if m:
+        return max(1.0, min(32.0, float(m.group(1))))
+    table = (
+        ("BF16", 16.0), ("F16", 16.0), ("FP16", 16.0), ("F32", 32.0), ("FP32", 32.0),
+        ("FP8", 8.5), ("Q8_0", 8.5), ("Q8_K", 8.5), ("INT8", 8.5),
+        ("Q6_K", 6.56), ("Q5_K_M", 5.68), ("Q5_K_S", 5.54), ("Q5_K", 5.60), ("Q5_0", 5.50),
+        ("MXFP4", 4.25), ("NVFP4", 4.25), ("Q4_K_M", 4.85), ("Q4_K_S", 4.58), ("Q4_K", 4.70),
+        ("Q4_0", 4.50), ("IQ4_NL", 4.50), ("IQ4_XS", 4.25),
+        ("Q3_K_L", 4.27), ("Q3_K_M", 3.91), ("Q3_K_S", 3.50), ("Q3_K", 3.80),
+        ("IQ3_M", 3.66), ("IQ3_S", 3.44), ("IQ3_XS", 3.30), ("IQ3_XXS", 3.06),
+        ("Q2_K", 3.00), ("IQ2_M", 2.70), ("IQ2_S", 2.50), ("IQ2_XS", 2.31), ("IQ2_XXS", 2.06),
+        ("TQ2_0", 2.06), ("IQ1_M", 1.75), ("IQ1_S", 1.56), ("TQ1_0", 1.69),
+    )
+    for token, bpw in table:
+        if token in q:
+            return bpw
+    return 4.75
+
+
+def _resolve_quant_variant(spec: ModelArchSpec, quant: str) -> QuantVariant:
+    if quant in spec.quants:
+        return spec.quants[quant]
+    if not quant or not quant.strip():
+        raise ValueError(f"Empty quant name for {spec.key}")
+    bpw = estimate_quant_bpw(quant)
+    ref = next(iter(spec.quants.values())) if spec.quants else None
+    if ref is not None and ref.eff_bpw > 0.0:
+        scale = bpw / ref.eff_bpw
+        weights_gib = round(ref.weights_gib * scale, 3)
+        trunk_gib = round(ref.trunk_gib * scale, 3)
+    else:
+        weights_gib = round((getattr(spec, "total_params_b", 7.0) * bpw) / 8.0, 3)
+        trunk_gib = weights_gib
+    q_up = quant.upper()
+    return QuantVariant(
+        name=quant,
+        weights_gib=weights_gib,
+        eff_bpw=bpw,
+        trunk_gib=trunk_gib,
+        quality_score=92.0,
+        is_iq2_or_sub3=("IQ2" in q_up or bpw < 3.0),
+        is_fp8=("FP8" in q_up),
+    )
+
+
 def pack_model(
     spec: ModelArchSpec,
     quant: str,
@@ -890,7 +940,7 @@ def pack_model(
     strict_kld_gate: bool = False,
 ) -> PackVerdict:
     """Pack any dense or MoE model into RX 7800 XT VRAM (<=14.50 GiB) + RAM (<=25.50 GiB)."""
-    if quant not in spec.quants:
+    if not isinstance(quant, str) or not quant.strip():
         raise ValueError(f"Unknown quant {quant!r} for {spec.key}. Available: {sorted(spec.quants)}")
     if ctx_tokens <= 0:
         raise ValueError(f"ctx_tokens must be > 0, got {ctx_tokens}")
@@ -903,7 +953,7 @@ def pack_model(
 
     kv_key = normalize_kv_format(kv_format)
     kv_spec = KV_FORMATS[kv_key]
-    qspec = spec.quants[quant]
+    qspec = _resolve_quant_variant(spec, quant)
 
     violations: list[str] = []
     warnings: list[str] = []

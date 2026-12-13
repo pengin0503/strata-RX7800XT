@@ -195,7 +195,7 @@ build_strata_linux() {
 
   [[ ${DO_REBUILD} -eq 1 && -d "${BUILD_DIR}" ]] && rm -rf "${BUILD_DIR}"
   export PATH="${ROCM_PATH}/bin:${ROCM_PATH}/lib/llvm/bin:${PATH}"
-  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   cmake "${cmake_args[@]}"
   cmake --build "${BUILD_DIR}" --target strata -j "${BUILD_JOBS}"
   [[ -x "${BUILD_DIR}/strata" ]] && STRATA_BIN="${BUILD_DIR}/strata"
@@ -207,7 +207,7 @@ apply_base_env() {
   export HIP_VISIBLE_DEVICES="0"
   export STRATA_HIP_SAFE_CAP_MIB="${HIP_SAFE_CAP_MIB}"
   export STRATA_PREFILL_CPU_SHARE="0"
-  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   export STRATA_WMMA_SPLITK_HINTS="1"
   export STRATA_IQ3S_MT1="1"
   export STRATA_PF_KQ_OCC="1"

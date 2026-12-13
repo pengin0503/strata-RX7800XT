@@ -97,10 +97,9 @@ if(STRATA_HOST_ZEN5)
         "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:-Xcompiler=${_zflag}>")
     endforeach()
     # Use SHELL: so CMake never deduplicates -Xarch_host and leaks host flags into AMDGPU device codegen.
-    add_compile_options(
-      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -march=znver5>"
-      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -mtune=znver5>"
-      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -mprefer-vector-width=512>")
+    foreach(_zflag IN LISTS _strata_zen5_cc_flags)
+      add_compile_options("$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host ${_zflag}>")
+    endforeach()
     message(STATUS "Strata: Zen 5 host codegen enabled (${_strata_zen5_desc})")
   endif()
 endif()

@@ -19,8 +19,14 @@ namespace strata::core {
 inline constexpr const char* kZeroCopyMoeMailboxEnvVar = "STRATA_ZERO_COPY_MOE_MAILBOX";
 inline constexpr std::size_t kMailboxCacheLineBytes = strata::common::kZen5CacheLineBytes;
 inline constexpr std::size_t kQwen4HiddenDim = 2048;
+#ifndef STRATA_CORE_KQWEN4_TOPK_DEFINED
+#define STRATA_CORE_KQWEN4_TOPK_DEFINED
 inline constexpr std::size_t kQwen4TopK = 8;
+#endif
+#ifndef STRATA_CORE_KQWEN4_NUM_LAYERS_DEFINED
+#define STRATA_CORE_KQWEN4_NUM_LAYERS_DEFINED
 inline constexpr uint32_t kQwen4NumLayers = 40;
+#endif
 
 using strata::common::Zen5CorePinningPlan;
 using strata::common::make_ryzen7_9700x_pinning_plan;

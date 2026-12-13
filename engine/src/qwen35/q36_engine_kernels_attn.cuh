@@ -418,11 +418,11 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep_q8(const float* qg, c
         const size_t sl = (size_t) kh * ctx + pos;
         const float vv = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
         float sk = block_max(fabsf(v), sh);
-        sk = sk > 0.f ? sk / 127.f : 1.f;
+        sk = (sk > 1e-30f && isfinite(sk)) ? sk / 127.f : 1.f;
         if (i < HD) kc[idx] = (int8_t) __float2int_rn(v / sk);
         if (i == 0) ksc[sl] = sk;
         float sv = block_max(fabsf(vv), sh);
-        sv = sv > 0.f ? sv / 127.f : 1.f;
+        sv = (sv > 1e-30f && isfinite(sv)) ? sv / 127.f : 1.f;
         if (i < HD) vc[idx] = (int8_t) __float2int_rn(vv / sv);
         if (i == 0) vsc[sl] = sv;
     }
@@ -483,14 +483,14 @@ __global__ void __launch_bounds__(kThreads, 2) k_attn_prep_q4(const float* qg, c
         const size_t base = (size_t) kh * ctx + pos;
         float amk = fabsf(v);
         amk = q36_warp_max_f32(amk);
-        const float sk = amk > 0.f ? amk / 7.f : 1.f;
+        const float sk = (amk > 1e-6f && isfinite(amk)) ? amk / 7.f : 1.f;
         const int qk = max(-8, min(7, __float2int_rn(v / sk)));
         const int qkp = q36_warp_pair_hi_i32(qk);
         if (i < HD && (lane & 1) == 0) kc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qk & 0xF) | ((qkp & 0xF) << 4));
         if (i < HD && lane == 0) ksc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sk);
         float amv = fabsf(vv);
         amv = q36_warp_max_f32(amv);
-        const float sv = amv > 0.f ? amv / 7.f : 1.f;
+        const float sv = (amv > 1e-6f && isfinite(amv)) ? amv / 7.f : 1.f;
         const int qv = max(-8, min(7, __float2int_rn(vv / sv)));
         const int qvp = q36_warp_pair_hi_i32(qv);
         if (i < HD && (lane & 1) == 0) vc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qv & 0xF) | ((qvp & 0xF) << 4));

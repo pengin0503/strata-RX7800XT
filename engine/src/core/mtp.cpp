@@ -145,7 +145,12 @@ struct Bump {
 bool mapped(size_t bytes, void** h, void** d) {
     if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {
+        (void) cudaFreeHost(*h);
+        *h = nullptr;
+        return false;
+    }
+    return true;
 }
 
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }

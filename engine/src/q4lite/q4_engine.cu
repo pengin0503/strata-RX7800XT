@@ -236,10 +236,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     Impl& I = *p_;
     I.V = c.V;
     I.ple = ple;
-    if (!cu_ok(cudaStreamCreateWithFlags(&I.s, cudaStreamNonBlocking), "stream", err)) return false;
+    auto fail_init = [&]() { destroy(); return false; };
+    if (!cu_ok(cudaStreamCreateWithFlags(&I.s, cudaStreamNonBlocking), "stream", err)) return fail_init();
     if (!cu_ok(cudaStreamCreateWithFlags(&I.s2, cudaStreamNonBlocking), "stream 2", err) || !cu_ok(cudaEventCreateWithFlags(&I.ev_fork, cudaEventDisableTiming), "event", err) ||
         !cu_ok(cudaEventCreateWithFlags(&I.ev_join, cudaEventDisableTiming), "event", err))
-        return false;
+        return fail_init();
     const size_t M = opt.max_tokens, D = c.D, HD = c.hcD();
     bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) && dalloc(&I.u, M * HD, "u", err) &&
               dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
@@ -248,14 +249,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err) &&
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(opt.logits_rows) * D, "xlast", err) &&
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
-    if (!ok) return false;
+    if (!ok) return fail_init();
     if (model.h_embed) {
         I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
         std::vector<int> iota(M);
         for (size_t i = 0; i < M; ++i) iota[i] = static_cast<int>(i);
         ok = cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embrows), M * I.embrow_bytes), "embed rows", err) && cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_embstage), M * I.embrow_bytes), "embed stage", err) &&
              dalloc(&I.d_iota, M, "iota", err) && cu_ok(cudaMemcpy(I.d_iota, iota.data(), M * sizeof(int), cudaMemcpyHostToDevice), "iota H2D", err);
-        if (!ok) return false;
+        if (!ok) return fail_init();
     }
     bool has_ple = false;
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
@@ -273,19 +274,19 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
              dalloc(&I.ple_val, M * D, "ple_val", err) && dalloc(&I.ple_gv, M * HD, "ple_gv", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
              dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
              dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
-        if (!ok) return false;
+        if (!ok) return fail_init();
         I.ple_host.resize(M * pe);
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
-    if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
-    if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
-    if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
-    if (!cu_ok(cudaMemsetAsync(I.moe.ctr, 0, 32 * sizeof(int), I.s), "moe ctr memset", err)) return false;
-    if (!dalloc(&I.rctr, 32, "router ctr", err)) return false;
-    if (!cu_ok(cudaMemsetAsync(I.rctr, 0, 32 * sizeof(unsigned int), I.s), "router ctr memset", err)) return false;
-    if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
+    if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return fail_init();
+    if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return fail_init(); }
+    if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return fail_init();
+    if (!cu_ok(cudaMemsetAsync(I.moe.ctr, 0, 32 * sizeof(int), I.s), "moe ctr memset", err)) return fail_init();
+    if (!dalloc(&I.rctr, 32, "router ctr", err)) return fail_init();
+    if (!cu_ok(cudaMemsetAsync(I.rctr, 0, 32 * sizeof(unsigned int), I.s), "router ctr memset", err)) return fail_init();
+    if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return fail_init(); }
     if (const char* gm = std::getenv("STRATA_Q4_D_GRP")) opt.moe_tc_min_n = std::atoi(gm);   // routed experts of windows with at least this many tokens: the grouped kernels (each selected expert read once for all its tokens); default 16
     if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 64);
     if (opt.moe_tc_mode < 0) opt.moe_tc_mode = env_int("STRATA_Q4_MOE_TC_MODE", 0);
@@ -294,17 +295,17 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
     if (opt.loop_passes >= 2) {   // the owner's Loop: loaded before the mixers so that they know the core range
         I.loop.reset(new LoopAdapter);
-        if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
+        if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return fail_init();
         opt.loop_core_start = I.loop->core_start();
         opt.loop_core_end = I.loop->core_end();
-        if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
+        if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return fail_init();
         I.graphs = false;   // the decode graphs know nothing of the extra passes
         std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
     }
     I.mix = make_mixers();
     if (!I.mix || !I.mix->init(model, opt, err)) {
         if (err.empty()) err = "the token mixers failed to initialise";
-        return false;
+        return fail_init();
     }
     I.nslots = std::max(1, I.mix->slots());
     I.cur = 0;
@@ -317,11 +318,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.sg_pos.reserve(static_cast<size_t>(I.nslots));
     I.sg_lrow.reserve(static_cast<size_t>(I.nslots));
     for (int k = 1; k < I.nslots; ++k)
-        if (I.ple_hist && !dalloc(&I.slots[k].hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist (slot)", err)) return false;
+        if (I.ple_hist && !dalloc(&I.slots[k].hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist (slot)", err)) return fail_init();
     I.slots[0].hist = I.ple_hist;
     if (I.nslots > 1 && opt.logits_rows < I.nslots) {
         err = "--parallel: logits_rows (" + std::to_string(opt.logits_rows) + ") < slots (" + std::to_string(I.nslots) + ")";
-        return false;
+        return fail_init();
     }
     for (int k = 0; k < I.nslots; ++k) {   // every slot starts empty
         select_slot(k);

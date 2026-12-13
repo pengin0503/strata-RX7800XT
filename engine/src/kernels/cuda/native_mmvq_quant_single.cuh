@@ -148,7 +148,10 @@ __device__ __forceinline__ float warp_max(float x) {
 
 // Native gfx1101 v_dot4_i32_iu8 on HIP, STRATA_DP4A on CUDA.
 __device__ __forceinline__ int mmvq_dp4a(int a, int b, int c) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)) && (defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__) || \
+    defined(__gfx1250__))
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
     return STRATA_DP4A(a, b, c);

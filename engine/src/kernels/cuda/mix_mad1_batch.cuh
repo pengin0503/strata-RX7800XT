@@ -913,6 +913,8 @@ void mix_mad1_gemv_pair_batch_f32(
     const float* d_x_rot,
     int T, int K, int bits, bool group_bf16_scale,
     uint32_t mad_a, uint32_t mad_b, void* stream) {
+    if (T <= 0 || K <= 0 || N0 <= 0 || N1 <= 0 ||
+        !d_codes0 || !d_scale0 || !d_y0 || !d_codes1 || !d_scale1 || !d_y1 || !d_x_rot) return;
     if (bits != 5 || !group_bf16_scale || T < 1 || T > 5 || (N0 & 7) != 0 || (N1 & 7) != 0) {
         mix_mad1_gemv_batch_f32(d_codes0, d_scale0, d_x_rot, d_y0, T, N0, K, bits, group_bf16_scale, mad_a, mad_b, stream);
         mix_mad1_gemv_batch_f32(d_codes1, d_scale1, d_x_rot, d_y1, T, N1, K, bits, group_bf16_scale, mad_a, mad_b, stream);
@@ -941,6 +943,9 @@ void mix_mad1_gemv_triple_batch_f32(
     const float* d_x_rot,
     int T, int K, int bits, bool group_bf16_scale,
     uint32_t mad_a, uint32_t mad_b, void* stream) {
+    if (T <= 0 || K <= 0 || N0 <= 0 || N1 <= 0 || N2 <= 0 ||
+        !d_codes0 || !d_scale0 || !d_y0 || !d_codes1 || !d_scale1 || !d_y1 ||
+        !d_codes2 || !d_scale2 || !d_y2 || !d_x_rot) return;
     if (bits != 5 || !group_bf16_scale || T < 1 || T > 5 || (N0 & 7) != 0 || (N1 & 7) != 0 || (N2 & 7) != 0) {
         mix_mad1_gemv_batch_f32(d_codes0, d_scale0, d_x_rot, d_y0, T, N0, K, bits, group_bf16_scale, mad_a, mad_b, stream);
         mix_mad1_gemv_batch_f32(d_codes1, d_scale1, d_x_rot, d_y1, T, N1, K, bits, group_bf16_scale, mad_a, mad_b, stream);

@@ -36,6 +36,9 @@ from __future__ import annotations
 import errno
 import os
 import socket
+import threading
+
+_UMASK_LOCK = threading.Lock()
 import stat
 import sys
 from pathlib import Path
@@ -68,7 +71,14 @@ def address_for(runtime_dir: Path, name: str) -> str:
     candidate = runtime_dir / f"{digest}.sock"
     if len(str(candidate).encode()) <= 90:
         return str(candidate)
-    return f"/tmp/strata-{os.getuid()}-{digest}.sock"
+    fallback_dir = Path(f"/tmp/strata-{os.getuid()}")
+    fallback_dir.mkdir(mode=0o700, exist_ok=True)
+    st = fallback_dir.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise TransportError(f"unsafe fallback socket directory: {fallback_dir}")
+    if st.st_mode & 0o077:
+        os.chmod(fallback_dir, 0o700)
+    return str(fallback_dir / f"{digest}.sock")
 
 
 class Listener:
@@ -99,7 +109,12 @@ class Listener:
                     # A leftover socket from a crashed owner. Only unlink when nothing is listening,
                     # which is exactly what the caller's stale check established before calling bind.
                     path.unlink(missing_ok=True)
-                sock.bind(str(path))
+                with _UMASK_LOCK:
+                    old_umask = os.umask(0o177)
+                    try:
+                        sock.bind(str(path))
+                    finally:
+                        os.umask(old_umask)
                 os.chmod(path, 0o600)
             sock.listen(5)
             sock.settimeout(self._timeout)
@@ -151,7 +166,9 @@ def connect(address: str, *, timeout: float = 5.0) -> socket.socket:
     sock.settimeout(timeout)
     try:
         if WINDOWS:
-            _, host, port = address.split(":", 2)
+            proto, host, port = address.split(":", 2)
+            if proto != "tcp" or host != "127.0.0.1":
+                raise TransportError(f"refusing non-loopback owner address: {address!r}")
             sock.connect((host, int(port)))
         else:
             sock.connect(address)

@@ -319,13 +319,16 @@ __global__ void __launch_bounds__(1024, 1) route_topk_kernel(const float* __rest
         mv = -2.0f; mi = 0x7fffffff;
         for (int i = 0; i < ((blockDim.x + 31) >> 5); ++i)
             if (redv[i] > mv || (redv[i] == mv && redi[i] < mi)) { mv = redv[i]; mi = redi[i]; }
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         if (e == 0) { idx[t * top_k + k] = mi; s_outv[k] = mv; }
         if (e == mi) p[e] = -1.0f;
         chosen_sum += mv;
         glue_lds_barrier();
     }
-    if (e == 0)
-        for (int k = 0; k < top_k; ++k) w[t * top_k + k] = norm_topk ? s_outv[k] / chosen_sum : s_outv[k];
+    if (e == 0) {
+        const float inv_c = (norm_topk && chosen_sum > 0.0f && isfinite(chosen_sum)) ? (1.0f / chosen_sum) : 1.0f;
+        for (int k = 0; k < top_k; ++k) w[t * top_k + k] = norm_topk ? (s_outv[k] * inv_c) : s_outv[k];
+    }
 }
 
 // Opt-in Wave32 route_topk (STRATA_Q4_SPEC_WAVE32=1): __launch_bounds__, LDS s_outv (no private-memory spills), Wave32 two-stage shuffle reductions
@@ -391,13 +394,16 @@ __global__ void __launch_bounds__(MAX_THR, MAX_THR <= 256 ? 4 : 1) route_topk_w3
             mv = redv[0];
             mi = redi[0];
         }
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         if (e == 0) { idx[t * top_k + k] = mi; s_outv[k] = mv; }
         if (e == mi) p[e] = -1.0f;
         chosen_sum += mv;
         glue_lds_barrier();
     }
-    if (e == 0)
-        for (int k = 0; k < top_k; ++k) w[t * top_k + k] = norm_topk ? s_outv[k] / chosen_sum : s_outv[k];
+    if (e == 0) {
+        const float inv_c = (norm_topk && chosen_sum > 0.0f && isfinite(chosen_sum)) ? (1.0f / chosen_sum) : 1.0f;
+        for (int k = 0; k < top_k; ++k) w[t * top_k + k] = norm_topk ? (s_outv[k] * inv_c) : s_outv[k];
+    }
 }
 
 __global__ void __launch_bounds__(256, 4) moe_merge_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, int top_k, int D, float* __restrict__ y) {
@@ -794,6 +800,11 @@ __global__ void __launch_bounds__(kArgThr, 4) k_argmax_par_w32(const float* __re
 }  // namespace
 
 void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cudaStream_t s) {
+    if (N <= 0 || V <= 0 || !logits || !out) return;
+    if (slot < 0 || slot + N > kArgSlots) {
+        strata::ling32::gpu::argmax_rows(logits, N, V, out, s);
+        return;
+    }
     const int nb = min(kArgNb, max(1, (V + 4095) / 4096));
     if (spec_wave32_enabled() && (V & 3) == 0 && is_aligned16(logits)) {
         const int V4 = V >> 2;

@@ -39,7 +39,7 @@ __device__ __forceinline__ void s2_sync_lds() {
 
 // RDNA3 (gfx1101) signed 4xINT8 dot product via sudot4 -> v_dot4_i32_iu8; STRATA_DP4A on CUDA.
 __device__ __forceinline__ int s2_dp4a(int a, int b, int c) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) ||     defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__))
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
     return STRATA_DP4A(a, b, c);
@@ -497,8 +497,11 @@ hit_select_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ r
         const int e = ids[lane];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
     const unsigned hit = (unsigned) __ballot(s >= 0);
+#elif defined(__HIP_PLATFORM_AMD__)
+    const unsigned long long hit64 = static_cast<unsigned long long>(__ballot(s >= 0));
+    const unsigned hit = static_cast<unsigned>((warp & 1) ? (hit64 >> 32) : (hit64 & 0xffffffffull));
 #else
     const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);
 #endif
@@ -524,7 +527,7 @@ hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restri
         const int e = ids[i];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
     const unsigned hit = (unsigned) __ballot(s >= 0);
 #else
     const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);

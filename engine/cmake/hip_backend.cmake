@@ -272,17 +272,14 @@ target_compile_options(strata_hip_runtime INTERFACE
 option(STRATA_HIP_GFX1101_FAST_CODEGEN "Opt-in: aggressive RDNA3 (gfx1101) AMDGPU LLVM codegen flags" OFF)
 if(STRATA_HIP_GFX1101_FAST_CODEGEN)
   target_compile_options(strata_hip_runtime INTERFACE
-    "$<$<COMPILE_LANGUAGE:HIP>:-fgpu-flush-denormals-to-zero>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-munsafe-fp-atomics>"
     "$<$<COMPILE_LANGUAGE:HIP>:--offload-compress>"
-    "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-kernarg-preload-count=16>"
     "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-dpp-combine=true>")
   if(NOT STRATA_HIP_EARLY_INLINE_LDS)
     target_compile_options(strata_hip_runtime INTERFACE
       "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-early-inline-all=true>"
       "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-function-calls=false>")
   endif()
-  message(STATUS "Strata HIP: RDNA3 (gfx1101) fast codegen enabled (Wave32 + FTZ + DPP combine + kernarg preload)")
+  message(STATUS "Strata HIP: RDNA3 (gfx1101) fast codegen enabled (Wave32 + offload-compress + DPP combine)")
 endif()
 
 # CMake does not infer HIP from Strata's existing CUDA-shaped .cu suffixes.

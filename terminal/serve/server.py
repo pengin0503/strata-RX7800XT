@@ -3551,12 +3551,47 @@ class Vision:
         self._start()
 
     @staticmethod
+    def _validate_public_http_url(url: str) -> None:
+        import ipaddress
+        import socket
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise ValueError("an image URL must use http:// or https:// with a valid host")
+        host = parsed.hostname
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError as e:
+            raise ValueError(f"the image URL host could not be resolved: {e}") from None
+        if not infos:
+            raise ValueError("the image URL host resolved to no addresses")
+        for info in infos:
+            addr_str = info[4][0]
+            try:
+                ip = ipaddress.ip_address(addr_str.split("%", 1)[0])
+            except ValueError:
+                raise ValueError(f"invalid IP address for image URL host: {addr_str}") from None
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+                raise ValueError("image URLs targeting private, loopback, or link-local addresses are not allowed")
+
+    @staticmethod
     def load(source: str) -> bytes:
+        too_big = f"the image is over {IMAGE_URL_MAX >> 20} MiB"
         if source.startswith("data:"):
             try:
-                return base64.b64decode(source.split(",", 1)[1])
-            except (IndexError, ValueError) as e:                # no comma, or not base64
+                payload = source.split(",", 1)[1]
+                if len(payload) > ((IMAGE_URL_MAX * 4) // 3) + 16:
+                    raise ValueError(too_big)
+                data = base64.b64decode(payload)
+            except ValueError as e:
+                if "over " in str(e):
+                    raise
                 raise ValueError(f"the image's data: URL could not be read ({e})") from None
+            except IndexError as e:
+                raise ValueError(f"the image's data: URL could not be read ({e})") from None
+            if len(data) > IMAGE_URL_MAX:
+                raise ValueError(too_big)
+            return data
         if source.startswith(("http://", "https://")):
             return Vision.download(source)
         path = source[7:] if source.startswith("file://") else source
@@ -3568,7 +3603,13 @@ class Vision:
                              "file://host/...) are not read")
         if path and os.path.isfile(path):
             try:
-                return Path(path).read_bytes()
+                if os.path.getsize(path) > IMAGE_URL_MAX:
+                    raise ValueError(too_big)
+                with open(path, "rb") as fh:
+                    data = fh.read(IMAGE_URL_MAX + 1)
+                if len(data) > IMAGE_URL_MAX:
+                    raise ValueError(too_big)
+                return data
             except OSError as e:
                 raise ValueError(f"the image could not be read from {path} ({e})") from None
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
@@ -3578,8 +3619,16 @@ class Vision:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
+        Vision._validate_public_http_url(url)
+
+        class _SafeImageRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                Vision._validate_public_http_url(newurl)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(_SafeImageRedirectHandler)
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
@@ -6274,6 +6323,8 @@ class Service:
         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
         # greedy requests (Qwen3.6, http_api.GREEDY_FOR_DRAFTS) stays greedy, so the MTP drafts are not silently disabled by the model card.
         # Every other family keeps the card (#7070: Flash-Next / Gyro drafts sampled requests fine).
+        if isinstance(sampling, dict) and isinstance(sampling.get("rx7800xtAutoTune"), dict):
+            sampling = apply_rx7800xt_autotune_request_overrides(sampling, sampling)
         mtp_greedy = mtp_greedy_default(self.model_arch, self.has_mtp, sampling, self.shared, self.sampling_defaults)
         if mtp_greedy and not getattr(self, "_mtp_greedy_said", False):
             self._mtp_greedy_said = True
@@ -8540,8 +8591,12 @@ def make_handler(svc: Service):
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
+            has_local_img = any(not src.startswith(("data:", "http://", "https://")) for src in images_of(messages))
+            peer_ip = (self.client_address[0] if getattr(self, "client_address", None) else "") or ""
+            is_loopback_peer = peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+            if has_local_img and not is_loopback_peer:
+                raise ValueError("a non-loopback client cannot have a file on this computer read as an image: send it as a data: URL")
+            if self._foreign_origin() and has_local_img:
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
                                  "image: send it as a data: URL (or add the page's origin to the config's "
                                  "trusted_origins)")
@@ -8723,6 +8778,8 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            if isinstance(req.get("rx7800xtAutoTune"), dict):
+                req = apply_rx7800xt_autotune_request_overrides(req, req)
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
@@ -9025,6 +9082,8 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            if isinstance(req.get("rx7800xtAutoTune"), dict):
+                req = apply_rx7800xt_autotune_request_overrides(req, req)
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:

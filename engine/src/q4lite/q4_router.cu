@@ -172,7 +172,7 @@ __global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gat
     for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
     ssum = warp_sum(ssum);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+    for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
 #if defined(__HIP_DEVICE_COMPILE__)
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
@@ -186,6 +186,7 @@ __global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gat
         float mv = bv;
         int mi = bi;
         warp_argmax(mv, mi);
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         if (lane == 0) {
             out_idx[k] = mi;
             s_chosen[k] = mv;
@@ -201,7 +202,7 @@ __global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gat
     }
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
-            out_w[k] = norm_topk ? s_chosen[k] / csum : s_chosen[k];
+            out_w[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (s_chosen[k] / csum) : s_chosen[k];
         }
         *ctr = 0;
     }
@@ -220,6 +221,7 @@ __global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gat
         float mv = bv;
         int mi = bi;
         warp_argmax(mv, mi);
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;
@@ -228,7 +230,7 @@ __global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gat
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
             out_idx[k] = cidx[k];
-            out_w[k] = norm_topk ? chosen[k] / csum : chosen[k];
+            out_w[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (chosen[k] / csum) : chosen[k];
         }
         *ctr = 0;
     }
@@ -356,7 +358,7 @@ __global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restri
     for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
     ssum = warp_sum(ssum);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+    for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
 #if defined(__HIP_DEVICE_COMPILE__)
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
@@ -370,6 +372,7 @@ __global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restri
         float mv = bv;
         int mi = bi;
         warp_argmax(mv, mi);
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         if (lane == 0) {
             out_idx[k] = mi;
             s_chosen[k] = mv;
@@ -385,7 +388,7 @@ __global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restri
     }
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
-            out_w[k] = norm_topk ? s_chosen[k] / csum : s_chosen[k];
+            out_w[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (s_chosen[k] / csum) : s_chosen[k];
         }
         *ctr = 0;
     }
@@ -404,6 +407,7 @@ __global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restri
         float mv = bv;
         int mi = bi;
         warp_argmax(mv, mi);
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;
@@ -412,7 +416,7 @@ __global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restri
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
             out_idx[k] = cidx[k];
-            out_w[k] = norm_topk ? chosen[k] / csum : chosen[k];
+            out_w[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (chosen[k] / csum) : chosen[k];
         }
         *ctr = 0;
     }
@@ -577,7 +581,7 @@ __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ g
     for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
     ssum = warp_sum(ssum);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+    for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
 #if defined(__HIP_DEVICE_COMPILE__)
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
@@ -591,6 +595,7 @@ __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ g
         float mv = bv;
         int mi = bi;
         warp_argmax(mv, mi);
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         if (lane == 0) {
             oidx[k] = mi;
             s_chosen[tok][k] = mv;
@@ -606,7 +611,7 @@ __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ g
     }
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
-            ow[k] = norm_topk ? s_chosen[tok][k] / csum : s_chosen[tok][k];
+            ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (s_chosen[tok][k] / csum) : s_chosen[tok][k];
         }
         if (tok == 0) *ctr = 0;
     }
@@ -625,6 +630,7 @@ __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ g
         float mv = bv;
         int mi = bi;
         warp_argmax(mv, mi);
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;
@@ -633,7 +639,7 @@ __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ g
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
             oidx[k] = cidx[k];
-            ow[k] = norm_topk ? chosen[k] / csum : chosen[k];
+            ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (chosen[k] / csum) : chosen[k];
         }
         if (tok == 0) *ctr = 0;
     }
@@ -720,7 +726,7 @@ __global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __rest
     for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
     ssum = warp_sum(ssum);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+    for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
 #if defined(__HIP_DEVICE_COMPILE__)
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
@@ -734,6 +740,7 @@ __global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __rest
         float mv = bv;
         int mi = bi;
         warp_argmax(mv, mi);
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         if (lane == 0) {
             oidx[k] = mi;
             s_chosen[tok][k] = mv;
@@ -749,7 +756,7 @@ __global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __rest
     }
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
-            ow[k] = norm_topk ? s_chosen[tok][k] / csum : s_chosen[tok][k];
+            ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (s_chosen[tok][k] / csum) : s_chosen[tok][k];
         }
         if (tok == 0) *ctr = 0;
     }
@@ -768,6 +775,7 @@ __global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __rest
         float mv = bv;
         int mi = bi;
         warp_argmax(mv, mi);
+        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;
@@ -776,7 +784,7 @@ __global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __rest
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
             oidx[k] = cidx[k];
-            ow[k] = norm_topk ? chosen[k] / csum : chosen[k];
+            ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (chosen[k] / csum) : chosen[k];
         }
         if (tok == 0) *ctr = 0;
     }

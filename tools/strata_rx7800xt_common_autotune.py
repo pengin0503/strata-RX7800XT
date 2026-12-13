@@ -281,6 +281,35 @@ MODEL_PROFILES: Dict[str, ModelProfile] = {
 }
 
 
+def _estimate_bpw(quant: str) -> float:
+    q = quant.strip().upper()
+    import re as _re
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*BPW", q)
+    if m:
+        return max(1.0, min(32.0, float(m.group(1))))
+    for token, bpw in (
+        ("BF16", 16.0), ("F16", 16.0), ("FP16", 16.0), ("FP8", 8.5),
+        ("Q8_0", 8.5), ("Q8_K", 8.5), ("Q6_K", 6.56),
+        ("Q5_K_M", 5.68), ("Q5_K_S", 5.54), ("Q5_K", 5.60), ("Q5_0", 5.50),
+        ("MXFP4", 4.25), ("Q4_K_M", 4.85), ("Q4_K_S", 4.58), ("Q4_K", 4.70), ("Q4_0", 4.50),
+        ("IQ4_NL", 4.50), ("IQ4_XS", 4.25),
+        ("Q3_K_L", 4.27), ("Q3_K_M", 3.91), ("Q3_K_S", 3.50), ("Q3_K", 3.80),
+        ("IQ3_M", 3.66), ("IQ3_S", 3.44), ("IQ3_XS", 3.30), ("IQ3_XXS", 3.06),
+        ("Q2_K", 3.00), ("IQ2_M", 2.70), ("IQ2_S", 2.50), ("IQ2_XS", 2.31), ("IQ2_XXS", 2.06),
+        ("TQ2_0", 2.06), ("TQ1_0", 1.69),
+    ):
+        if token in q:
+            return bpw
+    return 4.75
+
+
+def resolve_quant_weights_gib(spec: ModelProfile, quant: str) -> float:
+    if quant in spec.quant_weights_gib:
+        return spec.quant_weights_gib[quant]
+    ref_q, ref_gib = next(iter(spec.quant_weights_gib.items()))
+    return round(ref_gib * (_estimate_bpw(quant) / max(_estimate_bpw(ref_q), 0.5)), 2)
+
+
 def validate_inputs(model_key: str, os_key: str, ctx: int, quant: str, kv_fmt: str) -> None:
     if model_key not in MODEL_PROFILES:
         raise InvariantViolationError(f"Unsupported model: {model_key}")
@@ -293,9 +322,9 @@ def validate_inputs(model_key: str, os_key: str, ctx: int, quant: str, kv_fmt: s
             f"FORBIDDEN_IQ2_QUANT: '{quant}' is strictly forbidden on RX 7800 XT (KLD > 0.005)."
         )
     spec = MODEL_PROFILES[model_key]
-    if quant not in spec.quant_weights_gib:
+    if not isinstance(quant, str) or not quant.strip():
         raise InvariantViolationError(
-            f"Unsupported quant '{quant}' for {model_key}; expected one of {list(spec.quant_weights_gib)}"
+            f"Unsupported quant '{quant}' for {model_key}; expected a non-empty quant string"
         )
     if kv_fmt not in KV_BYTES_PER_TOK_HEAD_D256:
         raise InvariantViolationError(f"Unsupported KV format: {kv_fmt}")
@@ -495,7 +524,7 @@ def autotune_plan(
 
     validate_inputs(model_key, os_key, ctx, eff_quant, eff_kv)
 
-    weights_gib = spec.quant_weights_gib[eff_quant]
+    weights_gib = resolve_quant_weights_gib(spec, eff_quant)
     kv_info = compute_kv_footprint_gib(spec, ctx, eff_kv, photon_kv=photon_kv)
     kv_gib = float(kv_info["total_kv_gib"])
     fixed_vram = spec.gdn_state_gib + spec.scratch_gib + spec.dspark_gib

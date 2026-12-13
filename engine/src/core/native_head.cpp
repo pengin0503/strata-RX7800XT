@@ -55,39 +55,30 @@ void ck_cuda(cudaError_t e, const char* what) {
 }
 
 bool env_head_host() {
-    static const bool v = std::getenv("STRATA_HEAD_HOST") != nullptr;
-    return v;
+    const char* s = std::getenv("STRATA_HEAD_HOST");
+    return s != nullptr && s[0] != '\0' && s[0] != '0';
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
 bool env_peer_head_split() {
-    static const bool v = [] {
-        const char* s = std::getenv("STRATA_PEER_HEAD_SPLIT");
-        return s != nullptr && std::atoi(s) != 0;
-    }();
-    return v;
+    const char* s = std::getenv("STRATA_PEER_HEAD_SPLIT");
+    return s != nullptr && std::atoi(s) != 0;
 }
 bool env_peer_no_p2p() {
-    static const bool v = [] {
-        const char* s = std::getenv("STRATA_PEER_NO_P2P");
-        return s != nullptr && std::atoi(s) != 0;
-    }();
-    return v;
+    const char* s = std::getenv("STRATA_PEER_NO_P2P");
+    return s != nullptr && std::atoi(s) != 0;
 }
 #endif
 bool env_q8_sm60() {
-    static const bool v = std::getenv("STRATA_Q8_SM60") != nullptr;
-    return v;
+    const char* s = std::getenv("STRATA_Q8_SM60");
+    return s != nullptr && s[0] != '\0' && s[0] != '0';
 }
 bool env_head_host_off() {
-    static const bool v = std::getenv("STRATA_HEAD_HOST_OFF") != nullptr;
-    return v;
+    const char* s = std::getenv("STRATA_HEAD_HOST_OFF");
+    return s != nullptr && s[0] != '\0' && s[0] != '0';
 }
 bool env_embed_vram() {
-    static const bool v = [] {
-        const char* s = std::getenv("STRATA_EMBED_VRAM");
-        return s != nullptr && s[0] == '1';
-    }();
-    return v;
+    const char* s = std::getenv("STRATA_EMBED_VRAM");
+    return s != nullptr && s[0] == '1';
 }
 
 bool current_device_spill_allowed() {
@@ -502,6 +493,7 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
         const bool ok2 = ok &&
                          cudaMemcpyAsync(copy_dst, tmp, bytes, cudaMemcpyDeviceToHost, up.s) == cudaSuccess &&
                          up.sync() == cudaSuccess;
+        if (!ok2) (void) up.sync();
         cudaFree(dev_buf);
         if (!ok2) {
             (void) cudaGetLastError();

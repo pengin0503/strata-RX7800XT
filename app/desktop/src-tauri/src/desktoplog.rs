@@ -163,13 +163,30 @@ pub fn tee_with_wake<R: Read + Send + 'static>(
     mut on_first_line: Option<std::sync::mpsc::SyncSender<()>>,
 ) {
     std::thread::spawn(move || {
+        const MAX_LOG_LINE_BYTES: u64 = 64 * 1024;
         let mut r = BufReader::new(reader);
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match r.read_until(b'\n', &mut buf) {
+            match (&mut r).take(MAX_LOG_LINE_BYTES).read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
+                    if buf.last() != Some(&b'\n') && buf.len() as u64 >= MAX_LOG_LINE_BYTES {
+                        // Drain oversized line remainder until newline or EOF to avoid OOM.
+                        loop {
+                            match r.fill_buf() {
+                                Ok([]) | Err(_) => break,
+                                Ok(avail) => {
+                                    if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                                        r.consume(pos + 1);
+                                        break;
+                                    }
+                                    let n = avail.len();
+                                    r.consume(n);
+                                }
+                            }
+                        }
+                    }
                     let text = String::from_utf8_lossy(&buf);
                     let text = text.trim_end_matches(['\r', '\n']);
                     if to_stderr {
@@ -238,7 +255,15 @@ fn system_backtrace(pid: u32) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        const MAX_BACKTRACE_BYTES: u64 = 256 * 1024;
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_BACKTRACE_BYTES).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -246,12 +271,15 @@ fn system_backtrace(pid: u32) -> Option<String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                timed_out = true;
+                break;
             }
         }
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let out = reader.join().ok()?;
+    if timed_out {
+        return None;
+    }
     let out = out.trim().to_string();
     if out.is_empty() || out.contains("No coredumps found") { None } else { Some(out) }
 }

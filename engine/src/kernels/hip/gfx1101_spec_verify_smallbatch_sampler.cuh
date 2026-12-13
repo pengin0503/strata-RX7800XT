@@ -166,7 +166,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
     // Helper: exact top-K (<=64) extraction + min_p/top_p normalization in FP64
     // (iterative parallel argmax for K <= 64 guarantees exact tie-breaking with zero overflow)
     auto build_exact_topk_dist = [&](const float* row) {
-        const int actual_k = (K_cap < V) ? K_cap : V;
+        int actual_k = (K_cap < V) ? K_cap : V;
         for (int rank = 0; rank < actual_k; ++rank) {
             float   best_v = -3.402823466e38f;
             int32_t best_i = 0x7FFFFFFF;
@@ -189,35 +189,46 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                 if (tid == 0) { sh_top_val[rank] = v; sh_top_id[rank] = i; }
             }
             gfx11_lds_barrier();
+            if (sh_top_id[rank] < 0 || sh_top_id[rank] >= V) {
+                actual_k = rank;
+                break;
+            }
         }
         if (tid == 0) {
-            double z = 0.0;
-            const double v0 = static_cast<double>(sh_top_val[0]);
-            for (int i = 0; i < actual_k; ++i) {
-                sh_top_pr[i] = exp((static_cast<double>(sh_top_val[i]) - v0) * inv_t);
-                z += sh_top_pr[i];
-            }
-            int cut = actual_k;
-            if (sp.min_p > 0.0f) {
-                int c2 = 1;
-                while (c2 < actual_k && sh_top_pr[c2] >= static_cast<double>(sp.min_p)) ++c2;
-                if (c2 < cut) cut = c2;
-            }
-            if (sp.top_p < 1.0f && z > 0.0 && isfinite(z)) {
-                double acc = 0.0;
-                for (int i = 0; i < cut; ++i) {
-                    acc += sh_top_pr[i] / z;
-                    if (acc >= static_cast<double>(sp.top_p)) { cut = i + 1; break; }
-                }
-            }
-            double zc = 0.0;
-            for (int i = 0; i < cut; ++i) zc += sh_top_pr[i];
-            if (zc > 0.0 && isfinite(zc)) {
-                for (int i = 0; i < cut; ++i) sh_top_pr[i] /= zc;
+            if (actual_k <= 0) {
+                sh_top_id[0]  = 0;
+                sh_top_val[0] = 0.0f;
+                sh_top_pr[0]  = 1.0;
+                sh_cut        = 1;
             } else {
-                for (int i = 0; i < cut; ++i) sh_top_pr[i] = (i == 0) ? 1.0 : 0.0;
+                double z = 0.0;
+                const double v0 = static_cast<double>(sh_top_val[0]);
+                for (int i = 0; i < actual_k; ++i) {
+                    sh_top_pr[i] = exp((static_cast<double>(sh_top_val[i]) - v0) * inv_t);
+                    z += sh_top_pr[i];
+                }
+                int cut = actual_k;
+                if (sp.min_p > 0.0f) {
+                    int c2 = 1;
+                    while (c2 < actual_k && sh_top_pr[c2] >= static_cast<double>(sp.min_p)) ++c2;
+                    if (c2 < cut) cut = c2;
+                }
+                if (sp.top_p < 1.0f && z > 0.0 && isfinite(z)) {
+                    double acc = 0.0;
+                    for (int i = 0; i < cut; ++i) {
+                        acc += sh_top_pr[i] / z;
+                        if (acc >= static_cast<double>(sp.top_p)) { cut = i + 1; break; }
+                    }
+                }
+                double zc = 0.0;
+                for (int i = 0; i < cut; ++i) zc += sh_top_pr[i];
+                if (zc > 0.0 && isfinite(zc)) {
+                    for (int i = 0; i < cut; ++i) sh_top_pr[i] /= zc;
+                } else {
+                    for (int i = 0; i < cut; ++i) sh_top_pr[i] = (i == 0) ? 1.0 : 0.0;
+                }
+                sh_cut = cut;
             }
-            sh_cut = cut;
         }
         gfx11_lds_barrier();
     };
@@ -295,15 +306,17 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                     double z_res = 0.0;
                     for (int i = 0; i < cut; ++i) {
                         const int32_t vid = sh_top_id[i];
+                        if (vid < 0 || vid >= V) continue;
                         const double qv = q_row ? static_cast<double>(q_row[vid]) : ((vid == d) ? 1.0 : 0.0);
                         const double diff = sh_top_pr[i] - qv;
                         if (diff > 0.0) z_res += diff;
                     }
-                    int32_t picked = sh_top_id[0];
+                    int32_t picked = (cut > 0 && sh_top_id[0] >= 0 && sh_top_id[0] < V) ? sh_top_id[0] : 0;
                     if (z_res > 0.0) {
                         double r = u_res * z_res;
                         for (int i = 0; i < cut; ++i) {
                             const int32_t vid = sh_top_id[i];
+                            if (vid < 0 || vid >= V) continue;
                             const double qv = q_row ? static_cast<double>(q_row[vid]) : ((vid == d) ? 1.0 : 0.0);
                             const double diff = sh_top_pr[i] - qv;
                             if (diff <= 0.0) continue;
@@ -350,9 +363,11 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                 const int cut = sh_cut;
                 const double u_b = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * K_drafts));
                 double r = u_b;
-                int32_t picked = sh_top_id[0];
+                int32_t picked = (cut > 0 && sh_top_id[0] >= 0 && sh_top_id[0] < V) ? sh_top_id[0] : 0;
                 for (int i = 0; i < cut; ++i) {
-                    picked = sh_top_id[i];
+                    const int32_t vid = sh_top_id[i];
+                    if (vid < 0 || vid >= V) continue;
+                    picked = vid;
                     r -= sh_top_pr[i];
                     if (r <= 0.0) break;
                 }

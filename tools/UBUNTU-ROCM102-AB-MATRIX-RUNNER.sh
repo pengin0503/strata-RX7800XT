@@ -9,7 +9,7 @@ set -euo pipefail
 # Enforces:
 #   - 0-SSD invariant check (pswpin/pswpout/pgmajfault delta == 0)
 #   - Auto-restore of pp_power_profile_mode on EXIT when modified
-#   - Red-Team P1 #6: --ple-io ram for anonymous THP (CONFIG_READ_ONLY_THP_FOR_FS=n)
+#   - Red-Team P1 #6: Ryzen 7 9700X P-core affinity (taskset -c 0-7) + anonymous THP (CONFIG_READ_ONLY_THP_FOR_FS=n)
 #   - Red-Team P2 #10: HSA_ENABLE_INTERRUPT=0 tagged with tok/s + tok/J power guard
 # ==============================================================================
 
@@ -33,7 +33,7 @@ Runs 1-variable Ubuntu 24.04.5 LTS / ROCm 10.2 A/B matrix for RX 7800 XT (gfx110
   3. sdma_off            : HSA_ENABLE_SDMA=0
   4. sdma_on             : HSA_ENABLE_SDMA=1
   5. interrupt_off       : HSA_ENABLE_INTERRUPT=0 (power-guarded: judge tok/s AND tok/J)
-  6. zen5_pcores_ple_ram : taskset -c 0-7 + --ple-io ram (anonymous THP on 9700X)
+  6. zen5_pcores_ple_ram : taskset -c 0-7 (8 physical Zen 5 cores + anonymous THP on 9700X)
   7. rocm_overlay        : LD_LIBRARY_PATH=<overlay>/lib (requires --enable-new-dtags)
   8. wave1_conv_tile     : STRATA_Q4_CONV_TILE=1 (GDN L2 temporal-tiled conv)
   9. wave2_bm64_split    : STRATA_MIX_BM64_TEMPLATE_SPLIT=1 (MAD1 BM64 template split)
@@ -87,6 +87,7 @@ ALL_CASES=(
   "rocm_overlay"
   "wave1_conv_tile"
   "wave2_bm64_split"
+  "wave3_moe_vgpr128"
   "wave4_gpu_route_plan"
   "wave5_router_bf16_n"
   "wave7_eager_verify"
@@ -138,7 +139,7 @@ run_case() {
       note="Ryzen 7 9700X 8 physical cores affinity (taskset -c 0-7)"
       ;;
     rocm_overlay)
-      env_prefix=("LD_LIBRARY_PATH=${OVERLAY_LIB}:${LD_LIBRARY_PATH:-}")
+      env_prefix=("LD_LIBRARY_PATH=${OVERLAY_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}")
       note="Per-process ROCm overlay via DT_RUNPATH (--enable-new-dtags)"
       ;;
     wave1_conv_tile)
@@ -171,8 +172,8 @@ run_case() {
       ;;
   esac
 
-  local model_arg="${MODEL:-/path/to/Qwen4-35B-A3B-mix-s.gguf}"
-  local -a full_cmd=("${cmd_prefix[@]}" "${BIN}" --mix "${model_arg}" "${extra_args[@]}")
+  local model_arg="${MODEL:-/path/to/Qwen4-35B-A3B-mix-s.mix}"
+  local -a full_cmd=("${cmd_prefix[@]}" "${BIN}" --mix "${model_arg}" --ids "${STRATA_BENCH_IDS:-1,2,3}" --max-tokens "${STRATA_BENCH_MAX_TOKENS:-64}" "${extra_args[@]}")
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '[DRY-RUN] case=%-20s | note=%s\n' "${name}" "${note}"

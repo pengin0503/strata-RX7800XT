@@ -161,7 +161,7 @@ class TestUbuntuRocm102AbJudge(unittest.TestCase):
             "HSA_ENABLE_SDMA=0",
             "HSA_ENABLE_INTERRUPT=0",
             "taskset -c 0-7",
-            "--ple-io ram",
+            "zen5_pcores_ple_ram",
             "LD_LIBRARY_PATH=",
         ):
             self.assertIn(expected, run.stdout)

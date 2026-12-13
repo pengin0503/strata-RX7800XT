@@ -1518,7 +1518,7 @@ export function buildDesktopMixRuntimeConfig({
     STRATA_MIX_PREFILL_CHUNK: String(budget.prefillChunk),
     STRATA_THINK_DEFAULT_BUDGET: String(targetThink),
     STRATA_MTP_FRSPEC_PROFILE: targetFrspec,
-    STRATA_MTP_REJECTION_SAMPLING: mtpMode === "rejection" ? "1" : "0",
+    STRATA_SPEC_PROB: mtpMode === "rejection" ? "1" : "0",
   };
   if (targetFrspec === "default") {
     env.STRATA_MTP_FRSPEC_48K = "1";

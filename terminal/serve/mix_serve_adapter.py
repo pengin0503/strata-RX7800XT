@@ -594,9 +594,9 @@ def build_mix_serve_plan(
 
     # Keep MTP active at temperature > 0 via rejection sampling instead of disabling MTP.
     if temperature > 0.0 and enable_mtp_rejection_sampling:
-        env["STRATA_MTP_REJECTION_SAMPLING"] = "1"
+        env["STRATA_SPEC_PROB"] = "1"
     else:
-        env["STRATA_MTP_REJECTION_SAMPLING"] = "0"
+        env["STRATA_SPEC_PROB"] = "0"
 
     return MixServeLaunchPlan(
         argv=argv,

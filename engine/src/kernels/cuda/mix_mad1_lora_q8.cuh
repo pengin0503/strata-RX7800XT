@@ -77,7 +77,7 @@ mix_moe_lora_down_general_add_f16_kernel(
     const float* gate_p = d_gu + static_cast<size_t>(slot) * 2 * n_ff;
     const float* up_p = gate_p + n_ff;
     const uint16_t* A_e = A_exps + static_cast<size_t>(e) * R * n_ff;
-    const bool nff_aligned4 = ((n_ff & 3) == 0);
+    const bool nff_aligned4 = ((n_ff & 3) == 0) && ((reinterpret_cast<uintptr_t>(A_e) & 7u) == 0u);
 
     // Stage 1: tile silu(gate)*up into s_h[256] so activation is computed once across all R ranks.
     for (int k_base = 0; k_base < n_ff; k_base += 256) {
@@ -123,7 +123,7 @@ mix_moe_lora_down_general_add_f16_kernel(
     // Stage 2: d_down_tmp[slot, d] += dot(B[e, d, :], s_z[:])
     const uint16_t* B_e = B_exps + static_cast<size_t>(e) * D * R;
     float* out = d_down_tmp + static_cast<size_t>(slot) * D;
-    if ((R & 1) == 0) {
+    if ((R & 1) == 0 && ((reinterpret_cast<uintptr_t>(B_e) & 3u) == 0u)) {
         const int r2 = R >> 1;
         for (int d = tid; d < D; d += 256) {
             const uint32_t* b2 = reinterpret_cast<const uint32_t*>(B_e + static_cast<size_t>(d) * R);
@@ -239,6 +239,7 @@ void mix_moe_lora_down_general_add_f16_f32(
     int R,
     float scale,
     void* stream) {
+    if (T <= 0 || top_k <= 0) return;
     const int n_slots = T * top_k;
     if (n_slots <= 0 || n_ff <= 0 || D <= 0 || R <= 0 || R > 64 || scale == 0.0f) return;
     if (!d_A_exps_f16 || !d_B_exps_f16 || !d_gu || !d_top_ids || !d_down_tmp) return;

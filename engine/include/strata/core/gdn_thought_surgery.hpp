@@ -5,6 +5,7 @@
 
 #include "strata/core/strata_opt_common.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -54,6 +55,7 @@ private:
 ///   S_{t-1} = (S_t - c_t * k_t^T) / alpha_t
 inline void gdn_tf_rewind_head_f32(float* S, const float* k, const float* c_t,
                                    size_t dv, size_t dk, float alpha_t) noexcept {
+    if (!S || !k || !c_t || dv == 0 || dk == 0 || !std::isfinite(alpha_t) || std::fabs(alpha_t) < 1e-12f) return;
     const float inv_alpha = 1.0f / alpha_t;
     for (size_t i = 0; i < dv; ++i) {
         const float ci = c_t[i];

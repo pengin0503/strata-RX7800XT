@@ -238,7 +238,7 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertIn("MODE=cli", res.stdout)
         self.assertIn("ENV STRATA_HIP_GRAPH=1", res.stdout)
-        self.assertIn("strata-server", res.stdout)
+        self.assertIn("strata serve", res.stdout)
         self.assertIn(f"--models-dir {self.models_dir}", res.stdout)
         self.assertNotIn("ELECTRON_OZONE_PLATFORM_HINT", res.stdout)
 

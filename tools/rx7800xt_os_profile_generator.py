@@ -514,11 +514,11 @@ def build_os_profile_config(
 
     # Default paths per OS
     if profile_id == PROFILE_WIN11_WDDM:
-        resolved_bin = binary_path or r"K:\Strata\build\Release\strata-server.exe"
+        resolved_bin = binary_path or r"K:\Strata\build\Release\strata.exe"
         resolved_model = model_path or rf"K:\Strata\models\{model_key}-{quant}.gguf"
         resolved_ple = ple_path or (rf"K:\Strata\models\{model_key}-ple-{pack_verdict.ple_quant}.gguf" if pack_verdict.ple_quant else "")
     else:
-        resolved_bin = binary_path or "/opt/strata/build/bin/strata-server"
+        resolved_bin = binary_path or "/opt/strata/build-rocm102-gfx1101/strata"
         resolved_model = model_path or f"/srv/strata/models/{model_key}-{quant}.gguf"
         resolved_ple = ple_path or (f"/srv/strata/models/{model_key}-ple-{pack_verdict.ple_quant}.gguf" if pack_verdict.ple_quant else "")
 

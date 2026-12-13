@@ -3,6 +3,7 @@
 #include "strata/platform/aux_cpus.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -129,6 +130,7 @@ struct DirectFile::Impl {
     std::deque<Pending> queue;          // submitted, not yet issued
     std::condition_variable cv;
     bool stop = false;
+    std::atomic<int> in_flight{0};
     std::vector<std::thread> pool;
 
     Req* take() {
@@ -152,9 +154,11 @@ struct DirectFile::Impl {
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
         r->tag = p.tag;
+        in_flight.fetch_add(1, std::memory_order_acq_rel);
         if (!ReadFile(file, p.buffer, p.length, nullptr, &r->ov)) {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
+                in_flight.fetch_sub(1, std::memory_order_acq_rel);
                 std::lock_guard<std::mutex> lk(mu);
                 free_reqs.push_back(r);
                 // at or past end of file: a zero-byte completion; anything else: a failed one
@@ -238,6 +242,36 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 void DirectFile::close() {
     impl_->stop_pool();
+    if (impl_->file != INVALID_HANDLE_VALUE) {
+        (void) CancelIoEx(impl_->file, nullptr);
+        if (impl_->port != nullptr) {
+            DWORD bytes = 0;
+            ULONG_PTR key = 0;
+            LPOVERLAPPED ov = nullptr;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+            while (impl_->in_flight.load(std::memory_order_acquire) > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                const DWORD rem_ms = static_cast<DWORD>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                ov = nullptr;
+                const BOOL ok = GetQueuedCompletionStatus(impl_->port, &bytes, &key, &ov, rem_ms > 0 ? rem_ms : 1);
+                if (ov != nullptr) {
+                    impl_->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                    std::lock_guard<std::mutex> lk(impl_->mu);
+                    impl_->free_reqs.push_back(reinterpret_cast<Req*>(ov));
+                } else if (!ok && GetLastError() == WAIT_TIMEOUT) {
+                    break;
+                }
+            }
+            while (GetQueuedCompletionStatus(impl_->port, &bytes, &key, &ov, 0)) {
+                if (ov == nullptr) break;
+                impl_->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                impl_->free_reqs.push_back(reinterpret_cast<Req*>(ov));
+            }
+        }
+    }
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
@@ -315,6 +349,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             continue;
         }
         Req* r = (Req*) entries[i].lpOverlapped;
+        impl_->in_flight.fetch_sub(1, std::memory_order_acq_rel);
         const uint32_t status = (uint32_t) r->ov.Internal;   // an NTSTATUS
         Completion c;
         c.tag = r->tag;

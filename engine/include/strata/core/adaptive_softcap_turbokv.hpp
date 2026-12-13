@@ -59,8 +59,14 @@ inline constexpr const char* kAdaptiveSoftcapFp8EnvVar = "STRATA_KV_FP8";
 inline constexpr const char* kAdaptiveSoftcapHcQ8EnvVar = "STRATA_HC_Q8";
 inline constexpr const char* kAdaptiveSoftcapAllowSsdSpillEnvVar = "STRATA_ALLOW_SSD_KV_SPILL";
 
+#ifndef STRATA_CORE_KGIB_DEFINED
+#define STRATA_CORE_KGIB_DEFINED
 inline constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+#endif
+#ifndef STRATA_CORE_KMIB_DEFINED
+#define STRATA_CORE_KMIB_DEFINED
 inline constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+#endif
 
 namespace adaptive_softcap_detail {
 

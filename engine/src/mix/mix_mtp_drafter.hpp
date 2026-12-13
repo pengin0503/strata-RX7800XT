@@ -380,7 +380,7 @@ struct MixMtpDrafter {
             err = "MTP moe_init failed";
             return false;
         }
-        check(hipHostMalloc(&h_embed_pinned, static_cast<size_t>(kMaxN) * kD * sizeof(float)), "mtp h_embed");
+        check(hipHostMalloc(&h_embed_pinned, static_cast<size_t>(kMaxN) * static_cast<size_t>(c.D) * sizeof(float)), "mtp h_embed");
         check(hipHostMalloc(&h_arg_pinned, sizeof(int)), "mtp h_arg");
 
         const char* env_fr = std::getenv("STRATA_MTP_FRSPEC_48K");
@@ -390,15 +390,24 @@ struct MixMtpDrafter {
         const char* env_q4 = std::getenv("STRATA_MTP_LMHEAD_Q4");
         use_q4_lmhead = (env_q4 && std::atoi(env_q4) != 0);
 
+        const auto& head_meta = target->lm_head();
+        const bool can_q4_head = (head_meta.N > 0 && head_meta.K > 0 && (head_meta.K % 128) == 0 && head_meta.d_codes != nullptr);
+        if (use_frspec_48k && !can_q4_head) {
+            use_frspec_48k = false;
+        }
+        if (use_q4_lmhead && !can_q4_head) {
+            use_q4_lmhead = false;
+        }
+
         if (use_frspec_48k) {
             const auto& head = target->lm_head();
             const auto& vocab = target->reader().vocab_tokens();
-            // Stage 2 JA-focused MALL profiles:
+            // Stage 2 JA-focused MALL profiles (clamped to actual model vocab size head.N):
             //   "default"  : 48K (49,152 rows = 49.5 MiB), 36K EN/Code + 100% Kana + ~6.7K Kanji
             //   "48k-ja"   : 48K (49,152 rows = 49.5 MiB), 20K EN/Code + 100% Kana + ~23.1K Kanji (3.4x)
             //   "ja"       : 56K (57,344 rows = 57.8 MiB < 64 MiB MALL), 20K EN/Code + 100% Kana + ~31.2K Kanji (4.6x)
-            const int kFrRows = (fr_profile == "ja") ? 57344 : 49152;
-            const int kBaseEnLimit = (fr_profile == "ja" || fr_profile == "48k-ja") ? 20480 : 36864;
+            const int kFrRows = std::min((fr_profile == "ja") ? 57344 : 49152, head.N);
+            const int kBaseEnLimit = std::min((fr_profile == "ja" || fr_profile == "48k-ja") ? 20480 : 36864, kFrRows);
             std::vector<int32_t> fr_ids;
             fr_ids.reserve(static_cast<size_t>(kFrRows));
             std::vector<uint8_t> picked(static_cast<size_t>(head.N), 0);
@@ -410,7 +419,14 @@ struct MixMtpDrafter {
             };
             // 1. Top BPE IDs (English, code, multi-space indents, punctuation, single bytes — BPE merge order = frequency)
             for (int32_t id = 0; id < std::min(kBaseEnLimit, head.N); ++id) add_id(id);
-            // 2. Chat / thinking special tokens
+            // 2. Chat / thinking special tokens (model-agnostic scan + legacy Qwen4 special range)
+            auto is_special_tok = [](const std::string& s) {
+                if (s.size() >= 4 && s[0] == '<' && s[1] == '|' && s[s.size() - 2] == '|' && s.back() == '>') return true;
+                return s == "<s>" || s == "</s>" || s == "<think>" || s == "</think>";
+            };
+            for (int32_t id = kBaseEnLimit; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
+                if (is_special_tok(vocab[id])) add_id(id);
+            }
             for (int32_t id = 248040; id < std::min(248080, head.N); ++id) add_id(id);
             // 3. Japanese Kana (UTF-8 0xE3, raw or byte-level BPE 0xC3 0xA3) prioritized first so particles/inflections get 100% coverage
             auto has_byte_range = [](const std::string& tok, uint8_t lo, uint8_t hi) {
@@ -605,36 +621,38 @@ struct MixMtpDrafter {
     }
 
     void hc_read(const HcBf16& hw, const float* R, int n) {
-        strata::q4lite::gpu::hc_norm(R, hw.norm, n, kHc, kD, kEps, d_hn, stream);
+        strata::q4lite::gpu::hc_norm(R, hw.norm, n, c.hc, c.D, c.eps, d_hn, stream);
         strata::kernels::mix_hc_down_inject_bf16_batch_f32(
-            hw.down, hw.inject, d_hn, d_t, hw.inject ? d_raw : nullptr, n, kHcRank, kHc, kD, stream);
+            hw.down, hw.inject, d_hn, d_t, hw.inject ? d_raw : nullptr, n, c.hc_rank, c.hc, c.D, stream);
         strata::kernels::mix_hc_up_mix_bf16_batch_f32(
-            hw.up, d_t, d_hn, d_x, n, kHc, kD, kHcRank, stream);
+            hw.up, d_t, d_hn, d_x, n, c.hc, c.D, c.hc_rank, stream);
     }
 
     void enqueue_body(const float* d_R_ptr, int n, bool commit_kv, bool use_dev_pos, int pos0, bool want_next) {
         std::string err;
+        const int D = c.D;
+        const int HD = c.hcD();
         // e2 = fc_emb @ RMSNorm(E; 1 + emb_n)
-        strata::q4lite::gpu::hc_norm(d_E, emb_n, n, 1, kD, kEps, d_en, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(fc_emb, d_en, d_e2, n, kD, kD, stream);
+        strata::q4lite::gpu::hc_norm(d_E, emb_n, n, 1, D, c.eps, d_en, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(fc_emb, d_en, d_e2, n, D, D, stream);
 
         // h2 = fc_hid @ RMSNorm_flat(R; 1 + hid_n) per stream; Rm = h2 + e2
-        strata::q4lite::gpu::hc_norm(d_R_ptr, hid_n, n, 1, kHD, kEps, d_HN, stream);
+        strata::q4lite::gpu::hc_norm(d_R_ptr, hid_n, n, 1, HD, c.eps, d_HN, stream);
         for (int i = 0; i < n; ++i) {
             strata::kernels::mix_bf16_gemv_batch_f32(
                 fc_hid,
-                d_HN + static_cast<size_t>(i) * kHD,
-                d_H2 + static_cast<size_t>(i) * kHD,
-                kHc, kD, kD, stream);
+                d_HN + static_cast<size_t>(i) * HD,
+                d_H2 + static_cast<size_t>(i) * HD,
+                c.hc, D, D, stream);
         }
-        strata::kernels::mix_add_bcast_f32(d_H2, d_e2, d_Rm, n, kHc, kD, stream);
+        strata::kernels::mix_add_bcast_f32(d_H2, d_e2, d_Rm, n, c.hc, D, stream);
 
         // Attention half
         hc_read(ahc, d_Rm, n);
-        strata::kernels::mix_bf16_gemv_batch_f32(wq, d_x, d_pq, n, 2 * c.q_dim(), kD, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(wk, d_x, d_pk, n, c.kv_dim(), kD, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(wv, d_x, d_pv, n, c.kv_dim(), kD, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(w_ix, d_x, d_pix, n, as.ix_width(), kD, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(wq, d_x, d_pq, n, 2 * c.q_dim(), D, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(wk, d_x, d_pk, n, c.kv_dim(), D, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(wv, d_x, d_pv, n, c.kv_dim(), D, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(w_ix, d_x, d_pix, n, as.ix_width(), D, stream);
 
         if (use_dev_pos) {
             if (commit_kv) {
@@ -658,27 +676,27 @@ struct MixMtpDrafter {
             check(hipMemcpyAsync(d_ix_tail_saved, ast.ix_tail, static_cast<size_t>(3) * as.ixd * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp save ix_tail");
             has_saved_tail = true;
         }
-        strata::kernels::mix_bf16_gemv_batch_f32(wo, d_po, d_y, n, kD, c.q_dim(), stream);
-        strata::q4lite::gpu::hc_inject(d_Rm, d_y, d_raw, n, kHc, kD, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(wo, d_po, d_y, n, D, c.q_dim(), stream);
+        strata::q4lite::gpu::hc_inject(d_Rm, d_y, d_raw, n, c.hc, D, stream);
 
         // MoE half
         hc_read(mhc, d_Rm, n);
-        strata::kernels::mix_bf16_gemv_batch_f32(router, d_x, d_rlog, n, kNExp, kD, stream);
-        strata::q4lite::gpu::route_topk(d_rlog, n, kNExp, kTopK, true, d_ridx, d_rw, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(sh_g, d_x, d_shg, n, kIShared, kD, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(sh_u, d_x, d_shu, n, kIShared, kD, stream);
-        strata::kernels::mix_swiglu_mul_f32(d_shg, d_shu, d_sha, n * kIShared, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(sh_d, d_sha, d_shy, n, kD, kIShared, stream);
-        strata::kernels::mix_bf16_gemv_batch_f32(sh_gate, d_x, d_sg, n, 1, kD, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(router, d_x, d_rlog, n, c.n_exp, D, stream);
+        strata::q4lite::gpu::route_topk(d_rlog, n, c.n_exp, c.top_k, c.norm_topk, d_ridx, d_rw, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(sh_g, d_x, d_shg, n, c.I_shared, D, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(sh_u, d_x, d_shu, n, c.I_shared, D, stream);
+        strata::kernels::mix_swiglu_mul_f32(d_shg, d_shu, d_sha, n * c.I_shared, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(sh_d, d_sha, d_shy, n, D, c.I_shared, stream);
+        strata::kernels::mix_bf16_gemv_batch_f32(sh_gate, d_x, d_sg, n, 1, D, stream);
 
-        strata::q4lite::gpu::fwht128(d_x, d_xr, n, kD, stream);
-        strata::q4lite::gpu::moe_gu(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_xr, false, d_gu, stream, slab_tab);
-        strata::q4lite::gpu::moe_act(sec4, d_experts, 0, d_ridx, d_gu, n, kTopK, kIMoe, 0.0f, false, d_act, false, stream, slab_tab);
-        strata::q4lite::gpu::moe_dn(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_act, false, d_ye, stream, slab_tab);
-        strata::q4lite::gpu::moe_merge_inject(d_ye, d_rw, d_shy, d_sg, d_raw, n, kTopK, kD, kHc, d_Rm, stream);
+        strata::q4lite::gpu::fwht128(d_x, d_xr, n, D, stream);
+        strata::q4lite::gpu::moe_gu(sec4, d_experts, 0, d_ridx, n, c.top_k, c.n_exp, D, c.I_moe, d_xr, false, d_gu, stream, slab_tab);
+        strata::q4lite::gpu::moe_act(sec4, d_experts, 0, d_ridx, d_gu, n, c.top_k, c.I_moe, 0.0f, false, d_act, false, stream, slab_tab);
+        strata::q4lite::gpu::moe_dn(sec4, d_experts, 0, d_ridx, n, c.top_k, c.n_exp, D, c.I_moe, d_act, false, d_ye, stream, slab_tab);
+        strata::q4lite::gpu::moe_merge_inject(d_ye, d_rw, d_shy, d_sg, d_raw, n, c.top_k, D, c.hc, d_Rm, stream);
 
         // Save last row into d_Rsel for next draft step
-        check(hipMemcpyAsync(d_Rsel, d_Rm + static_cast<size_t>(n - 1) * kHD, kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp Rsel");
+        check(hipMemcpyAsync(d_Rsel, d_Rm + static_cast<size_t>(n - 1) * HD, static_cast<size_t>(HD) * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp Rsel");
 
         if (want_next) {
             hc_read(fhc, d_Rsel, 1);
@@ -706,10 +724,13 @@ struct MixMtpDrafter {
     // If want_next: runs final mixer + target lm_head on the last row and returns its greedy token.
     int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
         if (!loaded || !d_R || !host_toks || n < 1 || n > kMaxN) return 0;
+        if (pos0 < 0 || pos0 + n > max_ctx) return -1;
+        const size_t row_d = static_cast<size_t>(c.D);
+        const size_t row_hd = static_cast<size_t>(c.hcD());
         for (int i = 0; i < n; ++i) {
-            target->embed_row_f32(host_toks[i], h_embed_pinned + static_cast<size_t>(i) * kD);
+            target->embed_row_f32(host_toks[i], h_embed_pinned + static_cast<size_t>(i) * row_d);
         }
-        check(hipMemcpyAsync(d_E, h_embed_pinned, static_cast<size_t>(n) * kD * sizeof(float), hipMemcpyHostToDevice, stream), "mtp emb h2d");
+        check(hipMemcpyAsync(d_E, h_embed_pinned, static_cast<size_t>(n) * row_d * sizeof(float), hipMemcpyHostToDevice, stream), "mtp emb h2d");
 
         if (use_graph && want_next && has_saved_tail && !commit_kv && n == 1 && d_R == d_Rsel) {
             strata::q4lite::attn_win_set_pos(as, win, pos0, 1, stream);
@@ -728,7 +749,7 @@ struct MixMtpDrafter {
                 check(hipGraphLaunch(chain_graph, stream), "mtp cgraph launch");
             }
         } else if (use_graph && want_next && has_saved_tail && commit_kv && n >= 1 && n <= kMaxN) {
-            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
+            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * row_hd * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
             strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
             if (!ref_warmed[n]) {
                 enqueue_body(d_R_in, n, true, true, pos0, true);
@@ -745,7 +766,7 @@ struct MixMtpDrafter {
                 check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
             }
         } else if (use_graph && !want_next && has_saved_tail && commit_kv && n >= 1 && n <= kMaxN) {
-            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
+            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * row_hd * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
             strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
             if (!ref_nohead_warmed[n]) {
                 enqueue_body(d_R_in, n, true, true, pos0, false);

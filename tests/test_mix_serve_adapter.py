@@ -125,7 +125,7 @@ class MixServeAdapterTests(unittest.TestCase):
         self.assertEqual(plan.env["STRATA_KV_FP8"], "0")
         self.assertEqual(plan.env["STRATA_HIP_SAFE_CAP_MIB"], "15360")
         self.assertEqual(plan.env["STRATA_MTP_FRSPEC_PROFILE"], "48k-ja")
-        self.assertEqual(plan.env["STRATA_MTP_REJECTION_SAMPLING"], "1")
+        self.assertEqual(plan.env["STRATA_SPEC_PROB"], "1")
         self.assertIn("--serve", plan.argv)
         self.assertIn("int8", plan.argv)
 

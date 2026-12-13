@@ -20,6 +20,7 @@
 
         struct ServeInputState {
             std::atomic<bool> stop_flag{false};
+            bool gen_active = false;
             std::mutex in_mu;
             std::condition_variable in_cv;
             std::deque<std::string> in_lines;
@@ -31,7 +32,10 @@
             while (std::getline(std::cin, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 if (line == "STOP") {
-                    st->stop_flag.store(true, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lk(st->in_mu);
+                    if (st->gen_active) {
+                        st->stop_flag.store(true, std::memory_order_release);
+                    }
                     continue;
                 }
                 {
@@ -55,6 +59,73 @@
               model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off");
         proto("READY %d stop", rt.max_ctx);
 
+        struct AdaptiveSpecLenController {
+            float p_ewma = 0.65f;
+            int cur_k = 1;
+            int cooldown = 0;
+            int zero_streak = 0;
+            bool initialized = false;
+
+            static bool env_enabled() {
+                const char* v = std::getenv("STRATA_ADAPTIVE_SPEC_LEN");
+                return v && v[0] != '\0' && std::atoi(v) != 0;
+            }
+
+            static float grow_thresh(int k) {
+                return std::min(0.92f, 0.65f + 0.08f * static_cast<float>(std::max(0, k - 1)));
+            }
+
+            static float shrink_thresh(int k) {
+                return std::max(0.25f, grow_thresh(std::max(1, k - 1)) - 0.15f);
+            }
+
+            void reset(int init_k, int max_spec) {
+                p_ewma = 0.65f;
+                cur_k = std::clamp(init_k, 1, std::max(1, max_spec));
+                cooldown = 0;
+                zero_streak = 0;
+                initialized = true;
+            }
+
+            int start_turn(int init_k, int max_spec) {
+                const int hi = std::max(1, max_spec);
+                if (!initialized) {
+                    reset(init_k, hi);
+                } else {
+                    cur_k = std::clamp(cur_k, 1, hi);
+                    zero_streak = 0;
+                    cooldown = 0;
+                }
+                return cur_k;
+            }
+
+            int update(int drafted, int accepted, int max_spec) {
+                const int hi = std::max(1, max_spec);
+                const int d = std::max(1, drafted);
+                const int a = std::clamp(accepted, 0, d);
+                const float obs = static_cast<float>(a) / static_cast<float>(d);
+                p_ewma = 0.75f * p_ewma + 0.25f * obs;
+                if (a == 0) {
+                    ++zero_streak;
+                } else {
+                    zero_streak = 0;
+                }
+                if (cooldown > 0) --cooldown;
+
+                cur_k = std::clamp(cur_k, 1, hi);
+                if (cur_k > 1 && (zero_streak >= 2 || (cooldown == 0 && p_ewma <= shrink_thresh(cur_k)))) {
+                    --cur_k;
+                    cooldown = 2;
+                    zero_streak = 0;
+                } else if (cur_k < hi && cooldown == 0 && p_ewma >= grow_thresh(cur_k)) {
+                    ++cur_k;
+                    cooldown = 2;
+                }
+                return cur_k;
+            }
+        };
+        AdaptiveSpecLenController adaptive_spec;
+
         std::vector<int32_t> resident;
         while (true) {
             std::string line;
@@ -72,7 +143,18 @@
                 continue;
             }
 
-            input_state->stop_flag.store(false, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(input_state->in_mu);
+                input_state->stop_flag.store(false, std::memory_order_release);
+                input_state->gen_active = true;
+            }
+            struct GenActiveGuard {
+                std::shared_ptr<ServeInputState> st;
+                ~GenActiveGuard() {
+                    std::lock_guard<std::mutex> lk(st->in_mu);
+                    st->gen_active = false;
+                }
+            } gen_active_guard{input_state};
             std::istringstream iss(line);
             std::string cmd;
             int req_max_new = 256;
@@ -112,9 +194,12 @@
                 }
                 if (match) reused = resident.size();
             }
+            const bool adaptive_spec_on = enable_spec && AdaptiveSpecLenController::env_enabled();
+            const int max_spec_k = std::clamp(spec_auto ? 4 : std::max(spec_k, 1), 1, 4);
             if (reused == 0) {
                 rt.reset();
                 if (enable_spec) mtp.reset();
+                adaptive_spec.initialized = false;
                 resident.clear();
             } else {
                 proto("RESUME %zu", reused);
@@ -124,7 +209,7 @@
             const size_t new_n = req_ids.size() - reused;
             int next_tok = -1;
             int32_t srv_draft[5] = {};
-            int srv_k = std::clamp(spec_k, 1, 4);
+            int srv_k = adaptive_spec_on ? adaptive_spec.start_turn(std::clamp(spec_k, 1, max_spec_k), max_spec_k) : std::clamp(spec_k, 1, 4);
             bool prefill_cancelled = false;
             if (new_n > 1 && prefill_chunk != 0) {
                 const int batch_n = static_cast<int>(new_n) - 1;
@@ -135,6 +220,7 @@
                     const int last_pos = static_cast<int>(req_ids.size()) - 1;
                     srv_draft[0] = mtp.step(rt.d_h, &mtp_tok, 1, last_pos, /*commit_kv=*/true, /*want_next=*/true);
                     for (int j = 1; j < srv_k; ++j) {
+                        if (last_pos + j >= rt.max_ctx) { srv_k = j; break; }
                         srv_draft[j] = mtp.step(mtp.last_stream(), &srv_draft[j - 1], 1,
                                                 last_pos + j, /*commit_kv=*/false, /*want_next=*/true);
                     }
@@ -150,6 +236,7 @@
                         if (is_last) {
                             srv_draft[0] = d0;
                             for (int j = 1; j < srv_k; ++j) {
+                                if (static_cast<int>(i) + j >= rt.max_ctx) { srv_k = j; break; }
                                 srv_draft[j] = mtp.step(mtp.last_stream(), &srv_draft[j - 1], 1,
                                                         static_cast<int>(i) + j, /*commit_kv=*/false, /*want_next=*/true);
                             }
@@ -174,7 +261,8 @@
             int made = 0;
             const char* reason = "length";
             auto is_stop_tok = [&](int tok) {
-                return tok == eos_id || tok == eot_id || tok == pad_id || tok == 248046 || tok == 248044;
+                if (tok == eos_id || tok == eot_id || tok == pad_id) return true;
+                return vocab.size() > 248046 && (tok == 248046 || tok == 248044);
             };
             if (prefill_cancelled || input_state->stop_flag.load(std::memory_order_relaxed)) {
                 reason = "cancel";
@@ -228,9 +316,16 @@
                         }
                         if (done_gen || input_state->stop_flag.load(std::memory_order_relaxed)) {
                             if (input_state->stop_flag.load(std::memory_order_relaxed)) reason = "cancel";
+                            if (pos_before + keep <= rt.max_ctx) {
+                                (void)mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/false);
+                            } else {
+                                resident.clear();
+                            }
                             break;
                         }
-                        if (spec_auto) {
+                        if (adaptive_spec_on) {
+                            srv_k = adaptive_spec.update(srv_k, keep - 1, max_spec_k);
+                        } else if (spec_auto) {
                             const float r = static_cast<float>(keep - 1) / static_cast<float>(srv_k);
                             ema_acc = 0.78f * ema_acc + 0.22f * r;
                             if (srv_k == 1 && ema_acc > 0.74f) srv_k = 2;
@@ -243,6 +338,7 @@
                         next_tok = am[keep - 1];
                         srv_draft[0] = mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/true);
                         for (int j = 1; j < srv_k; ++j) {
+                            if (pos_before + keep + j - 1 >= rt.max_ctx) { srv_k = j; break; }
                             srv_draft[j] = mtp.step(mtp.last_stream(), &srv_draft[j - 1], 1,
                                                     pos_before + keep + j - 1, /*commit_kv=*/false, /*want_next=*/true);
                         }

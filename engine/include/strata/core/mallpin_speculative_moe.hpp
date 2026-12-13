@@ -18,7 +18,10 @@
 
 namespace strata::core {
 
+#ifndef STRATA_CORE_KRX7800XT_MALL_TOTAL_BYTES_DEFINED
+#define STRATA_CORE_KRX7800XT_MALL_TOTAL_BYTES_DEFINED
 inline constexpr uint64_t kRx7800XtMallTotalBytes    = sota_common::kRx7800XtMallBytes;
+#endif
 inline constexpr uint64_t kDefaultMallPinBudgetBytes = sota_common::kRx7800XtMallSafePinBytes;
 inline constexpr uint64_t kDefaultMoeExpertBytes     = 6ULL * 1024ULL * 1024ULL;
 

@@ -31,7 +31,7 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 // - kQ8Fp16MaxFinite = 515.5f so 127 * scale <= 65468.5 <= 65504.0f (max finite fp16 on dequantization)
 constexpr float kQ8Fp16MinSubnormal = 5.960464477539063e-8f;
 constexpr float kQ8Fp16MaxFinite    = 515.5f;    // 127 * 515.5 == 65468.5 <= 65504 (max finite fp16 on dequant)
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
 // FP16 representable finite bounds for E4M3 group scale:
 // - kQ8Fp16MinSubnormal = 2^-24 (smallest positive fp16 subnormal)
 // - kFp8Fp16MaxFinite = 146.2f so 448 * scale <= 65497.6 <= 65504.0f (max finite fp16 on dequantization)
@@ -63,7 +63,7 @@ __device__ __forceinline__ float clamp_q8_scale(float scale) {
     return scale > kQ8Fp16MaxFinite ? kQ8Fp16MaxFinite : scale;
 }
 
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
 __device__ __forceinline__ float clamp_fp8_scale(float scale) {
     if (!isfinite(scale) || scale < kQ8Fp16MinSubnormal) return 0.0f;
     return scale > kFp8Fp16MaxFinite ? kFp8Fp16MaxFinite : scale;
@@ -110,7 +110,7 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     const float amax = fmaxf(warp_max[0], warp_max[1]);
     uint16_t sbits;
     int8_t code = 0;
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
     if (STRATA_KVF8_IS(fp8)) {
         const float clamped_scale = clamp_fp8_scale(amax / kKvFp8Max);
         sbits = f16_from_f32(clamped_scale);
@@ -181,7 +181,7 @@ kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v
     const char4 kc = reinterpret_cast<const char4*>(k_q + row * head_dim)[q4];
     const char4 vc = reinterpret_cast<const char4*>(v_q + row * head_dim)[q4];
     ushort4 ko, vo;
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
     if (STRATA_KVF8_IS(fp8)) {
         ko.x = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.x) * ks);
         ko.y = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.y) * ks);
@@ -214,7 +214,7 @@ __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
 }
 
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
 __device__ __forceinline__ uint32_t fp8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32(kv_fp8_to_f32((uint8_t) c[0]) * s) |
            ((uint32_t) f16_from_f32(kv_fp8_to_f32((uint8_t) c[1]) * s) << 16);
@@ -255,7 +255,7 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
     const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
     const int8_t* vc = reinterpret_cast<const int8_t*>(&vraw);
     uint4 ko, vo;
-#if defined(STRATA_KV_FP8)
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
     if (STRATA_KVF8_IS(fp8)) {
         ko.x = fp8_pair_to_f16x2(kc + 0, ks); ko.y = fp8_pair_to_f16x2(kc + 2, ks);
         ko.z = fp8_pair_to_f16x2(kc + 4, ks); ko.w = fp8_pair_to_f16x2(kc + 6, ks);

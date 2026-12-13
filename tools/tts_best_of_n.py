@@ -26,12 +26,14 @@ import os
 import re
 import shlex
 import socketserver
+import shlex
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -245,6 +247,9 @@ def sample_one(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    scheme = urllib.parse.urlsplit(str(base_url)).scheme.lower()
+    if scheme not in ("http", "https"):
+        return Candidate(index=index, content="", latency_s=0.0, error=f"unsupported URL scheme: {scheme!r}")
     req = urllib.request.Request(
         base_url,
         data=json.dumps(payload).encode("utf-8"),
@@ -441,11 +446,13 @@ def verify_code_candidate(
     t0 = time.monotonic()
     v_timeout = max(0.1, float(verify_timeout)) if math.isfinite(verify_timeout) else 15.0
     safe_name = Path(code_filename).name or "solution.py"
+    if safe_name in ("", ".", ".."):
+        safe_name = "solution.py"
     with tempfile.TemporaryDirectory(prefix="tts_verify_") as tmpdir:
         code_path = Path(tmpdir) / safe_name
         code_path.write_text(code, encoding="utf-8")
 
-        cmd_str = verify_cmd.replace("{file}", str(code_path)).replace("{dir}", tmpdir)
+        cmd_str = verify_cmd.replace("{file}", shlex.quote(str(code_path))).replace("{dir}", shlex.quote(tmpdir))
         env = os.environ.copy()
         env["TTS_CODE_FILE"] = str(code_path)
         env["TTS_WORK_DIR"] = tmpdir

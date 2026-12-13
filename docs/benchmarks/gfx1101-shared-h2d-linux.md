@@ -305,11 +305,28 @@ for plain in 0 1; do
 done
 ```
 
-`ctest --test-dir build-head-hip -L head_device -V` でも同じ 3 件を確認できる。
+`ctest --test-dir build-head-hip -L head_device -V` では以下の greedy 3 件も実行する。
 HOST 全体は `cmake --build build-head-host -j4 && ctest --test-dir build-head-host -L hardware_free`（検証時 25/25 合格）。
 ホスト検査は全対応語彙幅の分割と合成 880 行の照合。実機検査は 1/16 行でグラフ 1 ノードの反復、
 旧 2 カーネルと CPU 正解の ID・全 16 フラグ（同値、NaN、±Inf、全無効、正常復帰）、
 split の k=1/20/64 の全候補 ID と logit ビットを比較する。デバイスなしの SKIP は合格ではない。
+
+### Swift T1-2: greedy 単独の比較（gfx1101、既定 OFF）
+
+```bash
+for multi in 0 1; do
+  STRATA_ARGMAX_MULTI=$multi STRATA_MULTI_BLOCK_ARGMAX=1 STRATA_SAMPLER_PLAIN=0 \
+    build-head-hip/greedy_split_parity "$multi"
+done
+STRATA_ARGMAX_MULTI=1 STRATA_MULTI_BLOCK_ARGMAX=0 build-head-hip/greedy_split_parity 0
+```
+
+`STRATA_ARGMAX_MULTI=1` は `sample_tokens` の greedy（例: 非投機生成の `--stream-token`）専用。
+語彙 248320 なら 61 ブロックで走査し、1 Wave32 で候補を統合する。起動は 1→2 なので、
+有効時の `gfx1101 split greedy active` ログを確認し、同一入力・設定で 0/1 の ID と時間を比較する。
+明示ストリームなし、グラフ記録中、履歴ペナルティ・バイアスあり、語彙 4097～262144 または
+1～64 行の範囲外、`STRATA_MULTI_BLOCK_ARGMAX=0` なら従来の単一ブロックに戻る。
+通常の Swift 投機検証はすでに多ブロックの `argmax_rows` 等を使うため、この比較には含めない。
 
 ### それぞれ単独で A/B
 

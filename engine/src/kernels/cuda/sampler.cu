@@ -3,13 +3,17 @@
 //     penalties -> top_k -> top_p -> min_p -> temperature -> pick
 //
 // Greedy argmax: `sampler_greedy_kernel` (vectorized float4 fast-path when no penalties/bias;
-// sm_90+ cluster variant `sampler_greedy_cluster_kernel`).
+// sm_90+ cluster variant `sampler_greedy_cluster_kernel`, opt-in gfx1101 split for uncaptured streams).
 // Sampled chain (bit-exact across all three):
 //   - SPLIT top_k (default): `sampler_split_part_kernel` + `sampler_split_merge_kernel`;
 //   - `sampler_one_block_kernel` (`STRATA_SAMPLER_ONE_BLOCK=1`, or split fallback);
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`, 0.1.20 reference).
 // All Wave32 reductions use `kWarpFullMask`, gfx1101 `__launch_bounds__`, and NaN/Inf guards (dKLD=0).
 #include "strata/kernels/sampler.hpp"
+#if defined(STRATA_USE_HIP)
+#include "strata/kernels/greedy_split.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 #include "strata/kernels/slot_sample_runs.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
@@ -671,6 +675,21 @@ __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kSplitWarps * kWarpSize, 4)
 sampler_split_part_kernel_plain(const float* __restrict__ logits, int n_vocab, int k, int n_blocks, int2* __restrict__ cand) {
     split_part_body<true>(logits, n_vocab, nullptr, 0, SamplerParams{}, k, n_blocks, cand);
 }
+
+// Specialize the shared scan for k=1 so the compiler can drop the top-k
+// iteration. No RNG, temperature, probability tail or full list staging.
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kSplitWarps * kWarpSize, 4)
+sampler_greedy_part_kernel(const float* __restrict__ logits, int n_vocab, int n_blocks, int2* __restrict__ cand) {
+    split_part_body<true>(logits, n_vocab, nullptr, 0, SamplerParams{}, 1, n_blocks, cand);
+}
+
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 4)
+sampler_greedy_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, int* __restrict__ out) {
+    const int row = blockIdx.x;
+    warp_merge_lists(cand + (size_t) row * n_blocks, n_blocks, 1, 1, n_vocab, [&](int, float, int id) {
+        if (threadIdx.x == 0) out[row] = id < n_vocab ? id : 0;
+    });
+}
 #endif
 
 // SPLIT STAGE 2: one Wave32 warp per row merges block lists and runs the tail.
@@ -958,6 +977,58 @@ void check_launch(const char* what) {
     }
 }
 
+#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HEAD_CHECKS)
+thread_local unsigned greedy_split_count = 0;
+#endif
+
+bool greedy_split_device() {
+    static thread_local int last = -1;
+    static thread_local bool allowed = false;
+    int dev;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev != last) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        allowed = greedy_split::device(prop.gcnArchName, prop.warpSize);
+        last = dev;
+    }
+    return allowed;
+}
+
+bool try_greedy_split(const float* logits, int rows, int vocab, const SamplerParams& p, int* out, void* stream) {
+    static_assert(greedy_split::span == kSplitBlockSpan && greedy_split::max_blocks == kSplitMaxBlocks &&
+                  greedy_split::max_rows == kSplitMaxRows && kSplitMaxBlocks == 2 * kWarpSize);
+    static const bool enabled = greedy_split::requested(std::getenv("STRATA_ARGMAX_MULTI"));
+    if (!enabled || !stream) return false;
+    const int blocks = greedy_split::blocks(rows, vocab, p.penalty_last_n, p.logit_bias != nullptr);
+    if (!blocks || stream_capturing(stream) || !greedy_split_device() || !multi_block_head_ops()) return false;
+    int2* scratch = split_scratch(stream, (size_t) rows * blocks);
+    if (!scratch) return false;
+
+    sampler_greedy_part_kernel<<<dim3(blocks, rows), kSplitWarps * kWarpSize, 0, (cudaStream_t) stream>>>(
+        logits, vocab, blocks, scratch);
+    check_launch("sample_tokens greedy split");
+    sampler_greedy_merge_kernel<<<rows, kWarpSize, 0, (cudaStream_t) stream>>>(scratch, blocks, vocab, out);
+    check_launch("sample_tokens greedy merge");
+#if defined(STRATA_HEAD_CHECKS)
+    ++greedy_split_count;
+#endif
+    static const bool reported = [] {
+        std::fprintf(stderr, "strata sampler: gfx1101 split greedy active (STRATA_ARGMAX_MULTI=1)\n");
+        return true;
+    }();
+    (void) reported;
+    return true;
+}
+#endif
+
 void launch_draft_penalize_and_split(const char* tag, float* logits, int nv, const int32_t* id_to_sub,
                                      int id_vocab, const SamplerParams* params, int32_t* ring, int cap, int j,
                                      void* scratch, int n_blocks, int kpart, cudaStream_t s) {
@@ -976,6 +1047,8 @@ void launch_draft_penalize_and_split(const char* tag, float* logits, int nv, con
 }  // namespace
 
 #if defined(STRATA_HEAD_CHECKS) && defined(STRATA_USE_HIP)
+unsigned greedy_split_launches() { return greedy_split_count; }
+
 // Test-only entry point: compare every raw candidate (including logit
 // bits), before the sampler tail could hide an incorrect runner-up.
 void compare_split_parts(const float* logits, int rows, int n, int k, void* generic, void* plain, void* stream) {
@@ -1105,8 +1178,13 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, out);
         }
 #else
-        sampler_greedy_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
-            logits, n_vocab, history, history_len, p, p.penalty_last_n, out);
+#if defined(STRATA_USE_HIP)
+        if (!try_greedy_split(logits, n_tokens, n_vocab, p, out, stream))
+#endif
+        {
+            sampler_greedy_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+                logits, n_vocab, history, history_len, p, p.penalty_last_n, out);
+        }
 #endif
     } else if (sampled_path() == SampledPath::Old) {
         sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(

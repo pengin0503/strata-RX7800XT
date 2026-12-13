@@ -39,3 +39,17 @@ foreach(_route layers step split fused)
   add_test(NAME gdn_rolling_${_route} COMMAND gdn_rolling_parity ${_route})
   set_tests_properties(gdn_rolling_${_route} PROPERTIES LABELS gdn_device SKIP_RETURN_CODE 2)
 endforeach()
+
+# Independent of the sampled top-k switch. Exercise the master disable as well.
+add_executable(greedy_split_parity tests/hip/greedy_split_parity.cpp)
+target_link_libraries(greedy_split_parity PRIVATE strata_head_kernels)
+target_compile_features(greedy_split_parity PRIVATE cxx_std_17)
+set_target_properties(greedy_split_parity PROPERTIES LINKER_LANGUAGE HIP)
+foreach(_multi 0 1)
+  add_test(NAME greedy_split_${_multi} COMMAND greedy_split_parity ${_multi})
+  set_tests_properties(greedy_split_${_multi} PROPERTIES LABELS head_device SKIP_RETURN_CODE 2
+    ENVIRONMENT "STRATA_ARGMAX_MULTI=${_multi};STRATA_MULTI_BLOCK_ARGMAX=1;STRATA_SAMPLER_PLAIN=0")
+endforeach()
+add_test(NAME greedy_split_master_off COMMAND greedy_split_parity 0)
+set_tests_properties(greedy_split_master_off PROPERTIES LABELS head_device SKIP_RETURN_CODE 2
+  ENVIRONMENT "STRATA_ARGMAX_MULTI=1;STRATA_MULTI_BLOCK_ARGMAX=0;STRATA_SAMPLER_PLAIN=1")

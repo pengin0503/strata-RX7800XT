@@ -46,6 +46,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     verify_mapped_test
     batch_layout_fast_test
     guarded_head_test
+    greedy_split_test
     mtp_q4_packed_test
     gdn_rolling_test
   )
@@ -129,7 +130,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     add_custom_target(strata_gdn_host_checks DEPENDS gdn_rolling_test gdn_rolling_grouped_test)
   endif()
 
-  set(_head_tests guarded_head_test sampler_penalty_count_test sampler_scratch_cache_test slot_sample_runs_test)
+  set(_head_tests guarded_head_test greedy_split_test sampler_penalty_count_test sampler_scratch_cache_test slot_sample_runs_test)
   add_custom_target(strata_head_host_checks)
   foreach(_head_test IN LISTS _head_tests)
     if(TEST ${_head_test})

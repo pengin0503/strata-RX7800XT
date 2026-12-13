@@ -25,6 +25,7 @@
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
+#include "strata/core/resident_ram_copy.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -869,6 +870,8 @@ public:
     void set_foresight_swap(ForesightSwap* fs) { fs_swap_.store(fs, std::memory_order_release); }
     /// The compact copy's blob of `(layer, expert)`, or null; not counted as a read (any thread).
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const;
+    /// 64B-aligned zero-allocation fast miss lookup view into pinned DDR5 RAM complement.
+    PinnedRamComplementView fast_complement_lookup() const noexcept;
     int64_t exchanges() const { return exchanges_; }
     /// STRATA_RAM_ADAPT: the compact copy gives `out`'s place to `in`, read from the file, so the RAM tier can follow
     /// the conversation as the VRAM tier does.  Both are experts of `layer` (one blob size), `out` is held by the copy

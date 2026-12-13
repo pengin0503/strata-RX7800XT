@@ -54,6 +54,14 @@ void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+bool parse_env_bool(const char* name) noexcept {
+    const char* s = std::getenv(name);
+    if (s == nullptr || s[0] == '\0') return false;
+    if (s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y') return true;
+    if ((s[0] == 'o' || s[0] == 'O') && (s[1] == 'n' || s[1] == 'N') && s[2] == '\0') return true;
+    return false;
+}
+
 bool env_head_host() {
     const char* s = std::getenv("STRATA_HEAD_HOST");
     return s != nullptr && s[0] != '\0' && s[0] != '0';
@@ -107,6 +115,22 @@ bool current_device_spill_allowed() {
 }
 }  // namespace
 
+bool lm_head_nt_stream_enabled() noexcept {
+    return parse_env_bool("STRATA_LM_HEAD_NT_STREAM");
+}
+
+bool lm_head_wave32_opt_enabled() noexcept {
+    return parse_env_bool("STRATA_LM_HEAD_WAVE32_OPT");
+}
+
+bool vhead_bitplane_fast_enabled() noexcept {
+    return parse_env_bool("STRATA_VHEAD_BITPLANE_FAST");
+}
+
+bool NativeHead::should_stream_nt() const noexcept {
+    return loaded() && lm_head_nt_stream_enabled() && bytes_ >= kNtStreamThresholdBytes;
+}
+
 NativeHead::~NativeHead() {
     unload();
 }
@@ -137,6 +161,7 @@ void NativeHead::unload() {
         if (nf1_) cudaFree(nf1_);
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+        if (scratch_il_) cudaFree(scratch_il_);
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
         else if (weights_) cudaFree(weights_);
@@ -144,10 +169,12 @@ void NativeHead::unload() {
     } else {
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+        if (scratch_il_) cudaFree(scratch_il_);
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);
         else if (weights_) cudaFree(weights_);
     }
+    scratch_il_ = nullptr;
     scratch_ = nullptr;
     weights_ = nullptr;
     host_ = nullptr;
@@ -192,6 +219,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         void* weights = nullptr;
         void* scratch = nullptr;
+        void* scratch_il = nullptr;
         void* host = nullptr;
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
@@ -224,7 +252,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                     device_ = dev0;
                     peer_device_ = peer_device;
                     ok0 = cudaMalloc(&weights_, bytes0) == cudaSuccess &&
-                          cudaMalloc(&scratch_, strata::kernels::native_q8_1_bytes((int) n_in, 1)) == cudaSuccess &&
+                          cudaMalloc(&scratch_, strata::kernels::native_q8_1_bytes((int) n_in, kBatchScratchCols)) == cudaSuccess &&
                           cudaEventCreateWithFlags(&ein, cudaEventDisableTiming) == cudaSuccess &&
                           cudaMalloc((void**) &max_val0_, (size_t) max_st * sizeof(float)) == cudaSuccess &&
                           cudaMalloc((void**) &max_idx0_, (size_t) max_st * sizeof(int32_t)) == cudaSuccess &&
@@ -304,7 +332,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             }
         }
         if (status == cudaSuccess)
-            status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
+            status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, kBatchScratchCols));
+        if (status == cudaSuccess) {
+            if (cudaMalloc(&scratch_il, strata::kernels::native_q8_1_il_bytes((int) n_in, kBatchScratchCols)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                scratch_il = nullptr;
+            }
+        }
         if (status == cudaSuccess && host == nullptr) {
             strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
             UploadStream up;
@@ -314,6 +348,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
+            if (scratch_il) cudaFree(scratch_il);
             if (scratch) cudaFree(scratch);
             if (weights) cudaFree(weights);
             err = std::string("native head upload: ") + cudaGetErrorString(status);
@@ -323,6 +358,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         host_ = host;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
         scratch_ = scratch;
+        scratch_il_ = scratch_il;
         bytes_ = bytes;
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
@@ -334,7 +370,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
             size_t free_b = 0, total_b = 0;
-            // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
+            // Require >= 1.5 GiB VRAM headroom so small-VRAM / 15360 MiB display-active cards keep their expert slots.
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
                 bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
                 if (bitplane_ != nullptr) {
@@ -353,7 +389,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                                 host_ != nullptr ? "held in mapped pinned host memory (short of VRAM or STRATA_HEAD_HOST)" : "held in VRAM",
                                 std::string("type ") + strata::ggml_type_name((uint32_t) type_) +
                                     (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() ? ", repacked (STRATA_Q6_PACKED)" : "") +
-                                    (type_ == 8 && env_q8_sm60() ? ", repacked (STRATA_Q8_SM60)" : ""));
+                                    (type_ == 8 && env_q8_sm60() ? ", repacked (STRATA_Q8_SM60)" : "") +
+                                    (bitplane_ != nullptr ? ", bitplane" : "") +
+                                    (should_stream_nt() ? ", nt_stream" : "") +
+                                    (lm_head_wave32_opt_enabled() ? ", wave32_opt" : ""));
         }
         return true;
     } catch (const std::exception& error) {
@@ -428,6 +467,57 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
     const cudaError_t status = cudaPeekAtLastError();
     if (status != cudaSuccess) {
         err = std::string("native head launch: ") + cudaGetErrorString(status);
+        return false;
+    }
+    return true;
+}
+
+bool NativeHead::run_batch(const float* mixed, float* logits, int n_tok, void* stream, std::string& err) const {
+    if (!loaded() || !mixed || !logits || !stream || n_tok <= 0) {
+        err = "native head run_batch requires loaded weights, positive n_tok, device buffers and an explicit stream";
+        return false;
+    }
+    if (n_tok == 1) {
+        return run(mixed, logits, stream, err);
+    }
+    if (is_split()) {
+        for (int t = 0; t < n_tok; ++t) {
+            if (!run(mixed + (size_t) t * (size_t) n_in_, logits + (size_t) t * (size_t) n_out_, stream, err)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    try {
+        const bool wave32_opt = lm_head_wave32_opt_enabled();
+        for (int off = 0; off < n_tok; off += kBatchScratchCols) {
+            const int chunk = std::min(kBatchScratchCols, n_tok - off);
+            const float* const x_ptr = mixed + (size_t) off * (size_t) n_in_;
+            float* const y_ptr = logits + (size_t) off * (size_t) n_out_;
+            const bool use_il = wave32_opt && chunk >= 2 && scratch_il_ != nullptr &&
+                                strata::kernels::native_mmvq_il_supported(type_, chunk, n_out_);
+            if (use_il) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                strata::kernels::native_quantize_q8_1_il(x_ptr, scratch_, scratch_il_, n_in_, chunk, stream);
+#else
+                strata::kernels::native_quantize_q8_1(x_ptr, scratch_, n_in_, chunk, stream);
+                strata::kernels::native_q8_1_interleave(scratch_, scratch_il_, n_in_, chunk, stream);
+#endif
+                strata::kernels::native_mmvq_il(type_, weights_, scratch_, scratch_il_, y_ptr, n_in_, n_out_, chunk, stream);
+            } else if (type_ == 13) {
+                strata::kernels::native_q5_k_f32(weights_, x_ptr, scratch_, y_ptr, n_in_, n_out_, chunk, stream);
+            } else {
+                strata::kernels::native_quantize_q8_1(x_ptr, scratch_, n_in_, chunk, stream);
+                strata::kernels::native_mmvq(type_, weights_, scratch_, y_ptr, n_in_, n_out_, chunk, stream);
+            }
+        }
+    } catch (const std::exception& error) {
+        err = std::string("native head run_batch: ") + error.what();
+        return false;
+    }
+    const cudaError_t status = cudaPeekAtLastError();
+    if (status != cudaSuccess) {
+        err = std::string("native head run_batch: ") + cudaGetErrorString(status);
         return false;
     }
     return true;
@@ -709,10 +799,12 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
+    if (dev_ == nullptr || tokens == nullptr || out == nullptr || n_tok <= 0) return;
     strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
+    if (dev_ == nullptr || out == nullptr || token < 0 || token >= n_vocab_) return;
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
 }
 

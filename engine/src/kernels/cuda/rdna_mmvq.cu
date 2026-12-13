@@ -37,9 +37,31 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
-inline bool env_is_1(const char* name) {
+inline bool env_is_disabled(const char* v) {
+    if (!v || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return true;
+    if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
+        (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
+        (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') &&
+        (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return true;
+    return false;
+}
+
+inline bool env_is_enabled(const char* v) {
+    if (!v || v[0] == '\0' || env_is_disabled(v)) return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    if ((v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
+        (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E') && v[4] == '\0') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return true;
+    return false;
+}
+
+inline bool env_flag(const char* name, bool default_val = false) {
     const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    if (!v || v[0] == '\0') return default_val;
+    if (env_is_disabled(v)) return false;
+    return env_is_enabled(v);
 }
 
 struct Q81 {
@@ -106,14 +128,44 @@ __device__ __forceinline__ uint4 ld128u(const uint8_t* p) {
     return v;
 }
 
-// Opt-in RDNA3 (gfx1100..gfx1102) nontemporal weight loads (slc=1 dlc=1, bypasses 64 MiB MALL) when naturally aligned;
-// falls back to __builtin_memcpy (ld32u/ld64u/ld128u) for unaligned 210B Q6_K offsets and when NT=false (default OFF, Delta-KLD=0.0).
+// RDNA3 (gfx1100..gfx1102) nontemporal weight loads (bypasses 64 MiB MALL) including 2-byte aligned 210B Q6_K offsets,
+// so large matrices like lm_head (415 MB) stream cleanly without evicting activations or KV cache (Delta-KLD = 0.0).
+template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+__device__ __forceinline__ uint8_t ld8w(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if constexpr (NT) {
+        return __builtin_nontemporal_load(p);
+    }
+#endif
+    return *p;
+}
+
+template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+__device__ __forceinline__ uint16_t ld16w(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if constexpr (NT) {
+        if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+            return __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
+        }
+    }
+#endif
+    uint16_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ uint32_t ld32w(const uint8_t* p) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
     if constexpr (NT) {
-        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        if ((addr & 3u) == 0u) {
             return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+        }
+        if ((addr & 1u) == 0u) {
+            const uint32_t lo = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
+            const uint32_t hi = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 2));
+            return lo | (hi << 16);
         }
     }
 #endif
@@ -124,8 +176,20 @@ template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ uint64_t ld64w(const uint8_t* p) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
     if constexpr (NT) {
-        if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        if ((addr & 7u) == 0u) {
             return __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+        }
+        if ((addr & 3u) == 0u) {
+            const uint64_t lo = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+            const uint64_t hi = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 4));
+            return lo | (hi << 32);
+        }
+        if ((addr & 1u) == 0u) {
+            const uint64_t b0 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
+            const uint64_t b1 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 2));
+            const uint64_t b2 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 6));
+            return b0 | (b1 << 16) | (b2 << 48);
         }
     }
 #endif
@@ -136,9 +200,25 @@ template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ uint4 ld128w(const uint8_t* p) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
     if constexpr (NT) {
-        if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        if ((addr & 15u) == 0u) {
             const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
             return make_uint4(v[0], v[1], v[2], v[3]);
+        }
+        if ((addr & 3u) == 0u) {
+            const auto* p32 = reinterpret_cast<const uint32_t*>(p);
+            return make_uint4(__builtin_nontemporal_load(p32),
+                              __builtin_nontemporal_load(p32 + 1),
+                              __builtin_nontemporal_load(p32 + 2),
+                              __builtin_nontemporal_load(p32 + 3));
+        }
+        if ((addr & 1u) == 0u) {
+            const uint32_t w0 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
+            const uint32_t m0 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 2));
+            const uint32_t m1 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 6));
+            const uint32_t m2 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 10));
+            const uint32_t w1 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 14));
+            return make_uint4(w0 | (m0 << 16), (m0 >> 16) | (m1 << 16), (m1 >> 16) | (m2 << 16), (m2 >> 16) | (w1 << 16));
         }
     }
 #endif
@@ -210,8 +290,8 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kerne
         const uint8_t* b = wr + (size_t) sb * BB_Q6K;
         const uint32_t l0 = ld32w<NT>(b + ql_off), l1 = ld32w<NT>(b + ql_off + 4);
         const uint32_t h0 = ld32w<NT>(b + qh_off), h1 = ld32w<NT>(b + qh_off + 4);
-        const int sc = (int) (int8_t) b[sc_off];
-        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
+        const int sc = (int) (int8_t) ld8w<NT>(b + sc_off);
+        const float d = __half2float(__ushort_as_half(ld16w<NT>(b + 208)));
         const int w0 = q6k_unpack4(l0, h0, ns, hs);
         const int w1 = q6k_unpack4(l1, h1, ns, hs);
         const float ds = d * (float) sc;
@@ -263,9 +343,9 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_ke
         const uint64_t h64 = ld64w<NT>(b + qh_off);
         const uint32_t l0 = (uint32_t) l64, l1 = (uint32_t) (l64 >> 32);
         const uint32_t h0 = (uint32_t) h64, h1 = (uint32_t) (h64 >> 32);
-        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
-        const float ds0 = d * (float) (int8_t) b[sc_off0];
-        const float ds2 = d * (float) (int8_t) b[sc_off0 + 4];
+        const float d = __half2float(__ushort_as_half(ld16w<NT>(b + 208)));
+        const float ds0 = d * (float) (int8_t) ld8w<NT>(b + sc_off0);
+        const float ds2 = d * (float) (int8_t) ld8w<NT>(b + sc_off0 + 4);
         const int w00 = q6k_unpack4(l0, h0, 0, hs0);
         const int w01 = q6k_unpack4(l1, h1, 0, hs0);
         const int w20 = q6k_unpack4(l0, h0, 4, hs0 + 4);
@@ -330,9 +410,9 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_head_
         const uint8_t* b = wr + (size_t) sb * BB_Q6K;
         const uint4 l128 = ld128w<NT>(b + ql_off);
         const uint4 h128 = ld128w<NT>(b + qh_off);
-        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
-        const float ds0 = d * (float) (int8_t) b[sc_off0];
-        const float ds2 = d * (float) (int8_t) b[sc_off0 + 4];
+        const float d = __half2float(__ushort_as_half(ld16w<NT>(b + 208)));
+        const float ds0 = d * (float) (int8_t) ld8w<NT>(b + sc_off0);
+        const float ds2 = d * (float) (int8_t) ld8w<NT>(b + sc_off0 + 4);
         const int w00 = q6k_unpack4(l128.x, h128.x, 0, hs0);
         const int w01 = q6k_unpack4(l128.y, h128.y, 0, hs0);
         const int w02 = q6k_unpack4(l128.z, h128.z, 0, hs0);
@@ -619,17 +699,24 @@ bool arch_is_gfx11_wmma() {
     return (query_arch_flags() & 2u) != 0u;
 }
 
+constexpr size_t kRdnaNtLargeWeightBytes = 32ull << 20;  // 32 MiB threshold (e.g. lm_head 415 MB) to keep 64 MiB MALL clean
+
 bool rdna3_q6k_head_w32_enabled() {
-    static const bool env = env_is_1("STRATA_RDNA3_Q6K_HEAD_W32");
-    return env && arch_is_rdna3_or_4();
+    return env_flag("STRATA_RDNA3_Q6K_HEAD_W32", false) && arch_is_rdna3_or_4();
 }
 
-bool rdna3_nt_moe_load_enabled() {
+bool rdna3_use_nt_weights(size_t weight_bytes) {
+    if (!arch_is_rdna3_or_4()) return false;
+    if (const char* v = std::getenv("STRATA_RDNA3_NT_MOE_LOAD"); v != nullptr && v[0] != '\0') {
+        return !env_is_disabled(v) && env_is_enabled(v);
+    }
+    if (const char* v = std::getenv("STRATA_MMVQ_NT_WEIGHTS"); v != nullptr && v[0] != '\0') {
+        return !env_is_disabled(v) && env_is_enabled(v);
+    }
 #if defined(STRATA_RDNA3_NT_MOE_LOAD) && STRATA_RDNA3_NT_MOE_LOAD
-    return arch_is_rdna3_or_4();
+    return true;
 #else
-    static const bool env = env_is_1("STRATA_RDNA3_NT_MOE_LOAD");
-    return env && arch_is_rdna3_or_4();
+    return weight_bytes >= kRdnaNtLargeWeightBytes;
 #endif
 }
 
@@ -676,13 +763,13 @@ void q6k_launch_slice_nt(bool use_head_w32, bool use_v2, unsigned blocks, int nc
 }  // namespace
 
 bool rdna_q6k_enabled() {
-    static const int env = [] {
-        if (const char* v = std::getenv("STRATA_RDNA_Q6K")) return v[0] == '1' ? 1 : 0;
-        if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
-        return 0;
-    }();
-    if (env == 0) return false;
-    return env == 1 ? true : arch_is_rdna3_or_4();
+    if (const char* v = std::getenv("STRATA_RDNA_Q6K"); v != nullptr && v[0] != '\0') {
+        return !env_is_disabled(v) && env_is_enabled(v);
+    }
+    if (const char* f = std::getenv("STRATA_HIP_FAST_DEC"); f != nullptr && f[0] != '\0') {
+        return !env_is_disabled(f) && env_is_enabled(f) && arch_is_rdna3_or_4();
+    }
+    return false;
 }
 
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -692,15 +779,20 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
     if (!rdna_q6k_enabled() || !w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
-    if (w2v != nullptr && (!y2 || n_out2 <= 0 || n_out % 8 != 0)) return false;
+    if ((reinterpret_cast<uintptr_t>(xq) & 3u) != 0u) return false;
+    const uintptr_t w_align_mask = (type == 12 || type == 13) ? 3u : 1u;
+    if ((reinterpret_cast<uintptr_t>(w) & w_align_mask) != 0u) return false;
+    if (w2v != nullptr && (!y2 || n_out2 <= 0 || n_out % 8 != 0 || (reinterpret_cast<uintptr_t>(w2v) & w_align_mask) != 0u)) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
     const auto* x = static_cast<const Q81*>(xq);
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
-    static const bool kq_all = (std::getenv("STRATA_RDNA_KQ_ALL") != nullptr);
+    const bool kq_all = env_flag("STRATA_RDNA_KQ_ALL", false);
     if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
-    const bool use_nt = rdna3_nt_moe_load_enabled();
+    const size_t blk_bytes = (type == 12) ? 144u : (type == 13) ? 176u : (type == 23) ? 136u : (type == 21) ? 110u : 0u;
+    const size_t total_rows = (size_t) n_out + (w2v ? (size_t) n_out2 : 0u);
+    const bool use_nt = rdna3_use_nt_weights(total_rows * (size_t) (n_in / QK) * blk_bytes);
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const Q81* xc = x + (size_t) c0 * xs;
@@ -741,18 +833,17 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
                     const void* w2v, float* y2, int n_out2) {
     const bool use_head_w32 = rdna3_q6k_head_w32_enabled();
     if ((!use_head_w32 && !rdna_q6k_enabled()) || !w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
-    if (w2v != nullptr && (!y2 || n_out2 <= 0 || n_out % 8 != 0)) return false;
+    if ((reinterpret_cast<uintptr_t>(xq) & 3u) != 0u || (reinterpret_cast<uintptr_t>(w) & 1u) != 0u) return false;
+    if (w2v != nullptr && (!y2 || n_out2 <= 0 || n_out % 8 != 0 || (reinterpret_cast<uintptr_t>(w2v) & 1u) != 0u)) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
     const auto* x = static_cast<const Q81*>(xq);
     const unsigned blocks = (unsigned) ((n_out + 7) / 8 + (w2 ? (n_out2 + 7) / 8 : 0));
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
-    static const bool use_v2 = [] {
-        const char* v = std::getenv("STRATA_RDNA_Q6K_V2");
-        return v != nullptr && v[0] == '1';
-    }();
-    const bool use_nt = rdna3_nt_moe_load_enabled();
+    const bool use_v2 = env_flag("STRATA_RDNA_Q6K_V2", false);
+    const size_t total_rows = (size_t) n_out + (w2v ? (size_t) n_out2 : 0u);
+    const bool use_nt = rdna3_use_nt_weights(total_rows * (size_t) (n_in / QK) * BB_Q6K);
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const Q81* xc = x + (size_t) c0 * xs;
@@ -766,12 +857,9 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!rdna_q6k_enabled()) return false;
-    static const bool wmma_dec_off = [] {
-        const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
-        return v != nullptr && v[0] == '0';
-    }();
-    if (wmma_dec_off) return false;
-    if (!w || !xq || !y || n_in <= 0 || ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
+    if (!env_flag("STRATA_RDNA_Q80_WMMA", true)) return false;
+    if (!w || !xq || !y || n_in <= 0 || ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64 ||
+        (reinterpret_cast<uintptr_t>(w) & 1u) != 0u || (reinterpret_cast<uintptr_t>(xq) & 3u) != 0u) return false;
     if (!arch_is_gfx11_wmma()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
     }

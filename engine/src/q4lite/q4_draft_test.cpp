@@ -3,6 +3,7 @@
 #include "q4_draft.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -124,6 +125,33 @@ int main() {
         int out[16], src = -1, match = 0;
         const int k = hd.propose(8, out, &src, &match);
         check(k >= 4 && src == strata::q4lite::kSrcLookup && out[0] == 6003, "suffix lookup on a repeated text");
+    }
+    // Roadmap #11: dynamic STRATA_SWIFT_SAM_HYBRID long-context needle span (evicted from 4-way trigram table)
+    {
+        unsetenv("STRATA_SWIFT_SAM_HYBRID");
+        LookupCfg c;
+        c.min_match = 3;
+        HostDrafter hd(c, 4096);
+        std::vector<int> h;
+        // Needle span starting with trigram {7001, 7002, 7003}
+        h.insert(h.end(), {7001, 7002, 7003, 8001, 8002, 8003, 8004, 8005, 8006, 8007});
+        // Evict the needle's trigram from the 4-way trigram table with 6 newer occurrences
+        for (int r = 0; r < 6; ++r) {
+            h.insert(h.end(), {9100 + r, 8001, 8002, 8003, 9200 + r});
+        }
+        // Now match a 6-token prefix of the needle
+        h.insert(h.end(), {7001, 7002, 7003, 8001, 8002, 8003});
+        hd.rebuild(h);
+        int out[16] = {}, src = -1, match = 0;
+        const int k_off = hd.propose(4, out, &src, &match);
+        check(!hd.sam_hybrid_active() && !hd.should_bypass_mtp(src, match, k_off), "SAM hybrid disabled when env unset");
+
+        setenv("STRATA_SWIFT_SAM_HYBRID", "1", 1);
+        const int k_on = hd.propose(4, out, &src, &match);
+        check(hd.sam_hybrid_active() && k_on == 4 && src == strata::q4lite::kSrcSam &&
+              match == 6 && out[0] == 8004 && out[3] == 8007 &&
+              hd.should_bypass_mtp(src, match, k_on), "SAM hybrid recovers evicted needle span and enables MTP bypass");
+        unsetenv("STRATA_SWIFT_SAM_HYBRID");
     }
     std::printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails ? 1 : 0;

@@ -217,6 +217,23 @@ __global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) post_multi_f4(const 
     block_out += t * b_stride4;
     inject += t * i_stride;
     const float4 bv = block_out[d];
+    if (hc == 4) {
+        float w[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            w[c] = scale_zero_bias(sigmoid_op<FastAct>(scale_zero_bias(__ldg(inject + c), scale)), 2.0f);
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const std::size_t i = std::size_t(c) * n_embd4 + d;
+            const float4 rv = residual[i];
+            output[i] = make_float4(__fmaf_rn(bv.x, w[c], rv.x),
+                                    __fmaf_rn(bv.y, w[c], rv.y),
+                                    __fmaf_rn(bv.z, w[c], rv.z),
+                                    __fmaf_rn(bv.w, w[c], rv.w));
+        }
+        return;
+    }
     for (int c = 0; c < hc; ++c) {
         const float weight = scale_zero_bias(sigmoid_op<FastAct>(scale_zero_bias(__ldg(inject + c), scale)), 2.0f);
         const std::size_t i = std::size_t(c) * n_embd4 + d;

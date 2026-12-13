@@ -83,8 +83,22 @@ bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
             if (!mtp_distill::capture().open(out, h, dvocab_host_, dst, err)) return false;
             std::fprintf(stderr, "strata mtp: capturing draft input and teacher logits (serial windows only)\n");
         } else {
+            std::vector<uint16_t> base_scales;
+            base_scales.reserve(dst.size() / 18);
+            for (size_t off = 0; off < dst.size(); off += 18) {
+                uint16_t s = 0;
+                std::memcpy(&s, dst.data() + off, 2);
+                base_scales.push_back(s);
+            }
             if (!mtp_distill::load(mtp_distill::head_path(), h, dst, err)) return false;
-            std::fprintf(stderr, "strata mtp: loaded distilled Q4_0 draft head (%zu rows)\n", dvocab_host_.size());
+            size_t modified = 0;
+            for (size_t bi = 0; bi < base_scales.size(); ++bi) {
+                uint16_t s = 0;
+                std::memcpy(&s, dst.data() + bi * 18, 2);
+                if (s != base_scales[bi]) ++modified;
+            }
+            std::fprintf(stderr, "strata mtp: loaded distilled Q4_0 draft head (%zu rows, %zu/%zu scales updated, %s)\n",
+                         dvocab_host_.size(), modified, base_scales.size(), packed ? "packing Wave32" : "canonical Q4_0");
         }
         if (packed) {
             for (size_t off = 0; off < dst.size(); off += out_row) {
@@ -638,7 +652,26 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                const int64_t n_ids = (int64_t) (size / 4);
+                int64_t row_cap = strata::core::mtp_draft_head_row_cap((int64_t) head_row_bytes,
+                                                                        g_ ? g_->n_embd : 0, q4_head_);
+#if defined(STRATA_USE_HIP) && defined(STRATA_MTP_Q4)
+                if (q4_head_ && g_ != nullptr && device_ >= 0) {
+                    const char* flag = std::getenv("STRATA_MTP_Q4_PACKED");
+                    int ndev = 0;
+                    cudaDeviceProp prop{};
+                    if (flag != nullptr && std::strcmp(flag, "1") == 0 &&
+                        cudaGetDeviceCount(&ndev) == cudaSuccess && ndev == 1 &&
+                        cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
+                        strata::kernels::mtp_q4_packed::eligible(flag, prop.gcnArchName, prop.warpSize,
+                                                                 g_->n_embd, n_ids, (int64_t) head_row_bytes)) {
+                        row_cap = strata::kernels::mtp_q4_packed::row_bytes;
+                    }
+                }
+#endif
+                bytes += (uint64_t) n_ids * (uint64_t) row_cap + (uint64_t) size;
+            }
         }
     }
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,

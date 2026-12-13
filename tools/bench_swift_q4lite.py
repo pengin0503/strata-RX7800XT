@@ -8,6 +8,7 @@ import argparse
 import array
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,15 +19,34 @@ import sys
 import time
 
 if __package__:
-    from .swift_vram_profile import detect as detect_vram
+    from .swift_vram_profile import (
+        DISPLAY_CAP_MIB,
+        HEADLESS_CAP_MIB,
+        STRIPPED_ENV_KEYS,
+        detect as detect_vram,
+    )
     from .verify_kld_gate import compute_row_metrics
 else:
-    from swift_vram_profile import detect as detect_vram
+    from swift_vram_profile import (
+        DISPLAY_CAP_MIB,
+        HEADLESS_CAP_MIB,
+        STRIPPED_ENV_KEYS,
+        detect as detect_vram,
+    )
     from verify_kld_gate import compute_row_metrics
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
 from gguf_reader import GGUFFile  # noqa: E402
 
-
+VALID_CAP_MIBS = (DISPLAY_CAP_MIB, HEADLESS_CAP_MIB)
+MALL_SAFE_CAP_MIB = 52
+# Presence-only flags checked via `getenv(...) != nullptr` in the engine:
+# baseline arm MUST leave them unset (None), never "=0".
+PRESENCE_ONLY_FLAGS = frozenset({
+    "RDNA_KQ_ALL",
+    "KV_MAIN_OFF",
+    "MOE_DECOUPLED_K1",
+    "MOE_DECOUPLED_K2",
+})
 
 # (switch, A, B, common prerequisites). Do not assume "off" is the shipped
 # default. In particular GDN_COMMIT_SPLIT/COMMIT_BATCH/MTP_MULTI_COPY and
@@ -65,7 +85,12 @@ ARMS = {
     "kv-hot": ("KV_HOT_RECENT", None, "8192", {"KV_HOT_SINK": "16"}),
     "kv-cold-q4": ("KV_COLD_Q4", None, "1", {"KV_HOT_RECENT": "8192", "KV_HOT_SINK": "16"}),
     "compute-profile": (None, None, None, {}),
-    "mall-cold": ("L2_PF", "0", "2", {"SWIFT_MALL_COLD": "1", "SWIFT_MALL_TRACE": "1", "VERIFY_DEVICE_HITS": "1"}),
+    "mall-cold": ("L2_PF", "0", "2", {
+        "SWIFT_MALL_COLD": "1",
+        "SWIFT_MALL_TRACE": "1",
+        "VERIFY_DEVICE_HITS": "1",
+        "L2_PF_MIB": str(MALL_SAFE_CAP_MIB),
+    }),
     "q4-head": (None, None, None, {"MTP_Q4_PACKED": "0"}),
     "q4-packed": ("MTP_Q4_PACKED", "0", "1", {}),
     "profile": (None, None, None, {}),
@@ -78,15 +103,30 @@ LIMIT = 0.006
 
 def clean_env():
     return {k: v for k, v in os.environ.items()
-            if not k.startswith("STRATA_") and k not in {"GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION"}}
+            if not k.startswith("STRATA_") and k not in STRIPPED_ENV_KEYS}
 
 
-def arm_env(arm, cap_mib=15360):
+def arm_env(arm, cap_mib=DISPLAY_CAP_MIB):
+    require(cap_mib in VALID_CAP_MIBS,
+            f"invalid VRAM cap: {cap_mib} (expected {DISPLAY_CAP_MIB} display or {HEADLESS_CAP_MIB} headless)")
     flag, a, b, extra = ARMS[arm]
+    if flag in PRESENCE_ONLY_FLAGS:
+        require(a is None, f"presence-only flag {flag} must be unset (None) in baseline arm A, not {a!r}")
+    for key, val in extra.items():
+        if key in PRESENCE_ONLY_FLAGS:
+            require(val != "0", f"presence-only flag {key} must not be set to '0'")
     base = {"HIP_SAFE_CAP_MIB": str(cap_mib), "NATIVE_ROUTER_256": "1",
             "HC_Q8": "0", "KV_FP8": "0", **extra}
-    return [{"STRATA_" + k: v for k, v in {**base, flag: value}.items() if v is not None}
-            for value in (a, b)]
+    envs = []
+    for value in (a, b):
+        merged = dict(base)
+        if flag is not None:
+            if value is None:
+                merged.pop(flag, None)
+            else:
+                merged[flag] = value
+        envs.append({"STRATA_" + k: v for k, v in merged.items() if v is not None})
+    return envs
 
 
 def require(ok, reason):
@@ -209,6 +249,13 @@ def validate(a):
     require(a.nibble_layer is None or 0 <= a.nibble_layer < 40, "--nibble-layer must be 0..39")
     require((a.arm == "profile") == bool(a.candidate_profile),
             "--candidate-profile is required only for --arm profile")
+    needle_passed = getattr(a, "needle_passed", None)
+    needle_total = getattr(a, "needle_total", None)
+    require((needle_passed is None) == (needle_total is None),
+            "--needle-passed and --needle-total must be provided together")
+    if needle_passed is not None:
+        require(needle_total > 0 and 0 <= needle_passed <= needle_total,
+                "invalid --needle-passed / --needle-total counts")
     files, vocab, draft = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
     require(4096 <= a.max_context <= 1048576, "context must be between 4096 and 1048576 cells")
     require(a.kv_resident == 0 or 4096 <= a.kv_resident < a.max_context, "invalid streamed KV window")
@@ -257,9 +304,50 @@ def compute_profile_plan(card):
     return ids.groups()
 
 
-def swap():
-    fields = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+def swap(vmstat=Path("/proc/vmstat")):
+    fields = {}
+    for line in vmstat.read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            fields[parts[0]] = parts[1]
     return int(fields["pswpin"]), int(fields["pswpout"])
+
+
+def swap_used_kib(meminfo=Path("/proc/meminfo")):
+    values = {}
+    for line in meminfo.read_text().splitlines():
+        if line.startswith(("SwapTotal:", "SwapFree:")):
+            parts = line.split()
+            if len(parts) >= 2:
+                values[parts[0].rstrip(":")] = int(parts[1])
+    require("SwapTotal" in values and "SwapFree" in values, "missing SwapTotal/SwapFree in /proc/meminfo")
+    return max(0, values["SwapTotal"] - values["SwapFree"])
+
+
+def check_kld_gate(kl_values, limit=LIMIT):
+    require(bool(kl_values), "empty quality KL list")
+    require(all(math.isfinite(kl) and 0.0 <= kl <= limit for kl in kl_values),
+            f"KL non-finite or > {limit}")
+    return max(kl_values)
+
+
+def needle_gate_report(passed, total):
+    if passed is None:
+        return {
+            "required": "3/3",
+            "passed": None,
+            "total": None,
+            "pass": None,
+            "status": "not_run_in_ab_harness",
+        }
+    ok = passed == 3 and total == 3
+    return {
+        "required": "3/3",
+        "passed": passed,
+        "total": total,
+        "pass": ok,
+        "status": "pass" if ok else "fail",
+    }
 
 
 def parse(text, prompt, count):
@@ -305,8 +393,9 @@ def committed(path, pos, count, vocab):
 def run(a):
     files, prompt, vocab, draft = validate(a)
     stamps = {f: (f.stat().st_size, f.stat().st_mtime_ns) for f in files}
-    vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": 15360, "reason": "display default"}
-    headless = vram["cap_mib"] == 15872
+    vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": DISPLAY_CAP_MIB, "reason": "display default"}
+    require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
+    headless = vram["cap_mib"] == HEADLESS_CAP_MIB
     report = {
         "arm": a.arm, "repeats": a.repeats, "vram": vram,
         "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
@@ -315,6 +404,11 @@ def run(a):
                    for f, (n, m) in stamps.items()},
         "commands": {side: command(a, side) for side in "AB"},
         "env": dict(zip("AB", arm_env(a.arm, vram["cap_mib"]))), "runs": [], "kl_limit": LIMIT,
+        "gates": {
+            "kld": {"max": None, "limit": LIMIT, "pass": False},
+            "zero_ssd": {"pass": False, "max_swap_used_kib": None},
+            "needle": needle_gate_report(getattr(a, "needle_passed", None), getattr(a, "needle_total", None)),
+        },
         "status": "dry-run" if a.dry_run else "incomplete",
     }
     if a.lt_tuning:
@@ -339,6 +433,7 @@ def run(a):
         for f, stamp in stamps.items():
             require((f.stat().st_size, f.stat().st_mtime_ns) == stamp, f"input changed: {f}")
         env = {**clean_env(), **report["env"][side]}
+        require("STRATA_DRIVE_TEMP" not in env, "0-SSD violation: STRATA_DRIVE_TEMP must remain unset")
         if dump:
             env["STRATA_LOGITS_DUMP"] = str(dump)
         log = a.out / (label + ".log")
@@ -348,6 +443,7 @@ def run(a):
         if power:
             require(compute_profile_plan(a.compute_card) == power, "starting power profile changed")
         before = swap()
+        swap_used_before = swap_used_kib()
         with log.open("w") as stdout, err.open("w") as stderr:
             started = time.perf_counter()
             proc = subprocess.run(report["commands"][side][:-1] + [str(count)],
@@ -355,10 +451,13 @@ def run(a):
                                   timeout=None if power and side == "B" else 1800)
         elapsed = time.perf_counter() - started
         after = swap()
-        require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")
+        swap_used_after = swap_used_kib()
         if power:
             require(compute_profile_plan(a.compute_card) == power, "GPU power profile was not restored")
+        require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")
         require(before == after, f"{label}: swap changed: {before} -> {after}")
+        require(swap_used_after <= swap_used_before,
+                f"{label}: SwapUsed grew: {swap_used_before} KiB -> {swap_used_after} KiB")
         diagnostic = err.read_text(errors="replace")
         require(f"draft head over {draft} tokens " in diagnostic, "draft subset not confirmed")
         if "--mtp-q4" in report["commands"][side]:
@@ -392,16 +491,27 @@ def run(a):
             keys = lt_launches(diagnostic, side)
             require(report.setdefault("lt_keys", keys) == keys, "Swift hipBLASLt shapes or solutions changed")
         require(min(ids) >= 0 and max(ids) < vocab, "out-of-range output ID")
-        return ids, dict(metrics, side=side, label=label, swap_before=before, swap_after=after)
+        return ids, dict(
+            metrics,
+            side=side,
+            label=label,
+            swap_before=before,
+            swap_after=after,
+            swap_used_kib_before=swap_used_before,
+            swap_used_kib_after=swap_used_after,
+            zero_ssd_pass=(before == after and swap_used_after == 0),
+        )
 
     save()
     # Separate warm-up/quality pair: the dump synchronises and changes the head
     # path. A timed run must not inherit it. Bound the dump to eight tokens.
     n = min(8, a.max_new)
     rows = []
+    quality_runs = []
     for side in "AB":
         dump = a.out / (side + ".logs.bin")
-        ids, _ = launch("quality-" + side, side, n, dump)
+        ids, q_metrics = launch("quality-" + side, side, n, dump)
+        quality_runs.append(q_metrics)
         if side == "A":
             reference = ids
         require(ids == reference, "quality pair output mismatch")
@@ -411,7 +521,9 @@ def run(a):
         require(all(x.tobytes() == y.tobytes() for x, y in zip(*rows)), "warming changed committed logits")
     report["quality_kl"] = [compute_row_metrics(x, y)[0] for x, y in zip(*rows)]
     save()
-    require(max(report["quality_kl"]) <= LIMIT, "KL > 0.006")
+    max_kl = check_kld_gate(report["quality_kl"], LIMIT)
+    report["gates"]["kld"] = {"max": max_kl, "limit": LIMIT, "pass": True}
+    save()
     for pair in range(a.repeats):
         for side in ("AB" if pair % 2 == 0 else "BA"):
             ids, metrics = launch(f"{pair + 1}-{side}", side, a.max_new)
@@ -420,6 +532,11 @@ def run(a):
             require(ids == expected and ids[:n] == reference, "greedy output mismatch")
             report["runs"].append(metrics)
             save()
+    all_runs = quality_runs + report["runs"]
+    report["gates"]["zero_ssd"] = {
+        "pass": all(r["zero_ssd_pass"] for r in all_runs),
+        "max_swap_used_kib": max(r["swap_used_kib_after"] for r in all_runs),
+    }
     report["summary"] = {}
     for side in "AB":
         report["summary"][side] = {}
@@ -448,6 +565,8 @@ def main(argv=None):
     parser.add_argument("--arm", choices=ARMS, required=True)
     parser.add_argument("--vram-profile", choices=("display", "auto"), default="display",
                         help="auto: 15872 MiB only with verified iGPU display and headless HIP 0; otherwise 15360")
+    parser.add_argument("--needle-passed", type=int, help="optional Needle gate passed count (requires --needle-total)")
+    parser.add_argument("--needle-total", type=int, help="optional Needle gate total count (requires --needle-passed)")
     parser.add_argument("--dry-run", action="store_true")
     try:
         run(parser.parse_args(argv))

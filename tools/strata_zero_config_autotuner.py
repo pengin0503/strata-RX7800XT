@@ -23,13 +23,32 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 OS_VRAM_CAPS_MIB: dict[str, int] = {
     "linux-headless": 15872,
     "linux-display": 15360,
     "win11-wddm": 14848,
 }
+
+SWIFT_DISPLAY_CAP_MIB = 15360
+SWIFT_HEADLESS_CAP_MIB = 15872
+SWIFT_VALID_OS_PROFILES = ("linux-display", "linux-headless")
+SWIFT_MALL_SAFE_CAP_MIB = 52
+SWIFT_KLD_MAX = 0.006
+SWIFT_NEEDLE_REQUIRED = 3
+
+PRESENCE_ONLY_ENV_FLAGS = frozenset({
+    "STRATA_RDNA_KQ_ALL",
+    "STRATA_KV_MAIN_OFF",
+    "STRATA_MOE_DECOUPLED_K1",
+    "STRATA_MOE_DECOUPLED_K2",
+})
+FORBIDDEN_UNSET_ENV_FLAGS = frozenset({
+    "GPU_MAX_HW_QUEUES",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "STRATA_DRIVE_TEMP",
+})
 
 CONTEXT_TIERS = (8192, 32768, 65536, 98304, 196608, 262144)
 MAX_CONTEXT_BY_OS: dict[str, int] = {
@@ -333,6 +352,197 @@ def recommend_config(
     return cfg
 
 
+
+def sanitize_env_flags(env: Mapping[str, Any]) -> dict[str, str]:
+    """Strip forbidden unset flags, omit disabled presence-only flags (zero '=0' pollution), enforce HC_Q8=0/KV_FP8=0."""
+    cleaned: dict[str, str] = {}
+    for k in sorted(env.keys()):
+        v = env[k]
+        if k in FORBIDDEN_UNSET_ENV_FLAGS or v is None:
+            continue
+        sv = str(v).strip()
+        if k in PRESENCE_ONLY_ENV_FLAGS:
+            if sv.lower() in ("", "0", "false", "off"):
+                continue
+            cleaned[k] = "1"
+            continue
+        cleaned[k] = sv
+    cleaned["STRATA_HC_Q8"] = "0"
+    cleaned["STRATA_KV_FP8"] = "0"
+    return cleaned
+
+
+def build_swift_q4lite_env(
+    os_profile: str = "linux-display",
+    *,
+    acceptance_rate: float | None = None,
+    context_tokens: int = 32768,
+    mall_mib: int = SWIFT_MALL_SAFE_CAP_MIB,
+    enable_tree_spec: bool = False,
+    enable_rotated_kv_q4: bool = False,
+) -> dict[str, str]:
+    """Build Round-5 + Round-6 dynamic env switch map for Swift Q4Lite on RX 7800 XT."""
+    if os_profile not in SWIFT_VALID_OS_PROFILES:
+        raise ValueError(f"Swift Q4Lite requires os_profile in {SWIFT_VALID_OS_PROFILES}, got {os_profile!r}")
+    if isinstance(mall_mib, bool) or not isinstance(mall_mib, int) or not (0 <= mall_mib <= SWIFT_MALL_SAFE_CAP_MIB):
+        raise ValueError(f"mall_mib must be an int in [0, {SWIFT_MALL_SAFE_CAP_MIB}], got {mall_mib!r}")
+    cap_mib = OS_VRAM_CAPS_MIB[os_profile]
+    drafter = select_drafter_n(acceptance_rate=acceptance_rate)
+    dyn_kv_demotion = "1" if int(context_tokens) >= 16384 else "0"
+    raw_env: dict[str, Any] = {
+        "HIP_VISIBLE_DEVICES": "0",
+        "STRATA_HIP_SAFE_CAP_MIB": str(cap_mib),
+        "STRATA_HC_Q8": "0",
+        "STRATA_KV_FP8": "0",
+        "STRATA_NATIVE_ROUTER_256": "1",
+        "STRATA_HIP_GRAPH": "1",
+        "STRATA_L2_PF": "2",
+        "STRATA_L2_PF_MIB": str(mall_mib),
+        "STRATA_SWIFT_MALL_COLD": "1",
+        "STRATA_MTP_Q4_PACKED": "1",
+        "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
+        "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
+        "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1" if drafter["enabled"] else "0",
+        "STRATA_SWIFT_SPEC_DEPTH_MAX": str(drafter["draft_n"]),
+        "STRATA_SWIFT_TREE_SPEC": "1" if (enable_tree_spec and drafter["enabled"]) else "0",
+        "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
+        "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
+        "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
+        "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": dyn_kv_demotion,
+        "STRATA_SWIFT_KV_ROTATED_Q4": "1" if enable_rotated_kv_q4 else "0",
+        "STRATA_KV_HOT_RECENT": "8192",
+        "STRATA_KV_HOT_SINK": "16",
+    }
+    return sanitize_env_flags(raw_env)
+
+
+def validate_swift_q4lite_gates(
+    env: Mapping[str, Any],
+    metrics: Mapping[str, Any],
+    *,
+    os_profile: str = "linux-display",
+) -> list[str]:
+    """Validate Swift Q4Lite Round-6 hard quality, memory, MALL, and env invariants."""
+    violations: list[str] = []
+    if os_profile not in SWIFT_VALID_OS_PROFILES:
+        violations.append(f"invalid_os_profile={os_profile!r}")
+        cap_mib = SWIFT_DISPLAY_CAP_MIB
+    else:
+        cap_mib = OS_VRAM_CAPS_MIB[os_profile]
+
+    for forbidden in sorted(FORBIDDEN_UNSET_ENV_FLAGS):
+        val = env.get(forbidden)
+        if val is not None and str(val).strip() != "":
+            violations.append(f"forbidden_env_set:{forbidden}={val!r}")
+
+    if str(env.get("STRATA_HC_Q8", "0")).strip() != "0":
+        violations.append(f"STRATA_HC_Q8={env.get('STRATA_HC_Q8')!r} must be '0'")
+    if str(env.get("STRATA_KV_FP8", "0")).strip() != "0":
+        violations.append(f"STRATA_KV_FP8={env.get('STRATA_KV_FP8')!r} must be '0'")
+
+    if "STRATA_HIP_SAFE_CAP_MIB" in env:
+        try:
+            env_cap = int(str(env["STRATA_HIP_SAFE_CAP_MIB"]))
+            if env_cap > cap_mib or env_cap not in (SWIFT_DISPLAY_CAP_MIB, SWIFT_HEADLESS_CAP_MIB):
+                violations.append(f"STRATA_HIP_SAFE_CAP_MIB={env_cap} violates cap {cap_mib}")
+        except ValueError:
+            violations.append(f"invalid_STRATA_HIP_SAFE_CAP_MIB={env['STRATA_HIP_SAFE_CAP_MIB']!r}")
+
+    for po_flag in sorted(PRESENCE_ONLY_ENV_FLAGS):
+        if po_flag in env:
+            raw = env[po_flag]
+            if raw is None or str(raw).strip().lower() in ("", "0", "false", "off"):
+                violations.append(f"presence_only_zero_pollution:{po_flag}={raw!r}")
+
+    if "STRATA_L2_PF_MIB" in env:
+        try:
+            pf_mib = int(str(env["STRATA_L2_PF_MIB"]))
+            if pf_mib < 0 or pf_mib > SWIFT_MALL_SAFE_CAP_MIB:
+                violations.append(f"STRATA_L2_PF_MIB={pf_mib} > {SWIFT_MALL_SAFE_CAP_MIB}")
+        except ValueError:
+            violations.append(f"invalid_STRATA_L2_PF_MIB={env['STRATA_L2_PF_MIB']!r}")
+
+    for key, val in sorted(metrics.items()):
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)) and not math.isfinite(float(val)):
+            violations.append(f"non_finite_metric:{key}={val!r}")
+
+    kld = metrics.get("kld")
+    if isinstance(kld, bool) or not isinstance(kld, (int, float)) or not math.isfinite(float(kld)) or not (0.0 <= float(kld) <= SWIFT_KLD_MAX):
+        violations.append(f"kld={kld!r} violates [0.0, {SWIFT_KLD_MAX}]")
+
+    n_pass = metrics.get("needle_passed")
+    n_tot = metrics.get("needle_total")
+    if (
+        isinstance(n_pass, bool) or isinstance(n_tot, bool)
+        or not isinstance(n_pass, int) or not isinstance(n_tot, int)
+        or n_pass != SWIFT_NEEDLE_REQUIRED or n_tot != SWIFT_NEEDLE_REQUIRED
+    ):
+        violations.append(f"needle={n_pass}/{n_tot} != {SWIFT_NEEDLE_REQUIRED}/{SWIFT_NEEDLE_REQUIRED}")
+
+    swap_kib = metrics.get("swap_used_kib", 0)
+    if isinstance(swap_kib, bool) or not isinstance(swap_kib, (int, float)) or not math.isfinite(float(swap_kib)) or float(swap_kib) != 0.0:
+        violations.append(f"swap_used_kib={swap_kib!r} != 0")
+
+    mall_mib = metrics.get("mall_mib", 0.0)
+    if isinstance(mall_mib, bool) or not isinstance(mall_mib, (int, float)) or not math.isfinite(float(mall_mib)) or not (0.0 <= float(mall_mib) <= SWIFT_MALL_SAFE_CAP_MIB):
+        violations.append(f"mall_mib={mall_mib!r} exceeds {SWIFT_MALL_SAFE_CAP_MIB}")
+
+    vram_mib = metrics.get("vram_mib", 0.0)
+    if isinstance(vram_mib, bool) or not isinstance(vram_mib, (int, float)) or not math.isfinite(float(vram_mib)) or float(vram_mib) < 0.0 or float(vram_mib) > float(cap_mib):
+        violations.append(f"vram_mib={vram_mib!r} exceeds cap_mib={cap_mib}")
+
+    return violations
+
+
+def recommend_swift_q4lite_plan(
+    prompt: str = "",
+    prompt_tokens: int = 256,
+    conversation_tokens: int = 256,
+    acceptance_rate: float | None = None,
+    os_profile: str = "linux-display",
+    mall_mib: int = SWIFT_MALL_SAFE_CAP_MIB,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Deterministic Swift Q4Lite Round-6 dry-run recommendation & search plan."""
+    if os_profile not in SWIFT_VALID_OS_PROFILES:
+        raise ValueError(f"Swift Q4Lite requires os_profile in {SWIFT_VALID_OS_PROFILES}, got {os_profile!r}")
+    base = recommend_config(
+        prompt=prompt,
+        prompt_tokens=prompt_tokens,
+        conversation_tokens=conversation_tokens,
+        acceptance_rate=acceptance_rate,
+        os_profile=os_profile,
+        probe_hardware=False,
+    )
+    ctx_tokens = int(base["context"]["n_ctx"])
+    recommended_env = build_swift_q4lite_env(
+        os_profile=os_profile,
+        acceptance_rate=acceptance_rate,
+        context_tokens=ctx_tokens,
+        mall_mib=mall_mib,
+        enable_tree_spec=bool(base["drafter"]["draft_n"] >= 3),
+        enable_rotated_kv_q4=bool(ctx_tokens >= 65536),
+    )
+    return {
+        **base,
+        "profile": "swift_q4lite_round6",
+        "dry_run": bool(dry_run),
+        "mall_safe_cap_mib": SWIFT_MALL_SAFE_CAP_MIB,
+        "mall_mib": mall_mib,
+        "gates": {
+            "kld_max": SWIFT_KLD_MAX,
+            "needle_required": f"{SWIFT_NEEDLE_REQUIRED}/{SWIFT_NEEDLE_REQUIRED}",
+            "swap_used_kib": 0,
+            "mall_max_mib": SWIFT_MALL_SAFE_CAP_MIB,
+            "vram_cap_mib": OS_VRAM_CAPS_MIB[os_profile],
+            "forbidden_unset_env": sorted(FORBIDDEN_UNSET_ENV_FLAGS),
+            "presence_only_env": sorted(PRESENCE_ONLY_ENV_FLAGS),
+        },
+        "env": recommended_env,
+    }
+
 def render_markdown(cfg: dict[str, Any]) -> str:
     s = cfg["sampling"]
     c = cfg["context"]
@@ -366,18 +576,33 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--os-profile", choices=tuple(OS_VRAM_CAPS_MIB.keys()), default="linux-headless")
     p.add_argument("--format", choices=("markdown", "json"), default="markdown")
     p.add_argument("--probe-gpu", action="store_true", help="Probe local ROCm and optional CUDA GPU devices")
+    p.add_argument("--swift-q4lite", action="store_true", help="Emit Swift Q4Lite Round-6 autotuner plan")
+    p.add_argument("--mall-mib", type=int, default=SWIFT_MALL_SAFE_CAP_MIB, help=f"MALL budget MiB (<= {SWIFT_MALL_SAFE_CAP_MIB})")
+    p.add_argument("--dry-run", action="store_true", help="Dry-run planning mode without hardware probing")
     args = p.parse_args(argv)
 
-    cfg = recommend_config(
-        prompt=args.prompt,
-        prompt_tokens=args.prompt_tokens,
-        conversation_tokens=args.conversation_tokens,
-        acceptance_rate=args.accept_rate,
-        os_profile=args.os_profile,
-        probe_hardware=args.probe_gpu,
-    )
+    if args.swift_q4lite:
+        os_prof = args.os_profile if args.os_profile in SWIFT_VALID_OS_PROFILES else "linux-display"
+        cfg = recommend_swift_q4lite_plan(
+            prompt=args.prompt,
+            prompt_tokens=args.prompt_tokens,
+            conversation_tokens=args.conversation_tokens,
+            acceptance_rate=args.accept_rate,
+            os_profile=os_prof,
+            mall_mib=args.mall_mib,
+            dry_run=True if args.dry_run else True,
+        )
+    else:
+        cfg = recommend_config(
+            prompt=args.prompt,
+            prompt_tokens=args.prompt_tokens,
+            conversation_tokens=args.conversation_tokens,
+            acceptance_rate=args.accept_rate,
+            os_profile=args.os_profile,
+            probe_hardware=(False if args.dry_run else args.probe_gpu),
+        )
     if args.format == "json":
-        sys.stdout.write(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(cfg, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n")
     else:
         sys.stdout.write(render_markdown(cfg))
     return 0

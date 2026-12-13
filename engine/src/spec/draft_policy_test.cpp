@@ -952,6 +952,24 @@ int main() {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
+    {   // Roadmap #11: DraftPolicy::choose_hybrid & set_task_vocab_scale
+        unsetenv("STRATA_SWIFT_SAM_HYBRID");
+        DraftPolicy p(8, 0.03);
+        const double costs[8] = {10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0};
+        p.set_fixed_costs(costs, 8, 0);
+        // Strong MTP (commits ~3.8 tokens at T=4, rate ~0.2375 tok/ms)
+        for (int i = 0; i < 40; ++i) p.observe(false, 4, 3, 0, 16.0);
+        p.set_task_vocab_scale(0.65);
+        check(p.task_vocab_scale() == 0.65, "hybrid: task_vocab_scale stored within bounds");
+        const auto off_pick = p.choose_hybrid(4, 4, 8, /*is_sam=*/true);
+        const auto base_pick = p.choose(4, 4, 8);
+        check(off_pick.lookup == base_pick.lookup && off_pick.t == base_pick.t,
+              "hybrid: disabled env matches choose() verbatim");
+        setenv("STRATA_SWIFT_SAM_HYBRID", "1", 1);
+        const auto on_pick = p.choose_hybrid(4, 5, 10, /*is_sam=*/true);
+        check(on_pick.lookup && on_pick.t >= 4, "hybrid: strong SAM match bypasses MTP when STRATA_SWIFT_SAM_HYBRID=1");
+        unsetenv("STRATA_SWIFT_SAM_HYBRID");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

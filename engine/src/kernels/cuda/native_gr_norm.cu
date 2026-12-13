@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -135,6 +136,89 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
     }
 }
 
+inline bool norm_vec4_enabled() {
+    const char* v = std::getenv("STRATA_GR_NORM_VEC4");
+    if (v == nullptr || v[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return false;
+    if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return true;
+    return std::atoi(v) != 0;
+}
+
+inline bool norm_aligned16(const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
+template<int BlockSize>
+__global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm_vec4(const float4* input4,
+                                        const float4* __restrict__ gamma4,
+                                        float4* output4, int n_cols4, float epsilon) {
+    const int tid = threadIdx.x;
+    const std::size_t row = std::size_t(blockIdx.y) * gridDim.x + blockIdx.x;
+    const std::size_t row_offset4 = row * n_cols4;
+    input4 += row_offset4;
+    gamma4 += std::size_t(blockIdx.x) * n_cols4;
+    output4 += row_offset4;
+    constexpr int kVecCap = 4;  // up to 4 float4/thread = 4096 cols at BlockSize=256
+    float4 vals[kVecCap];
+    float partial = 0.0f;
+    const bool cached = (n_cols4 <= BlockSize * kVecCap);
+    if (cached) {
+#pragma unroll
+        for (int r = 0; r < kVecCap; ++r) {
+            if (r * BlockSize >= n_cols4) break;
+            const int col4 = tid + r * BlockSize;
+            const float4 v = (col4 < n_cols4) ? input4[col4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            vals[r] = v;
+            partial = fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, fmaf(v.x, v.x, partial))));
+        }
+    } else {
+        for (int col4 = tid; col4 < n_cols4; col4 += BlockSize) {
+            const float4 v = input4[col4];
+            partial = fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, fmaf(v.x, v.x, partial))));
+        }
+    }
+    __shared__ float sums[32];
+    partial = norm_warp_sum(partial);
+    const int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = partial;
+    norm_lds_barrier();
+    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
+    partial = norm_warp_sum(partial);
+
+    const float mean = partial / float(n_cols4 * 4);
+    const float denom = mean + epsilon;
+    const float scale = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    if (cached) {
+#pragma unroll
+        for (int r = 0; r < kVecCap; ++r) {
+            if (r * BlockSize >= n_cols4) break;
+            const int col4 = tid + r * BlockSize;
+            if (col4 < n_cols4) {
+                const float4 v = vals[r];
+                const float4 g = __ldg(gamma4 + col4);
+                output4[col4] = make_float4(scale * v.x * g.x, scale * v.y * g.y,
+                                            scale * v.z * g.z, scale * v.w * g.w);
+            }
+        }
+    } else {
+        for (int col4 = tid; col4 < n_cols4; col4 += BlockSize) {
+            const float4 v = input4[col4];
+            const float4 g = __ldg(gamma4 + col4);
+            output4[col4] = make_float4(scale * v.x * g.x, scale * v.y * g.y,
+                                        scale * v.z * g.z, scale * v.w * g.w);
+        }
+    }
+}
+
 void check_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % alignof(float) != 0)
         throw std::invalid_argument("native GR RMSNorm requires non-null four-byte aligned pointers");
@@ -162,7 +246,13 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
         const dim3 grid{unsigned(n_rows), unsigned(chunk), 1u};
         const float* in_ptr = input + std::size_t(t0) * tok_stride;
         float* out_ptr = output + std::size_t(t0) * tok_stride;
-        if (n_cols < 1024)
+        const bool use_vec4 = norm_vec4_enabled() && (n_cols & 3) == 0 &&
+                              norm_aligned16(in_ptr) && norm_aligned16(gamma) && norm_aligned16(out_ptr);
+        if (use_vec4)
+            weighted_rms_norm_vec4<256><<<grid, 256, 0, cuda_stream>>>(
+                reinterpret_cast<const float4*>(in_ptr), reinterpret_cast<const float4*>(gamma),
+                reinterpret_cast<float4*>(out_ptr), n_cols >> 2, epsilon);
+        else if (n_cols < 1024)
             weighted_rms_norm<256><<<grid, 256, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);
         else
             weighted_rms_norm<1024><<<grid, 1024, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);

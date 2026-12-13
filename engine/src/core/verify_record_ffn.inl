@@ -171,6 +171,10 @@
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && exp_lay.native;
+            // When STRATA_SH_STREAM=1 and STRATA_QFUSE_HC=1 both fire on a non-Hadamard layer, nat_xq_ already
+            // holds xm's q8_1 image before ev_fork_ and is read-only for the rest of the layer.
+            const bool sh_q8_reuse = sh_fork && q8_ffn && exp_lay.native && !exp_lay.fmt[(size_t) l].had_gu &&
+                                     ([] { const char* e = std::getenv("STRATA_SH_Q8_REUSE"); return !e || e[0] != '0'; }());
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 // Rows [tb, te) are contiguous in mixed_ and sh_bf16_; one bulk launch avoids n-1 extra launches
@@ -179,7 +183,7 @@
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    (qdedup || sh_q8_reuse) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {

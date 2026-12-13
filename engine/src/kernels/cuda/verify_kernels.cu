@@ -37,7 +37,7 @@ namespace {
 
 inline bool env_eq1(const char* name) {
     const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1';
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 inline int env_tristate(const char* name) {
     const char* v = std::getenv(name);
@@ -897,9 +897,35 @@ __global__ void __launch_bounds__(128) wait_copy_i32_kernel(const volatile uint3
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 }  // namespace
+namespace {
+__global__ void __launch_bounds__(32) wait_copy_i32_w32_kernel(const volatile uint32_t* flag, uint32_t value,
+                                                               int32_t* __restrict__ dst,
+                                                               const volatile int32_t* src, int n) {
+    if (threadIdx.x == 0) {
+#if defined(__HIPCC__) && defined(_WIN32)
+        constexpr unsigned long long kWddmTdrEscapeNs = 1200000000ull;
+        const unsigned long long t0 = strata_now_ns();
+        uint32_t tdr_iter = 0;
+        while (*flag < value) {
+            strata_spin_pause();
+            if ((++tdr_iter & 255u) == 0u && (strata_now_ns() - t0) > kWddmTdrEscapeNs) break;
+        }
+#else
+        while (*flag < value) strata_spin_pause();
+#endif
+        __threadfence_system();
+    }
+    __syncwarp();
+    if ((int) threadIdx.x < n) dst[threadIdx.x] = src[threadIdx.x];
+}
+}  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
-    wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+    if (n <= 32) {
+        wait_copy_i32_w32_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+    } else {
+        wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+    }
     check("wait_copy_i32_from_mapped");
 }
 
@@ -1004,10 +1030,8 @@ __global__ void __launch_bounds__(128, 4) swift_mall_cold_kernel(
 void swift_mall_prefetch(const L2PrefetchSet& set, const int32_t* hit_entries, int capacity,
                          const volatile uint32_t* done, uint32_t ring, unsigned long long* stats, void* stream) {
     if (set.n <= 0 || set.n > L2PrefetchSet::kMax || !hit_entries || !done || !ring || capacity <= 0) return;
-    static const int blocks = [] {
-        const char* v = std::getenv("STRATA_L2_PF_BLOCKS");
-        return v ? std::max(1, std::min(std::atoi(v), 64)) : 8;
-    }();
+    const char* pf_blocks_env = std::getenv("STRATA_L2_PF_BLOCKS");
+    const int blocks = pf_blocks_env ? std::max(1, std::min(std::atoi(pf_blocks_env), 64)) : 8;
     swift_mall_cold_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(set, hit_entries, capacity, done, ring, stats);
     check("swift_mall_prefetch");
 }
@@ -1023,10 +1047,12 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     }
     s.first_chunk[s.n] = total;
     if (total == 0) return;
-    static const int blocks_env = [] { const char* e = std::getenv("STRATA_L2_PF_BLOCKS"); return e != nullptr ? std::atoi(e) : 8; }();
+    const char* blocks_str = std::getenv("STRATA_L2_PF_BLOCKS");
+    const int blocks_env = blocks_str != nullptr ? std::atoi(blocks_str) : 8;
     const unsigned blocks = (unsigned) std::max(1, std::min(blocks_env, 64));
 #if defined(__HIPCC__)
-    static const int l2_pf_mode = [] { const char* e = std::getenv("STRATA_L2_PF"); return e != nullptr ? std::atoi(e) : 0; }();
+    const char* l2_pf_str = std::getenv("STRATA_L2_PF");
+    const int l2_pf_mode = l2_pf_str != nullptr ? std::atoi(l2_pf_str) : 0;
     if (l2_pf_mode == 2) {
         l2_prefetch_coalesced_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s);
         check("l2_prefetch_ranges");
@@ -1148,7 +1174,7 @@ bool pdl_supported() {
         // STRATA_DF_PDL: 1 / 2 = on for every window graph, 0 = off; unset = on for a compute capability 12.0 card (STRATA_SM120_PERF=0 turns
         // that off), where the verifier asks for it for the all-resident graph only (BW-MEASURE, E21: +0.3..+0.5% decode there, bit-identical;
         // -1.6% .. -4.5% in the doorbell graph of a partly resident cache)
-        static const int env_mode = env_tristate("STRATA_DF_PDL");
+        const int env_mode = env_tristate("STRATA_DF_PDL");
         int major = 0, minor = 0;
         cudaFuncAttributes fa{};
         const bool on_attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -1193,7 +1219,8 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
     // every node the next captured node will depend on is a kernel (CUDA allows a programmatic edge only between two
     // kernel nodes): never after a memcpy, memset, host or event node.  A join of branches gives several kernels, a
     // programmatic edge from each; STRATA_DF_PDL=2 allows a single predecessor only.
-    static const int mode = [] { const char* v = std::getenv("STRATA_DF_PDL"); return v ? std::atoi(v) : 1; }();
+    const char* pdl_env = std::getenv("STRATA_DF_PDL");
+    const int mode = pdl_env ? std::atoi(pdl_env) : 1;
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
     const cudaGraphEdgeData* edges = nullptr;

@@ -59,4 +59,11 @@ std::vector<std::unique_ptr<DraftSource>>& extra_draft_sources();
 int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int n_pending, int max_k, int min_match,
                          int32_t* out, int* match, int* source);
 
+/// Roadmap #11: hybrid SAM/Suffix proposal across `own` and any extra sources.
+/// Sets `*bypass_mtp = true` when `STRATA_SWIFT_SAM_HYBRID=1` is enabled and the winning match has high enough
+/// confidence to bypass neural MTP drafting directly (target verifier still verifies every token, KLD = 0).
+int propose_hybrid_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int n_pending, int max_k,
+                                int min_match, int32_t* out, int* match, int* source, bool* bypass_mtp,
+                                bool is_dflash2 = false);
+
 }  // namespace strata::spec

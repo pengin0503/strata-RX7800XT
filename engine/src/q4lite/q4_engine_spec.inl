@@ -69,7 +69,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
     };
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
-    static const bool no_fuse = env_set("STRATA_Q4_NOFUSE");
+    const char* no_fuse_val = std::getenv("STRATA_Q4_NOFUSE");
+    const bool no_fuse = no_fuse_val != nullptr && no_fuse_val[0] != '\0' && no_fuse_val[0] != '0';
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
         if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
@@ -103,7 +104,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool sh_min = gpu::g_pf_i8_dense > 0 && N >= 32;   // ROCm/HIP gfx1101: shared expert uses int8 WMMA GEMM at N >= 32; trunk stays on fp16 WMMA GEMM
         const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
-        static const bool sh_fwht_fuse = env_starts_one("STRATA_Q4_D_SH_FWHT");
+        const bool sh_fwht_fuse = env_starts_one("STRATA_Q4_D_SH_FWHT");
         if (sh_tc) {
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
             L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
@@ -216,8 +217,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
-    static const bool ple_overlap = env_default_on("STRATA_Q4_D_PLE");
-    static const bool ple_eager_flag = strata::core::resolve_fusion_flag("STRATA_Q4_D_PLE_EAGER", /*fallback_mega_fuse=*/true);
+    const bool ple_overlap = env_default_on("STRATA_Q4_D_PLE");
+    const bool ple_eager_flag = strata::core::resolve_fusion_flag("STRATA_Q4_D_PLE_EAGER", /*fallback_mega_fuse=*/true);
     const bool ple_eager_ok = I.graphs || ple_eager_flag;
     const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && ple_eager_ok && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
     bool ple_collected = !ple_split;
@@ -258,7 +259,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
-                static const bool mi_win = env_starts_one("STRATA_Q4_D_MI_N");
+                const bool mi_win = env_starts_one("STRATA_Q4_D_MI_N");
                 const bool fuse_mi_win = mi_win && N >= 2 && N <= 8 && Ly.hc_mlp.inject.p;
                 f_moe(il, st, fuse_mi_win);
                 if (!stage_err.empty()) { err = stage_err; return false; }
@@ -380,7 +381,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     }
                     f_inject(st);
                     f_hc_read(Ly.hc_mlp, false, st);
-                    static const bool mi = env_default_on("STRATA_Q4_D_MI");
+                    const bool mi = env_default_on("STRATA_Q4_D_MI");
                     if (mi && Ly.hc_mlp.inject.p) {   // moe_merge + hc_inject in one launch
                         f_moe(l, st, true);
                     } else {
@@ -460,8 +461,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         f_hc_read(Ly.hc_mlp, false, s);
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        static const bool mi_eager = strata::core::resolve_fusion_flag("STRATA_Q4_D_MI", /*fallback_mega_fuse=*/true);
-        static const bool mi_n = env_starts_one("STRATA_Q4_D_MI_N");
+        const bool mi_eager = strata::core::resolve_fusion_flag("STRATA_Q4_D_MI", /*fallback_mega_fuse=*/true);
+        const bool mi_n = env_starts_one("STRATA_Q4_D_MI_N");
         const bool fuse_mi = ((mi_eager && N == 1) || (mi_n && N >= 2 && N <= 8)) && !loop_run && !opt.capture && Ly.hc_mlp.inject.p;
         f_moe(il, s, fuse_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
@@ -708,7 +709,7 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     if ((n_keep < I.spec_n || eager_verify_opt) && I.ple_hist) {
         // PLE: advance history by n_keep directly from pre-window snapshot (I.ple_snap -> I.ple_hist) on stream I.s.
         // Eliminates redundant D2D restore memcpy, discarded ple_conv_add compute into I.hn, and host pipeline stall.
-        static const bool legacy_ple_commit = env_starts_one("STRATA_Q4_SPEC_COMMIT_LEGACY_PLE");
+        const bool legacy_ple_commit = env_starts_one("STRATA_Q4_SPEC_COMMIT_LEGACY_PLE");
         if (legacy_ple_commit) {
             const size_t hist_bytes = (c.ple_conv_k > 1 && c.ngram > 0) ? sizeof(float) * static_cast<size_t>(c.hcD()) * static_cast<size_t>(c.ple_conv_k - 1) * static_cast<size_t>(c.ngram) : 0;
             if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;

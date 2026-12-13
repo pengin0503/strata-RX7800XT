@@ -46,9 +46,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
     const int side_mixer_mode = g_side_mixer();
-    const bool side_mixer = side_mixer_mode >= 1;
+    const bool side_mixer = side_mixer_mode >= 1 && side_ != nullptr && mfork_ != nullptr && mjoin_ != nullptr;
     const bool batch_side = batch_rec_ && batch_side_mixer_on();
-    const bool side_proj = side_mixer_mode >= 2 && (!batch_rec_ || batch_side);   // fork b063c13: the GDN gate projection, the QSA queries
+    const bool side_proj = side_mixer_mode >= 2 && side2_ != nullptr && pfork_ != nullptr && pjoin_ != nullptr &&
+                           (!batch_rec_ || batch_side);   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
         if (cudaEventRecord(e, from) == cudaSuccess && cudaStreamWaitEvent(to, e, 0) == cudaSuccess) return true;
@@ -108,7 +109,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         ? swift_mall::window(T, G, batch_rec_, prof_on_, ar_on(), dev_hits, swift_topk_.enabled())
         : (!cold || !*cold || std::strcmp(cold, "0") == 0);
     if (l2pf_supported && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
-        const long l2pf_mib = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : 0L; }();
+        const long l2pf_mib_raw = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : 0L; }();
+#if defined(STRATA_USE_HIP)
+        // Enforce <= 52 MiB safe MALL cap on gfx1101 (64 MiB Infinity Cache).
+        const long l2pf_mib = (l2pf_mib_raw > 0 && l2pf_mib_raw <= 52L) ? l2pf_mib_raw : 52L;
+#else
+        const long l2pf_mib = l2pf_mib_raw;
+#endif
         l2pf.resize((size_t) g.n_layers);
         std::vector<std::vector<std::pair<int, std::pair<const void*, uint64_t>>>> per((size_t) g.n_layers);
         for (const auto& kv : wt.all()) {

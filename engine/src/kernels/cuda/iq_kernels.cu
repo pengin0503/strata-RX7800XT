@@ -369,6 +369,107 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+#if STRATA_EXP_LAYOUTS
+namespace {
+bool iq3_swar_neg_runtime() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_IQ3_SWAR_NEG");
+        if (!e || e[0] == '\0') return (STRATA_IQ3_SWAR_NEG != 0);
+        return std::atoi(e) != 0;
+    }();
+    return v;
+}
+bool iq3_nt_load_runtime() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_RDNA3_NT_MOE_LOAD");
+        if (!e || e[0] == '\0') return (STRATA_RDNA3_NT_MOE_LOAD != 0);
+        return std::atoi(e) != 0;
+    }();
+    return v;
+}
+int iq3_lds_occ_runtime() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_IQ3_LDS_OCC");
+        const int n = (e && e[0] != '\0') ? std::atoi(e) : 2;
+        return (n == 3 || n == 4) ? n : 2;
+    }();
+    return v;
+}
+
+template<bool SWAR, bool NT>
+void launch_gu_fused_iq3xxs_occ(dim3 gl, size_t sh, cudaStream_t s, int occ,
+                                const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
+                                const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (occ == 4) {
+        native_gu_fused_kernel<18, SWAR, NT, 4><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+        return;
+    }
+    if (occ == 3) {
+        native_gu_fused_kernel<18, SWAR, NT, 3><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+        return;
+    }
+#else
+    (void) occ;
+#endif
+    native_gu_fused_kernel<18, SWAR, NT, 2><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+}
+
+void launch_gu_fused_iq3xxs(dim3 gl, size_t sh, cudaStream_t s,
+                            const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
+                            const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
+    const bool swar = iq3_swar_neg_runtime();
+    const bool nt = iq3_nt_load_runtime();
+    const int occ = iq3_lds_occ_runtime();
+    if (swar) {
+        if (nt) launch_gu_fused_iq3xxs_occ<true, true>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+        else    launch_gu_fused_iq3xxs_occ<true, false>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+    } else {
+        if (nt) launch_gu_fused_iq3xxs_occ<false, true>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+        else    launch_gu_fused_iq3xxs_occ<false, false>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+    }
+}
+
+template<bool SWAR, bool NT>
+void launch_down_lds_iq3xxs_occ(dim3 gl, size_t sh, cudaStream_t s, int occ,
+                                const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq,
+                                const NativeExpertLayout& L, float* out, int lds_nt, bool qwen4_subwarp) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (occ == 4) {
+        native_down_lds_kernel<18, SWAR, NT, 4><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+        return;
+    }
+    if (occ == 3) {
+        native_down_lds_kernel<18, SWAR, NT, 3><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+        return;
+    }
+#else
+    (void) occ;
+#endif
+    native_down_lds_kernel<18, SWAR, NT, 2><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+}
+
+void launch_down_lds_iq3xxs(dim3 gl, size_t sh, cudaStream_t s,
+                            const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq,
+                            const NativeExpertLayout& L, float* out, int lds_nt, bool qwen4_subwarp) {
+    const bool swar = iq3_swar_neg_runtime();
+    const bool nt = iq3_nt_load_runtime();
+    const int occ = iq3_lds_occ_runtime();
+    if (swar) {
+        if (nt) launch_down_lds_iq3xxs_occ<true, true>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+        else    launch_down_lds_iq3xxs_occ<true, false>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+    } else {
+        if (nt) launch_down_lds_iq3xxs_occ<false, true>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+        else    launch_down_lds_iq3xxs_occ<false, false>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+    }
+}
+}  // namespace
+#endif
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -499,7 +600,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
             case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 17: native_gu_fused_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
-            case 18: native_gu_fused_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
+            case 18: launch_gu_fused_iq3xxs(gl, sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 20: native_gu_fused_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 21: native_gu_fused_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 23: native_gu_fused_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
@@ -644,7 +745,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
             case 16: native_down_lds_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 17: native_down_lds_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
-            case 18: native_down_lds_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
+            case 18: launch_down_lds_iq3xxs(gl, sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 20: native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 21: native_down_lds_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 22: native_down_lds_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;

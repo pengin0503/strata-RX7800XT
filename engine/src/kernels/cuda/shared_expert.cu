@@ -311,9 +311,96 @@ void launch_sigmoid_scale_rows(float* out, const float* g, int n_embd, int n_tok
     }
 }
 
+inline bool se_env_flag_enabled(const char* name, bool default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return false;
+    if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return true;
+    return std::atoi(v) != 0;
+}
+
+__device__ __forceinline__ float se_warp_sum_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off);
+    return __shfl_sync(kWarpFullMask, v, 0);
+#endif
+}
+
+// Fuses native BF16 scalar gate dot(x_f32, gate_inp_bf16) + sigmoid + row scale of `out` into a single launch
+// per call (1 block per token, 256 threads = 8 Wave32s, 128-bit float4/uint4 loads). Saves 1 kernel launch + global g round-trip.
+__global__ void __launch_bounds__(kScalarGateThreads, 4)
+fused_native_gate_scale_vec4_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gate_inp_bf16,
+                                    float* __restrict__ g_out, float* __restrict__ out, int n_embd) {
+    __shared__ float scratch[kScalarGateThreads / 32];
+    const int t = blockIdx.x;
+    const float* xt = x + (size_t) t * n_embd;
+    float* ot = out + (size_t) t * n_embd;
+    const int n8 = n_embd >> 3;
+    const float4* x4 = reinterpret_cast<const float4*>(xt);
+    const uint4* w4 = reinterpret_cast<const uint4*>(gate_inp_bf16);
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+        const uint4 wv = __ldg(w4 + i);
+        const float4 a0 = __ldg(x4 + 2 * i);
+        const float4 a1 = __ldg(x4 + 2 * i + 1);
+        acc = fmaf(__uint_as_float(wv.x << 16), a0.x, acc);
+        acc = fmaf(__uint_as_float(wv.x & 0xffff0000u), a0.y, acc);
+        acc = fmaf(__uint_as_float(wv.y << 16), a0.z, acc);
+        acc = fmaf(__uint_as_float(wv.y & 0xffff0000u), a0.w, acc);
+        acc = fmaf(__uint_as_float(wv.z << 16), a1.x, acc);
+        acc = fmaf(__uint_as_float(wv.z & 0xffff0000u), a1.y, acc);
+        acc = fmaf(__uint_as_float(wv.w << 16), a1.z, acc);
+        acc = fmaf(__uint_as_float(wv.w & 0xffff0000u), a1.w, acc);
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    acc = se_warp_sum_f32(acc);
+    if (lane == 0) scratch[warp] = acc;
+    STRATA_HIP_LDS_BARRIER();
+    if (warp == 0) {
+        float s = (lane < (kScalarGateThreads / 32)) ? scratch[lane] : 0.0f;
+        s = se_warp_sum_f32(s);
+        if (lane == 0) {
+            if (g_out != nullptr) g_out[t] = s;
+            scratch[0] = __fdividef(1.0f, 1.0f + __expf(-s));
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+    const float scale = scratch[0];
+    const int n4 = n_embd >> 2;
+    float4* o4 = reinterpret_cast<float4*>(ot);
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        float4 v = o4[i];
+        v.x *= scale;
+        v.y *= scale;
+        v.z *= scale;
+        v.w *= scale;
+        o4[i] = v;
+    }
+}
+
 bool fused_swiglu_q81_enabled() {
-    const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
-    return v == nullptr || std::atoi(v) != 0;
+    return se_env_flag_enabled("STRATA_FUSED_SWIGLU_Q81", true);
+}
+
+bool fused_native_gate_scale_enabled() {
+    return se_env_flag_enabled("STRATA_SE_FUSED_GATE_SCALE", false);
 }
 
 void require_q8k_divisible(int64_t n_ff) {
@@ -377,9 +464,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;
     }
-    const char* batch_v = std::getenv("STRATA_DEC_BATCH");
-    const bool batch = (batch_v == nullptr || std::atoi(batch_v) != 0);
-    if (native_bf16 && batch && n_tok > 1) {
+    const bool batch = se_env_flag_enabled("STRATA_DEC_BATCH", true);
+    const bool can_fuse_gs = native_bf16 && fused_native_gate_scale_enabled() &&
+                             (n_embd & 7) == 0 && is_aligned16(x) && is_aligned16(gate_inp_bf16) && is_aligned16(out);
+    if (can_fuse_gs && (batch || n_tok == 1)) {
+        fused_native_gate_scale_vec4_kernel<<<(unsigned) n_tok, kScalarGateThreads, 0, cs>>>(
+            x, gate_inp_bf16, g, out, (int) n_embd);
+    } else if (native_bf16 && batch && n_tok > 1) {
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
     } else if (native_bf16 && n_tok == 1) {

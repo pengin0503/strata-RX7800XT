@@ -11,6 +11,12 @@ struct BitplaneHeadHandle;
 
 namespace strata::core {
 
+/// Dynamic env A/B switches for target lm_head acceleration (read via std::getenv on every call;
+/// never static-cached, never presence-only; all default OFF).
+bool lm_head_nt_stream_enabled() noexcept;
+bool lm_head_wave32_opt_enabled() noexcept;
+bool vhead_bitplane_fast_enabled() noexcept;
+
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
 /// Plan v0.3 P6: any type the native MMVQ takes (Q5_K in the Q2_0 / IQ3_XXS files, IQ4_XS in IQ2_XS).
@@ -18,6 +24,12 @@ namespace strata::core {
 /// tensor is read from the shard that holds it.
 class NativeHead {
 public:
+    /// Threshold (32 MiB) above which large lm_head weights (e.g. Swift 248,320-row head) should stream
+    /// non-temporally when STRATA_LM_HEAD_NT_STREAM=1 to avoid thrashing RX 7800 XT's 64 MiB MALL.
+    static constexpr uint64_t kNtStreamThresholdBytes = 32ULL * 1024ULL * 1024ULL;
+    /// Multi-token batch scratch width (n_tok = 1..4) pre-allocated once at load (~24 KiB for n_in=2560).
+    static constexpr int kBatchScratchCols = 4;
+
     NativeHead() = default;
     ~NativeHead();
     NativeHead(const NativeHead&) = delete;
@@ -30,17 +42,26 @@ public:
     bool to_host(std::string& err);
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
+    /// Multi-token (n_tok = 1..4 native chunk, or arbitrary n_tok > 0 chunked) exact target lm_head projection.
+    /// Preserves bitwise-exact KLD = 0 target logits across all tokens; uses interleaved Wave32 MMVQ when
+    /// STRATA_LM_HEAD_WAVE32_OPT=1 and supported.
+    bool run_batch(const float* mixed, float* logits, int n_tok, void* stream, std::string& err) const;
+    /// True when STRATA_LM_HEAD_NT_STREAM=1 and weight_bytes() >= 32 MiB (MALL-safe streaming policy).
+    bool should_stream_nt() const noexcept;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr; }
+    int n_in() const { return n_in_; }
+    int n_out() const { return n_out_; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
     const void* scratch() const { return scratch_; }   ///< the activation scratch the head's GEMV reads (captured with the weights)
+    const void* scratch_il() const { return scratch_il_; }   ///< interleaved multi-column Q8_1 scratch (n_tok = 2..4)
     int type() const { return type_; }
     /// The device whose memory holds the weights (the one current when `load` ran; -1 before).
     int device() const { return device_; }
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
-    /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
+    /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+ or gfx1101 Wave32; nullptr if unavailable or disabled).
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
@@ -58,6 +79,7 @@ private:
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
+    void* scratch_il_ = nullptr;
     strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;

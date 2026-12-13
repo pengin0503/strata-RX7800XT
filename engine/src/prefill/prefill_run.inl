@@ -58,6 +58,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         cudaStream_t stream;
         ~KvDrain() { if (stream) (void) cudaStreamSynchronize(stream); }
     } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
+    // T4-4: dynamically create async PLE upload stream/event if enabled after init() via std::getenv.
+    const bool ple_copy_generic = ple_copy_stream_generic_on();
+    if ((ple_copy_generic || (ple_copy_stream_on() && m.ple_raw_dev != nullptr)) &&
+        (!m.ple_copy || !m.ple_raw_free)) {
+        if ((!m.ple_copy && cudaStreamCreateWithFlags(&m.ple_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+            (!m.ple_raw_free && cudaEventCreateWithFlags(&m.ple_raw_free, cudaEventDisableTiming) != cudaSuccess)) {
+            if (m.ple_copy) { (void) cudaStreamDestroy(m.ple_copy); m.ple_copy = nullptr; }
+            if (m.ple_raw_free) { (void) cudaEventDestroy(m.ple_raw_free); m.ple_raw_free = nullptr; }
+            (void) cudaGetLastError();
+        }
+    }
     KvDrain ple_drain{m.ple_copy};
     int64_t kv_prefetches = 0;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
@@ -187,10 +198,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::vector<int> stage_of; stage_of.reserve(ne_res);
     std::vector<int> job_of; job_of.reserve(ne_res);
 
-    const bool step_sync = [] { const char* e = std::getenv("STRATA_PF_STEP_SYNC"); return e != nullptr && e[0] == '1'; }();
-    const bool stop_in_chunk = [] { const char* v = std::getenv("STRATA_STOP_LAYERS"); return v == nullptr || std::atoi(v) != 0; }();
-    const bool kva_gdn_norm = [] { const char* e = std::getenv("STRATA_KVA_GDN_NORM"); return e != nullptr && std::atoi(e) != 0; }();
+    const bool step_sync = env_cfg::pf_step_sync();
+    const bool stop_in_chunk = env_cfg::stop_layers();
+    const bool kva_gdn_norm = env_cfg::kva_gdn_norm();
     const bool dbg_nan = env_cfg::dbg_nan();
+
+    // Hoisted streamed-expert plan scratch (zero per-chunk heap reallocations across 16K-192K prefills).
+    struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
+    std::vector<StreamEntry> seq;
+    std::vector<size_t> seq_start;
+    std::vector<Stager::Job> stager_jobs;
+    int64_t last_warm_T = -1;
 
     for (int64_t c0 = 0, T = 0; c0 < n; c0 += T) {
         #include "prefill_run_chunk_setup.inl"
@@ -239,6 +257,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (l == 1 && ple_on) {
                 if (!run_ple_block(m, ss.ple.hist, ss.ple.w, ss.ple.scratch, T, ple_batch, cs, pt, stats_.ms_ple, err))
                     return false;
+                // T4-4: m.ple_emb is read only by run_ple_block at layer 1; release it immediately on m.cs so the
+                // next chunk's async H2D upload on m.ple_copy overlaps with layers 1..LE-1 and next chunk's layer 0.
+                if (ple_used_side_generic && m.ple_copy != nullptr && m.ple_raw_free != nullptr) {
+                    if (cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+                        err = std::string("prefill: the PLE rows' release event failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    ple_used_side_generic = false;
+                }
             }
             if (kva_cap_layer && !kva_capture.write(l, m.R, T, p0, D, cs)) { err = kva_capture.err; return false; }
             if (kva_subst) {

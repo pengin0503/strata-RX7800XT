@@ -61,6 +61,10 @@ inline bool is_gfx1101_arch(const std::string& arch) {
     return strip_arch_features(arch) == "gfx1101";
 }
 
+inline bool v2_version_compatible(int file_version, int runtime_version) {
+    return file_version >= kGfx1101Rocm102MinVersion && runtime_version >= kGfx1101Rocm102MinVersion;
+}
+
 inline bool arch_family_compatible(const std::string& file_arch, const std::string& runtime_arch) {
     if (file_arch == runtime_arch) return true;
     const auto family = [](const std::string& a) -> int {
@@ -173,7 +177,7 @@ public:
                     return false;
                 }
                 const bool v2_cross_ok =
-                    (format_v == 2 && version >= kGfx1101Rocm102MinVersion && expected_version >= kGfx1101Rocm102MinVersion);
+                    (format_v == 2 && v2_version_compatible(version, expected_version));
                 if (version != expected_version && !v2_cross_ok) {
                     err = "hipBLASLt version mismatch: file=" + std::to_string(version) +
                           " runtime=" + std::to_string(expected_version);

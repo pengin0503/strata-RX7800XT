@@ -161,9 +161,9 @@ __global__ void __launch_bounds__(TH, (T <= 4 ? 2 : 1)) rdna_gr_down(RdnaGr m) {
     for (int r = 0; r < RW; ++r) {
         const int row = (rg * WV + wv) * RW + r;
         act[r] = row < LR || (row < PR && m.a[0].w_inject != nullptr);
-        const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D : m.a[0].w_inject + (size_t) (row - LR) * D;
-        const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
         if (act[r]) {
+            const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D : m.a[0].w_inject + (size_t) (row - LR) * D;
+            const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
 #pragma unroll
             for (int q = 0; q < HQ; ++q) wv4[r][q] = ntload(w4 + lane + 32 * q);
         }
@@ -216,15 +216,18 @@ __global__ void __launch_bounds__(TH, (T <= 4 ? 2 : 1)) rdna_gr_down(RdnaGr m) {
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
                 acc0[r] = dot8(wv4[r][q], a0, a1, acc0[r]);
-                acc1[r] = dot8(wv4[r][q], b0, b1, acc1[r]);
+                if (two) acc1[r] = dot8(wv4[r][q], b0, b1, acc1[r]);
             }
         }
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
             const int row = (rg * WV + wv) * RW + r;
-            const float v0 = wsum(acc0[r]), v1 = wsum(acc1[r]);
+            const float v0 = wsum(acc0[r]);
             if (act[r] && lane == 0) m.part[((size_t) k0 * 2 * HC + slice) * PR + row] = v0;
-            if (act[r] && lane == 1 && two) m.part[((size_t) (k0 + 1) * 2 * HC + slice) * PR + row] = v1;
+            if (two) {
+                const float v1 = wsum(acc1[r]);
+                if (act[r] && lane == 1) m.part[((size_t) (k0 + 1) * 2 * HC + slice) * PR + row] = v1;
+            }
         }
     }
 }
@@ -528,9 +531,336 @@ __global__ void __launch_bounds__(TH, 1) rdna_gr_fused(RdnaGr m) {
     if (b < UB) up_body<T, true>(m, b);
 }
 
+// Streaming double-buffered BF16 down projection: holds only 2xRW uint4 weight registers (vs RW*HQ)
+// so gfx1101 achieves up to 4 blocks/CU (240 blocks concurrent -> eliminates the 120+16 tail wave on 60 CUs).
+// Bit-exact with rdna_gr_down (identical dot8 + wsum order).
+template <int T, int RW>
+__global__ void __launch_bounds__(
+    TH,
+    ((size_t) T * H * sizeof(float) + (size_t) WV * T * sizeof(float)) * 4u <= kGfx1101MaxLdsBytes
+        ? 4
+        : (((size_t) T * H * sizeof(float) + (size_t) WV * T * sizeof(float)) * 2u <= kGfx1101MaxLdsBytes ? 2 : 1))
+rdna_gr_down_stream(RdnaGr m) {
+    __shared__ __align__(16) float xs[T][H];
+    __shared__ float sq[WV][T];
+    static_assert(sizeof(xs) + sizeof(sq) <= kGfx1101MaxLdsBytes,
+                  "rdna_gr_down_stream LDS exceeds gfx1101 64 KB/CU");
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    const int rg = blockIdx.x, slice = blockIdx.y, c = slice >> 1, h = slice & 1;
+    const uint4* w4_ptr[RW];
+    uint4 wcur[RW];
+    bool act[RW];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const int row = (rg * WV + wv) * RW + r;
+        act[r] = row < LR || (row < PR && m.a[0].w_inject != nullptr);
+        w4_ptr[r] = nullptr;
+        if (act[r]) {
+            const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D : m.a[0].w_inject + (size_t) (row - LR) * D;
+            w4_ptr[r] = reinterpret_cast<const uint4*>(wbase + c * N + h * H) + lane;
+            wcur[r] = ntload(w4_ptr[r]);
+        }
+    }
+    const int e0 = c * N + h * H;
+#pragma unroll 1
+    for (int k = 0; k < T; ++k) {
+        const FusedGrArgs& a = m.a[k];
+        const float gw = a.apply ? 2.0f * sigm(a.inj_prev[c] / (float) HC) : 0.0f;
+        float s = 0.0f;
+        for (int i = t * 4; i < H; i += TH * 4) {
+            float4 r = __ldg(reinterpret_cast<const float4*>(a.R + e0 + i));
+            if (a.apply) {
+                const float4 b = __ldg(reinterpret_cast<const float4*>(a.bo_prev + h * H + i));
+                r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y); r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+            }
+            if (rg == 0) s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, s))));
+            const float4 g = __ldg(reinterpret_cast<const float4*>(a.w_norm + e0 + i));
+            *reinterpret_cast<float4*>(&xs[k][i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        }
+        if (rg == 0) {
+            const float v = wsum(s);
+            if (lane == 0) sq[wv][k] = v;
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WV; ++w) s += sq[w][t];
+        m.ss[t * 2 * HC + slice] = s;
+    }
+    float acc[T][RW];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+#pragma unroll
+        for (int r = 0; r < RW; ++r) acc[k][r] = 0.0f;
+    }
+#pragma unroll
+    for (int q = 0; q < HQ; ++q) {
+        uint4 wnxt[RW];
+        if (q + 1 < HQ) {
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                if (act[r]) wnxt[r] = ntload(w4_ptr[r] + 32 * (q + 1));
+            }
+        }
+        const int j = (lane + 32 * q) * 8;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float4 a0 = *reinterpret_cast<const float4*>(&xs[k][j]);
+            const float4 a1 = *reinterpret_cast<const float4*>(&xs[k][j + 4]);
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                if (act[r]) acc[k][r] = dot8(wcur[r], a0, a1, acc[k][r]);
+            }
+        }
+        if (q + 1 < HQ) {
+#pragma unroll
+            for (int r = 0; r < RW; ++r) wcur[r] = wnxt[r];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = (rg * WV + wv) * RW + r;
+            const float v = wsum(acc[k][r]);
+            if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
+        }
+    }
+}
+
+// Streaming double-buffered BF16 up projection: drops live weight VGPRs from 4*UP_K (32-40) to 8,
+// allowing 4 blocks/CU (240 blocks concurrent -> eliminates the 120+8 tail wave on 60 CUs). Bit-exact.
+template <int T>
+__global__ void __launch_bounds__(TH, 4) rdna_gr_up_stream(RdnaGr m) {
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rs[T][HC];
+    constexpr int kUcStride = UC + 1;
+    __shared__ float g[T][HC][kUcStride];
+    static_assert(sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
+                  "rdna_gr_up_stream LDS exceeds gfx1101 64 KB/CU");
+    const int bx = blockIdx.x;
+    const int t = threadIdx.x;
+    const int rr = t >> 2, q = t & 3;
+    const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
+    const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR) + q;
+    uint4 wcur = ntload(w4);
+    float rv[T];
+    const float wn = __ldg(m.a[0].w_norm + i);
+#pragma unroll
+    for (int k = 0; k < T; ++k) rv[k] = __ldg(m.a[k].R + i);
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
+        const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
+        rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+        if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
+    }
+    STRATA_HIP_LDS_BARRIER();
+    for (int idx = t; idx < T * PR; idx += TH) {
+        const int k = idx / PR, j = idx - k * PR;
+        const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
+        if (j < LR) {
+            const float x = s / (float) HC;
+            lo[k][j] = x / (1.0f + __expf(-x));
+            if (bx == 0) m.a[k].lo[j] = lo[k][j];
+        } else if (bx == 0 && m.a[0].w_inject != nullptr) {
+            m.a[k].inject_out[j - LR] = s;
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+#pragma unroll
+    for (int u = 0; u < UP_K; ++u) {
+        uint4 wnxt;
+        if (u + 1 < UP_K) wnxt = ntload(w4 + 4 * (u + 1));
+        const int j = (q + 4 * u) * 8;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            acc[k] = dot8(wcur, *reinterpret_cast<const float4*>(&lo[k][j]),
+                          *reinterpret_cast<const float4*>(&lo[k][j + 4]), acc[k]);
+        }
+        if (u + 1 < UP_K) wcur = wnxt;
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = wsum4_xor(acc[k]);
+    if (q == 0) {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            float r = rv[k];
+            if (a.apply) {
+                r = fmaf(a.bo_prev[d], 2.0f * sigm(a.inj_prev[c] / (float) HC), r);
+                a.R_out[i] = r;
+            }
+            g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+    if (t < T * UC) {
+        const int k = t / UC, col = t - k * UC;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
+        m.a[k].mixed[bx * UC + col] = s / (float) HC;
+    }
+    if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);
+}
+
+// Fine-grained UC=8, TH=128 (4 waves/block) streaming BF16 up projection:
+// UB_FINE = N / 8 (256 blocks on q4_lite, 320 on flash_next) improves 60-CU load balance (1.25x vs 1.5x).
+constexpr int UC_FINE = 8;
+constexpr int TH_FINE = 128;
+constexpr int UB_FINE = N / UC_FINE;
+
+template <int T>
+__device__ __forceinline__ void q8_tail_fine(const RdnaGr& m, int d0) {
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned* c = m.a[0].q8_cnt + d0 / 32;
+        last = atomicAdd(c, 1u) == 3u;
+        if (last) atomicExch(c, 0u);
+    }
+    STRATA_HIP_LDS_BARRIER();
+    if (!last) return;
+    __threadfence();
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c0 = (d0 / 32) * 32;
+    for (int k = wave; k < T; k += (TH_FINE >> 5)) {
+        const float xi = *reinterpret_cast<const volatile float*>(m.a[k].mixed + c0 + lane);
+        const float amax = wmax32(fabsf(xi));
+        const float sum = wsum32_xor(xi);
+        const float d = q8_1_finite(amax / 127.0f);
+        const int8_t q = q8_1_quant(xi, d, amax);
+        RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[k].q8_mixed) + c0 / 32;
+        y->qs[lane] = q;
+        if (lane == 0) y->ds = q8_1_ds(d, sum);
+    }
+}
+
+template <int T>
+__global__ void __launch_bounds__(TH_FINE, 6) rdna_gr_up_fine(RdnaGr m) {
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rs[T][HC];
+    constexpr int kUcFineStride = UC_FINE + 1;
+    __shared__ float g[T][HC][kUcFineStride];
+    static_assert(sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
+                  "rdna_gr_up_fine LDS exceeds gfx1101 64 KB/CU");
+    const int bx = blockIdx.x;
+    const int t = threadIdx.x;
+    const int rr = t >> 2, q = t & 3;
+    const int c = rr / UC_FINE, dd = rr - c * UC_FINE, d = bx * UC_FINE + dd, i = c * N + d;
+    const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR) + q;
+    uint4 wcur = ntload(w4);
+    float rv[T];
+    const float wn = __ldg(m.a[0].w_norm + i);
+#pragma unroll
+    for (int k = 0; k < T; ++k) rv[k] = __ldg(m.a[k].R + i);
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
+        const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
+        rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+        if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
+    }
+    STRATA_HIP_LDS_BARRIER();
+    for (int idx = t; idx < T * PR; idx += TH_FINE) {
+        const int k = idx / PR, j = idx - k * PR;
+        const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
+        if (j < LR) {
+            const float x = s / (float) HC;
+            lo[k][j] = x / (1.0f + __expf(-x));
+            if (bx == 0) m.a[k].lo[j] = lo[k][j];
+        } else if (bx == 0 && m.a[0].w_inject != nullptr) {
+            m.a[k].inject_out[j - LR] = s;
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+#pragma unroll
+    for (int u = 0; u < UP_K; ++u) {
+        uint4 wnxt;
+        if (u + 1 < UP_K) wnxt = ntload(w4 + 4 * (u + 1));
+        const int j = (q + 4 * u) * 8;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            acc[k] = dot8(wcur, *reinterpret_cast<const float4*>(&lo[k][j]),
+                          *reinterpret_cast<const float4*>(&lo[k][j + 4]), acc[k]);
+        }
+        if (u + 1 < UP_K) wcur = wnxt;
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = wsum4_xor(acc[k]);
+    if (q == 0) {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            float r = rv[k];
+            if (a.apply) {
+                r = fmaf(a.bo_prev[d], 2.0f * sigm(a.inj_prev[c] / (float) HC), r);
+                a.R_out[i] = r;
+            }
+            g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+    if (t < T * UC_FINE) {
+        const int k = t / UC_FINE, col = t - k * UC_FINE;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
+        m.a[k].mixed[bx * UC_FINE + col] = s / (float) HC;
+    }
+    if (m.a[0].q8_mixed != nullptr) q8_tail_fine<T>(m, bx * UC_FINE);
+}
+
+inline bool rdna_gr_env_bool(const char* name, bool default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == ' ') return default_val;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != ' ' && *b != ' ') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == ' ' && *b == ' ';
+    };
+    if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return false;
+    if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return true;
+    return std::atoi(v) != 0;
+}
+
 inline bool gr_fused_requested() {
-    const char* v = std::getenv("STRATA_GR_FUSED");
-    return v != nullptr && v[0] == '1';
+    return rdna_gr_env_bool("STRATA_GR_FUSED", false);
+}
+
+inline bool gr_stream_requested() {
+    return rdna_gr_env_bool("STRATA_RDNA_GR_STREAM", false);
+}
+
+inline bool gr_fine_up_requested() {
+    return rdna_gr_env_bool("STRATA_RDNA_GR_FINE_UP", false);
+}
+
+inline int gr_down_rw_requested() {
+    const char* v = std::getenv("STRATA_RDNA_GR_DOWN_RW");
+    if (v == nullptr || v[0] == ' ') return 2;
+    const int rw = std::atoi(v);
+    return (rw == 1 || rw == 2) ? rw : 2;
 }
 
 template <int T>
@@ -564,17 +894,37 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         rdna_gr_up<T, true><<<UB, TH, 0, st>>>(m);
         return;
     }
-    rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+    const bool stream_opt = gr_stream_requested();
+    const bool fine_up = gr_fine_up_requested();
+    const int rw = gr_down_rw_requested();
+    if (stream_opt) {
+        if (rw == 1) {
+            rdna_gr_down_stream<T, 1><<<dim3((PR + WV - 1) / WV, 2 * HC), TH, 0, st>>>(m);
+        } else {
+            rdna_gr_down_stream<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+        }
+    } else if (rw == 1) {
+        rdna_gr_down<T, 1><<<dim3((PR + WV - 1) / WV, 2 * HC), TH, 0, st>>>(m);
+    } else {
+        rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+    }
     if (sb) gpu_stamp(sb, si + 1, st);
-    rdna_gr_up<T><<<UB, TH, 0, st>>>(m);
+    if (fine_up) {
+        rdna_gr_up_fine<T><<<UB_FINE, TH_FINE, 0, st>>>(m);
+    } else if (stream_opt) {
+        rdna_gr_up_stream<T><<<UB, TH, 0, st>>>(m);
+    } else {
+        rdna_gr_up<T><<<UB, TH, 0, st>>>(m);
+    }
 }
 
 }  // namespace
 
 bool rdna_gr_enabled() {
-    if (const char* v = std::getenv("STRATA_GR_RDNA")) return v[0] == '1';
-    if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1';
-    return false;
+    if (const char* v = std::getenv("STRATA_GR_RDNA"); v != nullptr && v[0] != ' ') {
+        return rdna_gr_env_bool("STRATA_GR_RDNA", false);
+    }
+    return rdna_gr_env_bool("STRATA_HIP_FAST_DEC", false);
 }
 
 void rdna_gr_init() {

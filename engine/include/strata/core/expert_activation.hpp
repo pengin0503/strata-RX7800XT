@@ -1,9 +1,13 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::core {
+
+inline constexpr std::size_t kExpertActivationCacheLineBytes = 64u;
 
 // Call only in a window with at least one CPU job, after peer/remote ownership is final.
 // Exactly -1 consumes an activation (including a cold job that lands in a later pass).
@@ -14,5 +18,48 @@ inline bool expert_activation_needed(const int32_t* row, int64_t k, bool dump, b
     // under --remote-expert-opt. Retain that sample population, including skipped tails.
     return !remote_opt || std::any_of(row, row + k, [](int32_t v) { return v < 0; });
 }
+
+// Count exact CPU-miss activations (-1) in a single token's top-k routing row (zero-allocation).
+inline int64_t expert_activation_miss_count(const int32_t* row, int64_t k) noexcept {
+    if (row == nullptr || k <= 0) return 0;
+    int64_t misses = 0;
+    for (int64_t i = 0; i < k; ++i) {
+        if (row[i] == -1) ++misses;
+    }
+    return misses;
+}
+
+// Zen 5 64B cache-line aligned per-layer miss-latency & hit-rate accumulator for learned placement.
+struct alignas(kExpertActivationCacheLineBytes) LayerMissLatencyStats {
+    uint64_t total_routes = 0;
+    uint64_t miss_routes = 0;
+    double ewma_miss_latency_us = 0.0;
+    double ewma_alpha = 0.125;
+
+    void record(uint64_t routes, uint64_t misses, double observed_miss_latency_us) noexcept {
+        total_routes += routes;
+        miss_routes += misses;
+        if (misses > 0 && std::isfinite(observed_miss_latency_us) && observed_miss_latency_us > 0.0) {
+            if (ewma_miss_latency_us <= 0.0) {
+                ewma_miss_latency_us = observed_miss_latency_us;
+            } else {
+                const double alpha = (std::isfinite(ewma_alpha) && ewma_alpha > 0.0 && ewma_alpha <= 1.0)
+                                         ? ewma_alpha
+                                         : 0.125;
+                ewma_miss_latency_us += alpha * (observed_miss_latency_us - ewma_miss_latency_us);
+            }
+        }
+    }
+
+    double miss_rate() const noexcept {
+        return (total_routes > 0) ? (static_cast<double>(miss_routes) / static_cast<double>(total_routes)) : 0.0;
+    }
+
+    double effective_miss_latency_us(double fallback_us = 1.0) const noexcept {
+        return (std::isfinite(ewma_miss_latency_us) && ewma_miss_latency_us > 0.0)
+                   ? ewma_miss_latency_us
+                   : ((std::isfinite(fallback_us) && fallback_us > 0.0) ? fallback_us : 1.0);
+    }
+};
 
 }  // namespace strata::core

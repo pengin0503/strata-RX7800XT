@@ -1,12 +1,12 @@
 // engine/src/prefill/prefill_run_issuer.inl - Stream-all expert sequence builder and threaded copy-stream issuer for Prefill::run_impl.
-        struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
-        std::vector<StreamEntry> seq;
-        std::vector<size_t> seq_start;
+        seq.clear();
+        seq_start.clear();
         size_t issued = 0, consumed = 0;
         if (stream_all) {
             if (LE > LB && m.g->n_expert > 0) seq.reserve((size_t) (LE - LB) * (size_t) m.g->n_expert);
             seq_start.assign((size_t) g.n_layers + 1, 0);
-            std::vector<Stager::Job> js;
+            stager_jobs.clear();
+            auto& js = stager_jobs;
             if (ps_on) {
                 m.pp->pseq.clear();
                 m.pp->pseq_start.assign((size_t) g.n_layers + 1, 0);
@@ -59,6 +59,7 @@
                 if (ps_on) m.pp->pseq_start[(size_t) l] = m.pp->pseq.size();
             }
             m.stager->start(std::move(js));
+            stager_jobs.clear();
         }
         struct StagerDone {
             Stager* st;
@@ -92,17 +93,10 @@
         // behind a host copy of an unpinned blob (that wait left the GPU idle: the 'wait copy' / 'dequant' time of the
         // i-quant prompts).  The same copies in the same order into the same slots, and a slot is refilled only once
         // the compute stream has recorded that it is done with it: the same results.  STRATA_PREFILL_ISSUER=0: inline.
-        const bool issuer_on = [] {
-            const char* v = std::getenv("STRATA_PREFILL_ISSUER");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
+        const bool issuer_on = env_cfg::prefill_issuer_on();
         const int copy_event_every = [] {
             const char* v = std::getenv("STRATA_PREFILL_COPY_EVENT_EVERY");
             return strata::prefill::copy_event_every_from(v ? std::atoi(v) : 1);
-        }();
-        const bool copy_wait_dedupe = [] {
-            const char* v = std::getenv("STRATA_PREFILL_COPY_WAIT_DEDUPE");
-            return v != nullptr && std::atoi(v) != 0;
         }();
         // STRATA_PREFILL_ROUTED_STREAM=1 (opt-in, routed_stream.hpp): the issuer keeps at most a few copies queued
         // ahead of the link (STRATA_PREFILL_ROUTED_STREAM_DEPTH, default 16), each layer's routing is published once
@@ -113,6 +107,7 @@
         // unset, nothing here runs and the loop below is the walk.  Declared
         // before the issuer thread, so they outlive it on every return (IssuerJoin joins it first).
         const bool rs_env = routed_stream::enabled_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM"));
+        const bool copy_wait_dedupe = env_cfg::prefill_copy_wait_dedupe(rs_env);
         const int rs_depth = routed_stream::depth_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM_DEPTH"));
         const bool rs_on = rs_env && m.ring > 0 && routed_stream::eligible(
             stream_all, issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe);

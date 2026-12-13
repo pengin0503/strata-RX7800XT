@@ -67,21 +67,66 @@ constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "quantize_act RDNA3/RDNA4 path requires Wave32");
 #endif
 
-__device__ __forceinline__ float wave32_max(float v) {
+inline bool qa_env_disabled(const char* v) {
+    if (!v || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return true;
+    if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
+        (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
+        (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') &&
+        (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return true;
+    return false;
+}
+
+inline bool qa_env_enabled(const char* v) {
+    if (!v || v[0] == '\0' || qa_env_disabled(v)) return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    if ((v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
+        (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E') && v[4] == '\0') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return true;
+    return false;
+}
+
+inline bool qa_env_flag(const char* name, bool default_val = false) {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return default_val;
+    if (qa_env_disabled(v)) return false;
+    return qa_env_enabled(v);
+}
+
+template <int O>
+__device__ __forceinline__ int wave32_xor_i32(int x) {
 #if STRATA_QA_DPP_WAVE32
-    // Bit-exact with the 16/8/4/2/1 __shfl_xor_sync fmaxf butterfly;
-    // replaces all 5 ds_bpermute LDS shuffles with in-register permlanex16 + row_xmask DPP.
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
-    return v;
+    if constexpr (O == 16) {
+        return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
+        return __builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false);
+    }
 #else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
-    return v;
+    return __shfl_xor_sync(kWarpFullMask, x, O);
 #endif
+}
+
+template <int O>
+__device__ __forceinline__ float wave32_xor_f32(float v) {
+    return __int_as_float(wave32_xor_i32<O>(__float_as_int(v)));
+}
+
+__device__ __forceinline__ float wave32_max(float v) {
+    v = fmaxf(v, wave32_xor_f32<16>(v));
+    v = fmaxf(v, wave32_xor_f32<8>(v));
+    v = fmaxf(v, wave32_xor_f32<4>(v));
+    v = fmaxf(v, wave32_xor_f32<2>(v));
+    v = fmaxf(v, wave32_xor_f32<1>(v));
+    return v;
+}
+
+__device__ __forceinline__ float wave32_max_sub8(float v) {
+    v = fmaxf(v, wave32_xor_f32<4>(v));
+    v = fmaxf(v, wave32_xor_f32<2>(v));
+    v = fmaxf(v, wave32_xor_f32<1>(v));
+    return v;
 }
 
 // THE fp16 CONVERSION LIVES IN `strata/kernels/f16_bits.hpp`, and this file used to carry its own copy.
@@ -122,6 +167,43 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_kernel(const float
     if (q > 127.0) q = 127.0;
     if (q < -128.0) q = -128.0;
     out[2 + lane] = (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
+}
+
+// HIP Wave32 float4-vectorized Q8_0 quantization: 8 lanes/block (4 blocks/Wave32), 3-op DPP absmax, packed 32-bit store (bit-exact).
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_vec4_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+                                          long long n_blocks) {
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long b = tid >> 3;
+    const int sub = (int) (tid & 7);
+    if (b >= n_blocks) return;
+    const float4 v = reinterpret_cast<const float4*>(x + b * QK8_0)[sub];
+    uint8_t* out = blocks + b * 34;
+    const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
+    const float amax = wave32_max_sub8(local_max);
+    if (amax == 0.0f) {
+        if (sub == 0) {
+            const uint16_t zb = f16_from_f32(0.0f);
+            out[0] = (uint8_t) (zb & 0xFF);
+            out[1] = (uint8_t) (zb >> 8);
+        }
+        const uint32_t zero4 = 0u;
+        __builtin_memcpy(out + 2 + sub * 4, &zero4, 4);
+        return;
+    }
+    const float d32 = amax / 127.0f;
+    if (sub == 0) {
+        const uint16_t d16bits = f16_from_f32(d32);
+        out[0] = (uint8_t) (d16bits & 0xFF);
+        out[1] = (uint8_t) (d16bits >> 8);
+    }
+    auto qbyte = [d32](float xi) -> uint32_t {
+        double q = rint((double) xi / (double) d32);
+        if (q > 127.0) q = 127.0;
+        if (q < -128.0) q = -128.0;
+        return (uint32_t) (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
+    };
+    const uint32_t packed = qbyte(v.x) | (qbyte(v.y) << 8) | (qbyte(v.z) << 16) | (qbyte(v.w) << 24);
+    __builtin_memcpy(out + 2 + sub * 4, &packed, 4);
 }
 #else
 __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
@@ -191,6 +273,35 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_scaled_kernel(cons
     out[2 + i] = (uint8_t) (int8_t) v;
 }
 
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_scaled_vec4_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+                                                 float* __restrict__ scales, long long n_blocks) {
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long b = tid >> 3;
+    const int sub = (int) (tid & 7);
+    if (b >= n_blocks) return;
+    const float4 v = reinterpret_cast<const float4*>(x + b * QK8_0)[sub];
+    uint8_t* out = blocks + b * 34;
+    const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
+    const float amax = wave32_max_sub8(local_max);
+    const float s = amax > 0.f ? amax / 127.f : 0.f;
+    const float inv = s > 0.f ? 1.f / s : 0.f;
+    if (sub == 0) {
+        scales[b] = s;
+        const uint16_t d16bits = f16_from_f32(s);
+        out[0] = (uint8_t) (d16bits & 0xFF);
+        out[1] = (uint8_t) (d16bits >> 8);
+    }
+    auto qbyte = [inv](float xi) -> uint32_t {
+        const float t = xi * inv;
+        const float r = isfinite(t) ? (t + (t >= 0.f ? 0.5f : -0.5f)) : 0.f;
+        int q = (int) r;
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        return (uint32_t) (uint8_t) (int8_t) q;
+    };
+    const uint32_t packed = qbyte(v.x) | (qbyte(v.y) << 8) | (qbyte(v.z) << 16) | (qbyte(v.w) << 24);
+    __builtin_memcpy(out + 2 + sub * 4, &packed, 4);
+}
+
 __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
                                     long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
@@ -233,6 +344,71 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) quantize_q8_K_kernel(const float*
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     quantize_q8_K_block(x + b * QK_K, blocks + b * Q8K_BYTES);
+}
+
+// Wave32-per-block float4 Q8_K quantizer: 32 lanes x 8 elems (two float4 loads), exact tie-preserving DPP max,
+// packed aligned uint32_t qs stores, 1-op DPP xor1 bsums (100% bit-exact with quantize_q8_K_block).
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_K_w32_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+                                         long long n_blocks) {
+    const long long b = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = (int) (threadIdx.x & 31);
+    if (b >= n_blocks) return;
+    const float4* x4 = reinterpret_cast<const float4*>(x + b * QK_K);
+    const float4 v0 = x4[lane * 2];
+    const float4 v1 = x4[lane * 2 + 1];
+    const float vals[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float amax = 0.0f;
+    float maxv = 0.0f;
+    int best_idx = QK_K;
+    const int base = lane * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float ax = fabsf(vals[i]);
+        if (ax > amax) {
+            amax = ax;
+            maxv = vals[i];
+            best_idx = base + i;
+        }
+    }
+    auto merge_dpp = [&](float o_amax, float o_maxv, int o_idx) {
+        if (o_amax > amax || (o_amax == amax && o_idx < best_idx)) {
+            amax = o_amax;
+            maxv = o_maxv;
+            best_idx = o_idx;
+        }
+    };
+    merge_dpp(wave32_xor_f32<16>(amax), wave32_xor_f32<16>(maxv), wave32_xor_i32<16>(best_idx));
+    merge_dpp(wave32_xor_f32<8>(amax), wave32_xor_f32<8>(maxv), wave32_xor_i32<8>(best_idx));
+    merge_dpp(wave32_xor_f32<4>(amax), wave32_xor_f32<4>(maxv), wave32_xor_i32<4>(best_idx));
+    merge_dpp(wave32_xor_f32<2>(amax), wave32_xor_f32<2>(maxv), wave32_xor_i32<2>(best_idx));
+    merge_dpp(wave32_xor_f32<1>(amax), wave32_xor_f32<1>(maxv), wave32_xor_i32<1>(best_idx));
+
+    uint8_t* out = blocks + b * Q8K_BYTES;
+    uint32_t* qs32 = reinterpret_cast<uint32_t*>(out + 4);
+    int16_t* bsums = reinterpret_cast<int16_t*>(out + 4 + QK_K);
+    if (amax == 0.0f) {
+        if (lane == 0) *reinterpret_cast<float*>(out) = 0.0f;
+        qs32[lane * 2] = 0u;
+        qs32[lane * 2 + 1] = 0u;
+        if ((lane & 1) == 0) bsums[lane >> 1] = 0;
+        return;
+    }
+    const float iscale = -127.0f / maxv;
+    int8_t q[8];
+    int sum8 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int qi = nearest_int_dev(__fmul_rn(iscale, vals[i]));
+        q[i] = (int8_t) min(127, qi);
+        sum8 += (int) q[i];
+    }
+    qs32[lane * 2] = (uint32_t) (uint8_t) q[0] | ((uint32_t) (uint8_t) q[1] << 8) |
+                     ((uint32_t) (uint8_t) q[2] << 16) | ((uint32_t) (uint8_t) q[3] << 24);
+    qs32[lane * 2 + 1] = (uint32_t) (uint8_t) q[4] | ((uint32_t) (uint8_t) q[5] << 8) |
+                         ((uint32_t) (uint8_t) q[6] << 16) | ((uint32_t) (uint8_t) q[7] << 24);
+    const int sum16 = sum8 + wave32_xor_i32<1>(sum8);
+    if ((lane & 1) == 0) bsums[lane >> 1] = (int16_t) sum16;
+    if (lane == 0) *reinterpret_cast<float*>(out) = 1.0f / iscale;
 }
 
 __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
@@ -506,11 +682,17 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     const long long nb = n / QK8_0;
     const int threads = 128;
 #if STRATA_QA_WARP_Q8_0
-    const unsigned grid = (unsigned) ((nb + 3) / 4);
+    if ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u && qa_env_flag("STRATA_QA_VEC4", true)) {
+        const unsigned grid = (unsigned) ((nb * 8 + threads - 1) / threads);
+        quantize_q8_0_vec4_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
+    } else {
+        const unsigned grid = (unsigned) ((nb + 3) / 4);
+        quantize_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
+    }
 #else
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-#endif
     quantize_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
+#endif
     check_launch("quantize_q8_0", stream);
 }
 
@@ -529,11 +711,14 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     }
     const long long nb = n / QK8_0;
     const int threads = 128;
-    const char* e_old = std::getenv("STRATA_OLD_Q80_SCALED");
-    const bool old_q80 = (e_old != nullptr && e_old[0] == '1');
+    const bool old_q80 = qa_env_flag("STRATA_OLD_Q80_SCALED", false);
     if (old_q80) {
         const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
         quantize_q8_0_scaled_thread_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
+    } else if (STRATA_QA_WARP_Q8_0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
+               qa_env_flag("STRATA_QA_VEC4", true)) {
+        const unsigned grid = (unsigned) ((nb * 8 + threads - 1) / threads);
+        quantize_q8_0_scaled_vec4_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
     } else {
         const unsigned grid = (unsigned) ((nb + threads / 32 - 1) / (threads / 32));   // a warp a block
         quantize_q8_0_scaled_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
@@ -561,9 +746,16 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
         std::exit(1);
     }
     const long long nb = n / QK_K;
-    const int threads = 64;                       // one block per thread, and a block is 256 elements
-    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
+    if (STRATA_QA_WARP_Q8_0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(blocks) & 3u) == 0u && qa_env_flag("STRATA_Q8K_WAVE32", true)) {
+        const int threads = 128;                  // 4 Wave32s = 4 Q8_K blocks per CTA
+        const unsigned grid = (unsigned) ((nb + 3) / 4);
+        quantize_q8_K_w32_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
+    } else {
+        const int threads = 64;                   // one block per thread, and a block is 256 elements
+        const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
+        quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
+    }
     check_launch("quantize_q8_K", stream);
 }
 

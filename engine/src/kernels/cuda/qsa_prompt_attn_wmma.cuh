@@ -97,7 +97,7 @@ __device__ __forceinline__ wb8 i8_to_b(const uint32_t* x) {   // PA_KL int8 code
 // STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention).
 // GATE = true (STRATA_QSA_FUSE_GATE): the attention output gate of the QSA layer in the epilogue.
 // RPF (STRATA_PA_RPF): chunk ci + 1's id and page-table reads are issued before chunk ci's compute.
-template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false>
+template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false, bool NT_KV = false>
 __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPools p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ steps, int n_kv_heads,
@@ -106,6 +106,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                                                       const float* __restrict__ qf,
                                                       uint16_t* __restrict__ o16, int64_t ld16) {
     __shared__ SmemWT<TR ? G : 16, TR >= 2 ? 72 : WVS> S;
+    static_assert(sizeof(S) <= 65536u, "prompt_attn_wmma_body LDS exceeds gfx1101 64 KB/CU");
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
@@ -188,8 +189,9 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         d.vsc = 0.0f;
         if (row >= 0) {
             const uint4* src = reinterpret_cast<const uint4*>(p.v_q + row * HD + dim0);
-            d.v[0] = __ldg(src); d.v[1] = __ldg(src + 1); d.v[2] = __ldg(src + 2); d.v[3] = __ldg(src + 3);
-            d.vsc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
+            d.v[0] = kv_load_u4<NT_KV>(src);     d.v[1] = kv_load_u4<NT_KV>(src + 1);
+            d.v[2] = kv_load_u4<NT_KV>(src + 2); d.v[3] = kv_load_u4<NT_KV>(src + 3);
+            d.vsc = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
         }
         // Pure Wave32 register-only cross-half exchange via permlanex16 (replaces 4 ds_bpermute LDS shuffles).
         const uint64_t r_u64 = static_cast<uint64_t>(row);
@@ -202,13 +204,13 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         for (int nt = 0; nt < 2; ++nt) {
             const long long rr = (half == nt) ? row : row_other;
             d.ksc[nt] = 0.0f;
-            if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
+            if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
 #pragma unroll
                 for (int i = 0; i < PA_KL / 4; ++i) d.kx[nt][kk][i] = 0;
                 if (rr >= 0) {
-                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(p.k_q + rr * HD + dim0 + kk * 16));
+                    const uint4 v = kv_load_u4<NT_KV>(reinterpret_cast<const uint4*>(p.k_q + rr * HD + dim0 + kk * 16));
                     d.kx[nt][kk][0] = v.x; d.kx[nt][kk][1] = v.y; d.kx[nt][kk][2] = v.z; d.kx[nt][kk][3] = v.w;
                 }
             }
@@ -266,13 +268,13 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             float sum = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                const float e = (isfinite(x[j]) && isfinite(m_new)) ? exp2f(x[j] - m_new) : 0.0f;
                 S.p[r][sub * 4 + j] = e;
                 sum += e;
             }
             sum = qsa_pa_sub8_sum_asc(sum);
             if (sub == 0) {
-                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                const float a = (isfinite(m_old) && isfinite(m_new)) ? exp2f(m_old - m_new) : 0.0f;
                 S.alpha[r] = a;
                 S.lsum[r] = fmaf(S.lsum[r], a, sum);
                 S.mrow[r] = m_new;
@@ -355,7 +357,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const float l = S.lsum[PA_ROW(i, half)];
-        inv[i] = l > 0.0f ? 1.0f / l : 0.0f;
+        inv[i] = (l > 0.0f && isfinite(l)) ? 1.0f / l : 0.0f;
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -375,7 +377,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         }
 }
 
-template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool BF16 = false>
+template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool BF16 = false, bool NT_KV = false>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
@@ -383,7 +385,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_kernel(const floa
                                                                       float* __restrict__ attn, int cap,
                                                                       const float* __restrict__ qf = nullptr,
                                                                       uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
-    prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16>(q, p, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
+    prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16, NT_KV>(q, p, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
 }
 
 int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 auto
@@ -454,26 +456,38 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
 
 // STRATA_PA_TRIM (0 off, 1 padding rows out of LDS, 2 also 72-byte V rows; default PA_TRIM_DEFAULT) and STRATA_PA_RPF (0/1; default on).
 constexpr int PA_TRIM_DEFAULT = 2;
-template <bool SPLIT, bool GATE>
-void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-               int n_kv_heads, int page_size, float scale_log2, float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
+template <bool SPLIT, bool GATE, bool NT_KV>
+void pa_launch_nt(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                  int n_kv_heads, int page_size, float scale_log2, float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
     const char* e_trim = std::getenv("STRATA_PA_TRIM");
     const int trim = (e_trim != nullptr && e_trim[0] != '\0') ? std::atoi(e_trim) : PA_TRIM_DEFAULT;
     const char* e_rpf = std::getenv("STRATA_PA_RPF");
     const bool rpf = !(e_rpf != nullptr && e_rpf[0] == '0');
     if (rdna3_bf16_fa_on()) {
-#define STRATA_PA_BF16(R, T) prompt_attn_wmma_kernel<false, GATE, R, T, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
+#define STRATA_PA_BF16(R, T) prompt_attn_wmma_kernel<false, GATE, R, T, true, NT_KV><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
         if (trim >= 2) { if (rpf) STRATA_PA_BF16(true, 2); else STRATA_PA_BF16(false, 2); }
         else if (trim == 1) { if (rpf) STRATA_PA_BF16(true, 1); else STRATA_PA_BF16(false, 1); }
         else { if (rpf) STRATA_PA_BF16(true, 0); else STRATA_PA_BF16(false, 0); }
 #undef STRATA_PA_BF16
         return;
     }
-#define STRATA_PA_L(R, T) prompt_attn_wmma_kernel<SPLIT, GATE, R, T, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
+#define STRATA_PA_L(R, T) prompt_attn_wmma_kernel<SPLIT, GATE, R, T, false, NT_KV><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
     if (trim >= 2) { if (rpf) STRATA_PA_L(true, 2); else STRATA_PA_L(false, 2); }
     else if (trim == 1) { if (rpf) STRATA_PA_L(true, 1); else STRATA_PA_L(false, 1); }
     else { if (rpf) STRATA_PA_L(true, 0); else STRATA_PA_L(false, 0); }
 #undef STRATA_PA_L
+}
+
+template <bool SPLIT, bool GATE>
+void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+               int n_kv_heads, int page_size, float scale_log2, float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
+    constexpr uint64_t kInt8BytesPerCell = 2ULL * (static_cast<uint64_t>(HD) + static_cast<uint64_t>(HD / KV_Q8_GROUP) * 2ULL);
+    const uint64_t active_bytes = estimate_kv_working_set_bytes(static_cast<int64_t>(grid.x), cap, n_kv_heads, kInt8BytesPerCell);
+    if (kv_mall_stream_nt(active_bytes)) {
+        pa_launch_nt<SPLIT, GATE, true>(grid, st, q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
+    } else {
+        pa_launch_nt<SPLIT, GATE, false>(grid, st, q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
+    }
 }
 
 bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,

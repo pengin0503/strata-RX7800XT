@@ -11,6 +11,41 @@ constexpr int VDR = 2;
 constexpr int WARPS = 4;
 constexpr int WARP = 32;
 constexpr int QUANT_THREADS = 256;
+constexpr std::size_t kMmvqNtLargeWeightBytes = 32ull << 20;  // 32 MiB threshold (e.g. lm_head 415 MB) to keep 64 MiB MALL clean
+
+inline bool mmvq_env_disabled(const char* v) {
+    if (!v || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return true;
+    if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
+        (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
+        (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') &&
+        (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return true;
+    return false;
+}
+
+inline bool mmvq_env_enabled(const char* v) {
+    if (!v || v[0] == '\0' || mmvq_env_disabled(v)) return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    if ((v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
+        (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E') && v[4] == '\0') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return true;
+    return false;
+}
+
+inline bool mmvq_env_flag(const char* name, bool default_val = false) {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return default_val;
+    if (mmvq_env_disabled(v)) return false;
+    return mmvq_env_enabled(v);
+}
+
+inline bool mmvq_nt_weights_enabled(std::size_t weight_bytes) {
+    if (const char* v = std::getenv("STRATA_MMVQ_NT_WEIGHTS"); v != nullptr && v[0] != '\0') {
+        return !mmvq_env_disabled(v) && mmvq_env_enabled(v);
+    }
+    return weight_bytes >= kMmvqNtLargeWeightBytes;
+}
 
 struct Q5KBlock {
     half2 dm;
@@ -146,6 +181,20 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 
+__device__ __forceinline__ float warp_sum_sub8(float x) {
+    x += mmvq_shfl_xor_f32<4>(x);
+    x += mmvq_shfl_xor_f32<2>(x);
+    x += mmvq_shfl_xor_f32<1>(x);
+    return x;
+}
+
+__device__ __forceinline__ float warp_max_sub8(float x) {
+    x = fmaxf(x, mmvq_shfl_xor_f32<4>(x));
+    x = fmaxf(x, mmvq_shfl_xor_f32<2>(x));
+    x = fmaxf(x, mmvq_shfl_xor_f32<1>(x));
+    return x;
+}
+
 // Native gfx1101 v_dot4_i32_iu8 on HIP, STRATA_DP4A on CUDA.
 __device__ __forceinline__ int mmvq_dp4a(int a, int b, int c) {
 #if (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)) && (defined(__gfx1100__) || defined(__gfx1101__) || \
@@ -226,6 +275,59 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
+// RDNA3 Wave32 float4-vectorized Q8_1 quantization: 8 lanes per 32-element block (4 blocks/Wave32),
+// 128-bit coalesced float4 loads, 3-op DPP row_xmask(4/2/1) absmax+sum (zero permlanex16), packed uint32_t qs store.
+__launch_bounds__(QUANT_THREADS, STRATA_MMVQ_MIN_BLOCKS_HIP4)
+__global__ void native_quantize_q8_1_vec4_kernel(const float* x_, Q81Block* y_, int n_blocks) {
+    const float* STRATA_PDL_RESTRICT x = x_;
+    Q81Block* STRATA_PDL_RESTRICT y = y_;
+    pdl_trigger();
+    pdl_wait();
+    const int tid = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    const int blk = tid >> 3;
+    const int sub = tid & 7;
+    if (blk >= n_blocks) return;
+    const float4 v = reinterpret_cast<const float4*>(x + std::size_t(blk) * Q8K)[sub];
+    const float local_max = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    const float local_sum = (v.x + v.y) + (v.z + v.w);
+    const float amax = warp_max_sub8(local_max);
+    const float sum = warp_sum_sub8(local_sum);
+    const float d = q8_1_finite(amax / 127.0f);
+    const uint32_t q0 = static_cast<uint8_t>(q8_1_quant(v.x, d, amax));
+    const uint32_t q1 = static_cast<uint8_t>(q8_1_quant(v.y, d, amax));
+    const uint32_t q2 = static_cast<uint8_t>(q8_1_quant(v.z, d, amax));
+    const uint32_t q3 = static_cast<uint8_t>(q8_1_quant(v.w, d, amax));
+    reinterpret_cast<uint32_t*>(y[blk].qs)[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    if (sub == 0) y[blk].ds = q8_1_ds(d, sum);
+}
+
+__launch_bounds__(QUANT_THREADS, STRATA_MMVQ_MIN_BLOCKS_HIP4)
+__global__ void native_swiglu_quantize_q8_1_vec4_kernel(const float* __restrict__ gate,
+                                                        const float* __restrict__ up,
+                                                        Q81Block* __restrict__ y, int n_blocks) {
+    const int tid = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    const int blk = tid >> 3;
+    const int sub = tid & 7;
+    if (blk >= n_blocks) return;
+    const float4 g = reinterpret_cast<const float4*>(gate + std::size_t(blk) * Q8K)[sub];
+    const float4 u = reinterpret_cast<const float4*>(up + std::size_t(blk) * Q8K)[sub];
+    const float x0 = __fmul_rn(__fdividef(g.x, __fadd_rn(1.0f, __expf(-g.x))), u.x);
+    const float x1 = __fmul_rn(__fdividef(g.y, __fadd_rn(1.0f, __expf(-g.y))), u.y);
+    const float x2 = __fmul_rn(__fdividef(g.z, __fadd_rn(1.0f, __expf(-g.z))), u.z);
+    const float x3 = __fmul_rn(__fdividef(g.w, __fadd_rn(1.0f, __expf(-g.w))), u.w);
+    const float local_max = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+    const float local_sum = (x0 + x1) + (x2 + x3);
+    const float amax = warp_max_sub8(local_max);
+    const float sum = warp_sum_sub8(local_sum);
+    const float d = q8_1_finite(amax / 127.0f);
+    const uint32_t q0 = static_cast<uint8_t>(q8_1_quant(x0, d, amax));
+    const uint32_t q1 = static_cast<uint8_t>(q8_1_quant(x1, d, amax));
+    const uint32_t q2 = static_cast<uint8_t>(q8_1_quant(x2, d, amax));
+    const uint32_t q3 = static_cast<uint8_t>(q8_1_quant(x3, d, amax));
+    reinterpret_cast<uint32_t*>(y[blk].qs)[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    if (sub == 0) y[blk].ds = q8_1_ds(d, sum);
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
@@ -411,6 +513,33 @@ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
     value |= x[2 * i32 + 1] << 16;
     return value;
 #endif
+}
+
+template <bool NT>
+__device__ __forceinline__ int load_int_b2_nt(const void* ptr, int i32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if constexpr (NT) {
+        const auto* p = static_cast<const uint8_t*>(ptr) + 4 * i32;
+        if ((reinterpret_cast<std::uintptr_t>(p) & 3u) == 0u) {
+            return __builtin_nontemporal_load(reinterpret_cast<const int*>(p));
+        }
+        const auto* p16 = reinterpret_cast<const uint16_t*>(p);
+        const uint32_t lo = __builtin_nontemporal_load(p16);
+        const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
+        return static_cast<int>(lo | (hi << 16));
+    }
+#endif
+    return load_int_b2(ptr, i32);
+}
+
+template <bool NT>
+__device__ __forceinline__ int load_int_aligned_nt(const int* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if constexpr (NT) {
+        return __builtin_nontemporal_load(ptr);
+    }
+#endif
+    return *ptr;
 }
 
 __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,

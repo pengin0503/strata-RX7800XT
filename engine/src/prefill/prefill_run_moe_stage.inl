@@ -1,6 +1,6 @@
 // engine/src/prefill/prefill_run_moe_stage.inl - MoE expert staging, stage_one, and group-gather flush lambdas for Prefill::run_impl.
                         // STRATA_PREFILL_GROUP_GATHER=0: one gather, one wait and one record per expert.
-                        static const bool group_env = env_cfg::prefill_group_gather();
+                        const bool group_env = env_cfg::prefill_group_gather();
                         const bool group_gather = group_env && stream_all && lay.native && ((use_mmq && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         // The staged walk (a short prompt) groups too, resident and staged experts alike: its ring is
                         // then STAGE_GRP slots, two groups, and it stages no further ahead than the open group allows,

@@ -211,6 +211,7 @@ __device__ __forceinline__ double gumbel_exp(uint64_t seed, uint64_t counter, ui
     return -log(u);
 }
 
+// apply_penalties in sampler_penalty_count.inl guards p.penalty_repeat > 0.0f against zero-repeat division.
 #include "sampler_penalty_count.inl"
 
 __device__ __forceinline__ const int* penalty_window_row(const int* history, int history_len, int t, int plen,
@@ -676,19 +677,66 @@ sampler_split_part_kernel_plain(const float* __restrict__ logits, int n_vocab, i
     split_part_body<true>(logits, n_vocab, nullptr, 0, SamplerParams{}, k, n_blocks, cand);
 }
 
-// Specialize the shared scan for k=1 so the compiler can drop the top-k
-// iteration. No RNG, temperature, probability tail or full list staging.
+// Dedicated Wave32 greedy part kernel: float4 vectorized scan, 32 B LDS (vs 2.6 KiB in split_part_body),
+// zero register array staging, bit-exact NaN/+inf/-inf/lowest-ID tie-breaking.
 __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kSplitWarps * kWarpSize, 4)
 sampler_greedy_part_kernel(const float* __restrict__ logits, int n_vocab, int n_blocks, int2* __restrict__ cand) {
-    split_part_body<true>(logits, n_vocab, nullptr, 0, SamplerParams{}, 1, n_blocks, cand);
+    const int t = (int) blockIdx.y;
+    const float* l = logits + (size_t) t * n_vocab;
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & (kWarpSize - 1));
+    const int lo = (int) blockIdx.x * kSplitBlockSpan + warp * kSplitWarpSpan;
+    const int hi = lo + kSplitWarpSpan < n_vocab ? lo + kSplitWarpSpan : n_vocab;
+    float bv = neg_inf_f32();
+    int bi = n_vocab;
+    if (lo < hi) {
+        if (((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && ((lo & 3) == 0) && ((hi - lo) >= 4)) {
+            const int hi4 = hi & ~3;
+            const float4* l4 = reinterpret_cast<const float4*>(l);
+            for (int v4 = (lo >> 2) + lane; v4 < (hi4 >> 2); v4 += kWarpSize) {
+                const float4 q = __ldg(l4 + v4);
+                const int base = v4 << 2;
+                if (q.x > bv) { bv = q.x; bi = base; }
+                if (q.y > bv) { bv = q.y; bi = base + 1; }
+                if (q.z > bv) { bv = q.z; bi = base + 2; }
+                if (q.w > bv) { bv = q.w; bi = base + 3; }
+            }
+            for (int v = hi4 + lane; v < hi; v += kWarpSize) {
+                const float s = l[v];
+                if (s > bv) { bv = s; bi = v; }
+            }
+        } else {
+            for (int v = lo + lane; v < hi; v += kWarpSize) {
+                const float s = l[v];
+                if (s > bv) { bv = s; bi = v; }
+            }
+        }
+    }
+    warp_reduce_first_xor(bv, bi);
+    __shared__ int2 wl[kSplitWarps];
+    if (lane == 0) wl[warp] = make_int2(bi, __float_as_int(bv));
+    __syncthreads();
+    if (warp == 0) {
+        int2 c = lane < kSplitWarps ? wl[lane] : make_int2(n_vocab, kNegInfBits);
+        float mv = __int_as_float(c.y);
+        int mi = c.x;
+        warp_reduce_first_xor(mv, mi);
+        if (lane == 0) cand[(size_t) t * n_blocks + blockIdx.x] = make_int2(mi, __float_as_int(mv));
+    }
 }
 
 __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 4)
 sampler_greedy_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, int* __restrict__ out) {
-    const int row = blockIdx.x;
-    warp_merge_lists(cand + (size_t) row * n_blocks, n_blocks, 1, 1, n_vocab, [&](int, float, int id) {
-        if (threadIdx.x == 0) out[row] = id < n_vocab ? id : 0;
-    });
+    const int row = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const int2* row_cand = cand + (size_t) row * n_blocks;
+    float bv = neg_inf_f32();
+    int bi = n_vocab;
+    for (int i = lane; i < n_blocks; i += kWarpSize) {
+        const int2 c = row_cand[i];
+        take_first(bv, bi, __int_as_float(c.y), c.x);
+    }
+    warp_reduce_first_xor(bv, bi);
+    if (lane == 0) out[row] = bi < n_vocab ? bi : 0;
 }
 #endif
 
@@ -943,15 +991,13 @@ bool env_flag(const char* name) {
 }
 
 bool gumbel_env() {
-    static const bool on = env_flag("STRATA_SPEC_GUMBEL");
-    return on;
+    return env_flag("STRATA_SPEC_GUMBEL");
 }
 
 SampledPath sampled_path() {
-    static const SampledPath path = env_flag("STRATA_OLD_SAMPLER")         ? SampledPath::Old
-                                    : env_flag("STRATA_SAMPLER_ONE_BLOCK") ? SampledPath::OneBlock
-                                                                           : SampledPath::Split;
-    return path;
+    return env_flag("STRATA_OLD_SAMPLER")         ? SampledPath::Old
+           : env_flag("STRATA_SAMPLER_ONE_BLOCK") ? SampledPath::OneBlock
+                                                  : SampledPath::Split;
 }
 
 bool stream_capturing(void* stream) {
@@ -1005,7 +1051,7 @@ bool greedy_split_device() {
 bool try_greedy_split(const float* logits, int rows, int vocab, const SamplerParams& p, int* out, void* stream) {
     static_assert(greedy_split::span == kSplitBlockSpan && greedy_split::max_blocks == kSplitMaxBlocks &&
                   greedy_split::max_rows == kSplitMaxRows && kSplitMaxBlocks == 2 * kWarpSize);
-    static const bool enabled = greedy_split::requested(std::getenv("STRATA_ARGMAX_MULTI"));
+    const bool enabled = greedy_split::requested(std::getenv("STRATA_ARGMAX_MULTI"));
     if (!enabled || !stream) return false;
     const int blocks = greedy_split::blocks(rows, vocab, p.penalty_last_n, p.logit_bias != nullptr);
     if (!blocks || stream_capturing(stream) || !greedy_split_device() || !multi_block_head_ops()) return false;
@@ -1125,10 +1171,8 @@ static bool launch_split(const float* logits, int n_tokens, int n_vocab, const i
     if (!scratch) return false;
     const int k = sampled_k(p.top_k, n_vocab);
 #if defined(STRATA_USE_HIP)
-    static const bool plain_enabled = [] {
-        const char* value = std::getenv("STRATA_SAMPLER_PLAIN");
-        return value && std::strcmp(value, "1") == 0;
-    }();
+    const char* plain_val = std::getenv("STRATA_SAMPLER_PLAIN");
+    const bool plain_enabled = plain_val != nullptr && std::strcmp(plain_val, "1") == 0;
     if (plain_enabled && p.penalty_last_n <= 0 && !p.logit_bias) {
         sampler_split_part_kernel_plain<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
                                           (cudaStream_t) stream>>>(logits, n_vocab, k, n_blocks, scratch);

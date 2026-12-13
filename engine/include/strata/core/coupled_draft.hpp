@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -60,18 +61,43 @@ inline std::atomic<int>& coupled_draft_override() noexcept {
     static std::atomic<int> state{-1};  // -1 = unset (read env dynamically), 0 = off, 1 = on
     return state;
 }
+
+inline bool coupled_env_truthy(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return false;
+    if (e[1] == '\0') {
+        return e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T';
+    }
+    auto lower_eq = [](const char* s, const char* target) noexcept -> bool {
+        while (*s != '\0' && *target != '\0') {
+            if (static_cast<char>(std::tolower(static_cast<unsigned char>(*s))) != *target) return false;
+            ++s;
+            ++target;
+        }
+        return *s == '\0' && *target == '\0';
+    };
+    return lower_eq(e, "true") || lower_eq(e, "on") || lower_eq(e, "yes");
+}
 }  // namespace detail
 
 inline bool coupled_draft_env_raw() noexcept {
-    const char* e = std::getenv("STRATA_SPEC_COUPLED");
-    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+    return detail::coupled_env_truthy("STRATA_SPEC_COUPLED");
 }
 
 /// STRATA_SPEC_PROB=1: probabilistic draft acceptance (core/spec_prob.hpp).  It runs on the coupled drafter's
 /// machinery (the chain's sampling over the draft head, the penalty ring), so it switches that setup on too.
 inline bool spec_prob_env() noexcept {
-    const char* e = std::getenv("STRATA_SPEC_PROB");
-    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+    return detail::coupled_env_truthy("STRATA_SPEC_PROB");
+}
+
+/// STRATA_SPEC_GUMBEL=1: Gumbel-max coupled draw (read dynamically, never presence-only).
+inline bool coupled_gumbel_env() noexcept {
+    return detail::coupled_env_truthy("STRATA_SPEC_GUMBEL");
+}
+
+/// STRATA_SWIFT_DYN_SPEC_DEPTH=1: Swift dynamic speculative depth K (1..6) toggle (read dynamically).
+inline bool swift_dyn_spec_depth_env() noexcept {
+    return detail::coupled_env_truthy("STRATA_SWIFT_DYN_SPEC_DEPTH");
 }
 
 /// Whether coupled draft sampling is enabled (via STRATA_SPEC_COUPLED=1 or --coupled-draft CLI flag), or the
@@ -91,24 +117,35 @@ inline void reset_coupled_draft_override() noexcept {
 }
 
 /// The MTP cell of chain step j after a window at `p` with `a` drafts accepted (draft() runs step j there).
-STRATA_COUPLED_HD inline int64_t coupled_draft_cell(int64_t p, int a, int j) { return p + a + j; }
+STRATA_COUPLED_HD inline int64_t coupled_draft_cell(int64_t p, int a, int j) noexcept { return p + a + j; }
 
 /// The Philox counter the verify window will draw for the row that checks the draft made at MTP cell `cell`.
-STRATA_COUPLED_HD inline uint64_t coupled_draft_counter(int64_t cell) { return (uint64_t) (cell + 1); }
+STRATA_COUPLED_HD inline uint64_t coupled_draft_counter(int64_t cell) noexcept {
+    return cell < -1 ? 0ull : static_cast<uint64_t>(cell + 1);
+}
 
 /// The penalty window the draft layer and the target use: min(penalty_last_n, cap), 0 when penalties are off.
-STRATA_COUPLED_HD inline int coupled_hist_len(int penalty_last_n, int cap) {
-    return penalty_last_n <= 0 ? 0 : (penalty_last_n < cap ? penalty_last_n : cap);
+STRATA_COUPLED_HD inline int coupled_hist_len(int penalty_last_n, int cap) noexcept {
+    if (penalty_last_n <= 0 || cap <= 0) return 0;
+    return penalty_last_n < cap ? penalty_last_n : cap;
 }
 
 /// Where draft j's penalty window starts in the ring (base in [cap - h, cap), draft i at cap + i).
-STRATA_COUPLED_HD inline int coupled_hist_start(int cap, int j, int h) { return cap + j - h; }
+STRATA_COUPLED_HD inline int coupled_hist_start(int cap, int j, int h) noexcept { return cap + j - h; }
+
+/// Bounds check for draft j's penalty window inside a ring of size `cap + max_drafts`.
+STRATA_COUPLED_HD constexpr bool coupled_hist_valid(int cap, int j, int h, int max_drafts) noexcept {
+    if (cap <= 0 || j < 0 || h < 0 || max_drafts < 0 || h > cap || j >= max_drafts) return false;
+    const int s = cap + j - h;
+    return s >= 0 && s + h <= cap + max_drafts;
+}
 
 /// The ring's base on the host: the last `h` tokens of (tail[0..n_tail), next), -1 padded in front, into
 /// out[0..h) - row 0 of `penalty_rows` for the one-token window [next].
 inline void coupled_hist_base(const int32_t* tail, int64_t n_tail, int32_t next, int h, int32_t* out) {
-    if (h <= 0) return;
-    strata::kernels::penalty_rows(tail, n_tail, &next, 1, h, out);
+    if (h <= 0 || out == nullptr) return;
+    const int64_t safe_tail = n_tail > 0 && tail != nullptr ? n_tail : 0;
+    strata::kernels::penalty_rows(tail, safe_tail, &next, 1, h, out);
 }
 
 }  // namespace strata::core

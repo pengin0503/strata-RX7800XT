@@ -31,7 +31,17 @@ int main() {
     std::string err;
     CHECK(table.load(path.string(), "gfx1101", 100500, err));
     std::filesystem::remove(path);
-    std::filesystem::remove(dir);
+
+    // Check is_swift_shape coverage for QKV/O/GDN/MoE/HC shapes
+    CHECK(is_swift_shape(InputType::f16, 8192, 2048));
+    CHECK(is_swift_shape(InputType::f16, 1024, 2048));
+    CHECK(is_swift_shape(InputType::f16, 2048, 8192));
+    CHECK(is_swift_shape(InputType::bf16, 4096, 2048));
+    CHECK(is_swift_shape(InputType::bf16, 2048, 4096));
+    CHECK(is_swift_shape(InputType::bf16, 1024, 2048));
+    CHECK(is_swift_shape(InputType::bf16, 2048, 512));
+    CHECK(!is_swift_shape(InputType::bf16, 2560, 320));
+
     std::set<std::tuple<int, int>> kept;
     auto resolve = [&](SwiftShape shape, int tokens) {
         const auto* row = table.closest(shape.type, shape.n, shape.k, shape.n, tokens);
@@ -60,5 +70,33 @@ int main() {
     CHECK(kept.count({6153, 4}) && kept.count({6153, 5}) && !kept.count({6153, 6}));
     s.prepare(table, 8033, resolve);  // cap: subsequent widths use ordinary resolution
     CHECK(kept.size() == 8);
+
+    // V2 table cross-version compatibility on ROCm 10.2+ (>= 100500) + 32K chunk & MoE/GDN shapes
+    const auto v2_path = dir / "shapes_v2.txt";
+    {
+        std::ofstream out(v2_path);
+        out << "STRATA_HIPBLASLT_TUNING_V2 gfx1101 100500\n"
+               "f16 1024 2048 1024 32768 11 Cijk_Alik_Bljk_HHS_BH_MT64x128\n"
+               "f16 2048 8192 2048 16384 12 Cijk_Alik_Bljk_HHS_BH_MT128x128\n"
+               "bf16 4096 2048 4096 32768 13 Cijk_Alik_Bljk_BBS_BH_MT128x128\n"
+               "bf16 2048 512 2048 16384 14 Cijk_Alik_Bljk_BBS_BH_MT64x64\n";
+    }
+    TuningTable v2_table;
+    CHECK(v2_table.load(v2_path.string(), "gfx1101", 100502, err));
+    std::filesystem::remove(v2_path);
+    std::filesystem::remove(dir);
+
+    SwiftWarm v2_warm;
+    v2_warm.configure("gfx1101:xnack-", 100502, v2_table, "1", "1");
+    CHECK(v2_warm.enabled && v2_warm.probe);
+    std::set<std::tuple<int, int>> v2_kept;
+    v2_warm.prepare(v2_table, 32768, [&](SwiftShape shape, int tokens) {
+        const auto* row = v2_table.closest(shape.type, shape.n, shape.k, shape.n, tokens);
+        CHECK(row && v2_kept.emplace(tokens, row->solution_id).second);
+    });
+    CHECK(v2_kept.size() == 4);
+    CHECK(v2_kept.count({32768, 11}) && v2_kept.count({32768, 12}) &&
+          v2_kept.count({32768, 13}) && v2_kept.count({32768, 14}));
+
     return failures ? 1 : 0;
 }

@@ -285,16 +285,17 @@ bool (*refuse_segment_call)(const char* call, int64_t seg) = nullptr;
 
 #if defined(STRATA_USE_HIP)
 bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
-    if (bytes <= blocking_staging_bytes_) return true;
+    const std::size_t aligned_bytes = (bytes + 63u) & ~std::size_t(63u);
+    if (aligned_bytes <= blocking_staging_bytes_) return true;
     void* next = nullptr;
-    const cudaError_t status = cudaHostAlloc(&next, bytes, cudaHostAllocDefault);
+    const cudaError_t status = cudaHostAlloc(&next, aligned_bytes, cudaHostAllocDefault);
     if (status != cudaSuccess) {
         err = std::string("ExpertCache: HIP blocking staging allocation: ") + cudaGetErrorString(status);
         return false;
     }
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
     blocking_staging_ = static_cast<uint8_t*>(next);
-    blocking_staging_bytes_ = bytes;
+    blocking_staging_bytes_ = aligned_bytes;
     return true;
 }
 #endif
@@ -723,6 +724,9 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
         return false;
     }
+#if defined(__GNUC__) || defined(__clang__)
+    for (std::size_t pf = 0; pf < n && pf < 256u; pf += 64u) __builtin_prefetch(host_blob + pf, 0, 1);
+#endif
     std::memcpy(blocking_staging_, host_blob, n);
     cudaError_t e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);
 #else

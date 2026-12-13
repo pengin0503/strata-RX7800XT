@@ -75,9 +75,17 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
-    const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
-    launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
-               static_cast<Q81Block*>(x_q8_1), n_total);
+    if (dev_class() == 4 && (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u &&
+        mmvq_env_flag("STRATA_Q81_VEC4", true)) {
+        const int n_blocks = n_total / Q8K;
+        const unsigned blocks = unsigned((std::size_t(n_blocks) * 8 + QUANT_THREADS - 1) / QUANT_THREADS);
+        launch_pdl(native_quantize_q8_1_vec4_kernel, dim3(blocks), dim3(QUANT_THREADS), 0,
+                   static_cast<cudaStream_t>(stream), x, static_cast<Q81Block*>(x_q8_1), n_blocks);
+    } else {
+        const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
+        launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
+                   static_cast<Q81Block*>(x_q8_1), n_total);
+    }
     launch_check();
 }
 
@@ -89,10 +97,18 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     validate_pointer(x_q8_1);
     validate_stream(stream);
     const int n_total = n_in * ncols;
-    const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
-    native_swiglu_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0,
-                                         static_cast<cudaStream_t>(stream)>>>(
-        gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
+    if (dev_class() == 4 && (reinterpret_cast<std::uintptr_t>(gate) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(up) & 15u) == 0u && mmvq_env_flag("STRATA_Q81_VEC4", true)) {
+        const int n_blocks = n_total / Q8K;
+        const unsigned blocks = unsigned((std::size_t(n_blocks) * 8 + QUANT_THREADS - 1) / QUANT_THREADS);
+        native_swiglu_quantize_q8_1_vec4_kernel<<<blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+            gate, up, static_cast<Q81Block*>(x_q8_1), n_blocks);
+    } else {
+        const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
+        native_swiglu_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0,
+                                             static_cast<cudaStream_t>(stream)>>>(
+            gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
+    }
     launch_check();
 }
 
@@ -191,7 +207,8 @@ __global__ void __launch_bounds__(WARPS * WARP) q2_0_warp_rows_kernel(const Q20B
 }
 bool q2_0_warp_rows_on() {
     static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    static const int env = [] { const char* v = std::getenv("STRATA_Q2_WARP"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    const char* v_q2w = std::getenv("STRATA_Q2_WARP");
+    const int env = (v_q2w && v_q2w[0] != '\0') ? (mmvq_env_disabled(v_q2w) ? 0 : (mmvq_env_enabled(v_q2w) ? 1 : 0)) : -1;
     if (env >= 0) return env == 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
@@ -567,13 +584,13 @@ void q8_wave_launch(const Q80Block* w, const Q81Block* x, float* y, int n_out, i
 }
 }  // namespace
 bool q8_wave_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q8_WAVE");
-        const bool yes = v != nullptr && v[0] == '1';
-        if (yes) std::fprintf(stderr, "strata q8 wave: dense Q8_0 GEMVs of 1-4 columns as one wave32 per row (STRATA_Q8_WAVE=1, bitwise)\n");
-        return yes;
-    }();
-    return on;
+    const bool yes = mmvq_env_flag("STRATA_Q8_WAVE", false);
+    if (yes) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata q8 wave: dense Q8_0 GEMVs of 1-4 columns as one wave32 per row (STRATA_Q8_WAVE=1, bitwise)\n");
+    }
+    return yes;
 }
 bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (ncols < 1 || ncols > 4 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 || !weights || !x_q8_1 || !y) return false;
@@ -665,11 +682,8 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 }
 
 static int dense_i8_tc_min_t() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+    return (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) ? std::max(1, std::atoi(e)) : 9;
 }
 
 #include "native_mmvq_fused.cuh"

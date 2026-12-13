@@ -1,10 +1,18 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <list>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "strata/core/conversation_memory.hpp"
 
@@ -194,5 +202,427 @@ inline RamKeepPlan ram_keep_plan(uint64_t arena_need, uint64_t available, uint64
     p.budget = p.arena ? 0 : fallback_budget(available, p.headroom);
     return p;
 }
+
+// ============================================================================
+// Roadmap #13: PLE Predictive Prefetch & RAM-First Q8_0 Residency Cache
+// ============================================================================
+
+inline constexpr const char* kEnvPlePredictivePrefetch = "STRATA_PLE_PREDICTIVE_PREFETCH";
+inline constexpr const char* kEnvPleQueueDepth = "STRATA_PLE_QUEUE_DEPTH";
+inline constexpr const char* kEnvPleRamCacheMib = "STRATA_PLE_RAM_CACHE_MIB";
+
+inline constexpr uint64_t kPleMiB = 1048576ull;
+inline constexpr uint32_t kPleDefaultQueueDepth = 32u;
+inline constexpr uint32_t kPleMaxQueueDepth = 256u;
+inline constexpr uint64_t kPleDefaultRamCacheMib = 512ull;
+inline constexpr uint64_t kPleMaxRamCacheMib = 8192ull;
+inline constexpr size_t kPleQ8_0HeadRowBytes = 170u;                 // 5 blocks of 32 * 34 B (exact Q8_0)
+inline constexpr size_t kPleQ8_0TokenBytes = 16u * kPleQ8_0HeadRowBytes;  // 2720 B per 16-head token
+
+/// Dynamic env toggle (never static-const cached, never presence-only): exact "1" enables.
+inline bool ple_predictive_prefetch_enabled() noexcept {
+    const char* v = std::getenv(kEnvPlePredictivePrefetch);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+/// Dynamic bounded direct-IO predictive prefetch queue depth (STRATA_PLE_QUEUE_DEPTH).
+inline uint32_t ple_predictive_queue_depth(uint32_t default_depth = kPleDefaultQueueDepth,
+                                           uint32_t max_depth = kPleMaxQueueDepth) noexcept {
+    const uint32_t cap = max_depth == 0u ? 1u : max_depth;
+    const uint32_t fallback = std::clamp(default_depth == 0u ? 1u : default_depth, 1u, cap);
+    const char* v = std::getenv(kEnvPleQueueDepth);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed <= 0) return fallback;
+    if (parsed > static_cast<long long>(cap)) return cap;
+    return static_cast<uint32_t>(parsed);
+}
+
+/// Dynamic DDR5 RAM-first PLE Q8_0 cache budget in MiB (STRATA_PLE_RAM_CACHE_MIB).
+/// "0" explicitly disables the cache; unset/malformed/negative returns default_mib.
+inline uint64_t ple_ram_cache_mib(uint64_t default_mib = kPleDefaultRamCacheMib,
+                                  uint64_t max_mib = kPleMaxRamCacheMib) noexcept {
+    const uint64_t cap = max_mib;
+    const uint64_t fallback = std::min(default_mib, cap);
+    const char* v = std::getenv(kEnvPleRamCacheMib);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed < 0) return fallback;
+    if (parsed == 0) return 0ull;
+    const uint64_t u = static_cast<uint64_t>(parsed);
+    return std::min(u, cap);
+}
+
+/// Effective RAM-first PLE cache byte budget, bounded by DDR5 headroom and expert arena reservation
+/// so the cache never triggers host swap/spill (preserving 0-SSD PASS).
+inline uint64_t ple_ram_cache_budget_bytes(std::optional<uint64_t> available_ram_bytes = std::nullopt,
+                                           uint64_t expert_arena_bytes = 0ull,
+                                           uint64_t headroom_bytes = 4ull * kGiB) noexcept {
+    const uint64_t mib = ple_ram_cache_mib();
+    if (mib == 0ull) return 0ull;
+    const uint64_t requested = mib > UINT64_MAX / kPleMiB ? UINT64_MAX : mib * kPleMiB;
+    if (!available_ram_bytes) return requested;
+    const uint64_t reserved = arena_need_with_keep(expert_arena_bytes, headroom_bytes);
+    if (*available_ram_bytes <= reserved) return 0ull;
+    const uint64_t room = *available_ram_bytes - reserved;
+    return std::min(requested, room);
+}
+
+/// Page-alignment plan for direct-IO / O_DIRECT reads to eliminate redundant bounce copies
+/// when file offset, length, and destination pointer are already page-aligned.
+struct DirectIoSpanPlan {
+    uint64_t aligned_off = 0ull;
+    uint64_t aligned_len = 0ull;
+    uint64_t head_pad = 0ull;
+    uint64_t tail_pad = 0ull;
+    bool zero_bounce_eligible = false;
+    bool valid = false;
+};
+
+inline DirectIoSpanPlan plan_direct_io_span(uint64_t file_off, uint64_t length, uintptr_t dst_addr,
+                                            uint64_t align = 4096ull) noexcept {
+    DirectIoSpanPlan p{};
+    if (length == 0ull || align == 0ull || (align & (align - 1ull)) != 0ull) return p;
+    const uint64_t mask = align - 1ull;
+    if (file_off > UINT64_MAX - length) return p;
+    const uint64_t raw_end = file_off + length;
+    if (raw_end > UINT64_MAX - mask) return p;
+    p.aligned_off = file_off & ~mask;
+    const uint64_t aligned_end = (raw_end + mask) & ~mask;
+    p.aligned_len = aligned_end - p.aligned_off;
+    p.head_pad = file_off - p.aligned_off;
+    p.tail_pad = aligned_end - raw_end;
+    p.zero_bounce_eligible = (p.head_pad == 0ull) && (p.tail_pad == 0ull) &&
+                             ((static_cast<uint64_t>(dst_addr) & mask) == 0ull);
+    p.valid = true;
+    return p;
+}
+
+/// Token priority class for frequency-weighted LRU-K admission (boosts frequent JA/code/punct tokens).
+enum class PleTokenClass : uint8_t {
+    Normal = 1,
+    Punctuation = 2,
+    Code = 3,
+    Japanese = 4
+};
+
+struct PleHotCacheStats {
+    uint64_t hits = 0ull;
+    uint64_t misses = 0ull;
+    uint64_t admissions = 0ull;
+    uint64_t evictions = 0ull;
+    uint64_t rejected_cold = 0ull;
+    size_t resident_entries = 0u;
+    size_t max_entries = 0u;
+    uint64_t resident_bytes = 0ull;
+    uint64_t budget_bytes = 0ull;
+};
+
+/// Bounded DDR5 RAM-first hot-token PLE Q8_0 cache with LRU-2 + frequency-weighted admission.
+/// Stores exact raw Q8_0 bytes (or exact embedding bytes) in a contiguous slab for KLD = 0 parity.
+class PleHotTokenCache {
+public:
+    explicit PleHotTokenCache(uint64_t budget_bytes, size_t entry_bytes = kPleQ8_0HeadRowBytes)
+        : entry_bytes_(entry_bytes), budget_bytes_(budget_bytes) {
+        if (entry_bytes_ > 0u && budget_bytes_ >= entry_bytes_) {
+            const uint64_t cap = budget_bytes_ / entry_bytes_;
+            max_entries_ = static_cast<size_t>(std::min<uint64_t>(cap, std::numeric_limits<size_t>::max() / entry_bytes_));
+            if (max_entries_ > 0u) {
+                slab_.resize(max_entries_ * entry_bytes_);
+                free_slots_.reserve(max_entries_);
+                for (size_t i = max_entries_; i > 0u; --i) free_slots_.push_back(i - 1u);
+                entries_.reserve(max_entries_);
+            }
+        }
+        history_cap_ = std::max<size_t>(64u, std::min<size_t>(max_entries_ * 2u, 1u << 20));
+    }
+
+    bool lookup(uint64_t key, uint8_t* out_bytes) {
+        if (out_bytes == nullptr || entry_bytes_ == 0u) {
+            ++misses_;
+            return false;
+        }
+        const uint8_t* view = nullptr;
+        if (!lookup_view(key, view)) return false;
+        std::memcpy(out_bytes, view, entry_bytes_);
+        return true;
+    }
+
+    bool lookup_view(uint64_t key, const uint8_t*& out_ptr) {
+        out_ptr = nullptr;
+        if (max_entries_ == 0u || entry_bytes_ == 0u) {
+            ++misses_;
+            return false;
+        }
+        const uint64_t now = ++tick_;
+        record_history_(key, now, 1u);
+        auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            ++misses_;
+            return false;
+        }
+        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+        out_ptr = slab_.data() + it->second.slot * entry_bytes_;
+        ++hits_;
+        return true;
+    }
+
+    bool admit(uint64_t key, const uint8_t* data, PleTokenClass token_class = PleTokenClass::Normal) {
+        if (max_entries_ == 0u || entry_bytes_ == 0u || data == nullptr) return false;
+        const uint8_t weight = std::clamp<uint8_t>(static_cast<uint8_t>(token_class), 1u, 8u);
+        const uint64_t now = ++tick_;
+        const HistoryEntry& hist = record_history_(key, now, weight);
+
+        auto existing = entries_.find(key);
+        if (existing != entries_.end()) {
+            std::memcpy(slab_.data() + existing->second.slot * entry_bytes_, data, entry_bytes_);
+            lru_.splice(lru_.begin(), lru_, existing->second.lru_it);
+            return true;
+        }
+
+        if (!free_slots_.empty()) {
+            const size_t slot = free_slots_.back();
+            free_slots_.pop_back();
+            std::memcpy(slab_.data() + slot * entry_bytes_, data, entry_bytes_);
+            lru_.push_front(key);
+            entries_.emplace(key, ResidentEntry{slot, lru_.begin()});
+            ++admissions_;
+            return true;
+        }
+
+        // Cache full: inspect up to kEvictWindow oldest LRU entries and pick the weakest LRU-2 / frequency victim.
+        constexpr size_t kEvictWindow = 8u;
+        auto victim_lru_it = lru_.end();
+        uint64_t victim_score = UINT64_MAX;
+        uint64_t victim_lru2 = UINT64_MAX;
+        uint64_t victim_last = UINT64_MAX;
+
+        size_t scanned = 0u;
+        for (auto rit = lru_.rbegin(); rit != lru_.rend() && scanned < kEvictWindow; ++rit, ++scanned) {
+            const uint64_t k = *rit;
+            const auto hit = history_.find(k);
+            const uint64_t score = (hit != history_.end())
+                                       ? static_cast<uint64_t>(hit->second.weight) * hit->second.access_count
+                                       : 1ull;
+            const uint64_t lru2 = (hit != history_.end()) ? hit->second.prev_tick : 0ull;
+            const uint64_t last = (hit != history_.end()) ? hit->second.last_tick : 0ull;
+            const bool weaker = (score < victim_score) ||
+                                (score == victim_score && lru2 < victim_lru2) ||
+                                (score == victim_score && lru2 == victim_lru2 && last < victim_last);
+            if (weaker) {
+                victim_score = score;
+                victim_lru2 = lru2;
+                victim_last = last;
+                victim_lru_it = std::next(rit).base();
+            }
+        }
+
+        const uint64_t cand_score = static_cast<uint64_t>(hist.weight) * hist.access_count;
+        const uint64_t cand_lru2 = hist.prev_tick;
+        // Cold one-hit-wonder guard: reject if strictly lower weighted frequency than the weakest victim
+        // and not seen twice yet (prevents cold tokens from evicting hot JA/code/punct tokens).
+        if (cand_score < victim_score && cand_lru2 == 0ull) {
+            ++rejected_cold_;
+            return false;
+        }
+
+        const uint64_t victim_key = *victim_lru_it;
+        auto victim_entry_it = entries_.find(victim_key);
+        const size_t reused_slot = victim_entry_it->second.slot;
+        lru_.erase(victim_lru_it);
+        entries_.erase(victim_entry_it);
+
+        std::memcpy(slab_.data() + reused_slot * entry_bytes_, data, entry_bytes_);
+        lru_.push_front(key);
+        entries_.emplace(key, ResidentEntry{reused_slot, lru_.begin()});
+        ++evictions_;
+        ++admissions_;
+        return true;
+    }
+
+    bool contains(uint64_t key) const {
+        return entries_.find(key) != entries_.end();
+    }
+
+    void clear() {
+        lru_.clear();
+        entries_.clear();
+        history_.clear();
+        history_order_.clear();
+        free_slots_.clear();
+        free_slots_.reserve(max_entries_);
+        for (size_t i = max_entries_; i > 0u; --i) free_slots_.push_back(i - 1u);
+        hits_ = misses_ = admissions_ = evictions_ = rejected_cold_ = tick_ = 0ull;
+    }
+
+    PleHotCacheStats stats() const noexcept {
+        PleHotCacheStats s;
+        s.hits = hits_;
+        s.misses = misses_;
+        s.admissions = admissions_;
+        s.evictions = evictions_;
+        s.rejected_cold = rejected_cold_;
+        s.resident_entries = entries_.size();
+        s.max_entries = max_entries_;
+        s.resident_bytes = static_cast<uint64_t>(entries_.size()) * static_cast<uint64_t>(entry_bytes_);
+        s.budget_bytes = budget_bytes_;
+        return s;
+    }
+
+private:
+    struct ResidentEntry {
+        size_t slot = 0u;
+        std::list<uint64_t>::iterator lru_it;
+    };
+
+    struct HistoryEntry {
+        uint64_t access_count = 0ull;
+        uint64_t last_tick = 0ull;
+        uint64_t prev_tick = 0ull;
+        uint8_t weight = 1u;
+        std::list<uint64_t>::iterator order_it;
+    };
+
+    const HistoryEntry& record_history_(uint64_t key, uint64_t now, uint8_t weight) {
+        auto it = history_.find(key);
+        if (it != history_.end()) {
+            it->second.prev_tick = it->second.last_tick;
+            it->second.last_tick = now;
+            if (it->second.access_count < UINT64_MAX) ++it->second.access_count;
+            if (weight > it->second.weight) it->second.weight = weight;
+            history_order_.splice(history_order_.begin(), history_order_, it->second.order_it);
+            return it->second;
+        }
+        if (history_.size() >= history_cap_ && !history_order_.empty()) {
+            const uint64_t drop_key = history_order_.back();
+            history_order_.pop_back();
+            history_.erase(drop_key);
+        }
+        history_order_.push_front(key);
+        auto [ins_it, ok] = history_.emplace(key, HistoryEntry{1ull, now, 0ull, weight, history_order_.begin()});
+        (void) ok;
+        return ins_it->second;
+    }
+
+    size_t entry_bytes_ = 0u;
+    uint64_t budget_bytes_ = 0ull;
+    size_t max_entries_ = 0u;
+    size_t history_cap_ = 64u;
+    std::vector<uint8_t> slab_;
+    std::vector<size_t> free_slots_;
+    std::list<uint64_t> lru_;
+    std::unordered_map<uint64_t, ResidentEntry> entries_;
+    std::list<uint64_t> history_order_;
+    std::unordered_map<uint64_t, HistoryEntry> history_;
+    uint64_t tick_ = 0ull;
+    uint64_t hits_ = 0ull;
+    uint64_t misses_ = 0ull;
+    uint64_t admissions_ = 0ull;
+    uint64_t evictions_ = 0ull;
+    uint64_t rejected_cold_ = 0ull;
+};
+
+struct PlePrefetchQueueStats {
+    uint64_t enqueued = 0ull;
+    uint64_t dedup_skipped = 0ull;
+    uint64_t cache_hit_skipped = 0ull;
+    uint64_t dropped_queue_full = 0ull;
+    uint64_t dispatched = 0ull;
+    uint64_t completed = 0ull;
+    size_t current_depth = 0u;
+    size_t inflight_count = 0u;
+    uint32_t max_depth = 0u;
+};
+
+/// Bounded-queue-depth predictive async direct-IO prefetch queue for MTP draft tokens.
+/// Deduplicates in-flight/queued rows and skips rows already resident in the RAM-first PLE cache.
+class PlePredictivePrefetchQueue {
+public:
+    explicit PlePredictivePrefetchQueue(uint32_t max_depth = ple_predictive_queue_depth())
+        : max_depth_(std::clamp(max_depth == 0u ? 1u : max_depth, 1u, kPleMaxQueueDepth)) {}
+
+    size_t enqueue_draft_rows(const uint32_t* rows, size_t count, const PleHotTokenCache* ram_cache = nullptr) {
+        if (rows == nullptr || count == 0u) return 0u;
+        size_t added = 0u;
+        for (size_t i = 0u; i < count; ++i) {
+            const uint32_t row = rows[i];
+            if (ram_cache != nullptr && ram_cache->contains(row)) {
+                ++cache_hit_skipped_;
+                continue;
+            }
+            if (queued_set_.find(row) != queued_set_.end() || inflight_.find(row) != inflight_.end()) {
+                ++dedup_skipped_;
+                continue;
+            }
+            if (queue_.size() + inflight_.size() >= max_depth_) {
+                ++dropped_queue_full_;
+                continue;
+            }
+            queue_.push_back(row);
+            queued_set_.insert(row);
+            ++enqueued_;
+            ++added;
+        }
+        return added;
+    }
+
+    size_t pop_dispatch_batch(std::vector<uint32_t>& out, size_t max_batch) {
+        out.clear();
+        if (max_batch == 0u || queue_.empty()) return 0u;
+        const size_t take = std::min(max_batch, queue_.size());
+        out.reserve(take);
+        for (size_t i = 0u; i < take; ++i) {
+            const uint32_t row = queue_.front();
+            queue_.pop_front();
+            queued_set_.erase(row);
+            inflight_.insert(row);
+            out.push_back(row);
+            ++dispatched_;
+        }
+        return take;
+    }
+
+    bool mark_completed(uint32_t row) {
+        const size_t erased = inflight_.erase(row);
+        if (erased == 0u) return false;
+        ++completed_;
+        return true;
+    }
+
+    void reset() {
+        queue_.clear();
+        queued_set_.clear();
+        inflight_.clear();
+        enqueued_ = dedup_skipped_ = cache_hit_skipped_ = dropped_queue_full_ = dispatched_ = completed_ = 0ull;
+    }
+
+    PlePrefetchQueueStats stats() const noexcept {
+        PlePrefetchQueueStats s;
+        s.enqueued = enqueued_;
+        s.dedup_skipped = dedup_skipped_;
+        s.cache_hit_skipped = cache_hit_skipped_;
+        s.dropped_queue_full = dropped_queue_full_;
+        s.dispatched = dispatched_;
+        s.completed = completed_;
+        s.current_depth = queue_.size();
+        s.inflight_count = inflight_.size();
+        s.max_depth = max_depth_;
+        return s;
+    }
+
+private:
+    uint32_t max_depth_ = kPleDefaultQueueDepth;
+    std::list<uint32_t> queue_;
+    std::unordered_set<uint32_t> queued_set_;
+    std::unordered_set<uint32_t> inflight_;
+    uint64_t enqueued_ = 0ull;
+    uint64_t dedup_skipped_ = 0ull;
+    uint64_t cache_hit_skipped_ = 0ull;
+    uint64_t dropped_queue_full_ = 0ull;
+    uint64_t dispatched_ = 0ull;
+    uint64_t completed_ = 0ull;
+};
 
 } // namespace strata::core

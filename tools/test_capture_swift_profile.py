@@ -113,5 +113,27 @@ class Capture(SwiftFiles):
                 self.assertFalse((out / "swift.bin").exists())
 
 
+    def test_vram_profile_auto_and_swap_used_guard(self):
+        evidence = {"cap_mib": 15872, "reason": "fixture", "pci": "0000:03:00.0"}
+        with patch.object(capture.bench, "detect_vram", return_value=evidence):
+            self.assertEqual(self.start("--dry-run", "--vram-profile", "auto"), 0)
+        plan = json.loads(self.stdout.getvalue())
+        self.assertEqual(plan["profile"], "Linux-ROCm10.2-headless")
+        self.assertEqual(plan["env"]["STRATA_HIP_SAFE_CAP_MIB"], "15872")
+        self.assertIn("--vram-profile", plan["comparisons"][0])
+
+        # Hotplug drop from 15872 -> 15360 before serve must abort without creating output dir.
+        with patch.object(capture.bench, "detect_vram", side_effect=[
+                {"cap_mib": 15872, "pci": "0000:03:00.0"}, {"cap_mib": 15360}]):
+            self.assertNotEqual(self.start("--vram-profile", "auto"), 0)
+            self.assertFalse(self.out.exists())
+
+        # SwapUsed growth during capture must abort without publishing swift.bin.
+        with patch.object(capture.bench, "swap", return_value=(0, 0)),                 patch.object(capture.bench, "swap_used_kib", side_effect=[0, 128]):
+            out = self.root / "swap-grow"
+            self.assertNotEqual(capture.main(self.args + ["--out", str(out)]), 0)
+            self.assertFalse((out / "swift.bin").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

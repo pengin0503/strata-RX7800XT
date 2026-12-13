@@ -244,14 +244,16 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     const int mode = mode_env >= 0 ? mode_env : (linux_file_defaults() ? 4 : 0);
     claim_todo(layer, experts, n, async_todo_, pending, mode >= 3);
     if (mode == 4) {   // zero-copy only: the blobs that must be read are read here, as `prefetch` reads them
-        const auto t0 = std::chrono::steady_clock::now();
-        fill_many(async_todo_);
-        if (io_pf_ && !async_todo_.empty()) {
-            io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
-                                  std::memory_order_relaxed);
-            io_crit_n_.fetch_add(1, std::memory_order_relaxed);
+        if (!async_todo_.empty()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            fill_many(async_todo_);
+            if (io_pf_) {
+                io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                                      std::memory_order_relaxed);
+                io_crit_n_.fetch_add(1, std::memory_order_relaxed);
+            }
+            async_todo_.clear();
         }
-        async_todo_.clear();
         for (int64_t i = 0; i < n; ++i) pending[i] = 0;   // one another thread still fills: `blob` waits for it
         return 0;
     }

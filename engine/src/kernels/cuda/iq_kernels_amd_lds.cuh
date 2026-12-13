@@ -242,22 +242,25 @@ template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f
 template<int SG> struct DotG<18, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
                                                       const uint32_t* grid) {
     const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
-    const int2 q3_packed = make_int2(get_int_b2_nt(bq3->qs, iqs), get_int_b2_nt(bq3->qs, iqs + 1));
-    const uint8_t* q3 = (const uint8_t*) &q3_packed;
-    const uint32_t aux32 = get_int_b2_nt(bq3->qs, QK_K / 16 + iqs / 2);
+    const uint32_t q3_0 = static_cast<uint32_t>(get_int_b2_nt(bq3->qs, iqs));
+    const uint32_t q3_1 = static_cast<uint32_t>(get_int_b2_nt(bq3->qs, iqs + 1));
+    const uint32_t aux32 = static_cast<uint32_t>(get_int_b2_nt(bq3->qs, QK_K / 16 + iqs / 2));
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
-        const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+        const uint32_t qword = (l0 < 4) ? q3_0 : q3_1;
+        const int bshift = (l0 & 2) * 8;
+        const int2 grid_pos = make_int2(grid[(qword >> bshift) & 0xFFu], grid[(qword >> (bshift + 8)) & 0xFFu]);
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
         if constexpr (SG == 1) {
-            const int m0 = nib_mask(signs), m1 = nib_mask(signs >> 4);
-            sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
-            sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
-            sumi -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+            // Every iq3xxs_grid byte is >= 4, so SWAR negation is bit-exact and halves dp4a count.
+            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+            const uint32_t s = v | ((__popc(v) & 1u) << 7);
+            sumi = ggml_cuda_dp4a(iq3_swar_neg((uint32_t) grid_pos.x, s), u0, sumi);
+            sumi = ggml_cuda_dp4a(iq3_swar_neg((uint32_t) grid_pos.y, s >> 4), u1, sumi);
         } else {
+            const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
@@ -287,10 +290,10 @@ template<int SG> struct DotG<21, SG> { __device__ static __forceinline__ float f
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
         if constexpr (SG == 1) {
-            const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
-            sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
-            sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
-            sumi -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+            // Every iq3s_grid byte is odd (>= 1), so SWAR negation is bit-exact and halves dp4a count.
+            const uint32_t sb = signs_packed_8[l0 / 2];
+            sumi = ggml_cuda_dp4a(iq3_swar_neg((uint32_t) grid_pos.x, sb), u0, sumi);
+            sumi = ggml_cuda_dp4a(iq3_swar_neg((uint32_t) grid_pos.y, sb >> 4), u1, sumi);
         } else {
             const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
@@ -403,12 +406,13 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned lon
     extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;       // uniform over the block
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;             // skip empty group before LDS staging
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     stage_u32_vec128(reinterpret_cast<uint32_t*>(sgrid), GridOf<TG>::src(),
                      (int) (GridOf<TG>::N * (sizeof(GT) / sizeof(uint32_t))), tid, 256);
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = 2 * (int) L.n_ff;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
     auto wrow = [&](int row) -> const uint8_t* {
@@ -422,7 +426,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned lon
     const int row_words = xb * 9;
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
-        rowdot_sync_lds();
+        if (c0 > e0) rowdot_sync_lds();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
             int* dst = sx_raw + j * row_words;

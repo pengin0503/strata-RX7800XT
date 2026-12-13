@@ -491,17 +491,320 @@ st_begin(layer, 3, stream);
     // lived inside the stage-4 block and restructuring that left the function with no return at all.
     return true;
 }
+namespace {
+
+inline bool ple_layer_predictive_prefetch_enabled() noexcept {
+    const char* v = std::getenv("STRATA_PLE_PREDICTIVE_PREFETCH");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline uint32_t ple_layer_queue_depth() noexcept {
+    constexpr uint32_t kDefaultDepth = 32u;
+    constexpr uint32_t kMaxDepth = 256u;
+    const char* v = std::getenv("STRATA_PLE_QUEUE_DEPTH");
+    if (v == nullptr || v[0] == '\0') return kDefaultDepth;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed <= 0) return kDefaultDepth;
+    return parsed > static_cast<long long>(kMaxDepth) ? kMaxDepth : static_cast<uint32_t>(parsed);
+}
+
+inline uint64_t ple_layer_ram_cache_mib() noexcept {
+    constexpr uint64_t kDefaultMib = 512ull;
+    constexpr uint64_t kMaxMib = 8192ull;
+    const char* v = std::getenv("STRATA_PLE_RAM_CACHE_MIB");
+    if (v == nullptr || v[0] == '\0') return kDefaultMib;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed < 0) return kDefaultMib;
+    if (parsed == 0) return 0ull;
+    const uint64_t u = static_cast<uint64_t>(parsed);
+    return u > kMaxMib ? kMaxMib : u;
+}
+
+struct PleLayerTokenKey {
+    const strata::kernels::PleTable* table = nullptr;
+    uint64_t table_rows = 0ull;
+    uint64_t mult0 = 0ull;
+    int32_t token = 0;
+    int32_t prev0 = -1;
+    int32_t prev1 = -1;
+
+    bool operator==(const PleLayerTokenKey& o) const noexcept {
+        return table == o.table && table_rows == o.table_rows && mult0 == o.mult0 &&
+               token == o.token && prev0 == o.prev0 && prev1 == o.prev1;
+    }
+
+    uint64_t hash() const noexcept {
+        uint64_t h = reinterpret_cast<uintptr_t>(table);
+        auto mix = [&](uint64_t x) noexcept {
+            h ^= x + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        };
+        mix(table_rows);
+        mix(mult0);
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(token)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(prev0)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(prev1)));
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        return h;
+    }
+};
+
+// Bounded 8-way set-associative RAM-first hot-token PLE cache (LRU-2 + frequency-weighted admission).
+// Stores exact NG_N_EMBD floats (KLD = 0 bit-identical parity) within STRATA_PLE_RAM_CACHE_MIB.
+class PleLayerRamCache {
+public:
+    static constexpr size_t kWays = 8u;
+    static constexpr size_t kElems = static_cast<size_t>(strata::kernels::NG_N_EMBD);
+    static constexpr size_t kEntryBytes = kElems * sizeof(float);
+
+    bool lookup_into(const PleLayerTokenKey& key, uint64_t budget_mib, float* out_emb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ensure_budget_locked_(budget_mib);
+        if (num_sets_ == 0u) return false;
+        const size_t base = static_cast<size_t>(key.hash() & (num_sets_ - 1u)) * kWays;
+        const uint64_t now = ++tick_;
+        for (size_t w = 0u; w < kWays; ++w) {
+            Slot& s = meta_[base + w];
+            if (s.valid && s.key == key) {
+                s.prev_tick = s.last_tick;
+                s.last_tick = now;
+                if (s.freq < UINT32_MAX) ++s.freq;
+                if (out_emb != nullptr) {
+                    std::memcpy(out_emb, slab_.data() + (base + w) * kElems, kEntryBytes);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool contains(const PleLayerTokenKey& key, uint64_t budget_mib) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ensure_budget_locked_(budget_mib);
+        if (num_sets_ == 0u) return false;
+        const size_t base = static_cast<size_t>(key.hash() & (num_sets_ - 1u)) * kWays;
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (meta_[base + w].valid && meta_[base + w].key == key) return true;
+        }
+        return false;
+    }
+
+    void admit(const PleLayerTokenKey& key, uint64_t budget_mib, const float* emb) {
+        if (emb == nullptr) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        ensure_budget_locked_(budget_mib);
+        if (num_sets_ == 0u) return;
+        const size_t base = static_cast<size_t>(key.hash() & (num_sets_ - 1u)) * kWays;
+        const uint64_t now = ++tick_;
+        size_t victim = kWays;
+        uint64_t best_score = UINT64_MAX;
+        uint64_t best_lru2 = UINT64_MAX;
+        uint64_t best_last = UINT64_MAX;
+        for (size_t w = 0u; w < kWays; ++w) {
+            Slot& s = meta_[base + w];
+            if (s.valid && s.key == key) {
+                s.prev_tick = s.last_tick;
+                s.last_tick = now;
+                if (s.freq < UINT32_MAX) ++s.freq;
+                std::memcpy(slab_.data() + (base + w) * kElems, emb, kEntryBytes);
+                return;
+            }
+            if (!s.valid) {
+                victim = w;
+                break;
+            }
+            const uint64_t score = static_cast<uint64_t>(s.freq);
+            if (score < best_score || (score == best_score && s.prev_tick < best_lru2) ||
+                (score == best_score && s.prev_tick == best_lru2 && s.last_tick < best_last)) {
+                best_score = score;
+                best_lru2 = s.prev_tick;
+                best_last = s.last_tick;
+                victim = w;
+            }
+        }
+        if (victim >= kWays) return;
+        Slot& dst = meta_[base + victim];
+        dst.valid = true;
+        dst.key = key;
+        dst.freq = 1u;
+        dst.prev_tick = 0ull;
+        dst.last_tick = now;
+        std::memcpy(slab_.data() + (base + victim) * kElems, emb, kEntryBytes);
+    }
+
+    void set_pending(const strata::kernels::PleTable* table, const PleLayerTokenKey& key, bool cache_hit,
+                     const float* hit_emb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (Pending& p : pending_) {
+            if (p.table == table) {
+                p.key = key;
+                p.cache_hit = cache_hit;
+                if (cache_hit && hit_emb != nullptr) {
+                    p.emb.assign(hit_emb, hit_emb + kElems);
+                } else {
+                    p.emb.clear();
+                }
+                return;
+            }
+        }
+        Pending np;
+        np.table = table;
+        np.key = key;
+        np.cache_hit = cache_hit;
+        if (cache_hit && hit_emb != nullptr) np.emb.assign(hit_emb, hit_emb + kElems);
+        pending_.push_back(std::move(np));
+    }
+
+    bool take_pending(const strata::kernels::PleTable* table, PleLayerTokenKey& out_key, bool& out_hit,
+                      float* out_emb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t i = 0u; i < pending_.size(); ++i) {
+            if (pending_[i].table == table) {
+                out_key = pending_[i].key;
+                out_hit = pending_[i].cache_hit;
+                if (out_hit && out_emb != nullptr && pending_[i].emb.size() == kElems) {
+                    std::memcpy(out_emb, pending_[i].emb.data(), kEntryBytes);
+                }
+                pending_[i] = std::move(pending_.back());
+                pending_.pop_back();
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    struct Slot {
+        bool valid = false;
+        PleLayerTokenKey key;
+        uint32_t freq = 0u;
+        uint64_t prev_tick = 0ull;
+        uint64_t last_tick = 0ull;
+    };
+
+    struct Pending {
+        const strata::kernels::PleTable* table = nullptr;
+        PleLayerTokenKey key;
+        bool cache_hit = false;
+        std::vector<float> emb;
+    };
+
+    void ensure_budget_locked_(uint64_t budget_mib) {
+        if (budget_mib == configured_mib_) return;
+        configured_mib_ = budget_mib;
+        meta_.clear();
+        slab_.clear();
+        num_sets_ = 0u;
+        if (budget_mib == 0ull) return;
+        const uint64_t budget_bytes = budget_mib * 1048576ull;
+        const uint64_t max_entries = budget_bytes / static_cast<uint64_t>(kEntryBytes);
+        const uint64_t raw_sets = max_entries / kWays;
+        if (raw_sets == 0ull) return;
+        size_t sets = 1u;
+        while ((sets << 1u) <= raw_sets && (sets << 1u) <= (1u << 16)) sets <<= 1u;
+        num_sets_ = sets;
+        meta_.resize(num_sets_ * kWays);
+        slab_.resize(num_sets_ * kWays * kElems);
+    }
+
+    std::mutex mu_;
+    uint64_t configured_mib_ = 0ull;
+    size_t num_sets_ = 0u;
+    uint64_t tick_ = 0ull;
+    std::vector<Slot> meta_;
+    std::vector<float> slab_;
+    std::vector<Pending> pending_;
+};
+
+PleLayerRamCache& ple_layer_ram_cache() {
+    static PleLayerRamCache cache;
+    return cache;
+}
+
+inline PleLayerTokenKey make_ple_layer_key(const PleRun& p, int32_t tok, int32_t prev0, int32_t prev1) noexcept {
+    return PleLayerTokenKey{p.table, p.table->rows(), p.consts.mult[0], tok, prev0, prev1};
+}
+
+}  // namespace
+
+/// Bounded-queue predictive async direct-IO prefetch for MTP draft tokens before verification lands.
+/// Guarded by dynamic STRATA_PLE_PREDICTIVE_PREFETCH=1 and STRATA_PLE_QUEUE_DEPTH; skips RAM-cached tokens.
+size_t ple_prefetch_mtp_draft_tokens(const PleRun& p, const int32_t* draft_tokens, size_t n_draft,
+                                     const int32_t* prev2) {
+    if (!ple_layer_predictive_prefetch_enabled() || !p.ready() || draft_tokens == nullptr || n_draft == 0u) {
+        return 0u;
+    }
+    const uint32_t max_q = ple_layer_queue_depth();
+    const uint64_t cache_mib = ple_layer_ram_cache_mib();
+    const size_t limit = std::min<size_t>(n_draft, static_cast<size_t>(max_q));
+    int32_t hist[2] = {prev2 != nullptr ? prev2[0] : strata::kernels::TOKEN_NULL,
+                       prev2 != nullptr ? prev2[1] : strata::kernels::TOKEN_NULL};
+    size_t prefetched = 0u;
+    for (size_t i = 0u; i < limit; ++i) {
+        const int32_t tok = draft_tokens[i];
+        const PleLayerTokenKey key = make_ple_layer_key(p, tok, hist[0], hist[1]);
+        if (cache_mib == 0ull || !ple_layer_ram_cache().contains(key, cache_mib)) {
+            uint32_t rows[strata::kernels::PLE_N_HEADS];
+            strata::kernels::ngram_rows(&tok, hist, 1, p.consts, rows);
+            p.table->prefetch_rows(rows);
+            ++prefetched;
+        }
+        hist[0] = hist[1];
+        hist[1] = tok;
+    }
+    return prefetched;
+}
+
 bool ple_issue_token(const PleRun& p, std::string& err) {
     if (!p.ready()) { err = "ple_issue_token: the PLE run is not ready"; return false; }
+    bool recorded_pending = false;
+    if (ple_layer_predictive_prefetch_enabled()) {
+        const uint64_t cache_mib = ple_layer_ram_cache_mib();
+        if (cache_mib > 0ull) {
+            const PleLayerTokenKey key = make_ple_layer_key(p, p.token[0], p.prev[0], p.prev[1]);
+            thread_local std::vector<float> hit_buf;
+            if (hit_buf.size() != static_cast<size_t>(strata::kernels::NG_N_EMBD)) {
+                hit_buf.resize(static_cast<size_t>(strata::kernels::NG_N_EMBD));
+            }
+            if (ple_layer_ram_cache().lookup_into(key, cache_mib, hit_buf.data())) {
+                ple_layer_ram_cache().set_pending(p.table, key, true, hit_buf.data());
+                return true;
+            }
+            ple_layer_ram_cache().set_pending(p.table, key, false, nullptr);
+            recorded_pending = true;
+        }
+    }
     uint32_t rows[strata::kernels::PLE_N_HEADS];
     strata::kernels::ngram_rows(p.token, p.prev, 1, p.consts, rows);
-    if (!p.table->issue(rows)) { err = "ple_issue_token: the previous token's rows were never collected"; return false; }
+    if (!p.table->issue(rows)) {
+        if (recorded_pending) {
+            PleLayerTokenKey unused_key;
+            bool unused_hit = false;
+            (void) ple_layer_ram_cache().take_pending(p.table, unused_key, unused_hit, nullptr);
+        }
+        err = "ple_issue_token: the previous token's rows were never collected";
+        return false;
+    }
     return true;
 }
 
 bool ple_finish_token(const PleRun& p, void* stream, std::string& err) {
     if (!p.ready()) { err = "ple_finish_token: the PLE run is not ready"; return false; }
-    if (!p.table->collect(p.emb_host, err)) { err = "ple_finish_token: " + err; return false; }
+    PleLayerTokenKey pending_key;
+    bool was_hit = false;
+    const bool had_pending = ple_layer_ram_cache().take_pending(p.table, pending_key, was_hit, p.emb_host);
+    if (!had_pending || !was_hit) {
+        if (!p.table->collect(p.emb_host, err)) { err = "ple_finish_token: " + err; return false; }
+        if (had_pending && ple_layer_predictive_prefetch_enabled()) {
+            const uint64_t cache_mib = ple_layer_ram_cache_mib();
+            if (cache_mib > 0ull) {
+                ple_layer_ram_cache().admit(pending_key, cache_mib, p.emb_host);
+            }
+        }
+    }
     if (cudaMemcpyAsync(p.emb_dev, p.emb_host, (size_t) strata::kernels::NG_N_EMBD * sizeof(float),
                         cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
         err = "ple_finish_token: the row upload failed";

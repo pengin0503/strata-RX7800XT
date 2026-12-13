@@ -610,8 +610,9 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
 
 int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
 int il_pf_env() {
-    static const int env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_PF"); return v ? std::atoi(v) : 0; }();
-    return env;
+    const char* v = std::getenv("STRATA_MMVQ_IL_PF");
+    if (!v || v[0] == '\0' || mmvq_env_disabled(v)) return 0;
+    return std::atoi(v);
 }
 int il_pf_table(int type, int ncols, int n_out);   // the sm_80 table below: pf << 4 | rows, 0 = today's kernel and table
 // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 / unset today's kernel, 1 the measured table, 2-6 that
@@ -644,8 +645,10 @@ void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq
 
 // STRATA_IL_PAD (bit 0: IQ4_XS 5 columns as 6; default on, 0 off): bitwise, see native_mmvq_il_kernel
 int il_pad() {
-    static const int v = [] { const char* e = std::getenv("STRATA_IL_PAD"); return e != nullptr ? std::atoi(e) : 1; }();
-    return v;
+    const char* e = std::getenv("STRATA_IL_PAD");
+    if (!e || e[0] == '\0') return 1;
+    if (mmvq_env_disabled(e)) return 0;
+    return std::atoi(e);
 }
 
 template <typename I, int R>

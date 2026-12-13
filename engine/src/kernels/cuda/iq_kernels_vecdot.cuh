@@ -17,20 +17,25 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
 #define STRATA_RDNA3_NT_MOE_LOAD 0
 #endif
 // Opt-in RDNA3 (gfx1100..gfx1102) nontemporal MoE weight load (slc=1 dlc=1, bypasses 64 MiB MALL) for IQ3_XXS;
-// default OFF (0), Delta-KLD = 0.0.
-__device__ __forceinline__ int get_int_b2_nt(const void* x, const int& i32) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)) && defined(STRATA_RDNA3_NT_MOE_LOAD) && STRATA_RDNA3_NT_MOE_LOAD
-    const uint8_t* p = static_cast<const uint8_t*>(x) + static_cast<size_t>(i32) * 4u;
-    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
-        return static_cast<int>(__builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p)));
+// supports both compile-time STRATA_RDNA3_NT_MOE_LOAD and runtime std::getenv A/B dispatch, Delta-KLD = 0.0.
+template<bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+__device__ __forceinline__ int get_int_b2_nt_t(const void* x, const int& i32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if constexpr (NT) {
+        const uint8_t* p = static_cast<const uint8_t*>(x) + static_cast<size_t>(i32) * 4u;
+        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            return static_cast<int>(__builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p)));
+        }
+        const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+        const uint32_t lo = __builtin_nontemporal_load(p16 + 0);
+        const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
+        return static_cast<int>(lo | (hi << 16));
     }
-    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
-    const uint32_t lo = __builtin_nontemporal_load(p16 + 0);
-    const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
-    return static_cast<int>(lo | (hi << 16));
-#else
-    return get_int_b2(x, i32);
 #endif
+    return get_int_b2(x, i32);
+}
+__device__ __forceinline__ int get_int_b2_nt(const void* x, const int& i32) {
+    return get_int_b2_nt_t<(STRATA_RDNA3_NT_MOE_LOAD != 0)>(x, i32);
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {

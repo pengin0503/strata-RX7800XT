@@ -47,13 +47,13 @@ namespace strata::kernels {
 #if STRATA_GR_FAST_BUILD
 int g_gr_fast = -1;   // fused_gr_set_fast (the bench); -1 = STRATA_GR_FAST, else the card's default
 static bool gr_fast() {
-    static const int env = [] { const char* v = std::getenv("STRATA_GR_FAST"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    const int env = fgr_env_bool_tri("STRATA_GR_FAST");
     if (g_gr_fast >= 0) return g_gr_fast != 0;
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     return true;
 #else
-    { static const bool sm70 = [] { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }(); return sm70 && cur_dev_volta(); }   // PR 1401: opt-in   // CUDA: on Volta (V100-SXM2: 50.9 -> 46.7 us a read at T 1, bitwise); elsewhere opt-in
+    { const bool sm70 = fgr_env_bool_tri("STRATA_SM70_TABLE") == 1; return sm70 && cur_dev_volta(); }   // PR 1401: opt-in   // CUDA: on Volta (V100-SXM2: 50.9 -> 46.7 us a read at T 1, bitwise); elsewhere opt-in
 #endif
 }
 #else
@@ -97,7 +97,7 @@ static bool gr_v3_default_on(int dev) {
 // warp are slower (2 = +17% at T4) and stay off.  Default: 5 on a compute capability 12.0 card, 0 elsewhere (unmeasured there);
 // STRATA_GR_V3_PF=0 restores the plain kernels, any value forces that mask.
 static int v3_pf_mask() {
-    static const int env = [] { const char* e = std::getenv("STRATA_GR_V3_PF"); return e != nullptr ? std::atoi(e) : -1; }();
+    const int env = fgr_env_int("STRATA_GR_V3_PF", -1);
     if (env >= 0) return env;
 #if defined(__HIPCC__)
     return 0;
@@ -234,11 +234,8 @@ static int gr_variant_for(GrReadDevice device) {
     const int v = dev >= 0 && dev < 64 ? g_variant[dev].load() : 0;
     if (v > 0) return v;
     // not checked on this card: the plain read, unless STRATA_HC_SPLIT names a variant (a test such as gr_parity)
-    static const int fallback_v = [] {
-        const char* e = std::getenv("STRATA_HC_SPLIT");
-        return e != nullptr && (e[0] == '1' || e[0] == '2') ? env_variant() : kHcPlain;
-    }();
-    return fallback_v;
+    const char* e = std::getenv("STRATA_HC_SPLIT");
+    return e != nullptr && (e[0] == '1' || e[0] == '2') ? env_variant() : kHcPlain;
 }
 
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
@@ -294,7 +291,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
     // the two-kernel read above (another summation order): STRATA_GR_V3=0 / 1, unset = gr_v3_default_on (a 12.0 card with > 13 GiB)
-    static const int v3_env = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    const int v3_env = fgr_env_bool_tri("STRATA_GR_V3");
     static std::atomic<int> split3[64]{};   // per device: 0 = not decided yet, 1 / 2 = column halves S, -1 = does not fit
     int dev3 = 0;
 #if defined(__HIPCC__)
@@ -396,7 +393,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // per verify window).  Its fixed-order finish sums the K slices in another order than the single-token
     // fused_gr_read, so the multi-token read is then no longer bitwise equal to T single-token calls (gr_parity's
     // contract); off by default for that reason.
-    static const bool split_on = std::getenv("STRATA_GR_SPLIT") && std::string(std::getenv("STRATA_GR_SPLIT")) == "1";
+    const bool split_on = fgr_env_bool_tri("STRATA_GR_SPLIT") == 1;
     if (split_on && a[0].s_down == nullptr) {   // its K-split down reads bf16 rows (not STRATA_HC_REQ8)
         const bool fast = gr_fast();
         if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);

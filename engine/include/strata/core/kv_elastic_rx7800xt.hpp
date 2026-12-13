@@ -512,4 +512,266 @@ private:
     uint64_t             returned_chunks_total_ = 0;
 };
 
+
+// ============================================================================
+// Attention-Score-Driven Dynamic KV Hot/Cold Promotion & Demotion Controller
+// (Roadmap #16: STRATA_KV_DYNAMIC_DEMOTION, <=15360 MiB display cap, 0-SSD)
+// ============================================================================
+
+inline bool kv_dynamic_demotion_enabled() noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return false;
+#else
+    auto env_true = [](const char* name) noexcept -> bool {
+        const char* raw = std::getenv(name);
+        if (!raw || raw[0] == '\0') return false;
+        return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+               std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "on") == 0 ||
+               std::strcmp(raw, "ON") == 0 || std::strcmp(raw, "yes") == 0 ||
+               std::strcmp(raw, "YES") == 0;
+    };
+    if (env_true("STRATA_KV_FP8") || env_true("STRATA_HC_Q8") || env_true("STRATA_ALLOW_SSD_KV_SPILL")) {
+        return false;
+    }
+    return env_true("STRATA_KV_DYNAMIC_DEMOTION");
+#endif
+}
+
+enum class DynamicKvPagePinKind : uint8_t {
+    None        = 0,
+    Sink        = 1,
+    Needle      = 2,
+    LocalWindow = 3,
+};
+
+struct DynamicKvPageState {
+    uint32_t             page_id             = 0;
+    bool                 is_hot              = true;   ///< true = VRAM, false = Pinned Host RAM (0-SSD)
+    DynamicKvPagePinKind pin_kind            = DynamicKvPagePinKind::None;
+    float                ema_attention_score = 0.0f;
+    float                peak_attention_score = 0.0f;
+    uint64_t             last_access_step    = 0;
+    uint32_t             residence_steps     = 0;
+};
+
+struct DynamicKvDemotionConfig {
+    Rx7800XtOsProfile os_profile              = Rx7800XtOsProfile::Ubuntu2404Display;
+    uint64_t          base_resident_bytes     = kQwen4MixSBaseResidentBytes;
+    uint64_t          bytes_per_page          = 256ULL * kRx7800XtKiB;
+    uint32_t          sink_pages              = 4;
+    uint32_t          local_window_pages      = 16;
+    float             needle_score_threshold  = 4.0f;
+    float             promote_threshold       = 1.25f;
+    float             demote_threshold        = 0.35f;
+    float             ema_alpha               = 0.25f;
+    uint32_t          hysteresis_steps        = 2;
+    uint32_t          max_promotions_per_step = 16;
+    uint32_t          max_demotions_per_step  = 32;
+    bool              enforce_zero_ssd        = true;
+};
+
+struct DynamicKvDemotionPlan {
+    std::vector<uint32_t> promote_page_ids;
+    std::vector<uint32_t> demote_page_ids;
+    uint32_t              hot_pages_after      = 0;
+    uint32_t              cold_pages_after     = 0;
+    uint32_t              pinned_pages         = 0;
+    uint64_t              hot_vram_bytes_after = 0;
+    uint64_t              cold_ram_bytes_after = 0;
+    uint64_t              display_cap_bytes    = 15360ULL * kRx7800XtMiB;
+    bool                  within_display_cap   = true;
+    bool                  zero_leak_verified   = true;
+    bool                  zero_ssd_preserved   = true;
+};
+
+/// Attention-score-driven dynamic hot/cold KV page controller with protected
+/// sink/needle/local-window pinning and zero-leak slot accounting under 15360 MiB.
+class DynamicKvHotColdController {
+public:
+    explicit DynamicKvHotColdController(const DynamicKvDemotionConfig& cfg = {}) noexcept
+        : cfg_(cfg), ceiling_(rx7800xt_vram_ceiling(cfg.os_profile)) {}
+
+    void reset(uint32_t total_pages, bool start_hot = true) {
+        pages_.clear();
+        pages_.reserve(total_pages);
+        const uint32_t max_hot = max_hot_pages_under_cap();
+        for (uint32_t p = 0; p < total_pages; ++p) {
+            DynamicKvPageState st;
+            st.page_id = p;
+            st.is_hot = start_hot && (p < max_hot);
+            pages_.push_back(st);
+        }
+        step_ = 0;
+        refresh_pins();
+    }
+
+    uint32_t total_pages() const noexcept { return static_cast<uint32_t>(pages_.size()); }
+
+    uint32_t max_hot_pages_under_cap() const noexcept {
+        constexpr uint64_t kDisplayCapBytes = 15360ULL * kRx7800XtMiB;
+        const uint64_t cap = (std::min)(ceiling_.safe_ceiling_bytes(), kDisplayCapBytes);
+        if (cfg_.bytes_per_page == 0ULL || cap <= cfg_.base_resident_bytes) return 0u;
+        const uint64_t headroom = cap - cfg_.base_resident_bytes;
+        const uint64_t pages = headroom / cfg_.bytes_per_page;
+        return static_cast<uint32_t>((std::min<uint64_t>)(pages, std::numeric_limits<uint32_t>::max()));
+    }
+
+    void record_attention_scores(const std::vector<float>& scores) {
+        ++step_;
+        const size_t n = (std::min)(scores.size(), pages_.size());
+        const float alpha = (cfg_.ema_alpha > 0.0f && cfg_.ema_alpha <= 1.0f) ? cfg_.ema_alpha : 0.25f;
+        for (size_t i = 0; i < n; ++i) {
+            auto& st = pages_[i];
+            const float s = (scores[i] == scores[i]) ? scores[i] : 0.0f;  // NaN guard
+            st.ema_attention_score = (st.last_access_step == 0)
+                                         ? s
+                                         : (alpha * s + (1.0f - alpha) * st.ema_attention_score);
+            if (s > st.peak_attention_score) st.peak_attention_score = s;
+            st.last_access_step = step_;
+            ++st.residence_steps;
+        }
+        refresh_pins();
+    }
+
+    DynamicKvDemotionPlan plan_and_commit_step(bool require_env_enabled = false) {
+        DynamicKvDemotionPlan plan;
+        plan.display_cap_bytes = 15360ULL * kRx7800XtMiB;
+        plan.zero_ssd_preserved = cfg_.enforce_zero_ssd;
+        if (require_env_enabled && !kv_dynamic_demotion_enabled()) {
+            finalize_plan_stats(plan);
+            return plan;
+        }
+
+        refresh_pins();
+        const uint32_t max_hot = max_hot_pages_under_cap();
+
+        // Collect candidates for promotion (cold pinned or high-EMA) and demotion (hot unpinned).
+        std::vector<uint32_t> promo_cands;
+        std::vector<uint32_t> demo_cands;
+        uint32_t cur_hot = 0;
+        for (const auto& st : pages_) {
+            if (st.is_hot) {
+                ++cur_hot;
+                if (st.pin_kind == DynamicKvPagePinKind::None &&
+                    st.residence_steps >= cfg_.hysteresis_steps) {
+                    demo_cands.push_back(st.page_id);
+                }
+            } else {
+                if (st.pin_kind != DynamicKvPagePinKind::None ||
+                    st.ema_attention_score >= cfg_.promote_threshold) {
+                    promo_cands.push_back(st.page_id);
+                }
+            }
+        }
+
+        std::sort(promo_cands.begin(), promo_cands.end(), [&](uint32_t a, uint32_t b) noexcept {
+            const bool pa = pages_[a].pin_kind != DynamicKvPagePinKind::None;
+            const bool pb = pages_[b].pin_kind != DynamicKvPagePinKind::None;
+            if (pa != pb) return pa > pb;
+            if (pages_[a].ema_attention_score != pages_[b].ema_attention_score) {
+                return pages_[a].ema_attention_score > pages_[b].ema_attention_score;
+            }
+            return a < b;
+        });
+        std::sort(demo_cands.begin(), demo_cands.end(), [&](uint32_t a, uint32_t b) noexcept {
+            if (pages_[a].ema_attention_score != pages_[b].ema_attention_score) {
+                return pages_[a].ema_attention_score < pages_[b].ema_attention_score;
+            }
+            return pages_[a].last_access_step < pages_[b].last_access_step;
+        });
+
+        // 1. Demote unpinned hot pages if over VRAM budget or below demote_threshold.
+        uint32_t demoted = 0;
+        for (uint32_t pid : demo_cands) {
+            if (demoted >= cfg_.max_demotions_per_step) break;
+            const bool over_cap = (cur_hot > max_hot);
+            const bool cold_score = (pages_[pid].ema_attention_score < cfg_.demote_threshold);
+            if (!over_cap && !cold_score) break;
+            pages_[pid].is_hot = false;
+            pages_[pid].residence_steps = 0;
+            plan.demote_page_ids.push_back(pid);
+            --cur_hot;
+            ++demoted;
+        }
+
+        // 2. Promote pinned / high-attention cold pages into VRAM (evicting lowest-EMA unpinned hot if needed).
+        uint32_t promoted = 0;
+        size_t extra_demo_cursor = demoted;
+        for (uint32_t pid : promo_cands) {
+            if (promoted >= cfg_.max_promotions_per_step) break;
+            if (cur_hot >= max_hot) {
+                // Evict one unpinned hot page with strictly lower score (or any unpinned if promoting a pinned page).
+                bool made_room = false;
+                while (extra_demo_cursor < demo_cands.size() && demoted < cfg_.max_demotions_per_step) {
+                    const uint32_t victim = demo_cands[extra_demo_cursor++];
+                    if (!pages_[victim].is_hot || pages_[victim].pin_kind != DynamicKvPagePinKind::None) continue;
+                    const bool promoting_pin = (pages_[pid].pin_kind != DynamicKvPagePinKind::None);
+                    if (promoting_pin || pages_[pid].ema_attention_score > pages_[victim].ema_attention_score) {
+                        pages_[victim].is_hot = false;
+                        pages_[victim].residence_steps = 0;
+                        plan.demote_page_ids.push_back(victim);
+                        --cur_hot;
+                        ++demoted;
+                        made_room = true;
+                        break;
+                    }
+                }
+                if (!made_room) break;
+            }
+            pages_[pid].is_hot = true;
+            pages_[pid].residence_steps = 0;
+            plan.promote_page_ids.push_back(pid);
+            ++cur_hot;
+            ++promoted;
+        }
+
+        finalize_plan_stats(plan);
+        return plan;
+    }
+
+    const std::vector<DynamicKvPageState>& pages() const noexcept { return pages_; }
+
+private:
+    void refresh_pins() noexcept {
+        const uint32_t n = static_cast<uint32_t>(pages_.size());
+        const uint32_t sink_end = (std::min)(cfg_.sink_pages, n);
+        const uint32_t local_start = (n > cfg_.local_window_pages) ? (n - cfg_.local_window_pages) : 0u;
+        for (uint32_t i = 0; i < n; ++i) {
+            auto& st = pages_[i];
+            if (i < sink_end) {
+                st.pin_kind = DynamicKvPagePinKind::Sink;
+            } else if (i >= local_start) {
+                st.pin_kind = DynamicKvPagePinKind::LocalWindow;
+            } else if (st.peak_attention_score >= cfg_.needle_score_threshold ||
+                       st.ema_attention_score >= cfg_.needle_score_threshold) {
+                st.pin_kind = DynamicKvPagePinKind::Needle;
+            } else {
+                st.pin_kind = DynamicKvPagePinKind::None;
+            }
+        }
+    }
+
+    void finalize_plan_stats(DynamicKvDemotionPlan& plan) const noexcept {
+        uint32_t hot = 0, cold = 0, pinned = 0;
+        for (const auto& st : pages_) {
+            if (st.is_hot) ++hot;
+            else ++cold;
+            if (st.pin_kind != DynamicKvPagePinKind::None) ++pinned;
+        }
+        plan.hot_pages_after = hot;
+        plan.cold_pages_after = cold;
+        plan.pinned_pages = pinned;
+        plan.hot_vram_bytes_after = static_cast<uint64_t>(hot) * cfg_.bytes_per_page;
+        plan.cold_ram_bytes_after = static_cast<uint64_t>(cold) * cfg_.bytes_per_page;
+        plan.within_display_cap =
+            add_sat_u64(cfg_.base_resident_bytes, plan.hot_vram_bytes_after) <= plan.display_cap_bytes;
+        plan.zero_leak_verified = (hot + cold == static_cast<uint32_t>(pages_.size()));
+    }
+
+    DynamicKvDemotionConfig cfg_;
+    Rx7800XtVramCeiling     ceiling_;
+    std::vector<DynamicKvPageState> pages_;
+    uint64_t                step_ = 0;
+};
+
 }  // namespace strata::core

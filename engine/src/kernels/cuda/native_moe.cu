@@ -62,6 +62,19 @@ constexpr int kMoeVec4MinBlocks = 2;
 #endif
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 
+__device__ __forceinline__ void moe_sync_lds() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 inline bool decoupled_skip_zero_enabled() {
     const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
     return v != nullptr && std::atoi(v) > 0;
@@ -182,29 +195,36 @@ combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restric
     __shared__ int hit_mask;
     static_assert(sizeof(hit_mask) <= kGfx1101MaxLdsBytes,
                   "combine_k10_vec4_hits LDS exceeds gfx1101 65536 B/CU budget");
-    if (threadIdx.x == 0) hit_mask = 0;
-    __syncthreads();
     const int nh = *count;
+    int mask = 0;
+    if (nh > 0) {
+        if (threadIdx.x == 0) hit_mask = 0;
+        moe_sync_lds();
 #if defined(__HIP_PLATFORM_AMD__)
-    int local_mask = 0;
-    for (int h = threadIdx.x; h < nh; h += blockDim.x) {
-        const int r = dst[h];
-        if (r / KU == (int) tk) local_mask |= (1 << (r % KU));
-    }
-    local_mask |= __builtin_amdgcn_permlanex16(local_mask, local_mask, 0x76543210u, 0xfedcba98u, false, false);
-    local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x168, 0xF, 0xF, false);
-    local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x164, 0xF, 0xF, false);
-    local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x162, 0xF, 0xF, false);
-    local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x161, 0xF, 0xF, false);
-    if ((threadIdx.x & 31) == 0 && local_mask != 0) atomicOr(&hit_mask, local_mask);
+        int local_mask = 0;
+        for (int h = threadIdx.x; h < nh; h += blockDim.x) {
+            const int r = dst[h];
+            if (r >= 0 && (static_cast<unsigned>(r) / static_cast<unsigned>(KU)) == static_cast<unsigned>(tk)) {
+                local_mask |= (1 << (static_cast<unsigned>(r) % static_cast<unsigned>(KU)));
+            }
+        }
+        local_mask |= __builtin_amdgcn_permlanex16(local_mask, local_mask, 0x76543210u, 0xfedcba98u, false, false);
+        local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x168, 0xF, 0xF, false);
+        local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x164, 0xF, 0xF, false);
+        local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x162, 0xF, 0xF, false);
+        local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x161, 0xF, 0xF, false);
+        if ((threadIdx.x & 31) == 0 && local_mask != 0) atomicOr(&hit_mask, local_mask);
 #else
-    for (int h = threadIdx.x; h < nh; h += blockDim.x) {
-        const int r = dst[h];
-        if (r / KU == (int) tk) atomicOr(&hit_mask, 1 << (r % KU));
-    }
+        for (int h = threadIdx.x; h < nh; h += blockDim.x) {
+            const int r = dst[h];
+            if (r >= 0 && (static_cast<unsigned>(r) / static_cast<unsigned>(KU)) == static_cast<unsigned>(tk)) {
+                atomicOr(&hit_mask, 1 << (static_cast<unsigned>(r) % static_cast<unsigned>(KU)));
+            }
+        }
 #endif
-    __syncthreads();
-    const int mask = hit_mask;
+        moe_sync_lds();
+        mask = hit_mask;
+    }
     parts4 += tk * KU * n4;
     hits4 += tk * KU * n4;
     weights += tk * KU;

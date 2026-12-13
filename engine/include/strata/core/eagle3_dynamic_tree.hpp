@@ -28,11 +28,49 @@ inline bool eagle3_dynamic_tree_enabled() noexcept {
     return env_flag_enabled(kEnvEagle3DynamicTree);
 }
 
+#ifndef STRATA_CORE_SWIFT_TREE_ENV_DEFINED
+#define STRATA_CORE_SWIFT_TREE_ENV_DEFINED
+inline constexpr const char* kEnvSwiftTreeSpec = "STRATA_SWIFT_TREE_SPEC";
+inline constexpr const char* kEnvSwiftTreeMaxNodes = "STRATA_SWIFT_TREE_MAX_NODES";
+inline constexpr std::size_t kSwiftTreeHardMaxNodes = 64u;
+inline constexpr std::size_t kSwiftTreeDefaultMaxNodes = 16u;
+inline constexpr std::uint64_t kSwiftRx7800XtDisplayCapBytes = 15360ULL << 20;
+inline constexpr std::uint64_t kSwiftRx7800XtMallCapBytes = 52ULL << 20;
+
+// Dynamic runtime env toggle for Swift bounded-cost tree speculative verification.
+// Strict exact "1" enables; NEVER static-const cached.
+inline bool swift_tree_spec_enabled() noexcept {
+    return env_flag_enabled(kEnvSwiftTreeSpec);
+}
+
+// Dynamic max-nodes cap from STRATA_SWIFT_TREE_MAX_NODES (NEVER cached).
+inline std::size_t swift_tree_max_nodes(std::size_t fallback = kSwiftTreeDefaultMaxNodes) noexcept {
+    const std::size_t clamped_fb = std::clamp<std::size_t>(fallback, 1u, kSwiftTreeHardMaxNodes);
+    const int parsed = env_int(kEnvSwiftTreeMaxNodes, -1);
+    if (parsed <= 0) return clamped_fb;
+    return std::clamp<std::size_t>(static_cast<std::size_t>(parsed), 1u, kSwiftTreeHardMaxNodes);
+}
+#endif
+
 struct Eagle3TreeConfig {
     std::size_t max_depth = kEagle3DefaultMaxDepth;
     std::size_t max_nodes = kEagle3DefaultMaxNodes;
     std::size_t top_b_per_level = kEagle3DefaultTopBPerLevel;
     float min_cum_prob = kEagle3DefaultMinCumProb;
+
+    static Eagle3TreeConfig from_swift_env(Eagle3TreeConfig base) noexcept {
+        if (swift_tree_spec_enabled()) {
+            const std::size_t cap = swift_tree_max_nodes(base.max_nodes);
+            base.max_nodes = std::min(base.max_nodes, cap);
+            if (base.max_nodes == 0u) base.max_nodes = 1u;
+        }
+        if (base.max_nodes > kEagle3MaxTreeNodes) base.max_nodes = kEagle3MaxTreeNodes;
+        return base;
+    }
+
+    static Eagle3TreeConfig from_swift_env() noexcept {
+        return from_swift_env(Eagle3TreeConfig{});
+    }
 };
 
 struct DraftCandidate {
@@ -83,6 +121,29 @@ struct TreeAttentionTopology {
             return false;
         }
         return ((ancestor_mask[query_node] >> key_node) & 1ULL) != 0ULL;
+    }
+
+    std::uint64_t children_bitmask(std::size_t node_idx) const noexcept {
+        if (node_idx >= children.size()) return 0ULL;
+        std::uint64_t m = 0ULL;
+        for (const std::int32_t c : children[node_idx]) {
+            if (c > 0 && static_cast<std::size_t>(c) < kEagle3MaxTreeNodes) {
+                m |= (1ULL << static_cast<std::size_t>(c));
+            }
+        }
+        return m;
+    }
+
+    // Export 64-bit ancestor masks split into low/high 32-bit halves for gfx1101 Wave32 kernels.
+    void build_wave32_split_masks(std::vector<std::uint32_t>& lo,
+                                  std::vector<std::uint32_t>& hi) const {
+        const std::size_t n = ancestor_mask.size();
+        lo.resize(n);
+        hi.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            lo[i] = static_cast<std::uint32_t>(ancestor_mask[i] & 0xFFFFFFFFULL);
+            hi[i] = static_cast<std::uint32_t>(ancestor_mask[i] >> 32u);
+        }
     }
 
     std::vector<std::uint8_t> build_dense_mask() const {
@@ -255,16 +316,19 @@ public:
 
             if (level_candidates.empty()) break;
 
-            std::sort(level_candidates.begin(), level_candidates.end(),
-                      [](const DraftTreeNode& a, const DraftTreeNode& b) {
-                          if (a.cum_log_prob != b.cum_log_prob) return a.cum_log_prob > b.cum_log_prob;
-                          if (a.parent_idx != b.parent_idx) return a.parent_idx < b.parent_idx;
-                          return a.token_id < b.token_id;
-                      });
-
+            auto level_cmp = [](const DraftTreeNode& a, const DraftTreeNode& b) noexcept {
+                if (a.cum_log_prob != b.cum_log_prob) return a.cum_log_prob > b.cum_log_prob;
+                if (a.parent_idx != b.parent_idx) return a.parent_idx < b.parent_idx;
+                return a.token_id < b.token_id;
+            };
             if (level_candidates.size() > effective_top_b) {
+                std::partial_sort(level_candidates.begin(),
+                                  level_candidates.begin() + static_cast<std::ptrdiff_t>(effective_top_b),
+                                  level_candidates.end(), level_cmp);
                 result.stats.pruned_level_beam += (level_candidates.size() - effective_top_b);
                 level_candidates.resize(effective_top_b);
+            } else {
+                std::sort(level_candidates.begin(), level_candidates.end(), level_cmp);
             }
 
             std::vector<std::int32_t> next_frontier;
@@ -288,16 +352,19 @@ public:
         std::vector<std::size_t> non_root_indices(all_nodes.size() - 1u);
         for (std::size_t i = 1u; i < all_nodes.size(); ++i) non_root_indices[i - 1u] = i;
 
-        std::sort(non_root_indices.begin(), non_root_indices.end(),
-                  [&all_nodes](std::size_t a, std::size_t b) {
-                      const DraftTreeNode& na = all_nodes[a];
-                      const DraftTreeNode& nb = all_nodes[b];
-                      if (na.cum_log_prob != nb.cum_log_prob) return na.cum_log_prob > nb.cum_log_prob;
-                      if (na.depth != nb.depth) return na.depth < nb.depth;
-                      if (na.parent_idx != nb.parent_idx) return na.parent_idx < nb.parent_idx;
-                      return na.token_id < nb.token_id;
-                  });
-        non_root_indices.resize(config_.max_nodes - 1u);
+        const std::size_t keep_non_root = config_.max_nodes - 1u;
+        auto budget_cmp = [&all_nodes](std::size_t a, std::size_t b) noexcept {
+            const DraftTreeNode& na = all_nodes[a];
+            const DraftTreeNode& nb = all_nodes[b];
+            if (na.cum_log_prob != nb.cum_log_prob) return na.cum_log_prob > nb.cum_log_prob;
+            if (na.depth != nb.depth) return na.depth < nb.depth;
+            if (na.parent_idx != nb.parent_idx) return na.parent_idx < nb.parent_idx;
+            return na.token_id < nb.token_id;
+        };
+        std::partial_sort(non_root_indices.begin(),
+                          non_root_indices.begin() + static_cast<std::ptrdiff_t>(keep_non_root),
+                          non_root_indices.end(), budget_cmp);
+        non_root_indices.resize(keep_non_root);
 
         std::vector<std::size_t> kept_indices;
         kept_indices.reserve(config_.max_nodes);
@@ -437,30 +504,30 @@ inline TreeVerifyResult verify_tree_lossless(
 
     std::size_t curr = 0;
     result.accepted_node_indices.push_back(0);
-    std::vector<double> p_norm;
     std::vector<double> residual;
+    std::vector<std::pair<std::size_t, double>> saved_deltas;
 
     for (std::size_t guard = 0; curr < n && curr < target_probs.size() && guard <= n; ++guard) {
         const std::vector<float>& raw_p = target_probs[curr];
         const std::size_t vocab_size = raw_p.size();
         if (vocab_size == 0) break;
 
-        p_norm.assign(vocab_size, 0.0);
+        residual.assign(vocab_size, 0.0);
         double p_sum = 0.0;
         for (std::size_t v = 0; v < vocab_size; ++v) {
             if (std::isfinite(raw_p[v]) && raw_p[v] > 0.0f) {
-                p_norm[v] = static_cast<double>(raw_p[v]);
-                p_sum += p_norm[v];
+                residual[v] = static_cast<double>(raw_p[v]);
+                p_sum += residual[v];
             }
         }
         if (!(p_sum > 0.0) || !std::isfinite(p_sum)) {
-            std::fill(p_norm.begin(), p_norm.end(), 1.0 / static_cast<double>(vocab_size));
+            std::fill(residual.begin(), residual.end(), 1.0 / static_cast<double>(vocab_size));
         } else {
             const double inv_sum = 1.0 / p_sum;
-            for (double& p : p_norm) p *= inv_sum;
+            for (double& p : residual) p *= inv_sum;
         }
 
-        residual = p_norm;
+        saved_deltas.clear();
         std::vector<std::pair<std::int32_t, double>> child_alphas;
         child_alphas.reserve(topology.children[curr].size());
         double total_alpha = 0.0;
@@ -475,9 +542,11 @@ inline TreeVerifyResult verify_tree_lossless(
             const double q_k = std::isfinite(child_node.token_log_prob)
                                    ? std::exp(static_cast<double>(std::min(child_node.token_log_prob, 0.0f)))
                                    : 0.0;
-            const double alpha_k = std::min(residual[tok], q_k);
+            const double prev_p = residual[tok];
+            const double alpha_k = std::min(prev_p, q_k);
             if (alpha_k > 0.0) {
-                residual[tok] = std::max(0.0, residual[tok] - alpha_k);
+                saved_deltas.emplace_back(tok, prev_p);
+                residual[tok] = std::max(0.0, prev_p - alpha_k);
                 total_alpha += alpha_k;
                 child_alphas.emplace_back(child_idx, alpha_k);
             }
@@ -504,7 +573,13 @@ inline TreeVerifyResult verify_tree_lossless(
         double res_sum = 0.0;
         for (const double r : residual) res_sum += r;
         const bool use_res = (res_sum > 0.0 && std::isfinite(res_sum));
-        const std::vector<double>& dist = use_res ? residual : p_norm;
+        if (!use_res) {
+            // Restore original p_norm in reverse order (exact fallback without full-vocab copy)
+            for (auto it = saved_deltas.rbegin(); it != saved_deltas.rend(); ++it) {
+                residual[it->first] = it->second;
+            }
+        }
+        const std::vector<double>& dist = residual;
         const double u_res = rng.next_uniform01() * (use_res ? res_sum : 1.0);
         double cdf = 0.0;
         std::int32_t sampled_tok = static_cast<std::int32_t>(vocab_size - 1u);

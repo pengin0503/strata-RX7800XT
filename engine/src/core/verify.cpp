@@ -309,6 +309,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
         return std::chrono::seconds(s > 0 ? s : kDefSec);
     }();
+    const bool strict_fence = [] {
+        const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    // G == 1 (all standard decode windows T <= 8): plan pointers and env state are invariant across layers.
+    if (G == 1) set_plan_slot(0);
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t step_idx = k / G;
         int64_t l = lb_ + step_idx;
@@ -381,7 +387,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
              ((size_t) l < adapt_gate_->peer_has.size() && adapt_gate_->peer_has[(size_t) l] != 0)) &&
             !adapt_gate_wait((int32_t) l, err)) return false;
         cur_layer_ = want - 1;
-        set_plan_slot(grp);
+        if (G > 1) set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
@@ -393,8 +399,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (g_trace) trace_ev((h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ == want) ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
                               (int64_t) ms_since(b));   // aux: ms the CPU experts took
         progress_tick();
+#if defined(__x86_64__) || defined(_M_X64)
+        // x86-64 TSO: release compiler barrier + sfence flushes WC/PCIe writes without a redundant mfence/lock.
+        if (strict_fence) std::atomic_thread_fence(std::memory_order_seq_cst);
+        else std::atomic_thread_fence(std::memory_order_release);
+        strata_store_fence();
+#else
+        (void) strict_fence;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
+#endif
         if (h_bal_ != nullptr) {   // set_pcie_balance: the step's plan, its CPU and its PCIe experts
             const size_t bi = (size_t) ((k / G) * 2 + grp);
             if (bi < bal_ok_.size() && bi < bal_nc_.size() && bi < bal_np_.size()) {

@@ -1,7 +1,8 @@
 #pragma once
-// PLE-MALL-Prefetch: Per-Layer Embedding (PLE Q5_1) + MoE Expert Joint Infinity Cache (MALL)
+// PLE-MALL-Prefetch: Per-Layer Embedding (PLE Q5_1/Q8_0) + MoE Expert Joint Infinity Cache (MALL)
 // Pinning & Asynchronous Overlap Prefetch Planner (RX 7800 XT gfx1101 / RTX 3060 sm_86).
-// Hard invariants: strictly 0-SSD PASS, dynamic default-OFF STRATA_PLE_MALL_PREFETCH.
+// Hard invariants: strictly 0-SSD PASS, <= 52 MiB MALL cap, dynamic default-OFF STRATA_PLE_MALL_PREFETCH
+// & STRATA_PLE_PREDICTIVE_PREFETCH.
 
 #include "sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
@@ -18,6 +19,9 @@
 namespace strata::core {
 
 inline constexpr const char* kEnvPleMallPrefetch = "STRATA_PLE_MALL_PREFETCH";
+inline constexpr const char* kEnvPleMallPredictivePrefetch = "STRATA_PLE_PREDICTIVE_PREFETCH";
+inline constexpr const char* kEnvPleMallQueueDepth = "STRATA_PLE_QUEUE_DEPTH";
+inline constexpr const char* kEnvPleMallRamCacheMib = "STRATA_PLE_RAM_CACHE_MIB";
 
 inline constexpr std::uint64_t kPleMallRx7800XtTotalBytes = sota_common::kRx7800XtMallBytes;
 inline constexpr std::uint64_t kPleMallRx7800XtSafePinBytes = sota_common::kRx7800XtMallSafePinBytes;
@@ -31,9 +35,36 @@ inline constexpr double kPleMallDefaultAsyncLaunchUs = 2.5;
 
 inline constexpr std::uint32_t kPleQ51BlockElems = 32u;
 inline constexpr std::uint32_t kPleQ51BlockBytes = 24u;
+inline constexpr std::uint32_t kPleMallDefaultQueueDepth = 32u;
+inline constexpr std::uint32_t kPleMallMaxQueueDepth = 256u;
+inline constexpr std::uint64_t kPleMallDefaultRamCacheMib = 512ULL;
+inline constexpr std::uint64_t kPleMallMaxRamCacheMib = 8192ULL;
 
 inline bool ple_mall_prefetch_enabled() noexcept {
     return env_flag_enabled(kEnvPleMallPrefetch);
+}
+
+inline bool ple_mall_predictive_prefetch_enabled() noexcept {
+    return env_flag_enabled(kEnvPleMallPredictivePrefetch);
+}
+
+inline std::uint32_t ple_mall_queue_depth(std::uint32_t default_depth = kPleMallDefaultQueueDepth,
+                                          std::uint32_t max_depth = kPleMallMaxQueueDepth) noexcept {
+    const std::uint32_t cap = max_depth == 0u ? 1u : max_depth;
+    const std::uint32_t fallback = std::clamp(default_depth == 0u ? 1u : default_depth, 1u, cap);
+    const int parsed = env_int(kEnvPleMallQueueDepth, -1);
+    if (parsed <= 0) return fallback;
+    const std::uint32_t u = static_cast<std::uint32_t>(parsed);
+    return std::min(u, cap);
+}
+
+inline std::uint64_t ple_mall_ram_cache_mib(std::uint64_t default_mib = kPleMallDefaultRamCacheMib,
+                                            std::uint64_t max_mib = kPleMallMaxRamCacheMib) noexcept {
+    const std::uint64_t fallback = std::min(default_mib, max_mib);
+    const int parsed = env_int(kEnvPleMallRamCacheMib, -1);
+    if (parsed < 0) return fallback;
+    if (parsed == 0) return 0ULL;
+    return std::min<std::uint64_t>(static_cast<std::uint64_t>(parsed), max_mib);
 }
 
 enum class PleMallTargetArch : std::uint8_t {
@@ -147,6 +178,10 @@ struct PleMallLayerRequest {
     std::vector<PredictedMoeExpert> layer_l1_experts;
     double layer_l_compute_us = 0.0;
     bool request_ssd_offload = false;
+    // Roadmap #13: optional MTP draft tokens & RAM-first cache hit accounting (default-empty/zero).
+    std::vector<std::uint32_t> mtp_draft_tokens;
+    std::uint64_t ram_cache_hit_tokens = 0u;
+    std::uint32_t direct_io_queue_depth = 0u;
 };
 
 struct PleMallJointPlan {
@@ -187,6 +222,16 @@ struct PleMallJointPlan {
     double exposed_ple_stall_us = 0.0;
     double prefetch_hidden_ratio = 1.0;
     double prefetch_issue_offset_us = 0.0;
+
+    // Roadmap #13: MTP draft predictive prefetch & RAM-first cache coordination.
+    bool predictive_prefetch_env_enabled = false;
+    std::uint32_t effective_queue_depth = 0u;
+    std::uint64_t effective_ram_cache_mib = 0u;
+    PleTokenDedupResult mtp_draft_dedup;
+    std::uint64_t pinned_mtp_draft_ple_bytes = 0u;
+    std::uint64_t spilled_mtp_draft_ple_bytes = 0u;
+    std::uint64_t ram_cache_ple_hit_tokens = 0u;
+    std::uint64_t direct_io_ple_miss_tokens = 0u;
 };
 
 class PleMallJointPrefetchPlanner {
@@ -224,6 +269,11 @@ public:
     PleMallJointPlan plan(const PleMallLayerRequest& req) const {
         PleMallJointPlan out;
         out.env_enabled = ple_mall_prefetch_enabled();
+        out.predictive_prefetch_env_enabled = ple_mall_predictive_prefetch_enabled();
+        out.effective_queue_depth = (req.direct_io_queue_depth > 0u)
+                                        ? std::min<std::uint32_t>(req.direct_io_queue_depth, kPleMallMaxQueueDepth)
+                                        : ple_mall_queue_depth();
+        out.effective_ram_cache_mib = ple_mall_ram_cache_mib();
         out.arch = config_.arch;
         out.layer_index = req.layer_index;
         out.safe_pin_budget_bytes = config_.safe_pin_budget_bytes;
@@ -246,6 +296,44 @@ public:
         out.layer_l1_dedup = req.layer_l1_prefetch_tokens.empty()
                                  ? out.layer_l_dedup
                                  : deduplicate_tree_tokens(req.layer_l1_prefetch_tokens, req.ple_row_bytes);
+
+        // Deduplicate MTP draft tokens against already-covered layer_l / layer_l1 tokens and bound by queue depth.
+        if (!req.mtp_draft_tokens.empty()) {
+            std::unordered_set<std::uint32_t> covered;
+            covered.reserve(out.layer_l_dedup.unique_token_ids.size() + out.layer_l1_dedup.unique_token_ids.size() +
+                            req.mtp_draft_tokens.size());
+            for (std::uint32_t tok : out.layer_l_dedup.unique_token_ids) covered.insert(tok);
+            for (std::uint32_t tok : out.layer_l1_dedup.unique_token_ids) covered.insert(tok);
+
+            out.mtp_draft_dedup.raw_token_count = static_cast<std::uint64_t>(req.mtp_draft_tokens.size());
+            out.mtp_draft_dedup.unique_token_ids.reserve(
+                std::min<std::size_t>(req.mtp_draft_tokens.size(), static_cast<std::size_t>(out.effective_queue_depth)));
+            for (std::uint32_t tok : req.mtp_draft_tokens) {
+                if (out.mtp_draft_dedup.unique_token_ids.size() >= static_cast<std::size_t>(out.effective_queue_depth)) {
+                    break;
+                }
+                if (covered.insert(tok).second) {
+                    out.mtp_draft_dedup.unique_token_ids.push_back(tok);
+                }
+            }
+            out.mtp_draft_dedup.unique_token_count =
+                static_cast<std::uint64_t>(out.mtp_draft_dedup.unique_token_ids.size());
+            out.mtp_draft_dedup.duplicate_token_count =
+                out.mtp_draft_dedup.raw_token_count - out.mtp_draft_dedup.unique_token_count;
+            out.mtp_draft_dedup.raw_ple_bytes = ple_mall_sat_mul(out.mtp_draft_dedup.raw_token_count, req.ple_row_bytes);
+            out.mtp_draft_dedup.dedup_ple_bytes =
+                ple_mall_sat_mul(out.mtp_draft_dedup.unique_token_count, req.ple_row_bytes);
+            out.mtp_draft_dedup.saved_ple_bytes =
+                ple_mall_sat_mul(out.mtp_draft_dedup.duplicate_token_count, req.ple_row_bytes);
+            out.mtp_draft_dedup.dedup_savings_ratio = ple_mall_clamp01(
+                static_cast<double>(out.mtp_draft_dedup.duplicate_token_count) /
+                static_cast<double>(out.mtp_draft_dedup.raw_token_count));
+        }
+
+        const std::uint64_t total_unique_ple_tokens = ple_mall_sat_add(
+            out.layer_l1_dedup.unique_token_count, out.mtp_draft_dedup.unique_token_count);
+        out.ram_cache_ple_hit_tokens = std::min(req.ram_cache_hit_tokens, total_unique_ple_tokens);
+        out.direct_io_ple_miss_tokens = total_unique_ple_tokens - out.ram_cache_ple_hit_tokens;
 
         if (req.ple_row_bytes == 0u && req.layer_l1_experts.empty()) {
             out.inputs_sanitized = sanitized;
@@ -282,9 +370,15 @@ public:
         if (config_.stage_next_layer_ple_in_cache) {
             allocate_ple_slice(out.layer_l1_dedup.dedup_ple_bytes, req.ple_row_bytes,
                                out.pinned_layer_l1_ple_bytes, out.spilled_layer_l1_ple_bytes);
+            if (out.mtp_draft_dedup.dedup_ple_bytes > 0u) {
+                allocate_ple_slice(out.mtp_draft_dedup.dedup_ple_bytes, req.ple_row_bytes,
+                                   out.pinned_mtp_draft_ple_bytes, out.spilled_mtp_draft_ple_bytes);
+            }
         } else {
             out.pinned_layer_l1_ple_bytes = 0u;
             out.spilled_layer_l1_ple_bytes = out.layer_l1_dedup.dedup_ple_bytes;
+            out.pinned_mtp_draft_ple_bytes = 0u;
+            out.spilled_mtp_draft_ple_bytes = out.mtp_draft_dedup.dedup_ple_bytes;
         }
 
         struct RankedExpert {
@@ -325,11 +419,15 @@ public:
         }
 
         out.total_pinned_bytes = ple_mall_sat_add(
-            ple_mall_sat_add(out.pinned_layer_l_ple_bytes, out.pinned_layer_l1_ple_bytes),
+            ple_mall_sat_add(
+                ple_mall_sat_add(out.pinned_layer_l_ple_bytes, out.pinned_layer_l1_ple_bytes),
+                out.pinned_mtp_draft_ple_bytes),
             out.pinned_layer_l1_moe_bytes);
         out.remaining_cache_bytes = budget_left;
         out.total_ram_spill_bytes = ple_mall_sat_add(
-            ple_mall_sat_add(out.spilled_layer_l_ple_bytes, out.spilled_layer_l1_ple_bytes),
+            ple_mall_sat_add(
+                ple_mall_sat_add(out.spilled_layer_l_ple_bytes, out.spilled_layer_l1_ple_bytes),
+                out.spilled_mtp_draft_ple_bytes),
             out.spilled_layer_l1_moe_bytes);
         out.fits_cache_budget = (out.total_pinned_bytes <= out.safe_pin_budget_bytes);
 
@@ -338,7 +436,8 @@ public:
                 static_cast<double>(out.total_pinned_bytes) / static_cast<double>(out.safe_pin_budget_bytes));
         }
 
-        const std::uint64_t prefetch_bytes = out.layer_l1_dedup.dedup_ple_bytes;
+        const std::uint64_t prefetch_bytes = ple_mall_sat_add(
+            out.layer_l1_dedup.dedup_ple_bytes, out.mtp_draft_dedup.dedup_ple_bytes);
         if (prefetch_bytes > 0u) {
             out.async_ple_prefetch_scheduled = true;
             const double bytes_per_us = config_.pcie_effective_gbps * 1000.0;

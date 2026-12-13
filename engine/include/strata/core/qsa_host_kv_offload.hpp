@@ -102,9 +102,21 @@ inline bool qsa_host_kv_offload_env_enabled(const char* env_override = nullptr) 
     if (env_override != nullptr) {
         return strata::common::is_exact_one(env_override);
     }
-    static const bool on = strata::common::is_exact_one(
+    return strata::common::is_exact_one(
         strata::common::default_env_lookup("STRATA_QSA_HOST_KV_OFFLOAD"));
-    return on;
+}
+
+/// Dynamic runtime toggle for attention-score-driven dynamic KV hot/cold demotion (never cached).
+inline bool qsa_host_kv_dynamic_demotion_enabled(const char* env_override = nullptr) noexcept {
+    if (env_override != nullptr) {
+        return strata::common::is_exact_one(env_override);
+    }
+    if (strata::common::is_exact_one(strata::common::default_env_lookup("STRATA_KV_FP8")) ||
+        strata::common::is_exact_one(strata::common::default_env_lookup("STRATA_HC_Q8"))) {
+        return false;
+    }
+    return strata::common::is_exact_one(
+        strata::common::default_env_lookup("STRATA_KV_DYNAMIC_DEMOTION"));
 }
 
 /// Runtime configuration for QSA Host-RAM KV offload.
@@ -576,6 +588,68 @@ inline QsaHostKvSafetyVerdict verify_qsa_host_kv_zero_ssd_safety(
     v.vram_scratch_mib = scratch.total_mib;
     v.vram_saved_gib = static_cast<double>(v.vram_saved_bytes) / static_cast<double>(kQsaHostKvGiB);
     return v;
+}
+
+
+// ============================================================================
+// 5. Dynamic Hot/Cold VRAM <-> Host-RAM Split Planner (15360 MiB & <=52 MiB MALL)
+// ============================================================================
+
+struct QsaDynamicHotColdBudget {
+    uint64_t total_blocks = 0;
+    uint64_t pinned_hot_blocks = 0;      ///< Sink + needle + local-window blocks pinned in VRAM
+    uint64_t dynamic_hot_blocks = 0;     ///< Attention-score-promoted hot blocks in VRAM
+    uint64_t cold_host_ram_blocks = 0;   ///< Demoted cold blocks in Host RAM (0-SSD)
+    uint64_t hot_vram_bytes = 0;
+    uint64_t cold_host_ram_bytes = 0;
+    uint64_t mall_pinned_bytes = 0;
+    bool within_display_cap = true;      ///< hot_vram_bytes + base_vram_bytes <= 15360 MiB
+    bool within_mall_pin_cap = true;     ///< mall_pinned_bytes <= 52 MiB
+    bool zero_leak_accounting = true;    ///< pinned_hot + dynamic_hot + cold_host_ram == total_blocks
+};
+
+inline QsaDynamicHotColdBudget plan_qsa_dynamic_hot_cold_split(
+        uint64_t total_blocks,
+        uint64_t sink_blocks,
+        uint64_t needle_blocks,
+        uint64_t local_window_blocks,
+        uint64_t bytes_per_block,
+        uint64_t hot_vram_budget_bytes,
+        uint64_t mall_pin_cap_bytes = 52ULL * kQsaHostKvMiB) noexcept {
+    QsaDynamicHotColdBudget out;
+    out.total_blocks = total_blocks;
+    if (total_blocks == 0ULL || bytes_per_block == 0ULL) return out;
+
+    // RX 7800 XT display cap hard ceiling: 15360 MiB.
+    constexpr uint64_t kRx7800XtDisplayCapBytes = 15360ULL * kQsaHostKvMiB;
+    const uint64_t capped_vram_budget = (std::min)(hot_vram_budget_bytes, kRx7800XtDisplayCapBytes);
+    const uint64_t max_hot_blocks = capped_vram_budget / bytes_per_block;
+
+    const uint64_t desired_pinned = qsa_sat_add_u64(
+        qsa_sat_add_u64(sink_blocks, needle_blocks), local_window_blocks);
+    const uint64_t clamped_pinned = (std::min)(desired_pinned, total_blocks);
+    out.pinned_hot_blocks = (std::min)(clamped_pinned, max_hot_blocks);
+
+    const uint64_t remaining_hot_cap = (max_hot_blocks > out.pinned_hot_blocks)
+                                           ? (max_hot_blocks - out.pinned_hot_blocks)
+                                           : 0ULL;
+    const uint64_t unpinned_total = total_blocks - out.pinned_hot_blocks;
+    out.dynamic_hot_blocks = (std::min)(remaining_hot_cap, unpinned_total);
+    out.cold_host_ram_blocks = total_blocks - out.pinned_hot_blocks - out.dynamic_hot_blocks;
+
+    const uint64_t total_hot = out.pinned_hot_blocks + out.dynamic_hot_blocks;
+    out.hot_vram_bytes = qsa_sat_mul_u64(total_hot, bytes_per_block);
+    out.cold_host_ram_bytes = qsa_sat_mul_u64(out.cold_host_ram_blocks, bytes_per_block);
+
+    const uint64_t mall_max_blocks = mall_pin_cap_bytes / bytes_per_block;
+    const uint64_t mall_blocks = (std::min)(out.pinned_hot_blocks, mall_max_blocks);
+    out.mall_pinned_bytes = qsa_sat_mul_u64(mall_blocks, bytes_per_block);
+
+    out.within_display_cap = (out.hot_vram_bytes <= kRx7800XtDisplayCapBytes);
+    out.within_mall_pin_cap = (out.mall_pinned_bytes <= mall_pin_cap_bytes);
+    out.zero_leak_accounting =
+        (out.pinned_hot_blocks + out.dynamic_hot_blocks + out.cold_host_ram_blocks == total_blocks);
+    return out;
 }
 
 }  // namespace strata::core

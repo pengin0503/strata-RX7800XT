@@ -1,4 +1,8 @@
 #include "strata/core/ple_residency.hpp"
+#include "strata/core/ple_mall_joint_prefetch.hpp"
+#include <array>
+#include <cstring>
+#include <vector>
 
 #include <cstdio>
 #include <cstdlib>
@@ -212,6 +216,225 @@ int main() {
         check(verdict(60ull * GiB, 8 * GiB, head4, true) == ArenaRamVerdict::Load, "60 GiB limit, 8 GiB to keep: the arena");
         check(verdict(54ull * GiB, 8 * GiB, head4, true) == ArenaRamVerdict::FallBack, "54 GiB limit, 8 GiB to keep: the copy");
         check(verdict(std::numeric_limits<uint64_t>::max(), 0, head4, true) == ArenaRamVerdict::Load, "no limit: the arena");
+    }
+    // ========================================================================
+    // Roadmap #13: Dynamic getenv switches, RAM-first Q8_0 LRU-2 cache,
+    // bounded predictive MTP prefetch queue, zero-bounce direct-IO planner,
+    // and coordinated <= 52 MiB MALL joint prefetch.
+    // ========================================================================
+    {
+        auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v == nullptr) unsetenv(k);
+            else setenv(k, v, 1);
+#endif
+        };
+
+        // 1. Dynamic getenv switches (never static-const cached, never presence-only)
+        set_env(kEnvPlePredictivePrefetch, nullptr);
+        check(!ple_predictive_prefetch_enabled(), "STRATA_PLE_PREDICTIVE_PREFETCH default OFF");
+        set_env(kEnvPlePredictivePrefetch, "");
+        check(!ple_predictive_prefetch_enabled(), "empty string is OFF");
+        set_env(kEnvPlePredictivePrefetch, "0");
+        check(!ple_predictive_prefetch_enabled(), "0 is OFF");
+        set_env(kEnvPlePredictivePrefetch, "true");
+        check(!ple_predictive_prefetch_enabled(), "true is OFF (exact '1' only)");
+        set_env(kEnvPlePredictivePrefetch, "10");
+        check(!ple_predictive_prefetch_enabled(), "10 is OFF (exact '1' only)");
+        set_env(kEnvPlePredictivePrefetch, "1");
+        check(ple_predictive_prefetch_enabled(), "exact '1' turns ON");
+        set_env(kEnvPlePredictivePrefetch, "0");
+        check(!ple_predictive_prefetch_enabled(), "dynamically turns OFF again (not cached)");
+        set_env(kEnvPlePredictivePrefetch, "1");
+        check(ple_predictive_prefetch_enabled(), "dynamically turns ON again");
+
+        set_env(kEnvPleQueueDepth, nullptr);
+        check(ple_predictive_queue_depth() == kPleDefaultQueueDepth, "default queue depth 32");
+        set_env(kEnvPleQueueDepth, "0");
+        check(ple_predictive_queue_depth() == kPleDefaultQueueDepth, "0 falls back to default");
+        set_env(kEnvPleQueueDepth, "-4");
+        check(ple_predictive_queue_depth() == kPleDefaultQueueDepth, "negative falls back to default");
+        set_env(kEnvPleQueueDepth, "abc");
+        check(ple_predictive_queue_depth() == kPleDefaultQueueDepth, "malformed falls back to default");
+        set_env(kEnvPleQueueDepth, "48");
+        check(ple_predictive_queue_depth() == 48u, "valid queue depth 48");
+        set_env(kEnvPleQueueDepth, "9999");
+        check(ple_predictive_queue_depth() == kPleMaxQueueDepth, "clamped to max queue depth 256");
+
+        set_env(kEnvPleRamCacheMib, nullptr);
+        check(ple_ram_cache_mib() == kPleDefaultRamCacheMib, "default RAM cache 512 MiB");
+        set_env(kEnvPleRamCacheMib, "0");
+        check(ple_ram_cache_mib() == 0ull, "0 explicitly disables RAM cache");
+        check(ple_ram_cache_budget_bytes(32ull * GiB, 20ull * GiB, 4ull * GiB) == 0ull, "disabled budget is 0");
+        set_env(kEnvPleRamCacheMib, "-10");
+        check(ple_ram_cache_mib() == kPleDefaultRamCacheMib, "negative falls back to default");
+        set_env(kEnvPleRamCacheMib, "bad");
+        check(ple_ram_cache_mib() == kPleDefaultRamCacheMib, "malformed falls back to default");
+        set_env(kEnvPleRamCacheMib, "1024");
+        check(ple_ram_cache_mib() == 1024ull, "valid RAM cache 1024 MiB");
+        // Respects DDR5 headroom + expert arena so host never swaps (0-SSD PASS)
+        check(ple_ram_cache_budget_bytes(32ull * GiB, 20ull * GiB, 4ull * GiB) == 1024ull * kPleMiB,
+              "32 GiB RAM with 20 GiB arena + 4 GiB headroom fits 1024 MiB cache");
+        check(ple_ram_cache_budget_bytes(24ull * GiB + 256ull * kPleMiB, 20ull * GiB, 4ull * GiB) == 256ull * kPleMiB,
+              "tight DDR5 headroom clamps RAM cache to remaining 256 MiB");
+        check(ple_ram_cache_budget_bytes(24ull * GiB, 20ull * GiB, 4ull * GiB) == 0ull,
+              "zero spare DDR5 headroom yields 0 cache (no swap)");
+        set_env(kEnvPleRamCacheMib, "99999");
+        check(ple_ram_cache_mib() == kPleMaxRamCacheMib, "clamped to max 8192 MiB");
+
+        // 2. RAM-first hot-token PLE Q8_0 cache (exact KLD=0 parity + LRU-2 frequency-weighted admission)
+        {
+            // Capacity for 4 exact 170-byte Q8_0 head rows.
+            PleHotTokenCache cache(4ull * kPleQ8_0HeadRowBytes, kPleQ8_0HeadRowBytes);
+            auto make_q8_row = [](uint8_t tag) {
+                std::array<uint8_t, kPleQ8_0HeadRowBytes> row{};
+                for (size_t i = 0; i < row.size(); ++i) row[i] = static_cast<uint8_t>((tag * 31u + i * 7u) & 0xFFu);
+                return row;
+            };
+            const auto row_ja1 = make_q8_row(11);
+            const auto row_ja2 = make_q8_row(22);
+            const auto row_code = make_q8_row(33);
+            const auto row_punct = make_q8_row(44);
+            check(cache.admit(1001, row_ja1.data(), PleTokenClass::Japanese), "admit JA token 1");
+            check(cache.admit(1002, row_ja2.data(), PleTokenClass::Japanese), "admit JA token 2");
+            check(cache.admit(2001, row_code.data(), PleTokenClass::Code), "admit code token");
+            check(cache.admit(3001, row_punct.data(), PleTokenClass::Punctuation), "admit punct token");
+
+            // Exact bit-for-bit Q8_0 parity (KLD = 0)
+            std::array<uint8_t, kPleQ8_0HeadRowBytes> out{};
+            check(cache.lookup(1001, out.data()) && std::memcmp(out.data(), row_ja1.data(), out.size()) == 0,
+                  "JA token 1 exact Q8_0 parity");
+            check(cache.lookup(2001, out.data()) && std::memcmp(out.data(), row_code.data(), out.size()) == 0,
+                  "code token exact Q8_0 parity");
+            const uint8_t* view = nullptr;
+            check(cache.lookup_view(3001, view) && view != nullptr &&
+                      std::memcmp(view, row_punct.data(), row_punct.size()) == 0,
+                  "zero-copy lookup_view exact Q8_0 parity");
+
+            // Flood with cold one-hit-wonder Normal tokens: must be rejected so hot JA/code/punct stay resident
+            for (uint64_t cold = 9000; cold < 9020; ++cold) {
+                const auto cold_row = make_q8_row(static_cast<uint8_t>(cold & 0xFFu));
+                check(!cache.admit(cold, cold_row.data(), PleTokenClass::Normal),
+                      "cold one-hit-wonder rejected over hot JA/code/punct");
+            }
+            check(cache.contains(1001) && cache.contains(1002) && cache.contains(2001) && cache.contains(3001),
+                  "all hot JA/code/punct tokens survived cold scan");
+            const auto st = cache.stats();
+            check(st.rejected_cold == 20ull, "20 cold admissions rejected");
+            check(st.resident_bytes <= st.budget_bytes, "strict DDR5 budget cap");
+            check(st.resident_entries == 4u, "4 resident entries");
+
+            // A token seen repeatedly (LRU-2 warm) earns admission and evicts weakest resident entry
+            const auto warm_row = make_q8_row(77);
+            check(!cache.lookup(5555, out.data()), "first lookup miss records history");
+            check(!cache.lookup(5555, out.data()), "second lookup miss establishes LRU-2 recency");
+            check(cache.admit(5555, warm_row.data(), PleTokenClass::Japanese), "warm JA token admitted");
+            check(cache.lookup(5555, out.data()) && std::memcmp(out.data(), warm_row.data(), out.size()) == 0,
+                  "warm JA token exact Q8_0 parity after admission");
+            check(cache.stats().evictions == 1ull, "exactly 1 eviction");
+
+            // Zero-budget cache disables cleanly
+            PleHotTokenCache zero_cache(0, kPleQ8_0HeadRowBytes);
+            check(!zero_cache.admit(1, row_ja1.data()), "zero-budget cache rejects admit");
+            check(!zero_cache.lookup(1, out.data()), "zero-budget cache misses");
+            check(zero_cache.stats().max_entries == 0u && zero_cache.stats().resident_bytes == 0ull,
+                  "zero-budget stats clean");
+        }
+
+        // 3. Bounded-queue-depth predictive async direct-IO prefetch queue for MTP draft tokens
+        {
+            PleHotTokenCache cache(8ull * kPleQ8_0HeadRowBytes, kPleQ8_0HeadRowBytes);
+            std::array<uint8_t, kPleQ8_0HeadRowBytes> dummy{};
+            cache.admit(10, dummy.data(), PleTokenClass::Japanese);
+            cache.admit(20, dummy.data(), PleTokenClass::Code);
+
+            PlePredictivePrefetchQueue pq(4u);
+            const uint32_t draft_rows[] = {10u, 100u, 20u, 101u, 100u, 102u, 103u, 104u, 105u};
+            const size_t added = pq.enqueue_draft_rows(draft_rows, 9u, &cache);
+            check(added == 4u, "bounded queue admits at most max_depth=4 unique miss rows");
+            const auto qs1 = pq.stats();
+            check(qs1.cache_hit_skipped == 2ull, "skipped 2 RAM-cached rows (zero SSD IO)");
+            check(qs1.dedup_skipped == 1ull, "deduplicated duplicate row 100");
+            check(qs1.dropped_queue_full == 2ull, "dropped 2 rows past bounded queue depth");
+            check(qs1.current_depth == 4u && qs1.inflight_count == 0u, "queue depth 4, inflight 0");
+
+            std::vector<uint32_t> batch;
+            check(pq.pop_dispatch_batch(batch, 2u) == 2u && batch.size() == 2u && batch[0] == 100u && batch[1] == 101u,
+                  "dispatched first 2 rows in FIFO order");
+            check(pq.stats().current_depth == 2u && pq.stats().inflight_count == 2u, "2 queued + 2 inflight == cap 4");
+            // While 2 queued + 2 inflight == 4, new row must still be bounded
+            const uint32_t extra = 200u;
+            check(pq.enqueue_draft_rows(&extra, 1u, &cache) == 0u, "queue + inflight respects max_depth");
+            check(pq.mark_completed(100u), "complete inflight row 100");
+            check(!pq.mark_completed(999u), "unknown row completion returns false");
+            check(pq.enqueue_draft_rows(&extra, 1u, &cache) == 1u, "completing frees slot for row 200");
+        }
+
+        // 4. Zero-bounce page-alignment direct-IO span planner
+        {
+            const DirectIoSpanPlan aligned = plan_direct_io_span(8192ull, 16384ull, 0x100000u, 4096ull);
+            check(aligned.valid && aligned.zero_bounce_eligible && aligned.aligned_off == 8192ull &&
+                      aligned.aligned_len == 16384ull && aligned.head_pad == 0ull && aligned.tail_pad == 0ull,
+                  "4 KiB aligned offset/len/dst is zero-bounce eligible");
+
+            const DirectIoSpanPlan unaligned_dst = plan_direct_io_span(8192ull, 16384ull, 0x100080u, 4096ull);
+            check(unaligned_dst.valid && !unaligned_dst.zero_bounce_eligible && unaligned_dst.head_pad == 0ull,
+                  "unaligned dst requires bounce");
+
+            const DirectIoSpanPlan unaligned_off = plan_direct_io_span(4100ull, 500ull, 0x100000u, 4096ull);
+            check(unaligned_off.valid && !unaligned_off.zero_bounce_eligible &&
+                      unaligned_off.aligned_off == 4096ull && unaligned_off.aligned_len == 4096ull &&
+                      unaligned_off.head_pad == 4ull && unaligned_off.tail_pad == 3592ull,
+                  "unaligned offset computes exact aligned span & head/tail padding");
+
+            check(!plan_direct_io_span(0, 0, 0x1000u, 4096ull).valid, "zero length invalid");
+            check(!plan_direct_io_span(0, 4096ull, 0x1000u, 3000ull).valid, "non-pow2 align invalid");
+            check(!plan_direct_io_span(UINT64_MAX - 10ull, 100ull, 0x1000u, 4096ull).valid, "overflow invalid");
+        }
+
+        // 5. Coordinated <= 52 MiB MALL joint prefetch with MTP draft tokens + RAM cache hits
+        {
+            set_env(kEnvPlePredictivePrefetch, "1");
+            set_env(kEnvPleQueueDepth, "8");
+            set_env(kEnvPleRamCacheMib, "512");
+
+            PleMallJointPrefetchPlanner planner(PleMallPlannerConfig::for_rx7800xt());
+            PleMallLayerRequest req;
+            req.layer_index = 1u;
+            req.ple_row_bytes = ple_row_bytes_for_dim(2560u, PleQuantFormat::Q8_0);  // 80 blocks * 34 B = 2720 B
+            check(req.ple_row_bytes == kPleQ8_0TokenBytes, "Q8_0 16-head token row is 2720 B");
+            req.layer_l_tokens = {10u, 20u, 10u};
+            req.layer_l1_prefetch_tokens = {20u, 30u};
+            // MTP draft tokens: 10 & 20 already covered, 12 new unique tokens -> bounded to queue depth 8
+            req.mtp_draft_tokens = {10u, 20u, 101u, 102u, 103u, 104u, 105u, 106u, 107u, 108u, 109u, 110u};
+            req.ram_cache_hit_tokens = 6u;
+            req.layer_l1_experts = {
+                {1u, 16ull << 20, 0.95, true},
+                {2u, 16ull << 20, 0.90, false},
+                {3u, 16ull << 20, 0.85, false},
+                {4u, 16ull << 20, 0.80, false},  // 64 MiB > 52 MiB cap -> spills to DDR5, never SSD
+            };
+            req.layer_l_compute_us = 180.0;
+
+            const auto plan = planner.plan(req);
+            check(plan.predictive_prefetch_env_enabled, "plan reflects STRATA_PLE_PREDICTIVE_PREFETCH=1");
+            check(plan.effective_queue_depth == 8u, "plan reflects STRATA_PLE_QUEUE_DEPTH=8");
+            check(plan.effective_ram_cache_mib == 512ull, "plan reflects STRATA_PLE_RAM_CACHE_MIB=512");
+            check(plan.mtp_draft_dedup.unique_token_count == 8u, "MTP draft bounded to queue depth 8 & deduped");
+            check(plan.pinned_mtp_draft_ple_bytes == 8ull * kPleQ8_0TokenBytes, "MTP draft PLE pinned in MALL");
+            check(plan.ram_cache_ple_hit_tokens == 6u, "6 RAM cache hits accounted");
+            check(plan.direct_io_ple_miss_tokens == 4u, "10 total unique - 6 RAM hits = 4 direct-IO misses");
+            check(plan.fits_cache_budget && plan.total_pinned_bytes <= (52ull << 20), "strict <= 52 MiB MALL cap");
+            check(plan.zero_ssd_pass_verified && plan.ssd_io_bytes == 0ull, "strict 0-SSD PASS");
+            check(plan.effective_spill_tier == PleMallStorageTier::HostDdr5Pinned, "spills only to DDR5");
+        }
+
+        // Clean up env vars
+        set_env(kEnvPlePredictivePrefetch, nullptr);
+        set_env(kEnvPleQueueDepth, nullptr);
+        set_env(kEnvPleRamCacheMib, nullptr);
     }
     std::printf("ple_residency_test: %d checks passed\n", checks);
     return 0;

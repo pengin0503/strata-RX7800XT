@@ -20,6 +20,7 @@
 namespace strata::core {
 
 inline constexpr const char* kTurboQuantKvEnvVar = "STRATA_TURBOQUANT_KV";
+inline constexpr const char* kKvRotatedQ4EnvVar = "STRATA_KV_ROTATED_Q4";
 inline constexpr const char* kKvFp8EnvVar = "STRATA_KV_FP8";
 inline constexpr uint64_t kDefaultRademacherSeed = 0x545552424F515631ULL;
 inline constexpr float kZeroNormEpsilon = 1e-12f;
@@ -40,6 +41,11 @@ inline bool parse_env_flag_explicit_false(const char* raw) noexcept {
 
 inline bool turboquant_kv_enabled() noexcept {
   return sota_common::env_flag_enabled(kTurboQuantKvEnvVar);
+}
+
+inline bool kv_rotated_q4_enabled() noexcept {
+  return !sota_common::runtime_invariants_violated() &&
+         sota_common::env_flag_enabled(kKvRotatedQ4EnvVar);
 }
 
 inline bool kv_fp8_env_requested() noexcept {
@@ -136,19 +142,66 @@ inline bool fwht_inplace(float* x, int dim) noexcept {
   for (int i = 0; i < dim; ++i) {
     if (!std::isfinite(x[i])) return false;
   }
-  for (int len = 1; len < dim; len <<= 1) {
+  const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(dim));
+  if (dim == 2) {
+    const float u = x[0], v = x[1];
+    x[0] = (u + v) * inv_sqrt_dim;
+    x[1] = (u - v) * inv_sqrt_dim;
+    return std::isfinite(x[0]) && std::isfinite(x[1]);
+  }
+  // Fused radix-4 stages (len = 1 and len = 2) for head_dim = 64, 128, 256.
+  for (int i = 0; i < dim; i += 4) {
+    const float x0 = x[i + 0], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
+    const float a0 = x0 + x1, a1 = x0 - x1;
+    const float a2 = x2 + x3, a3 = x2 - x3;
+    x[i + 0] = a0 + a2;
+    x[i + 1] = a1 + a3;
+    x[i + 2] = a0 - a2;
+    x[i + 3] = a1 - a3;
+  }
+  for (int len = 4; len < dim; len <<= 1) {
     const int step = len << 1;
+    const bool is_last = (step == dim);
     for (int i = 0; i < dim; i += step) {
-      for (int j = 0; j < len; ++j) {
-        const float u = x[i + j], v = x[i + j + len];
-        x[i + j] = u + v;
-        x[i + j + len] = u - v;
+      float* a = x + i;
+      float* b = a + len;
+      if (is_last) {
+        for (int j = 0; j < len; j += 4) {
+          const float u0 = a[j + 0], v0 = b[j + 0];
+          const float u1 = a[j + 1], v1 = b[j + 1];
+          const float u2 = a[j + 2], v2 = b[j + 2];
+          const float u3 = a[j + 3], v3 = b[j + 3];
+          a[j + 0] = (u0 + v0) * inv_sqrt_dim;
+          b[j + 0] = (u0 - v0) * inv_sqrt_dim;
+          a[j + 1] = (u1 + v1) * inv_sqrt_dim;
+          b[j + 1] = (u1 - v1) * inv_sqrt_dim;
+          a[j + 2] = (u2 + v2) * inv_sqrt_dim;
+          b[j + 2] = (u2 - v2) * inv_sqrt_dim;
+          a[j + 3] = (u3 + v3) * inv_sqrt_dim;
+          b[j + 3] = (u3 - v3) * inv_sqrt_dim;
+        }
+      } else {
+        for (int j = 0; j < len; j += 4) {
+          const float u0 = a[j + 0], v0 = b[j + 0];
+          const float u1 = a[j + 1], v1 = b[j + 1];
+          const float u2 = a[j + 2], v2 = b[j + 2];
+          const float u3 = a[j + 3], v3 = b[j + 3];
+          a[j + 0] = u0 + v0;
+          b[j + 0] = u0 - v0;
+          a[j + 1] = u1 + v1;
+          b[j + 1] = u1 - v1;
+          a[j + 2] = u2 + v2;
+          b[j + 2] = u2 - v2;
+          a[j + 3] = u3 + v3;
+          b[j + 3] = u3 - v3;
+        }
       }
     }
   }
-  const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(dim));
+  if (dim == 4) {
+    for (int i = 0; i < 4; ++i) x[i] *= inv_sqrt_dim;
+  }
   for (int i = 0; i < dim; ++i) {
-    x[i] *= inv_sqrt_dim;
     if (!std::isfinite(x[i])) return false;
   }
   return true;
@@ -195,11 +248,18 @@ constexpr uint8_t quantize_scalar_lloyd_3bit(float z) noexcept {
 }
 
 constexpr uint8_t quantize_scalar_lloyd_4bit(float z) noexcept {
-  uint8_t idx = 0;
-  for (std::size_t i = 0; i < kLloydMax4BitThresholds.size() && z >= kLloydMax4BitThresholds[i]; ++i) {
-    idx = static_cast<uint8_t>(i + 1);
+  // Exact 4-step binary search over 15 monotonically increasing Lloyd-Max thresholds.
+  std::size_t lo = 0;
+  std::size_t hi = kLloydMax4BitThresholds.size();
+  while (lo < hi) {
+    const std::size_t mid = lo + ((hi - lo) >> 1u);
+    if (z >= kLloydMax4BitThresholds[mid]) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
   }
-  return idx;
+  return static_cast<uint8_t>(lo);
 }
 
 constexpr std::size_t packed_v_payload_bytes(int dim, int bits) noexcept {
@@ -560,5 +620,182 @@ struct TurboQuantTierPolicy {
     return stats;
   }
 };
+
+
+// ============================================================================
+// Rotated Q4 KV Quantization (STRATA_KV_ROTATED_Q4, head_dim = 64, 128, 256)
+// ============================================================================
+
+struct QuantizedKvRotatedQ4 {
+  int dim = 0;
+  int group_size = 32;
+  uint64_t seed = kDefaultRademacherSeed;
+  std::vector<float> group_scales_f32;
+  std::vector<uint16_t> group_scales_f16;
+  std::vector<uint8_t> packed;  // dim / 2 bytes (2x4-bit nibbles per byte)
+
+  std::size_t storage_bytes(bool use_fp16_scales = true) const noexcept {
+    return packed.size() +
+           (use_fp16_scales ? (group_scales_f16.size() * sizeof(uint16_t))
+                            : (group_scales_f32.size() * sizeof(float)));
+  }
+};
+
+struct RotatedQ4ErrorBounds {
+  double nmse = 0.0;
+  double cosine_similarity = 1.0;
+  double max_abs_error = 0.0;
+  double estimated_kld_upper_bound = 0.0;
+  bool within_kld_budget = true;  // KLD <= 0.006 & cosine >= 0.992
+};
+
+inline bool quantize_rotated_q4(const float* in, int dim, int group_size,
+                                QuantizedKvRotatedQ4& out,
+                                uint64_t seed = kDefaultRademacherSeed,
+                                bool enforce_no_fp8_env = true) {
+  if (enforce_no_fp8_env && kv_fp8_env_requested()) return false;
+  if (!in || !is_supported_head_dim(dim)) return false;
+  const int eff_group = (group_size <= 0) ? ((dim >= 64) ? 32 : dim) : group_size;
+  if (eff_group < 8 || (dim % eff_group) != 0) return false;
+
+  std::array<float, 256> rot{};
+  for (int i = 0; i < dim; ++i) {
+    if (!std::isfinite(in[i])) return false;
+    rot[static_cast<std::size_t>(i)] = in[i];
+  }
+  if (!rht_forward_inplace(rot.data(), dim, seed)) return false;
+
+  const int num_groups = dim / eff_group;
+  out.dim = dim;
+  out.group_size = eff_group;
+  out.seed = seed;
+  out.group_scales_f32.assign(static_cast<std::size_t>(num_groups), 0.0f);
+  out.group_scales_f16.assign(static_cast<std::size_t>(num_groups), 0);
+  out.packed.assign(static_cast<std::size_t>(dim / 2), 0u);
+
+  for (int g = 0; g < num_groups; ++g) {
+    const int base = g * eff_group;
+    double sum_sq = 0.0;
+    for (int i = 0; i < eff_group; ++i) {
+      const double v = static_cast<double>(rot[static_cast<std::size_t>(base + i)]);
+      sum_sq += v * v;
+    }
+    const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(eff_group)));
+    if (!std::isfinite(rms) || rms <= kZeroNormEpsilon) continue;
+
+    out.group_scales_f32[static_cast<std::size_t>(g)] = rms;
+    out.group_scales_f16[static_cast<std::size_t>(g)] = float_to_fp16(rms);
+    const float inv_rms = 1.0f / rms;
+    for (int i = 0; i < eff_group; i += 2) {
+      const uint8_t lo = quantize_scalar_lloyd_4bit(rot[static_cast<std::size_t>(base + i)] * inv_rms);
+      const uint8_t hi = quantize_scalar_lloyd_4bit(rot[static_cast<std::size_t>(base + i + 1)] * inv_rms);
+      out.packed[static_cast<std::size_t>((base + i) >> 1)] = pack_2x4bit(lo, hi);
+    }
+  }
+  return true;
+}
+
+inline bool dequantize_rotated_q4(const QuantizedKvRotatedQ4& q, float* out,
+                                  bool use_fp16_scales = true,
+                                  bool inverse_rotate = true) noexcept {
+  if (!out || !is_supported_head_dim(q.dim)) return false;
+  const int eff_group = (q.group_size <= 0) ? q.dim : q.group_size;
+  if (eff_group < 8 || (q.dim % eff_group) != 0) return false;
+  const std::size_t num_groups = static_cast<std::size_t>(q.dim / eff_group);
+  if (q.packed.size() < static_cast<std::size_t>(q.dim / 2)) return false;
+  if (use_fp16_scales ? (q.group_scales_f16.size() < num_groups)
+                      : (q.group_scales_f32.size() < num_groups)) {
+    return false;
+  }
+
+  for (std::size_t g = 0; g < num_groups; ++g) {
+    const float scale = use_fp16_scales ? fp16_to_float(q.group_scales_f16[g]) : q.group_scales_f32[g];
+    if (!std::isfinite(scale) || scale < 0.0f) return false;
+    const int base = static_cast<int>(g) * eff_group;
+    if (scale <= kZeroNormEpsilon) {
+      for (int i = 0; i < eff_group; ++i) out[base + i] = 0.0f;
+      continue;
+    }
+    for (int i = 0; i < eff_group; i += 2) {
+      uint8_t lo = 0, hi = 0;
+      unpack_2x4bit(q.packed[static_cast<std::size_t>((base + i) >> 1)], lo, hi);
+      const float v0 = kLloydMax4BitCentroids[lo] * scale;
+      const float v1 = kLloydMax4BitCentroids[hi] * scale;
+      if (!std::isfinite(v0) || !std::isfinite(v1)) return false;
+      out[base + i] = v0;
+      out[base + i + 1] = v1;
+    }
+  }
+  return inverse_rotate ? rht_inverse_inplace(out, q.dim, q.seed) : true;
+}
+
+inline bool dot_rotated_q4_f32_checked(const float* q_rotated,
+                                       const QuantizedKvRotatedQ4& k_rot_q4,
+                                       float& out_dot,
+                                       bool use_fp16_scales = true) noexcept {
+  out_dot = 0.0f;
+  if (!q_rotated || !is_supported_head_dim(k_rot_q4.dim)) return false;
+  const int eff_group = (k_rot_q4.group_size <= 0) ? k_rot_q4.dim : k_rot_q4.group_size;
+  if (eff_group < 8 || (k_rot_q4.dim % eff_group) != 0) return false;
+  const std::size_t num_groups = static_cast<std::size_t>(k_rot_q4.dim / eff_group);
+  if (k_rot_q4.packed.size() < static_cast<std::size_t>(k_rot_q4.dim / 2)) return false;
+  if (use_fp16_scales ? (k_rot_q4.group_scales_f16.size() < num_groups)
+                      : (k_rot_q4.group_scales_f32.size() < num_groups)) {
+    return false;
+  }
+
+  double total = 0.0;
+  for (std::size_t g = 0; g < num_groups; ++g) {
+    const float scale = use_fp16_scales ? fp16_to_float(k_rot_q4.group_scales_f16[g])
+                                        : k_rot_q4.group_scales_f32[g];
+    if (!std::isfinite(scale) || scale < 0.0f) return false;
+    const int base = static_cast<int>(g) * eff_group;
+    double gacc = 0.0;
+    for (int i = 0; i < eff_group; i += 2) {
+      const float q0 = q_rotated[base + i];
+      const float q1 = q_rotated[base + i + 1];
+      if (!std::isfinite(q0) || !std::isfinite(q1)) return false;
+      if (scale <= kZeroNormEpsilon) continue;
+      uint8_t lo = 0, hi = 0;
+      unpack_2x4bit(k_rot_q4.packed[static_cast<std::size_t>((base + i) >> 1)], lo, hi);
+      gacc += static_cast<double>(q0) * static_cast<double>(kLloydMax4BitCentroids[lo]) +
+              static_cast<double>(q1) * static_cast<double>(kLloydMax4BitCentroids[hi]);
+    }
+    total += gacc * static_cast<double>(scale);
+  }
+  const float result = static_cast<float>(total);
+  if (!std::isfinite(result)) return false;
+  out_dot = result;
+  return true;
+}
+
+inline RotatedQ4ErrorBounds evaluate_rotated_q4_roundtrip(const float* ref,
+                                                          const float* approx,
+                                                          int dim) noexcept {
+  RotatedQ4ErrorBounds b{};
+  if (!ref || !approx || dim <= 0) {
+    b.within_kld_budget = false;
+    return b;
+  }
+  double err_sq = 0.0, ref_sq = 0.0, app_sq = 0.0, dot = 0.0;
+  for (int i = 0; i < dim; ++i) {
+    const double r = static_cast<double>(ref[i]);
+    const double a = static_cast<double>(approx[i]);
+    const double d = r - a;
+    b.max_abs_error = std::max(b.max_abs_error, std::fabs(d));
+    err_sq += d * d;
+    ref_sq += r * r;
+    app_sq += a * a;
+    dot += r * a;
+  }
+  b.nmse = (ref_sq > 1e-12) ? (err_sq / ref_sq) : err_sq;
+  const double denom = std::sqrt(ref_sq) * std::sqrt(app_sq);
+  b.cosine_similarity = (denom > 1e-12) ? (dot / denom) : 1.0;
+  // For unit-scaled attention logits z = (q . k) / sqrt(d), E[(delta z)^2] = NMSE / 2 -> KLD <= 0.5 * NMSE.
+  b.estimated_kld_upper_bound = 0.5 * b.nmse;
+  b.within_kld_budget = (b.nmse <= 0.012 && b.cosine_similarity >= 0.992 &&
+                         b.estimated_kld_upper_bound <= 0.006);
+  return b;
+}
 
 }  // namespace strata::core

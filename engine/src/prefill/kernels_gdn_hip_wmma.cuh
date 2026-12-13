@@ -17,6 +17,7 @@ constexpr int GW_SA_LD = GW_CK + 1; // padded stride (17) eliminates 2-way LDS b
 constexpr int GW_NW = S / 16;      // the scan's waves per block: one per 16 value columns
 constexpr int GW_VPK = HV / HK;    // value heads per key head: the prep's waves per block
 constexpr int GW_KP = S + 8;       // the scan's padded FP16 k / q rows
+constexpr int GW_SKT_LD = GW_CK + 8; // padded stride (24 halfs = 48 B, 16 B aligned): eliminates 2-way LDS bank conflicts on skt WMMA reads
 constexpr int GW_AHEAD = 3;        // the scan warms the cache this many chunks ahead
 constexpr int64_t kGdnWmmaMin = 64;
 constexpr int64_t kGdnW12MinT = kGdnWmmaMin;
@@ -48,11 +49,8 @@ inline bool gdn_mma_bf16_on() {
 // Wave AA (AA-7): Opt-in (default OFF, ΔKLD=0.0 when unset) RDNA3 gfx1101 WMMA GroupSize=8 tile swizzling
 // and s_setprio(1/0) wave priority bracketing.
 inline bool rdna3_wmma_swizzle_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
-        return v != nullptr && std::atoi(v) > 0;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
+    return v != nullptr && std::atoi(v) > 0;
 }
 template <int GroupSize = 8>
 __device__ __forceinline__ void rdna3_swizzle_tile_id(
@@ -359,10 +357,13 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
     using ElemT = typename Traits::elem_t;
     using Vec16 = typename Traits::vec16_t;
     using Vec8 = typename Traits::vec8_t;
-    __shared__ __attribute__((aligned(16))) ElemT sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
+    __shared__ __attribute__((aligned(16))) ElemT sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_SKT_LD],
         stp[2 * GW_CK * GW_CK];
     __shared__ __attribute__((aligned(16))) float sv[GW_CK * S], so[GW_CK * S], sn[GW_CK * GW_NW];
     __shared__ float sg[GW_CK], sb[GW_CK], sgam[S];
+    static_assert(sizeof(sk) + sizeof(sq) + sizeof(skt) + sizeof(stp) + sizeof(sv) + sizeof(so) + sizeof(sn) +
+                      sizeof(sg) + sizeof(sb) + sizeof(sgam) <= 65536u,
+                  "gdn_wmma_scan_kernel LDS exceeds gfx1101 64 KiB/CU");
     const ElemT *st_ = stp, *sp_ = stp + GW_CK * GW_CK;
     const int vh = blockIdx.x, qh = vh % HK, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int col = 16 * w + c;
@@ -395,7 +396,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
             for (int i = 0; i < 8; ++i) {
                 kh[i] = Traits::from_f32(i < 4 ? cur.k0[i] : cur.k1[i - 4]);
                 qq[i] = Traits::from_f32(i < 4 ? cur.q0[i] : cur.q1[i - 4]);
-                skt[(sr + i) * GW_CK + st] = kh[i];
+                skt[(sr + i) * GW_SKT_LD + st] = kh[i];
             }
             *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
             *reinterpret_cast<uint4*>(&sq[st * GW_KP + sr]) = __builtin_bit_cast(uint4, qq);
@@ -422,14 +423,12 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
             z1 = *reinterpret_cast<const gw_f4*>(z + tz * HV * S + vh * S + sr + 4);
         }
         gw_f8 x = {}, qs = {};
-        if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) {
             const Vec16 b = gw_acc_to_b<BF16>(s[j], ps);
             x = Traits::mma(gw_ld<BF16>(sk + c * GW_KP + 16 * j), b, x);
             qs = Traits::mma(gw_ld<BF16>(sq + c * GW_KP + 16 * j), b, qs);
         }
-        if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
         float esg[8];
         gw_f8 y;
 #pragma unroll
@@ -456,10 +455,8 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
         for (int v = 0; v < 8; ++v) dd[v] = __expf(gl - sg[2 * v + hi]) * d[v];
         const Vec16 db = gw_acc_to_b<BF16>(dd, ps);
         const float eg = __expf(gl);
-        if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
 #pragma unroll
-        for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
-        if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
+        for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_SKT_LD), db, s[j] * eg);
         gw_lds_barrier();
         const float g_col = sgam[col];
 #pragma unroll
@@ -491,11 +488,13 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
     using ElemT = typename Traits::elem_t;
     using Vec16 = typename Traits::vec16_t;
     using Vec8 = typename Traits::vec8_t;
-    __shared__ __attribute__((aligned(16))) ElemT sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
+    __shared__ __attribute__((aligned(16))) ElemT sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_SKT_LD],
         stp[2 * GW_CK * GW_CK];
     constexpr int GW_SV_SPLIT_LD = 80;
     __shared__ __attribute__((aligned(16))) float sv[GW_CK * GW_SV_SPLIT_LD];
     __shared__ float sg[GW_CK], sb[GW_CK];
+    static_assert(2 * (sizeof(sk) + sizeof(sq) + sizeof(skt) + sizeof(stp) + sizeof(sv) + sizeof(sg) + sizeof(sb)) <= 65536u,
+                  "gdn_wmma_scan_split_kernel must fit 2 WG/CU in gfx1101 64 KiB LDS");
     const ElemT *st_ = stp, *sp_ = stp + GW_CK * GW_CK;
     const int vh = blockIdx.x, half_id = blockIdx.y, qh = vh % HK;
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
@@ -546,7 +545,7 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
             *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
             *reinterpret_cast<uint4*>(&sq[st * GW_KP + sr]) = __builtin_bit_cast(uint4, qq);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) skt[(sr + i) * GW_CK + st] = kh[i];
+            for (int i = 0; i < 8; ++i) skt[(sr + i) * GW_SKT_LD + st] = kh[i];
             reinterpret_cast<unsigned*>(stp)[tid] = tp[((t0 / GW_CK) * HV + vh) * (GW_CK * GW_CK) + tid];
         }
         {
@@ -608,7 +607,7 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
         const float eg = __expf(gl);
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
 #pragma unroll
-        for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
+        for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_SKT_LD), db, s[j] * eg);
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
         if (t0 + GW_CK < T) gw_lds_barrier();
     }

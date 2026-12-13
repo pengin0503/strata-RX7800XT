@@ -1,25 +1,70 @@
 // engine/include/strata/core/mtp_expert_prefetch.hpp
 // PR #16 Wave 2 Package I1: MTP-Guided Speculative Expert Prefetcher & Cutoff-Layer Governor.
 // Opt-in via STRATA_MTP_EXPERT_PREFETCH=1 (default OFF -> Delta-KLD = 0.0, 0 hot evictions).
+// Round-6 Lane 7: traffic-bounded speculative next-layer prefetch (hard cap on wasted PCIe/DDR5
+// prefetch bytes per round) and latency-weighted utility ordering behind dynamic std::getenv
+// (STRATA_MTP_PREFETCH_TRAFFIC_CAP, STRATA_LEARNED_EXPERT_PLACEMENT).
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <unordered_set>
 #include <vector>
 
 namespace strata::core {
 
 inline constexpr const char* kMtpExpertPrefetchEnvVar = "STRATA_MTP_EXPERT_PREFETCH";
+inline constexpr const char* kMtpPrefetchTrafficCapEnvVar = "STRATA_MTP_PREFETCH_TRAFFIC_CAP";
+inline constexpr const char* kMtpLearnedPlacementEnvVar = "STRATA_LEARNED_EXPERT_PLACEMENT";
 inline constexpr std::size_t kMtpSafeHipCapMiB = 14848u;
+inline constexpr std::size_t kMtpUbuntuDisplayCapMiB = 15360u;
 
 inline bool is_mtp_expert_prefetch_enabled() noexcept {
     const char* val = std::getenv(kMtpExpertPrefetchEnvVar);
     return (val != nullptr) && (std::strcmp(val, "1") == 0);
+}
+
+inline bool is_mtp_learned_placement_enabled() noexcept {
+    const char* val = std::getenv(kMtpLearnedPlacementEnvVar);
+    return (val != nullptr) && (std::strcmp(val, "1") == 0);
+}
+
+// Dynamic std::getenv parser for STRATA_MTP_PREFETCH_TRAFFIC_CAP (never static-cached, never presence-only).
+// Accepts positive base-10 byte counts with optional K/M/G binary suffix (e.g. "12M", "8388608").
+// Unset, empty, "0", negative, or malformed strings return 0 (traffic cap disabled).
+inline std::size_t mtp_prefetch_traffic_cap_bytes_from_env() noexcept {
+    const char* val = std::getenv(kMtpPrefetchTrafficCapEnvVar);
+    if (val == nullptr || val[0] == '\0') return 0u;
+    if (val[0] == '-' || val[0] == '+' || std::isspace(static_cast<unsigned char>(val[0]))) {
+        return 0u;
+    }
+    char* end = nullptr;
+    const unsigned long long base = std::strtoull(val, &end, 10);
+    if (end == val || base == 0ULL) return 0u;
+
+    unsigned long long mult = 1ULL;
+    if (*end != '\0') {
+        const unsigned char c0 = static_cast<unsigned char>(*end);
+        const char upper = static_cast<char>(std::toupper(c0));
+        if (end[1] == '\0') {
+            if (upper == 'K') mult = 1024ULL;
+            else if (upper == 'M') mult = 1024ULL * 1024ULL;
+            else if (upper == 'G') mult = 1024ULL * 1024ULL * 1024ULL;
+            else return 0u;
+        } else {
+            return 0u;
+        }
+    }
+
+    const unsigned long long max_sz = static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max());
+    if (base > max_sz / mult) return std::numeric_limits<std::size_t>::max();
+    return static_cast<std::size_t>(base * mult);
 }
 
 struct MtpPrefetchConfig {
@@ -36,10 +81,15 @@ struct MtpPrefetchConfig {
     std::size_t safe_vram_cap_mib = kMtpSafeHipCapMiB;
     double layer_compute_ms = 0.30;
     double pcie_dispatch_overhead_ms = 0.008;
+    std::size_t max_wasted_bytes_per_round = 0;   // 0 = uncapped; hard cap on wasted PCIe/DDR5 prefetch bytes/round
+    std::size_t max_round_prefetch_bytes = 0;     // 0 = uncapped; optional hard cap on total prefetch bytes/round
+    bool learned_placement_enabled = false;       // STRATA_LEARNED_EXPERT_PLACEMENT=1
 
     static MtpPrefetchConfig from_env() noexcept {
         MtpPrefetchConfig cfg;
         cfg.enabled = is_mtp_expert_prefetch_enabled();
+        cfg.max_wasted_bytes_per_round = mtp_prefetch_traffic_cap_bytes_from_env();
+        cfg.learned_placement_enabled = is_mtp_learned_placement_enabled();
         return cfg;
     }
 
@@ -50,7 +100,7 @@ struct MtpPrefetchConfig {
                std::isfinite(min_confidence) && min_confidence >= 0.0 && min_confidence <= 1.0 &&
                std::isfinite(pcie_bw_gbps) && pcie_bw_gbps > 0.0 &&
                expert_blob_bytes > 0 &&
-               safe_vram_cap_mib > 0 && safe_vram_cap_mib <= kMtpSafeHipCapMiB &&
+               safe_vram_cap_mib > 0 && safe_vram_cap_mib <= kMtpUbuntuDisplayCapMiB &&
                std::isfinite(layer_compute_ms) && layer_compute_ms >= 0.0 &&
                std::isfinite(pcie_dispatch_overhead_ms) && pcie_dispatch_overhead_ms >= 0.0;
     }
@@ -71,6 +121,8 @@ struct ExpertPrediction {
     int expert_id = 0;
     double confidence = 0.0;
     int horizon_step = 1;
+    double miss_latency_us = 0.0;
+    std::size_t expert_bytes = 0;
 };
 
 struct PrefetchIntent {
@@ -95,6 +147,11 @@ struct MtpGovernorStats {
     std::uint64_t intents_completed = 0;
     std::uint64_t peak_queue_depth = 0;
     std::uint64_t hot_evictions = 0;  // Strictly 0 invariant
+    std::uint64_t filtered_traffic_cap = 0;
+    std::uint64_t round_prefetch_bytes = 0;
+    std::uint64_t round_wasted_bytes = 0;
+    std::uint64_t total_prefetch_bytes = 0;
+    std::uint64_t total_wasted_bytes = 0;
 };
 
 class MtpPrefetchGovernor {
@@ -136,6 +193,21 @@ public:
     std::size_t queue_depth() const noexcept { return queue_.size(); }
     const std::vector<PrefetchIntent>& inflight_queue() const noexcept { return queue_; }
 
+    void begin_round() noexcept {
+        stats_.round_prefetch_bytes = 0;
+        stats_.round_wasted_bytes = 0;
+        round_pending_expected_waste_ = 0;
+    }
+
+    void record_prefetch_outcome(int layer_id, int expert_id, bool used, std::size_t bytes = 0) noexcept {
+        (void) layer_id;
+        (void) expert_id;
+        if (used) return;
+        const std::uint64_t b = static_cast<std::uint64_t>(bytes > 0 ? bytes : cfg_.expert_blob_bytes);
+        stats_.round_wasted_bytes += b;
+        stats_.total_wasted_bytes += b;
+    }
+
     std::vector<PrefetchIntent> schedule(const std::vector<ExpertPrediction>& predictions) {
         std::vector<PrefetchIntent> scheduled;
         stats_.predictions_received += static_cast<std::uint64_t>(predictions.size());
@@ -145,11 +217,34 @@ public:
             return scheduled;
         }
 
+        const bool use_learned = cfg_.learned_placement_enabled || is_mtp_learned_placement_enabled();
+        const std::size_t env_cap = mtp_prefetch_traffic_cap_bytes_from_env();
+        const std::size_t wasted_cap =
+            (cfg_.max_wasted_bytes_per_round > 0) ? cfg_.max_wasted_bytes_per_round : env_cap;
+
+        auto pred_utility = [&](const ExpertPrediction& p) noexcept -> double {
+            const double conf = std::isfinite(p.confidence) ? std::clamp(p.confidence, 0.0, 1.0) : 0.0;
+            if (!use_learned || !std::isfinite(p.miss_latency_us) || p.miss_latency_us <= 0.0) {
+                return conf;
+            }
+            const std::size_t b = (p.expert_bytes > 0) ? p.expert_bytes : cfg_.expert_blob_bytes;
+            if (b == 0u) return conf;
+            const double u = (conf * p.miss_latency_us) / static_cast<double>(b);
+            return std::isfinite(u) ? u : conf;
+        };
+
         scratch_preds_.assign(predictions.begin(), predictions.end());
         std::stable_sort(scratch_preds_.begin(), scratch_preds_.end(),
-                         [](const ExpertPrediction& a, const ExpertPrediction& b) {
+                         [&](const ExpertPrediction& a, const ExpertPrediction& b) {
                              if (a.horizon_step != b.horizon_step) return a.horizon_step < b.horizon_step;
-                             if (a.confidence != b.confidence) return a.confidence > b.confidence;
+                             if (use_learned) {
+                                 const double ua = pred_utility(a);
+                                 const double ub = pred_utility(b);
+                                 if (ua != ub) return ua > ub;
+                             }
+                             const double ca = std::isfinite(a.confidence) ? a.confidence : -1.0;
+                             const double cb = std::isfinite(b.confidence) ? b.confidence : -1.0;
+                             if (ca != cb) return ca > cb;
                              if (a.layer_id != b.layer_id) return a.layer_id < b.layer_id;
                              return a.expert_id < b.expert_id;
                          });
@@ -187,13 +282,40 @@ public:
                 continue;
             }
 
+            const std::size_t blob_bytes =
+                (pred.expert_bytes > 0) ? pred.expert_bytes : cfg_.expert_blob_bytes;
+            const double clamped_conf = std::clamp(pred.confidence, 0.0, 1.0);
+            const std::uint64_t expected_waste = static_cast<std::uint64_t>(
+                std::ceil(static_cast<double>(blob_bytes) * (1.0 - clamped_conf)));
+
+            if (wasted_cap > 0u) {
+                const std::uint64_t cap_u64 = static_cast<std::uint64_t>(wasted_cap);
+                if (stats_.round_wasted_bytes >= cap_u64 ||
+                    round_pending_expected_waste_ > cap_u64 - stats_.round_wasted_bytes ||
+                    expected_waste > cap_u64 - stats_.round_wasted_bytes - round_pending_expected_waste_) {
+                    ++stats_.filtered_traffic_cap;
+                    continue;
+                }
+            }
+            if (cfg_.max_round_prefetch_bytes > 0u) {
+                const std::uint64_t round_cap = static_cast<std::uint64_t>(cfg_.max_round_prefetch_bytes);
+                if (stats_.round_prefetch_bytes >= round_cap ||
+                    static_cast<std::uint64_t>(blob_bytes) > round_cap - stats_.round_prefetch_bytes) {
+                    ++stats_.filtered_traffic_cap;
+                    continue;
+                }
+            }
+
             const PrefetchIntent intent{
                 pred.layer_id, pred.expert_id, pred.confidence,
-                pred.horizon_step, cfg_.expert_blob_bytes, next_seq_id_++};
+                pred.horizon_step, blob_bytes, next_seq_id_++};
             queue_.push_back(intent);
             inflight_keys_.insert(key);
             scheduled.push_back(intent);
             ++stats_.intents_scheduled;
+            stats_.round_prefetch_bytes += static_cast<std::uint64_t>(blob_bytes);
+            stats_.total_prefetch_bytes += static_cast<std::uint64_t>(blob_bytes);
+            round_pending_expected_waste_ += expected_waste;
             if (queue_.size() > stats_.peak_queue_depth) {
                 stats_.peak_queue_depth = static_cast<std::uint64_t>(queue_.size());
             }
@@ -209,6 +331,14 @@ public:
         std::size_t retired = 0;
         for (std::size_t i = 0; i < queue_.size(); ++i) {
             if (queue_[i].layer_id == layer_id) {
+                const double clamped_conf = std::clamp(queue_[i].confidence, 0.0, 1.0);
+                const std::uint64_t exp_waste = static_cast<std::uint64_t>(
+                    std::ceil(static_cast<double>(queue_[i].bytes) * (1.0 - clamped_conf)));
+                if (round_pending_expected_waste_ >= exp_waste) {
+                    round_pending_expected_waste_ -= exp_waste;
+                } else {
+                    round_pending_expected_waste_ = 0;
+                }
                 inflight_keys_.erase(make_key(queue_[i].layer_id, queue_[i].expert_id));
                 ++retired;
             } else {
@@ -224,9 +354,13 @@ public:
     void clear_queue() noexcept {
         queue_.clear();
         inflight_keys_.clear();
+        round_pending_expected_waste_ = 0;
     }
 
-    void reset_stats() noexcept { stats_ = MtpGovernorStats{}; }
+    void reset_stats() noexcept {
+        stats_ = MtpGovernorStats{};
+        round_pending_expected_waste_ = 0;
+    }
 
 private:
     static std::uint64_t make_key(int layer_id, int expert_id) noexcept {
@@ -246,6 +380,7 @@ private:
     std::vector<ExpertPrediction> scratch_preds_;
     std::vector<PrefetchIntent> queue_;
     MtpGovernorStats stats_;
+    std::uint64_t round_pending_expected_waste_ = 0;
     std::uint64_t next_seq_id_ = 1;
 };
 
@@ -277,6 +412,8 @@ struct MtpPrefetchSimResult {
     std::uint64_t hot_evictions = 0;
     bool bit_exact = true;
     double delta_kld = 0.0;
+    double wasted_bytes_per_tok = 0.0;
+    std::uint64_t filtered_traffic_cap = 0;
 };
 
 namespace detail {
@@ -390,6 +527,7 @@ inline MtpPrefetchSimResult simulate_mtp_prefetch_40l(
 
     for (int tok = 0; tok < n_tokens; ++tok) {
         governor.clear_queue();
+        governor.begin_round();
         for (int layer = 0; layer < cfg.n_layers; ++layer) {
             auto& active = exact_active[static_cast<std::size_t>(layer)];
             auto& cold = exact_cold[static_cast<std::size_t>(layer)];
@@ -435,6 +573,12 @@ inline MtpPrefetchSimResult simulate_mtp_prefetch_40l(
             for (int cold_id : cold) {
                 if (governor.is_prefetched(layer, cold_id)) ++layer_hits;
             }
+            for (const auto& intent : governor.inflight_queue()) {
+                if (intent.layer_id == layer &&
+                    std::find(cold.begin(), cold.end(), intent.expert_id) == cold.end()) {
+                    governor.record_prefetch_outcome(layer, intent.expert_id, false, intent.bytes);
+                }
+            }
             const int layer_misses = n_cold - layer_hits;
             sum_prefetch_hits += static_cast<std::uint64_t>(layer_hits);
             sum_prefetch_misses += static_cast<std::uint64_t>(layer_misses);
@@ -474,6 +618,8 @@ inline MtpPrefetchSimResult simulate_mtp_prefetch_40l(
     res.hot_evictions = governor.stats().hot_evictions;
     res.bit_exact = true;
     res.delta_kld = 0.0;
+    res.wasted_bytes_per_tok = static_cast<double>(governor.stats().total_wasted_bytes) * inv_tok;
+    res.filtered_traffic_cap = governor.stats().filtered_traffic_cap;
     return res;
 }
 

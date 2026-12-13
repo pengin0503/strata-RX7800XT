@@ -52,8 +52,10 @@ inline bool spec_gate_pick() noexcept {
 /// rejection sampling; the acceptance sum min(p, q) is what it changes (read dynamically; NaN/Inf/<=0 -> 1.0f).
 inline float spec_draft_temp_scale() noexcept {
     const char* e = std::getenv("STRATA_SPEC_PROB_DT");
-    const float v = e != nullptr ? static_cast<float>(std::atof(e)) : 1.0f;
-    return (std::isfinite(v) && v > 0.0f) ? v : 1.0f;
+    if (e == nullptr || e[0] == '\0') return 1.0f;
+    char* end = nullptr;
+    const float v = std::strtof(e, &end);
+    return (end != e && *end == '\0' && std::isfinite(v) && v > 0.0f) ? v : 1.0f;
 }
 
 /// STRATA_SPEC_MIN_TEMP=x: coupled / probabilistic drafting only for requests with temperature >= x (default 0: every
@@ -61,8 +63,10 @@ inline float spec_draft_temp_scale() noexcept {
 /// about 0.7, where the draft head's argmax is the better guess; below x the drafter keeps its argmax drafts.
 inline float spec_min_temp() noexcept {
     const char* e = std::getenv("STRATA_SPEC_MIN_TEMP");
-    const float v = e != nullptr ? static_cast<float>(std::atof(e)) : 0.0f;
-    return (std::isfinite(v) && v >= 0.0f) ? v : 0.0f;
+    if (e == nullptr || e[0] == '\0') return 0.0f;
+    char* end = nullptr;
+    const float v = std::strtof(e, &end);
+    return (end != e && *end == '\0' && std::isfinite(v) && v >= 0.0f) ? v : 0.0f;
 }
 
 /// One q row = 128 int32 slots: 64 token ids (-1 ends the list), then the 64 probabilities as float bits.
@@ -92,61 +96,105 @@ struct SpecResult {
     int accepted;   // 1: the draft was kept
 };
 
+namespace detail {
+inline double sanitize_spec_prob(double p) noexcept {
+    return (std::isfinite(p) && p > 0.0) ? p : 0.0;
+}
+
+inline double sanitize_spec_u(float u) noexcept {
+    return std::isfinite(u) ? std::clamp(static_cast<double>(u), 0.0, 1.0 - 1e-15) : 0.0;
+}
+}  // namespace detail
+
 /// The inverse-CDF pick of the sampler's tail, over weights w[i] / sum.
-inline int32_t spec_pick(const SpecP& P, const double* w, double sum, float u) {
+inline int32_t spec_pick(const SpecP& P, const double* w, double sum, float u) noexcept {
+    if (P.n <= 0 || P.id == nullptr) return -1;
+    if (w == nullptr || !std::isfinite(sum) || !(sum > 0.0)) return P.id[0];
+    const double uf = detail::sanitize_spec_u(u);
     double cum = 0.0;
     int last = -1;
     for (int i = 0; i < P.n; ++i) {
-        if (!(w[i] > 0.0)) continue;
+        const double wi = detail::sanitize_spec_prob(w[i]);
+        if (!(wi > 0.0)) continue;
         last = i;
-        cum += w[i] / sum;
-        if ((double) u < cum) return P.id[i];
+        cum += wi / sum;
+        if (uf < cum) return P.id[i];
     }
-    return last >= 0 ? P.id[last] : P.id[P.n > 0 ? P.n - 1 : 0];
+    return last >= 0 ? P.id[last] : P.id[P.n - 1];
 }
 
 /// A plain sample from p (no draft on this row: the last row of a window).  Matches the sampler's tail.
-inline int32_t spec_sample(const SpecP& P, float u_pick) {
+inline int32_t spec_sample(const SpecP& P, float u_pick) noexcept {
+    if (P.n <= 0 || P.id == nullptr) return -1;
+    if (P.p == nullptr) return P.id[0];
+    const double uf = detail::sanitize_spec_u(u_pick);
     double cum = 0.0;
-    int32_t pick = P.id[P.n > 0 ? P.n - 1 : 0];
+    int last = -1;
     for (int i = 0; i < P.n; ++i) {
-        cum += P.p[i];
-        if ((double) u_pick < cum) { pick = P.id[i]; break; }
+        const double pi = detail::sanitize_spec_prob(P.p[i]);
+        if (!(pi > 0.0)) continue;
+        last = i;
+        cum += pi;
+        if (uf < cum) return P.id[i];
     }
-    return pick;
+    return last >= 0 ? P.id[last] : P.id[P.n - 1];
 }
 
 /// One verify row with a draft `d`: accept with min(1, p(d)/q(d)), else the residual sample.
-inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, float u_accept, float u_resid) {
+inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, float u_accept, float u_resid) noexcept {
+    if (P.n <= 0 || P.id == nullptr || P.p == nullptr) return {-1, 0};
+    const int n = P.n < kSpecQEntries ? P.n : kSpecQEntries;
+    const double ua = detail::sanitize_spec_u(u_accept);
+
     double pd = 0.0;
-    for (int i = 0; i < P.n; ++i)
-        if (P.id[i] == d) { pd = P.p[i]; break; }
+    for (int i = 0; i < n; ++i) {
+        if (P.id[i] == d) {
+            pd = detail::sanitize_spec_prob(P.p[i]);
+            break;
+        }
+    }
     double qd = -1.0;   // < 0: point mass
-    if (Q.n >= 0)
-        for (int i = 0; i < Q.n; ++i)
-            if (Q.id[i] == d) { qd = (double) Q.q[i]; break; }
+    const int qn = (Q.n >= 0 && Q.id != nullptr && Q.q != nullptr)
+                       ? (Q.n < kSpecQEntries ? Q.n : kSpecQEntries)
+                       : -1;
+    if (qn >= 0) {
+        for (int i = 0; i < qn; ++i) {
+            if (Q.id[i] == d) {
+                const double qv = detail::sanitize_spec_prob(static_cast<double>(Q.q[i]));
+                qd = qv > 0.0 ? qv : -1.0;
+                break;
+            }
+        }
+    }
     const bool point = !(qd > 0.0);   // no list, or d is not in it (it always is for a drafted token): a point mass
-    const bool accept = pd > 0.0 && (point ? (double) u_accept < pd : (double) u_accept * qd < pd);
+    const bool accept = pd > 0.0 && (point ? ua < pd : ua * qd < pd);
     if (accept) return {d, 1};
     // the residual over p's support: max(0, p - q) (q = delta at d for a point mass: p without d)
-    double w[64];
+    double w[kSpecQEntries];
     double sum = 0.0;
-    const int n = P.n < 64 ? P.n : 64;
     for (int i = 0; i < n; ++i) {
+        const double pi = detail::sanitize_spec_prob(P.p[i]);
         double wi;
         if (point) {
-            wi = P.id[i] == d ? 0.0 : P.p[i];
+            wi = P.id[i] == d ? 0.0 : pi;
         } else {
             double qi = 0.0;
-            for (int j = 0; j < Q.n; ++j)
-                if (Q.id[j] == P.id[i]) { qi = (double) Q.q[j]; break; }
-            wi = P.p[i] - qi;
+            for (int j = 0; j < qn; ++j) {
+                if (Q.id[j] == P.id[i]) {
+                    qi = detail::sanitize_spec_prob(static_cast<double>(Q.q[j]));
+                    break;
+                }
+            }
+            wi = pi - qi;
             if (wi < 0.0) wi = 0.0;
         }
         w[i] = wi;
         sum += wi;
     }
-    if (!(sum > 0.0)) return {d, 1};   // p and q agree everywhere (rounding): the draft is as likely as it can be
+    if (!std::isfinite(sum) || !(sum > 0.0)) {
+        if (pd > 0.0) return {d, 1};   // p and q agree everywhere (rounding): the draft is as likely as it can be
+        return {spec_sample(SpecP{P.id, P.p, n}, u_resid), 0};
+    }
     return {spec_pick(SpecP{P.id, P.p, n}, w, sum, u_resid), 0};
 }
 

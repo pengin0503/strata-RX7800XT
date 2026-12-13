@@ -22,14 +22,19 @@
                                                  "#136)\n");
                         }
                         pt.mark(kPfGather, cs);
+                        // gfx11 native_h11p_kernel reads FP16 layer input (m.mixed_h) directly and never reads m.Xq;
+                        // skip the unused per-layer FP32->int8 activation quantization launch when h11p takes the layer.
+                        const bool h11p_layer = fused_nat && !fp4_nat && !fp8_nat && !had_gu && !had_d &&
+                                                m.mixed_h != nullptr && (size_t) (T * K) * (size_t) kFF * 2 <= m.H_bytes &&
+                                                fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt);
                         // the layer's input to NVFP4 (Blackwell w4a4), MXFP8 (Blackwell mxf8f6f4), or int8 once per token
                         if (fp4_nat) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         else if (fp8_nat) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         else if (fused_nat && had_gu) {   // (a folded trellis gate/up: its input rotated, as the MMQ path's xsrc = m.Xr)
                             strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
-                        } else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
-                        else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                        } else if (fused_nat && !h11p_layer) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                        else if (!fused_nat) fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
                         if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
@@ -46,11 +51,8 @@
                         // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
                         // kBatchRoom in a WideBatch on the native NT = 256 kernels (STRATA_PF_FUSED_NT=256 or _F16=1) or
                         // the warp-specialized kernel (STRATA_PF_FUSED_WS=1)
-                        static const int pf_batch = [] {
-                            const char* v = std::getenv("STRATA_PF_BATCH");
-                            const int n = v ? std::atoi(v) : 0;
-                            return n > 0 ? std::min(n, fused::kBatchRoom) : fused::kMaxBatch;
-                        }();
+                        const int pf_batch_ov = env_cfg::pf_batch_override();
+                        const int pf_batch = pf_batch_ov > 0 ? std::min(pf_batch_ov, fused::kBatchRoom) : fused::kMaxBatch;
                         const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
                         const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
                         for (int32_t e = 0; e < m.g->n_expert;) {
@@ -106,7 +108,7 @@
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             }
-                            static const bool pf_batch_rel = [] { const char* e = std::getenv("STRATA_PF_FUSED_BATCH_REL"); return e != nullptr && e[0] == '1'; }();
+                            const bool pf_batch_rel = env_cfg::pf_fused_batch_rel();
                             if (pf_batch_rel && k > k0) {
                                 const int rel = (int) ((k - 1) % (size_t) m.ring);
                                 cudaEventRecord(m.used[rel], m.cs);

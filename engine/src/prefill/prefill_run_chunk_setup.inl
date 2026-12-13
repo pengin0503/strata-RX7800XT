@@ -41,9 +41,11 @@
         const int64_t tap_t0 = 0, tap_rows = 0;
 #endif
 #if defined(STRATA_USE_HIP)
-        // The actual prompt or final tail need not equal --prefill.
-        if (N == 2048 && g.n_head == 16 && g.n_head_kv == 2 && g.n_ff_shexp == 512)
+        // The actual prompt or final tail need not equal --prefill; memoize per-run so identical-T chunks skip lookups.
+        if (T != last_warm_T && N == 2048 && g.n_head == 16 && g.n_head_kv == 2 && g.n_ff_shexp == 512) {
             m.gemm.warm_swift_hipblaslt(T);
+            last_warm_T = T;
+        }
 #endif
         ++stats_.chunks;
         pt.mark(kPfStart, cs);
@@ -131,24 +133,31 @@
                 return ple_gather(c0, T, b, ple_next_err);
             });
         bool ple_pending = ple_on;
-        // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
-        auto ple_land = [&]() -> bool {
-            if (!ple_pending) return true;
-            ple_pending = false;
-            const auto tp = Clock::now();
+        bool ple_uploaded = false;
+        bool ple_used_side = false;
+        bool ple_used_side_generic = false;
+        // T4-4: two-phase async PLE H2D upload. When the gather thread has already finished before layer 0 (always
+        // true for chunks >= 1 in multi-chunk 16K-192K prefills, and for chunk 0 when STRATA_PLE_PREISSUE finishes
+        // during setup), kick the pinned H2D DMA on m.ple_copy BEFORE layer 0 without blocking m.cs; then ple_land()
+        // at layer 1 only waits on m.ple_copied[ple_buf] right before run_ple_block and launches the next gather.
+        auto ple_start_upload = [&](bool wait_gather) -> bool {
+            if (!ple_pending || ple_uploaded) return true;
+            const bool can_side_now = m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
+                                      m.ple_pageable[ple_buf].empty() && (ple_copy_generic || ple_compact_on());
+            if (!wait_gather) {
+                if (!can_side_now || !ple_next.valid() ||
+                    ple_next.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                    return true;
+            }
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
             }
-            // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES;
-            // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant has read
-            // the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at the dequant - the
-            // DMA overlaps layer 0 instead of idling the compute queue.  ple_copied still marks that buffer's upload
-            // done, on whichever stream ran it, for the host-side reuse guard below.
-            const bool ple_side_compact = m.ple_compact[ple_buf] && m.ple_copy != nullptr;
-            const bool ple_side_generic = !m.ple_compact[ple_buf] && ple_copy_stream_generic_on() &&
-                                          m.ple_copy != nullptr && m.ple_pageable[ple_buf].empty();
+            const bool ple_side_compact = m.ple_compact[ple_buf] && m.ple_copy != nullptr && m.ple_raw_free != nullptr;
+            const bool ple_side_generic = !m.ple_compact[ple_buf] && ple_copy_generic &&
+                                          m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
+                                          m.ple_pageable[ple_buf].empty();
             const bool ple_side = ple_side_compact || ple_side_generic;
             const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
             if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
@@ -158,14 +167,29 @@
                      ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, ple_up)
                      : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.cs)) !=
                     cudaSuccess ||
-                cudaEventRecord(m.ple_copied[ple_buf], ple_up) != cudaSuccess ||
-                (ple_side && cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess)) {
+                cudaEventRecord(m.ple_copied[ple_buf], ple_up) != cudaSuccess) {
+                err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            ple_uploaded = true;
+            ple_used_side = ple_side;
+            ple_used_side_generic = ple_side_generic;
+            return true;
+        };
+        if (ple_on && !ple_start_upload(false)) return false;
+        // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
+        auto ple_land = [&]() -> bool {
+            if (!ple_pending) return true;
+            ple_pending = false;
+            const auto tp = Clock::now();
+            if (!ple_start_upload(true)) return false;
+            if (ple_used_side && cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess) {
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             if (m.ple_compact[ple_buf]) {
                 strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
-                if (ple_side_compact && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+                if (ple_used_side && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }

@@ -6,25 +6,40 @@ import re
 import subprocess
 import sys
 
+DISPLAY_CAP_MIB = 15360
+HEADLESS_CAP_MIB = 15872
+STRIPPED_ENV_KEYS = frozenset({
+    "GPU_MAX_HW_QUEUES",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "AMD_SERIALIZE_KERNEL",
+    "AMD_SERIALIZE_COPY",
+    "HIP_LAUNCH_BLOCKING",
+})
+
 
 def _query_hip_zero():
     # Match strata's visible ordinal, not a DRM card number or a rocminfo agent
     # number. Stay out of the benchmark process: the HIP runtime can retain VRAM.
     hip = ctypes.CDLL("libamdhip64.so")
+    hip.hipDeviceGetName.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    hip.hipDeviceGetName.restype = ctypes.c_int
+    hip.hipDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    hip.hipDeviceGetPCIBusId.restype = ctypes.c_int
     name, pci = ctypes.create_string_buffer(256), ctypes.create_string_buffer(32)
     if (hip.hipDeviceGetName(name, len(name), 0) == 0
             and re.fullmatch(rb"(?:AMD )?Radeon RX 7800 XT", name.value.strip(), re.I)
             and hip.hipDeviceGetPCIBusId(pci, len(pci), 0) == 0):
-        return pci.value.decode("ascii").lower()
+        return pci.value.decode("ascii").strip().lower()
     return ""
 
 
 def hip_zero():
-    env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_")
-           and k not in {"GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION"}}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("STRATA_") and k not in STRIPPED_ENV_KEYS}
     proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--hip-zero"],
                           capture_output=True, text=True, env=env, timeout=8, check=False)
-    return proc.stdout.strip() if proc.returncode == 0 else None
+    out = proc.stdout.strip().lower() if proc.returncode == 0 else ""
+    return out or None
 
 
 def _read(path):
@@ -42,7 +57,7 @@ def _ports(card):
 
 def detect(drm=Path("/sys/class/drm")):
     def fallback(reason):
-        return {"cap_mib": 15360, "reason": reason}
+        return {"cap_mib": DISPLAY_CAP_MIB, "reason": reason}
 
     try:
         cards = [p for p in drm.iterdir() if re.fullmatch(r"card[0-9]+", p.name)
@@ -52,7 +67,7 @@ def detect(drm=Path("/sys/class/drm")):
         if len(rx) != 1 or len(igpu) != 1:
             return fallback("expected one Navi 32 and one Raphael iGPU")
         dev = rx[0] / "device"
-        if _read(dev / "boot_vga") != "0" or int(_read(dev / "mem_info_vram_total")) < (15872 << 20):
+        if _read(dev / "boot_vga") != "0" or int(_read(dev / "mem_info_vram_total")) < (HEADLESS_CAP_MIB << 20):
             return fallback("boot VGA or insufficient VRAM")
         ports = _ports(rx[0])
         if not ports or any(p != ("disconnected", "disabled") for p in ports):
@@ -62,7 +77,7 @@ def detect(drm=Path("/sys/class/drm")):
         pci = dev.resolve(strict=True).name.lower()
         if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", pci) or hip_zero() != pci:
             return fallback("visible HIP device 0 not confirmed as this RX 7800 XT")
-        return {"cap_mib": 15872, "reason": "iGPU display active; RX 7800 XT headless", "pci": pci}
+        return {"cap_mib": HEADLESS_CAP_MIB, "reason": "iGPU display active; RX 7800 XT headless", "pci": pci}
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return fallback("incomplete DRM or HIP information")
 

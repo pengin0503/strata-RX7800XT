@@ -47,6 +47,8 @@ inline constexpr double kGdnRecurrentStateMiB = 61.4;
 inline constexpr bool kAllowTreeVerifyForGdn = false;
 
 inline constexpr const char* kOnlineDrafterPolicyEnvVar = "STRATA_ONLINE_DRAFTER_POLICY";
+inline constexpr const char* kSwiftTaskDraftVocabEnvVar = "STRATA_SWIFT_TASK_DRAFT_VOCAB";
+inline constexpr const char* kSwiftSamHybridEnvVar = "STRATA_SWIFT_SAM_HYBRID";
 
 inline constexpr double kBlockHysteresisFactor = 1.015;  // 1.5% hysteresis around df2_window anchor
 
@@ -84,6 +86,25 @@ inline bool is_online_policy_env_enabled(EnvLookupFn lookup = default_env_lookup
     if (lookup == nullptr) return false;
     const char* v = lookup(kOnlineDrafterPolicyEnvVar);
     return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+/// Dynamic opt-in parser for `STRATA_SWIFT_TASK_DRAFT_VOCAB` (never static-const cached, never presence-only).
+inline bool is_swift_task_draft_vocab_env_enabled(EnvLookupFn lookup = default_env_lookup) noexcept {
+    if (lookup == nullptr) return false;
+    const char* v = lookup(kSwiftTaskDraftVocabEnvVar);
+    if (v == nullptr || v[0] == '\0') return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "auto") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "true") == 0 || std::strcmp(v, "ja") == 0 || std::strcmp(v, "code") == 0 ||
+           std::strcmp(v, "ja_code") == 0 || std::strcmp(v, "ja-code") == 0 ||
+           std::strcmp(v, "general") == 0;
+}
+
+/// Dynamic opt-in parser for `STRATA_SWIFT_SAM_HYBRID` (never static-const cached, never presence-only).
+inline bool is_swift_sam_hybrid_env_enabled(EnvLookupFn lookup = default_env_lookup) noexcept {
+    if (lookup == nullptr) return false;
+    const char* v = lookup(kSwiftSamHybridEnvVar);
+    if (v == nullptr || v[0] == '\0') return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0;
 }
 
 /// Hard Linear-Only invariant for 30-layer GDN: unconditionally rejects Tree-Verify.
@@ -184,6 +205,14 @@ struct BlockWindowResult {
     int window = 1;
     int fallback_window = 1;
     bool used_online_calibration = false;
+};
+
+struct SamHybridResult {
+    PolicyStatus status = PolicyStatus::Ok;
+    bool bypass_neural = false;
+    int window = 1;
+    double sam_rate = 0.0;
+    double neural_rate = 0.0;
 };
 
 class OnlineDraftPolicy {
@@ -613,6 +642,68 @@ public:
     /// Convenience wrapper returning the chosen linear block window width (1..max_t).
     int block_window(const float* probs, int max_t, double fallback_conf) const noexcept {
         return select_block_window(probs, max_t, fallback_conf, cfg_.topology).window;
+    }
+
+    /// Estimated round cost (ms) for a 0-step SAM / Copy verify window (`draft_steps = 0`).
+    double copy_cost_ms(int t) const noexcept {
+        t = std::clamp(t, 1, kMaxT);
+        const std::size_t b = static_cast<std::size_t>(bk_);
+        const MonoCycleModel& m = mono_[b];
+        if (!fixed_ && mono_policy_ && m.n > 0.0) {
+            return (std::max)(1e-3, m.t_base + verify_phi(t) * m.t_verify);
+        }
+        return cost_ms(t);
+    }
+
+    /// Lookup/SAM acceptance rate estimate by match-length bucket.
+    double lookup_rate(int match) const noexcept {
+        static constexpr double kPriorLookupQ[kBuckets] = {0.75, 0.88, 0.93, 0.96};
+        const std::size_t b = static_cast<std::size_t>(match_bucket(match));
+        const double prior_ok = kPriorN * kPriorLookupQ[b];
+        const double prior_bad = kPriorN * (1.0 - kPriorLookupQ[b]);
+        return (ok_[b] + prior_ok) / (ok_[b] + bad_[b] + prior_ok + prior_bad);
+    }
+
+    /// Roadmap #11: RX 7800 XT SAM/Suffix hybrid arbitration (0-step copy vs neural MTP/DF2).
+    /// Enforces both default-OFF opt-in and hard Linear-Only GDN invariant (`TreeVerify` rejected).
+    SamHybridResult select_sam_hybrid_window(
+        int neural_t, int sam_k, int sam_match, bool is_dflash2 = false,
+        VerifyTopology req_topology = VerifyTopology::LinearChain) const noexcept {
+        SamHybridResult res;
+        res.window = std::clamp(neural_t, 1, max_t_);
+        const PolicyStatus st = check_ready(req_topology);
+        if (st != PolicyStatus::Ok) {
+            res.status = st;
+            if (st == PolicyStatus::RejectedTreeVerifyOnGdn) res.window = 1;
+            return res;
+        }
+        const int skip_min = is_dflash2 ? 6 : 4;
+        if (sam_k < 2 || sam_match < skip_min) return res;
+
+        const double c_neural = is_dflash2 ? block_cost_ms(res.window) : cost_ms(res.window);
+        const double e_neural = is_dflash2 ? expected_block_tokens(res.window) : expected_neural_tokens(res.window);
+        res.neural_rate = c_neural > 0.0 ? (e_neural / c_neural) : 0.0;
+
+        const double q = lookup_rate(sam_match);
+        const int cap_k = (std::min)(sam_k, max_t_ - 1);
+        double e = 1.0, qi = 1.0, best_rate = 0.0;
+        int best_t = res.window;
+        for (int k = 1; k <= cap_k; ++k) {
+            qi *= q;
+            e += qi;
+            const double ck = copy_cost_ms(k + 1);
+            const double rate = ck > 0.0 ? (e / ck) : 0.0;
+            if (std::isfinite(rate) && rate > best_rate) {
+                best_rate = rate;
+                best_t = k + 1;
+            }
+        }
+        res.sam_rate = best_rate;
+        if (best_rate > res.neural_rate * (1.0 + margin_)) {
+            res.bypass_neural = true;
+            res.window = best_t;
+        }
+        return res;
     }
 
     SeparatedStatsSnapshot stats_snapshot() const noexcept {

@@ -1,9 +1,12 @@
-// src/spec/sam_drafter_test.cpp - Unit tests for SamDrafter, SamLookupSource, and CascadeRouter.
+// src/spec/sam_drafter_test.cpp - Unit tests for SamDrafter (inline edges + overflow), SamLookupSource,
+// CascadeRouter, Roadmap #11 SAM/Suffix Hybrid Router, and RX 7800 XT OnlineDraftPolicy SAM arbitration.
 #include "strata/spec/sam_drafter.hpp"
 #include "strata/spec/draft_source.hpp"
+#include "strata/spec/drafter_policy_rx7800xt.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -20,6 +23,9 @@ int g_fails = 0;
 int main() {
     using namespace strata::spec;
 
+    unsetenv("STRATA_SWIFT_SAM_HYBRID");
+    unsetenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN");
+
     {
         SamDrafter sam;
         const std::vector<int32_t> seq = {10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40};
@@ -27,6 +33,8 @@ int main() {
         CHECK(sam.match_len() == 4);
         const auto d = sam.draft(3);
         CHECK(d.size() == 3 && d[0] == 50 && d[1] == 60 && d[2] == 70);
+        int32_t buf[3] = {};
+        CHECK(sam.draft_into(3, buf) == 3 && buf[0] == 50 && buf[1] == 60 && buf[2] == 70);
     }
 
     {
@@ -65,6 +73,42 @@ int main() {
         int m2 = 0, src_idx = -1;
         const int k2 = propose_from_sources(src, tail, 4, 2, 3, 3, out2, &m2, &src_idx);
         CHECK(k2 == 3 && m2 == 4 && src_idx == 0 && out2[0] == 9 && out2[1] == 10 && out2[2] == 11);
+
+        // Roadmap #11: propose_hybrid_from_sources dynamic env guard
+        bool bypass = true;
+        const int k3 = propose_hybrid_from_sources(src, tail, 4, 2, 3, 3, out2, &m2, &src_idx, &bypass, false);
+        CHECK(k3 == 3 && m2 == 4 && !bypass);  // OFF by default
+
+        setenv("STRATA_SWIFT_SAM_HYBRID", "1", 1);
+        const int k4 = propose_hybrid_from_sources(src, tail, 4, 2, 3, 3, out2, &m2, &src_idx, &bypass, false);
+        CHECK(k4 == 3 && m2 == 4 && bypass);   // ON with match=4 >= skip_min(4)
+        setenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN", "6", 1);
+        const int k5 = propose_hybrid_from_sources(src, tail, 4, 2, 3, 3, out2, &m2, &src_idx, &bypass, false);
+        CHECK(k5 == 3 && m2 == 4 && !bypass);  // Raised skip_min=6 -> augment instead of bypass
+        unsetenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN");
+        setenv("STRATA_SWIFT_SAM_HYBRID", "0", 1);
+        CHECK(!swift_sam_hybrid_enabled());
+        unsetenv("STRATA_SWIFT_SAM_HYBRID");
+    }
+
+    // High fan-out state test (spills past kInlineCap=4 into overflow map, tests cloning + redirect)
+    {
+        SamDrafter sam;
+        std::vector<int32_t> seq;
+        for (int b = 0; b < 12; ++b) {
+            seq.push_back(77);
+            seq.push_back(88);
+            seq.push_back(1000 + b);
+            seq.push_back(2000 + b);
+            seq.push_back(3000 + b);
+        }
+        seq.push_back(77);
+        seq.push_back(88);
+        seq.push_back(1005);
+        sam.append(seq.data(), seq.size());
+        CHECK(sam.match_len() == 3);
+        int32_t out[2] = {};
+        CHECK(sam.draft_into(2, out) == 2 && out[0] == 2005 && out[1] == 3005);
     }
 
     {
@@ -82,6 +126,26 @@ int main() {
     CHECK(cascade_should_skip_neural_draft(4, false));
     CHECK(!cascade_should_skip_neural_draft(5, true));
     CHECK(cascade_should_skip_neural_draft(6, true));
+
+    // RX 7800 XT OnlineDraftPolicy SAM hybrid arbitration + Linear-Only GDN guard
+    {
+        using namespace strata::spec::rx7800xt;
+        OnlinePolicyConfig cfg;
+        cfg.enabled = true;
+        cfg.max_t = 8;
+        OnlineDraftPolicy pol(cfg);
+        // Feed realistic RX 7800 XT timings: MTP 3-row (2 draft steps) = 18 ms, Copy 6-row (0 draft steps) = 17 ms
+        for (int i = 0; i < 12; ++i) {
+            CHECK(pol.observe(false, 3, 2, 0, 18.0, 2) == PolicyStatus::Ok);
+            CHECK(pol.observe(true, 6, 5, 10, 17.0, 0) == PolicyStatus::Ok);
+        }
+        const auto pick = pol.select_sam_hybrid_window(/*neural_t=*/3, /*sam_k=*/5, /*sam_match=*/10, false);
+        CHECK(pick.status == PolicyStatus::Ok && pick.bypass_neural && pick.window >= 4);
+
+        // TreeVerify must still be unconditionally rejected on 30-layer GDN
+        const auto bad = pol.select_sam_hybrid_window(3, 5, 10, false, VerifyTopology::TreeVerify);
+        CHECK(bad.status == PolicyStatus::RejectedTreeVerifyOnGdn && !bad.bypass_neural && bad.window == 1);
+    }
 
     {
         std::mt19937 rng(20261205);

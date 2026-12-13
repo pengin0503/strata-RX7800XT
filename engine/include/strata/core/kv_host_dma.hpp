@@ -27,3 +27,53 @@ inline bool kv_host_dma_on(const char* env, bool backend_default) {
 inline bool kv_host_dma_use(bool on, bool staged, bool stage_present) { return on && staged && stage_present; }
 
 }  // namespace strata::core
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+namespace strata::core {
+
+/// Dynamic runtime read of STRATA_KV_HOST_DMA (never static-const cached, never presence-only).
+inline bool kv_host_dma_env_enabled(bool backend_default) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return backend_default;
+#else
+    return kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), backend_default);
+#endif
+}
+
+/// Dynamic runtime toggle for attention-score-driven KV hot/cold demotion via DMA.
+/// Reads STRATA_KV_DYNAMIC_DEMOTION on every call (never static-const cached, fail-closed on FP8/HC_Q8).
+inline bool kv_host_dma_dynamic_demotion_enabled() noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return false;
+#else
+    auto env_true = [](const char* name) noexcept -> bool {
+        const char* raw = std::getenv(name);
+        if (!raw || raw[0] == '\0') return false;
+        return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+               std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "on") == 0 ||
+               std::strcmp(raw, "ON") == 0 || std::strcmp(raw, "yes") == 0 ||
+               std::strcmp(raw, "YES") == 0;
+    };
+    if (env_true("STRATA_KV_FP8") || env_true("STRATA_HC_Q8") || env_true("STRATA_ALLOW_SSD_KV_SPILL")) {
+        return false;
+    }
+    return env_true("STRATA_KV_DYNAMIC_DEMOTION");
+#endif
+}
+
+/// Unified CUDA (sm_86) / HIP (gfx1101) gate deciding whether a KV page is eligible for
+/// async DMA demotion to host RAM (0-SSD): never demotes pinned sink/needle/local-window pages.
+inline bool kv_host_dma_should_demote_page(bool dynamic_demotion_on,
+                                           bool is_pinned_sink_or_needle,
+                                           float attn_score_ema,
+                                           float demote_threshold,
+                                           bool stage_present) noexcept {
+    if (!dynamic_demotion_on || is_pinned_sink_or_needle || !stage_present) return false;
+    if (!std::isfinite(attn_score_ema) || !std::isfinite(demote_threshold)) return false;
+    return attn_score_ema < demote_threshold;
+}
+
+}  // namespace strata::core

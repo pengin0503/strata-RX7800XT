@@ -72,6 +72,49 @@ inline float row_dot_ggml_one(const uint8_t* row, int nblocks, const block_q8_K*
     else return ggml_hsum8(accum);
 }
 
+// 2-row fused gate+up activation reuse in YMM registers (bit-exact with two row_dot_ggml_one calls).
+template <int TY> STRATA_ROWS_FN
+inline void row_dot_ggml_pair(const uint8_t* row0, const uint8_t* row1, int nblocks, const block_q8_K* y,
+                              float& out0, float& out1) {
+    __m256 accum0 = _mm256_setzero_ps(), accum1 = _mm256_setzero_ps();
+    const int pf = prefetch_distance();
+    for (int i = 0; i < nblocks; ++i) {
+        const size_t boff = (size_t) i * Fmt32<TY>::bytes;
+        const uint8_t* blk0 = row0 + boff;
+        const uint8_t* blk1 = row1 + boff;
+        rows_ahead(blk0, pf);
+        rows_ahead(blk1, pf);
+        if (i + 2 < nblocks) {
+            _mm_prefetch((const char*) (y[i + 2].qs), _MM_HINT_T0);
+            _mm_prefetch((const char*) (y[i + 2].qs + 128), _MM_HINT_T0);
+        }
+        __m256i s0[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+        __m256i s1[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+        for (int j = 0; j < 4; ++j)
+            for (int half = 0; half < 2; ++half) {
+                __m256i g0, sign0, scale0, g1, sign1, scale1;
+                Fmt32<TY>::decode(blk0, j, half, g0, sign0, scale0);
+                Fmt32<TY>::decode(blk1, j, half, g1, sign1, scale1);
+                const __m256i act = _mm256_loadu_si256((const __m256i*) (y[i].qs + 64 * j + 32 * half));
+                s0[half] = madd_add(s0[half], _mm256_maddubs_epi16(g0, _mm256_sign_epi8(act, sign0)), scale0);
+                s1[half] = madd_add(s1[half], _mm256_maddubs_epi16(g1, _mm256_sign_epi8(act, sign1)), scale1);
+            }
+        const float dy = y[i].d;
+        accum0 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blk0)) * dy), _mm256_cvtepi32_ps(_mm256_add_epi32(s0[0], s0[1])), accum0);
+        accum1 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blk1)) * dy), _mm256_cvtepi32_ps(_mm256_add_epi32(s1[0], s1[1])), accum1);
+    }
+    if constexpr (TY == 16 || TY == 17 || TY == 22 || TY == 122) {
+        out0 = 0.125f * ggml_hsum8(accum0);
+        out1 = 0.125f * ggml_hsum8(accum1);
+    } else if constexpr (TY == 18 || TY == 118) {
+        out0 = 0.25f * ggml_hsum8(accum0);
+        out1 = 0.25f * ggml_hsum8(accum1);
+    } else {
+        out0 = ggml_hsum8(accum0);
+        out1 = ggml_hsum8(accum1);
+    }
+}
+
 template <int TY> STRATA_ROWS_FN
 void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const block_q8_K* y, float* ff,
                  int r0, int r1) {
@@ -81,8 +124,13 @@ void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
             _mm_prefetch((const char*) (blob + (size_t) (r + 1) * gu_row), _MM_HINT_T1);
             _mm_prefetch((const char*) (blob + up_off + (size_t) (r + 1) * gu_row), _MM_HINT_T1);
         }
-        const float g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, nb, y);
-        const float u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, nb, y);
+        float g = 0.0f, u = 0.0f;
+        if constexpr (TY == 17) {
+            g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, nb, y);
+            u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, nb, y);
+        } else {
+            row_dot_ggml_pair<TY>(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row, nb, y, g, u);
+        }
         ff[r] = (g / (1.f + std::exp(-g))) * u;
     }
 }

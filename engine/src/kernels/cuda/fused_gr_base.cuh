@@ -1,4 +1,28 @@
 // Split from engine/src/kernels/cuda/fused_gr.cu (Wave 17 modular split: base/multi/v3 kernels).
+// Dynamic env parsers (never static-const cached; "0"/"false"/"off"/"no" always disable).
+inline int fgr_env_bool_tri(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return -1;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return 0;
+    if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return 1;
+    return std::atoi(v) != 0 ? 1 : 0;
+}
+
+inline int fgr_env_int(const char* name, int default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    return std::atoi(v);
+}
+
 namespace {
 
 constexpr int N = strata::core::kCompiledGeometry.n_embd;         // 2560 in Flash-Next
@@ -506,10 +530,7 @@ bool gr_up_wide_on() {
     // CUDA-measured kernel on there (unmeasured on AMD).  The persistent HC read is the HIP card's own opt-in.
     return false;
 #else
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_GR_UP_WIDE");
-        return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
+    const int env = fgr_env_bool_tri("STRATA_GR_UP_WIDE");
     if (env >= 0) return env != 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;

@@ -104,7 +104,7 @@ bool ple_batch_enabled() {
     constexpr int kRt = 0;
     constexpr bool kHip = true;
 #endif
-    static const char* env = std::getenv("STRATA_PLE_BATCH");
+    const char* env = std::getenv("STRATA_PLE_BATCH");
     int dev = 0, major = 0, minor = 0;
     if (env == nullptr && !kHip) {
         if (cudaGetDevice(&dev) == cudaSuccess) {
@@ -294,33 +294,14 @@ bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* con
 #endif
 
 namespace {
-// STRATA_PLE_COMPACT=1 (opt-in): the prompt chunk's PLE rows go up raw and are dequantized on the device (IQ4_NL tables
-// held in memory); the same floats as the host dequant, 7x fewer bytes over PCIe
-bool ple_compact_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_COMPACT"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-// STRATA_PLE_COPY_STREAM=1 (opt-in, with PLE_COMPACT): the raw rows go up on a stream of their own instead of the compute
-// stream, which otherwise idles for the DMA (4.7 MB a 3K chunk = 2.9 ms on a Gen2 x4 link); the same bytes and kernels
-bool ple_copy_stream_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_COPY_STREAM"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-// STRATA_PLE_COPY_STREAM_GENERIC=1 (opt-in, T10): upload FP32 PLE rows on m.ple_copy even without STRATA_PLE_COMPACT=1
-bool ple_copy_stream_generic_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_COPY_STREAM_GENERIC"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-// STRATA_PLE_PREISSUE=1 (opt-in, T10): start chunk 0 PLE gather before embedding/handoff setup
-bool ple_preissue_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_PREISSUE"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-// STRATA_PLE_WARM_CHUNK=N (opt-in, T10): use a smaller micro-chunk of N tokens for chunk 0 so chunk 1 PLE gather overlaps all 40 layers
-int64_t ple_warm_chunk() {
-    static const int64_t n = [] { const char* v = std::getenv("STRATA_PLE_WARM_CHUNK"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
-    return n > 0 ? n : 0;
-}
+// T4-4 PLE env flags: dynamically read via prefill_env_config.hpp (zero static caching, clean =0/false parsing).
+// On HIP, STRATA_PLE_COPY_STREAM_GENERIC and STRATA_PLE_PREISSUE default ON for pinned double-buffered async PLE Q8_0
+// upload overlap across multi-chunk prefills with zero fallback to IQ4_NL compact (STRATA_PLE_COMPACT stays default OFF).
+bool ple_compact_on() { return strata::prefill::env_cfg::ple_compact_on(); }
+bool ple_copy_stream_on() { return strata::prefill::env_cfg::ple_copy_stream_on(); }
+bool ple_copy_stream_generic_on() { return strata::prefill::env_cfg::ple_copy_stream_generic_on(); }
+bool ple_preissue_on() { return strata::prefill::env_cfg::ple_preissue_on(); }
+int64_t ple_warm_chunk() { return strata::prefill::env_cfg::ple_warm_chunk(); }
 }  // namespace
 namespace strata::prefill {
 #include "prefill_policy.inl"

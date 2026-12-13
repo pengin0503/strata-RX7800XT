@@ -200,7 +200,10 @@ __global__ void __launch_bounds__(32) pack_report_kernel(const int* keep, const 
 __global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
     __shared__ float sh[32];
     float mx = -3.0e38f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) mx = fmaxf(mx, lg[i]);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float x = lg[i];
+        if (isfinite(x)) mx = fmaxf(mx, x);
+    }
     mx = w32_reduce_max(mx);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
     __syncthreads();
@@ -213,14 +216,19 @@ __global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict
     mx = sh[0];
     __syncthreads();
     float sum = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf(lg[i] - mx);
+    if (isfinite(mx)) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const float x = lg[i];
+            if (isfinite(x)) sum += __expf(x - mx);
+        }
+    }
     sum = w32_reduce_sum(sum);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = sum;
     __syncthreads();
     if (threadIdx.x < 32) {
         float t = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : 0.f;
         t = w32_reduce_sum(t);
-        if (threadIdx.x == 0) *out = 1.0f / t;
+        if (threadIdx.x == 0) *out = (t > 0.0f && isfinite(t)) ? (1.0f / t) : 0.0f;
     }
 }
 
@@ -236,9 +244,15 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
     float mx = -3.0e38f;
     for (int i = tid; i < n4; i += 512) {
         const float4 v = lg4[i];
-        mx = fmaxf(mx, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        if (isfinite(v.x)) mx = fmaxf(mx, v.x);
+        if (isfinite(v.y)) mx = fmaxf(mx, v.y);
+        if (isfinite(v.z)) mx = fmaxf(mx, v.z);
+        if (isfinite(v.w)) mx = fmaxf(mx, v.w);
     }
-    for (int i = (n4 << 2) + tid; i < n; i += 512) mx = fmaxf(mx, lg[i]);
+    for (int i = (n4 << 2) + tid; i < n; i += 512) {
+        const float x = lg[i];
+        if (isfinite(x)) mx = fmaxf(mx, x);
+    }
     mx = w32_reduce_max(mx);
     if (lane == 0) sh[warp] = mx;
     __syncthreads();
@@ -252,18 +266,26 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
     __syncthreads();
 
     float sum = 0.0f;
-    for (int i = tid; i < n4; i += 512) {
-        const float4 v = lg4[i];
-        sum += __expf(v.x - mx) + __expf(v.y - mx) + __expf(v.z - mx) + __expf(v.w - mx);
+    if (isfinite(mx)) {
+        for (int i = tid; i < n4; i += 512) {
+            const float4 v = lg4[i];
+            if (isfinite(v.x)) sum += __expf(v.x - mx);
+            if (isfinite(v.y)) sum += __expf(v.y - mx);
+            if (isfinite(v.z)) sum += __expf(v.z - mx);
+            if (isfinite(v.w)) sum += __expf(v.w - mx);
+        }
+        for (int i = (n4 << 2) + tid; i < n; i += 512) {
+            const float x = lg[i];
+            if (isfinite(x)) sum += __expf(x - mx);
+        }
     }
-    for (int i = (n4 << 2) + tid; i < n; i += 512) sum += __expf(lg[i] - mx);
     sum = w32_reduce_sum(sum);
     if (lane == 0) sh[warp] = sum;
     __syncthreads();
     if (tid < 32) {
         float t = tid < 16 ? sh[tid] : 0.0f;
         t = w32_reduce_sum(t);
-        if (tid == 0) *out = 1.0f / t;
+        if (tid == 0) *out = (t > 0.0f && isfinite(t)) ? (1.0f / t) : 0.0f;
     }
 }
 
@@ -319,7 +341,7 @@ void ple_conv_only(float* h, const float* gv, const float* gvn, const float* w, 
 }
 void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* keep, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
-    static const bool legacy_copy = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
+    const bool legacy_copy = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
     if (!legacy_copy && H > 0 && H <= 16) {
         ple_hist_keep_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, keep, ch, H);
         return;
@@ -580,6 +602,84 @@ void gather_rows_f32(const float* src, float* dst, const int* h_row_idx, int n_r
             gather_rows_f32_scalar_kernel<<<dim3(gx, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D);
         }
     }
+}
+
+// Round-6 Lane 4: Single-wave (32-lane) bitmask tree greedy acceptance kernel (sm_86 & gfx1101 parity).
+// Evaluates up to 64 nodes (2 nodes per lane) in parallel per tree depth step via w32_ballot.
+__global__ void __launch_bounds__(32) spec_tree_accept_kernel(
+    const int* __restrict__ target_argmax,
+    const int* __restrict__ token_ids,
+    const std::uint64_t* __restrict__ children_mask,
+    int N, int* __restrict__ keep, int* __restrict__ accepted_nodes,
+    std::uint64_t* __restrict__ accepted_mask, int* __restrict__ next_tok) {
+    const int lane = threadIdx.x & 31;
+    const int n_clamped = (N > 64) ? 64 : N;
+    if (n_clamped <= 0) {
+        if (lane == 0) {
+            if (keep) *keep = 0;
+            if (accepted_mask) *accepted_mask = 0ULL;
+            if (next_tok) *next_tok = 0;
+        }
+        return;
+    }
+
+    const int tok_lo = (lane < n_clamped) ? token_ids[lane] : -1;
+    const int tok_hi = (lane + 32 < n_clamped) ? token_ids[lane + 32] : -1;
+
+    int curr = 0;
+    int k = 1;
+    std::uint64_t acc_mask = 1ULL;
+    if (lane == 0 && accepted_nodes) accepted_nodes[0] = 0;
+
+    for (int step = 0; step < n_clamped; ++step) {
+        const int target = target_argmax[curr];
+        const std::uint64_t cmask = children_mask[curr];
+        const unsigned lo_match = w32_ballot((lane < n_clamped) && ((cmask >> lane) & 1ULL) && (tok_lo == target));
+        const unsigned hi_match = w32_ballot((lane + 32 < n_clamped) && ((cmask >> (lane + 32)) & 1ULL) && (tok_hi == target));
+
+        int matched = -1;
+        if (lo_match != 0u) {
+            matched = __ffs(static_cast<int>(lo_match)) - 1;
+        } else if (hi_match != 0u) {
+            matched = 32 + (__ffs(static_cast<int>(hi_match)) - 1);
+        }
+        if (matched <= 0 || matched >= n_clamped) break;
+
+        curr = matched;
+        acc_mask |= (1ULL << static_cast<unsigned>(curr));
+        if (lane == 0 && accepted_nodes) accepted_nodes[k] = curr;
+        ++k;
+    }
+
+    if (lane == 0) {
+        if (keep) *keep = k;
+        if (accepted_mask) *accepted_mask = acc_mask;
+        if (next_tok) *next_tok = target_argmax[curr];
+    }
+}
+
+bool swift_tree_spec_enabled() noexcept {
+    return env_is_one("STRATA_SWIFT_TREE_SPEC");
+}
+
+int swift_tree_max_nodes(int fallback) noexcept {
+    const int fb = (fallback < 1) ? 1 : (fallback > 64 ? 64 : fallback);
+    const int parsed = env_int("STRATA_SWIFT_TREE_MAX_NODES", -1);
+    if (parsed <= 0) return fb;
+    return (parsed > 64) ? 64 : parsed;
+}
+
+void spec_tree_accept(const int* target_argmax, const int* token_ids, const std::uint64_t* children_mask,
+                      int N, int* keep, int* accepted_nodes, std::uint64_t* accepted_mask, int* next_tok,
+                      cudaStream_t s) {
+    if (N <= 0) return;
+    int eff_n = (N > 64) ? 64 : N;
+    if (swift_tree_spec_enabled()) {
+        const int cap = swift_tree_max_nodes(eff_n);
+        if (eff_n > cap) eff_n = cap;
+    }
+    spec_tree_accept_kernel<<<1, 32, 0, s>>>(
+        target_argmax, token_ids, children_mask, eff_n, keep, accepted_nodes, accepted_mask, next_tok);
 }
 
 }  // namespace strata::q4lite::gpu

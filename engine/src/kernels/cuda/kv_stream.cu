@@ -163,12 +163,16 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         const int raw_width = steps[q * kStepCount + kStepWidth];
         const int width = raw_width < 0 ? 0 : (raw_width > cap ? cap : raw_width);
         const int32_t* qi = ids + (long long) q * cap;
+        const bool ps4 = (page_size == 4);
         for (int i = threadIdx.x; i < width; i += RT) {
             const int cell = qi[i];
             if (cell < 0) continue;
-            const int b = cell / page_size;
+            const int b = ps4 ? (cell >> 2) : (cell / page_size);
             if (b >= m.n_blocks) continue;
-            if (i > 0 && qi[i - 1] >= 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            if (i > 0) {
+                const int prev = qi[i - 1];
+                if (prev >= 0 && (ps4 ? (prev >> 2) : (prev / page_size)) == b) continue;   // ids are ascending: one lookup per block
+            }
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0 && sl < n_slots) {
@@ -285,6 +289,20 @@ __global__ void STRATA_KVS_LB(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg
     resolve_body<Hot>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
+// Bit-exact lookup table matching kv_q4_expand(0..15) in kv_cold_q4.hpp (eliminates branch + /7 per nibble).
+__device__ __forceinline__ uint32_t kv_q4_expand4_u32(uint32_t nib4) {
+    constexpr uint8_t kLut[16] = {
+        uint8_t(int8_t(-127)), uint8_t(int8_t(-109)), uint8_t(int8_t(-91)), uint8_t(int8_t(-73)),
+        uint8_t(int8_t(-54)),  uint8_t(int8_t(-36)),  uint8_t(int8_t(-18)), uint8_t(int8_t(0)),
+        uint8_t(int8_t(18)),   uint8_t(int8_t(36)),   uint8_t(int8_t(54)),  uint8_t(int8_t(73)),
+        uint8_t(int8_t(91)),   uint8_t(int8_t(109)),  uint8_t(int8_t(127)), uint8_t(int8_t(0))
+    };
+    return uint32_t(kLut[nib4 & 15u]) |
+           (uint32_t(kLut[(nib4 >> 4) & 15u]) << 8) |
+           (uint32_t(kLut[(nib4 >> 8) & 15u]) << 16) |
+           (uint32_t(kLut[(nib4 >> 12) & 15u]) << 24);
+}
+
 // All runs remain aligned at page boundaries. A packed K or V page reads half the original
 // bytes; expand directly to the INT8 reader layout. Scale runs have no packing or displacement.
 __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long sl) {
@@ -297,15 +315,30 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
             const bool packed = r.cold.contains(offset);
             offset = r.cold.offset(offset);
             if (packed) {
-                const auto* src = reinterpret_cast<const uint32_t*>(r.src[a] + offset);
-                auto* dst = reinterpret_cast<uint64_t*>(out);
-                for (unsigned i = threadIdx.x; i < len / 8; i += blockDim.x) {
-                    const uint32_t word = src[i];
-                    uint64_t values = 0;
-#pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        values |= uint64_t(uint8_t(kv_q4_expand((word >> (4 * j)) & 15))) << (8 * j);
-                    dst[i] = values;
+                const uint8_t* src_p = r.src[a] + offset;
+                if ((len & 15u) == 0 && (reinterpret_cast<uintptr_t>(src_p) & 7u) == 0 &&
+                    (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+                    // Widened 8B PCIe read -> 16B coalesced VRAM store (1 iteration/thread for 2048B pages @ 128T).
+                    const auto* src = reinterpret_cast<const uint2*>(src_p);
+                    auto* dst = reinterpret_cast<uint4*>(out);
+                    for (unsigned i = threadIdx.x; i < len / 16; i += blockDim.x) {
+                        const uint2 w = src[i];
+                        uint4 v;
+                        v.x = kv_q4_expand4_u32(w.x);
+                        v.y = kv_q4_expand4_u32(w.x >> 16);
+                        v.z = kv_q4_expand4_u32(w.y);
+                        v.w = kv_q4_expand4_u32(w.y >> 16);
+                        dst[i] = v;
+                    }
+                } else {
+                    const auto* src = reinterpret_cast<const uint32_t*>(src_p);
+                    auto* dst = reinterpret_cast<uint64_t*>(out);
+                    for (unsigned i = threadIdx.x; i < len / 8; i += blockDim.x) {
+                        const uint32_t word = src[i];
+                        const uint32_t lo = kv_q4_expand4_u32(word);
+                        const uint32_t hi = kv_q4_expand4_u32(word >> 16);
+                        dst[i] = uint64_t(lo) | (uint64_t(hi) << 32);
+                    }
                 }
                 continue;
             }

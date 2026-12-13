@@ -55,6 +55,7 @@ namespace strata::core {
 // ---------------------------------------------------------------------------
 
 inline constexpr const char* kAdaptiveSoftcapKvEnvVar = "STRATA_ADAPTIVE_SOFTCAP_KV";
+inline constexpr const char* kAdaptiveSoftcapRotatedQ4EnvVar = "STRATA_KV_ROTATED_Q4";
 inline constexpr const char* kAdaptiveSoftcapFp8EnvVar = "STRATA_KV_FP8";
 inline constexpr const char* kAdaptiveSoftcapHcQ8EnvVar = "STRATA_HC_Q8";
 inline constexpr const char* kAdaptiveSoftcapAllowSsdSpillEnvVar = "STRATA_ALLOW_SSD_KV_SPILL";
@@ -179,6 +180,13 @@ inline std::uint8_t quantize_code_clamped(float val, float zp, float scale, floa
 /// Default OFF when unset or "0". NEVER static-const cached.
 inline bool adaptive_softcap_kv_enabled() noexcept {
   return sota_common::env_flag_enabled(kAdaptiveSoftcapKvEnvVar);
+}
+
+/// Dynamic runtime toggle reading STRATA_KV_ROTATED_Q4 on every call.
+/// Fail-closed if STRATA_KV_FP8, STRATA_HC_Q8, or SSD spill invariants are violated.
+inline bool adaptive_softcap_rotated_q4_enabled() noexcept {
+  return !sota_common::runtime_invariants_violated() &&
+         sota_common::env_flag_enabled(kAdaptiveSoftcapRotatedQ4EnvVar);
 }
 
 /// Returns true iff STRATA_KV_FP8 is unset or explicitly 0/false/off/no.
@@ -814,6 +822,8 @@ struct AdaptiveSoftcapKvHeadBlock {
   std::vector<std::uint8_t> quant_v_data;
 
   HeadOutlierStats head_stats{};
+  bool rotated_q4 = false;
+  std::uint64_t rotation_seed = 0x545552424F515631ULL;
 
   std::size_t total_payload_bytes() const noexcept {
     const std::size_t pinned_bytes =
@@ -1352,6 +1362,236 @@ inline KvCapacityEstimate estimate_kv_capacity(
   }
 
   return est;
+}
+
+
+// ---------------------------------------------------------------------------
+// Hadamard-Rotated Q4 KV Path (STRATA_KV_ROTATED_Q4, head_dim = 64, 128, 256)
+// ---------------------------------------------------------------------------
+
+namespace adaptive_softcap_detail {
+
+inline constexpr bool is_rotated_q4_head_dim(std::size_t dim) noexcept {
+  return dim == 64u || dim == 128u || dim == 256u;
+}
+
+inline constexpr float rot_rademacher_sign(std::size_t idx, std::uint64_t seed) noexcept {
+  std::uint64_t z = seed + (static_cast<std::uint64_t>(idx) + 1ULL) * 0x9E3779B97F4A7C15ULL;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  z ^= (z >> 31);
+  return (z & 1ULL) == 0ULL ? 1.0f : -1.0f;
+}
+
+inline bool rot_fwht_inplace(float* x, std::size_t dim) noexcept {
+  if (!x || !is_rotated_q4_head_dim(dim)) return false;
+  for (std::size_t i = 0; i < dim; ++i) {
+    if (!std::isfinite(x[i])) x[i] = 0.0f;
+  }
+  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(dim));
+  // Unrolled radix-4 stages len=1, 2
+  for (std::size_t i = 0; i < dim; i += 4u) {
+    const float x0 = x[i + 0], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
+    const float a0 = x0 + x1, a1 = x0 - x1;
+    const float a2 = x2 + x3, a3 = x2 - x3;
+    x[i + 0] = a0 + a2;
+    x[i + 1] = a1 + a3;
+    x[i + 2] = a0 - a2;
+    x[i + 3] = a1 - a3;
+  }
+  for (std::size_t len = 4u; len < dim; len <<= 1u) {
+    const std::size_t step = len << 1u;
+    const bool is_last = (step == dim);
+    for (std::size_t i = 0; i < dim; i += step) {
+      float* a = x + i;
+      float* b = a + len;
+      if (is_last) {
+        for (std::size_t j = 0; j < len; j += 4u) {
+          const float u0 = a[j + 0], v0 = b[j + 0];
+          const float u1 = a[j + 1], v1 = b[j + 1];
+          const float u2 = a[j + 2], v2 = b[j + 2];
+          const float u3 = a[j + 3], v3 = b[j + 3];
+          a[j + 0] = (u0 + v0) * inv_sqrt_d;
+          b[j + 0] = (u0 - v0) * inv_sqrt_d;
+          a[j + 1] = (u1 + v1) * inv_sqrt_d;
+          b[j + 1] = (u1 - v1) * inv_sqrt_d;
+          a[j + 2] = (u2 + v2) * inv_sqrt_d;
+          b[j + 2] = (u2 - v2) * inv_sqrt_d;
+          a[j + 3] = (u3 + v3) * inv_sqrt_d;
+          b[j + 3] = (u3 - v3) * inv_sqrt_d;
+        }
+      } else {
+        for (std::size_t j = 0; j < len; j += 4u) {
+          const float u0 = a[j + 0], v0 = b[j + 0];
+          const float u1 = a[j + 1], v1 = b[j + 1];
+          const float u2 = a[j + 2], v2 = b[j + 2];
+          const float u3 = a[j + 3], v3 = b[j + 3];
+          a[j + 0] = u0 + v0;
+          b[j + 0] = u0 - v0;
+          a[j + 1] = u1 + v1;
+          b[j + 1] = u1 - v1;
+          a[j + 2] = u2 + v2;
+          b[j + 2] = u2 - v2;
+          a[j + 3] = u3 + v3;
+          b[j + 3] = u3 - v3;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+inline void rot_forward_row(float* row, std::size_t dim, std::uint64_t seed) noexcept {
+  for (std::size_t d = 0; d < dim; ++d) {
+    row[d] = std::isfinite(row[d]) ? (row[d] * rot_rademacher_sign(d, seed)) : 0.0f;
+  }
+  (void)rot_fwht_inplace(row, dim);
+}
+
+inline void rot_inverse_row(float* row, std::size_t dim, std::uint64_t seed) noexcept {
+  (void)rot_fwht_inplace(row, dim);
+  for (std::size_t d = 0; d < dim; ++d) {
+    row[d] *= rot_rademacher_sign(d, seed);
+  }
+}
+
+}  // namespace adaptive_softcap_detail
+
+/// Quantizes a head's K/V using Rademacher-Hadamard rotation + softcap-aware K4V4
+/// (preserving lossless FP16 pinning for physical sinks, virtual sinks, and recent window).
+/// When `require_env_enabled` is true and `STRATA_KV_ROTATED_Q4` is OFF, falls back to
+/// unrotated `quantize_head_kv(...)`.
+inline SoftcapQuantStatus quantize_head_kv_rotated_q4(
+    SoftcapKvLayerKind layer_kind,
+    const float* keys,
+    const float* values,
+    std::size_t seq_len,
+    std::size_t head_dim,
+    const AdaptiveSoftcapKvPolicy& policy,
+    AdaptiveSoftcapKvHeadBlock& out_block,
+    const float* optional_attn_mass = nullptr,
+    bool require_env_enabled = true,
+    std::uint64_t rotation_seed = 0x545552424F515631ULL) {
+  if ((require_env_enabled && !adaptive_softcap_rotated_q4_enabled()) ||
+      !adaptive_softcap_detail::is_rotated_q4_head_dim(head_dim)) {
+    return quantize_head_kv(layer_kind, keys, values, seq_len, head_dim, policy, out_block, optional_attn_mass);
+  }
+  if (layer_kind == SoftcapKvLayerKind::GdnLinearRecurrence) {
+    out_block = AdaptiveSoftcapKvHeadBlock{};
+    return SoftcapQuantStatus::BypassedGdnLinearOnly;
+  }
+  const SoftcapQuantStatus inv_status = validate_policy_invariants(policy);
+  if (inv_status != SoftcapQuantStatus::Ok) {
+    out_block = AdaptiveSoftcapKvHeadBlock{};
+    return inv_status;
+  }
+  if (keys == nullptr || values == nullptr || seq_len == 0 ||
+      seq_len > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) ||
+      seq_len > (std::numeric_limits<std::size_t>::max() / head_dim)) {
+    out_block = AdaptiveSoftcapKvHeadBlock{};
+    return SoftcapQuantStatus::RejectedInvalidArgs;
+  }
+
+  // Rotate copies of K and V so outliers are incoherently spread before K4V4 quantization.
+  std::vector<float> rot_k(seq_len * head_dim);
+  std::vector<float> rot_v(seq_len * head_dim);
+  std::memcpy(rot_k.data(), keys, seq_len * head_dim * sizeof(float));
+  std::memcpy(rot_v.data(), values, seq_len * head_dim * sizeof(float));
+  for (std::size_t t = 0; t < seq_len; ++t) {
+    adaptive_softcap_detail::rot_forward_row(rot_k.data() + t * head_dim, head_dim, rotation_seed);
+    adaptive_softcap_detail::rot_forward_row(rot_v.data() + t * head_dim, head_dim, rotation_seed);
+  }
+
+  AdaptiveSoftcapKvPolicy rot_policy = policy;
+  rot_policy.head_mode_pref = HeadModePreference::ForceK4V4;
+  const SoftcapQuantStatus st = quantize_head_kv(
+      layer_kind, rot_k.data(), rot_v.data(), seq_len, head_dim, rot_policy, out_block, optional_attn_mass);
+  if (st != SoftcapQuantStatus::Ok) return st;
+
+  // Store pinned sink/virtual-sink/recent tokens in original unrotated FP16 for bit-exact fidelity.
+  for (std::size_t pi = 0; pi < out_block.pinned_token_indices.size(); ++pi) {
+    const std::size_t t = out_block.pinned_token_indices[pi];
+    const float* k_row = keys + t * head_dim;
+    const float* v_row = values + t * head_dim;
+    std::uint16_t* k_dst = out_block.pinned_k_fp16.data() + pi * head_dim;
+    std::uint16_t* v_dst = out_block.pinned_v_fp16.data() + pi * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      k_dst[d] = adaptive_softcap_detail::f32_to_f16(k_row[d]);
+      v_dst[d] = adaptive_softcap_detail::f32_to_f16(v_row[d]);
+    }
+  }
+  out_block.rotated_q4 = true;
+  out_block.rotation_seed = rotation_seed;
+  return SoftcapQuantStatus::Ok;
+}
+
+/// Dequantizes an `AdaptiveSoftcapKvHeadBlock`, applying inverse Rademacher-Hadamard
+/// rotation to quantized tokens when `block.rotated_q4 == true`.
+inline SoftcapQuantStatus dequantize_head_kv_rotated_q4(
+    const AdaptiveSoftcapKvHeadBlock& block,
+    std::vector<float>& out_keys,
+    std::vector<float>& out_values) {
+  const SoftcapQuantStatus st = dequantize_head_kv(block, out_keys, out_values);
+  if (st != SoftcapQuantStatus::Ok || !block.rotated_q4) return st;
+  if (!adaptive_softcap_detail::is_rotated_q4_head_dim(block.head_dim)) {
+    return SoftcapQuantStatus::RejectedInvalidArgs;
+  }
+  for (std::uint32_t t : block.quant_token_indices) {
+    adaptive_softcap_detail::rot_inverse_row(
+        out_keys.data() + static_cast<std::size_t>(t) * block.head_dim,
+        block.head_dim, block.rotation_seed);
+    adaptive_softcap_detail::rot_inverse_row(
+        out_values.data() + static_cast<std::size_t>(t) * block.head_dim,
+        block.head_dim, block.rotation_seed);
+  }
+  return SoftcapQuantStatus::Ok;
+}
+
+/// Computes exact softmax attention KL divergence D_KL(P_ref || P_approx)
+/// under optional logit softcapping to verify KLD <= 0.006.
+inline double compute_attention_kld(
+    const float* query,
+    const float* ref_keys,
+    const float* approx_keys,
+    std::size_t seq_len,
+    std::size_t head_dim,
+    float softcap) noexcept {
+  if (!query || !ref_keys || !approx_keys || seq_len == 0 || head_dim == 0) return 0.0;
+  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  std::vector<double> z_ref(seq_len), z_app(seq_len);
+  double max_ref = -std::numeric_limits<double>::infinity();
+  double max_app = -std::numeric_limits<double>::infinity();
+  for (std::size_t t = 0; t < seq_len; ++t) {
+    double dr = 0.0, da = 0.0;
+    const float* kr = ref_keys + t * head_dim;
+    const float* ka = approx_keys + t * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      const double qd = static_cast<double>(query[d]);
+      dr += qd * static_cast<double>(kr[d]);
+      da += qd * static_cast<double>(ka[d]);
+    }
+    const double lr = static_cast<double>(apply_logit_softcap(static_cast<float>(dr) * inv_sqrt_d, softcap));
+    const double la = static_cast<double>(apply_logit_softcap(static_cast<float>(da) * inv_sqrt_d, softcap));
+    z_ref[t] = lr;
+    z_app[t] = la;
+    if (lr > max_ref) max_ref = lr;
+    if (la > max_app) max_app = la;
+  }
+  double sum_ref = 0.0, sum_app = 0.0;
+  for (std::size_t t = 0; t < seq_len; ++t) {
+    z_ref[t] = std::exp(z_ref[t] - max_ref);
+    z_app[t] = std::exp(z_app[t] - max_app);
+    sum_ref += z_ref[t];
+    sum_app += z_app[t];
+  }
+  if (sum_ref <= 0.0 || sum_app <= 0.0) return 0.0;
+  double kld = 0.0;
+  for (std::size_t t = 0; t < seq_len; ++t) {
+    const double p = z_ref[t] / sum_ref;
+    const double q = std::max(z_app[t] / sum_app, 1e-18);
+    if (p > 1e-18) kld += p * std::log(p / q);
+  }
+  return std::max(0.0, kld);
 }
 
 }  // namespace strata::core

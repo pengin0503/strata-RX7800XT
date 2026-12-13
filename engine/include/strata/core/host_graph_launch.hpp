@@ -17,8 +17,14 @@ public:
     HostGraphLaunch(cudaGraphExec_t graph, cudaStream_t stream, int device,
                     bool threaded, std::function<void()> release_waits)
         : stream_(stream), release_waits_(std::move(release_waits)) {
+        // Guard against null/invalidated graph handles so ROCm HIP never dereferences
+        // a null hipGraphExec_t and callers receive a clean non-graph fallback error.
+        if (graph == nullptr) {
+            error_ = cudaErrorInvalidValue;
+            return;
+        }
         if (threaded) {
-            pending_.store(true);
+            pending_.store(true, std::memory_order_release);
             worker_ = std::thread([this, graph, device] {
                 auto error = cudaSetDevice(device);
                 if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
@@ -35,7 +41,7 @@ public:
     ~HostGraphLaunch() {
         // On an early service failure, release the GPU's mapped waits before
         // joining a launcher that may be blocked behind those waits.
-        if (worker_.joinable() && !finished_) release_waits_();
+        if (worker_.joinable() && !finished_ && release_waits_) release_waits_();
         if (worker_.joinable()) worker_.join();
     }
 

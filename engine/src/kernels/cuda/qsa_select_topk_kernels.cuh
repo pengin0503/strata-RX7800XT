@@ -18,7 +18,7 @@ constexpr int TK_PER_MAX = TK_PER;
 
 // Wave32 DPP inclusive prefix sum on HIP (zero LDS ds_bpermute); __shfl_up_sync on CUDA.
 __device__ __forceinline__ int qsa_warp_incl_scan_i32(int v, int lane) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
     v += __builtin_amdgcn_update_dpp(0, v, 0x111, 0xf, 0xf, true);  // row_shr:1
     v += __builtin_amdgcn_update_dpp(0, v, 0x112, 0xf, 0xf, true);  // row_shr:2
     v += __builtin_amdgcn_update_dpp(0, v, 0x114, 0xf, 0xf, true);  // row_shr:4
@@ -26,6 +26,14 @@ __device__ __forceinline__ int qsa_warp_incl_scan_i32(int v, int lane) {
     const int carry = __builtin_amdgcn_readlane(v, 15);
     if (lane >= 16) v += carry;
     return v;
+#elif defined(__HIP_PLATFORM_AMD__)
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up(x, o, 32);
+        if (lane >= o) x += y;
+    }
+    return x;
 #else
     int x = v;
 #pragma unroll
@@ -197,7 +205,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
                                                                   int64_t cap, int32_t* __restrict__ ids) {
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
     __shared__ int hist[TK_T / 32][256];
-    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
+    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32], s_warp[8];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
@@ -218,11 +226,35 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         qsa_wave_barrier();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int64_t b = t; b < nb; b += TK_T) {
-            const int w = weight(b);
-            if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+        // Non-divergent chunk loop enables Wave32 leader-bin warp aggregation (eliminates 32-way pass-0 LDS conflicts).
+        for (int64_t b0 = 0; b0 < nb; b0 += TK_T) {
+            const int64_t b = b0 + t;
+            const bool valid = (b < nb);
+            const int w = valid ? weight(b) : 0;
+            bool full_match = false;
+            int bin = 0;
+            if (w > 0) {
+                const uint32_t k = order_key(__ldg(sc + b));
+                if ((k & hi_mask) == (prefix & hi_mask)) {
+                    bin = (int) ((k >> shift) & 255u);
+                    if (w == R) {
+                        full_match = true;
+                    } else {
+                        atomicAdd(&hist[warp][bin], w);
+                    }
+                }
+            }
+            const unsigned m_act = qsa_ballot(full_match);
+            if (m_act) {
+                const int leader = __ffs((int) m_act) - 1;
+                const int lbin = qsa_readlane(bin, leader);
+                const unsigned m_same = qsa_ballot(full_match && bin == lbin);
+                if (lane == leader) {
+                    atomicAdd(&hist[warp][lbin], __popc(m_same) * R);
+                } else if (full_match && bin != lbin) {
+                    atomicAdd(&hist[warp][bin], R);
+                }
+            }
         }
         STRATA_HIP_LDS_BARRIER();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
@@ -231,14 +263,22 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
             hist[0][t] = sum;
         }
         STRATA_HIP_LDS_BARRIER();
-        if (t == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[0][d] >= width) break;
-                cum += hist[0][d];
+        // Parallel 8-warp Wave32 DPP descending prefix scan (replaces 256-iter serial thread-0 loop).
+        int v = 0, x = 0;
+        if (t < 256) {
+            v = hist[0][255 - t];
+            x = qsa_warp_incl_scan_i32(v, lane);
+            if (lane == 31) s_warp[warp] = x;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        if (t < 256) {
+            int inc = x;
+            for (int w2 = 0; w2 < warp; ++w2) inc += s_warp[w2];
+            const int before = above + inc - v;
+            if (before < width && (above + inc >= width || t == 255)) {
+                s_digit = 255 - t;
+                s_above = before;
             }
-            s_digit = d;
-            s_above = cum;
         }
         STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;

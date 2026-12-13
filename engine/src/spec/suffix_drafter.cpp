@@ -410,10 +410,40 @@ void SuffixDrafter::set_shadow_sam(bool on) {
     }
 }
 
+bool SuffixDrafter::swift_sam_hybrid_from_env() noexcept {
+    return strata::spec::swift_sam_hybrid_enabled();
+}
+
+bool SuffixDrafter::should_bypass_mtp(int draft_len, bool is_dflash2) const noexcept {
+    return evaluate_sam_hybrid(last_match_, draft_len, min_match_, is_dflash2).mode == HybridDraftMode::BypassMtp;
+}
+
+void SuffixDrafter::sync_shadow_sam() {
+    if (!sam_holder_) sam_holder_ = std::make_shared<SamHolder>();
+    if (sam_synced_ > hist_.size()) {
+        sam_holder_->sam.reset();
+        sam_synced_ = 0;
+    }
+    if (sam_synced_ < hist_.size()) {
+        sam_holder_->sam.append(hist_.data() + sam_synced_, hist_.size() - sam_synced_);
+        sam_synced_ = hist_.size();
+    }
+}
+
 void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
     if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
-    if (const char* s = std::getenv("STRATA_SHADOW_SAM"); s != nullptr && s[0] != '\0') set_shadow_sam(s[0] == '1');
+    bool want_sam = false;
+    bool sam_specified = false;
+    if (const char* s = std::getenv("STRATA_SHADOW_SAM"); s != nullptr && s[0] != '\0') {
+        sam_specified = true;
+        want_sam = want_sam || (s[0] == '1' && s[1] == '\0');
+    }
+    if (const char* h = std::getenv("STRATA_SWIFT_SAM_HYBRID"); h != nullptr && h[0] != '\0') {
+        sam_specified = true;
+        want_sam = want_sam || swift_sam_hybrid_from_env();
+    }
+    if (sam_specified) set_shadow_sam(want_sam);
 }
 
 void SuffixDrafter::reset() {
@@ -515,20 +545,12 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
         return nn;
     }
     if (nl > 0) last_source_ = 1;
-    // Phase H: opt-in lazy ShadowSam (default OFF). Only syncs/queries on demand when trigram match is short or absent.
+    // Phase H & Roadmap #11: opt-in lazy ShadowSam (default OFF). Only syncs/queries on demand when trigram match is short or absent.
     if (shadow_sam_on_ && hist_.size() >= static_cast<size_t>(min_match_ + 1) && !(nl >= max_k && last_match_ >= 12)) {
-        if (!sam_holder_) sam_holder_ = std::make_shared<SamHolder>();
-        if (sam_synced_ > hist_.size()) {
-            sam_holder_->sam.reset();
-            sam_synced_ = 0;
-        }
-        if (sam_synced_ < hist_.size()) {
-            sam_holder_->sam.append(hist_.data() + sam_synced_, hist_.size() - sam_synced_);
-            sam_synced_ = hist_.size();
-        }
-        int32_t sb[32];
+        sync_shadow_sam();
+        int32_t sb[kStackToksCap];
         int sm = 0;
-        const int ns = sam_holder_->sam.propose_after(nullptr, 0, std::min(max_k, 32), sb, &sm);
+        const int ns = sam_holder_->sam.propose_after(nullptr, 0, std::min(max_k, kStackToksCap), sb, &sm);
         if (sm >= min_match_ && ns > 0 && (nl == 0 || sm > last_match_ || (sm == last_match_ && ns > nl))) {
             std::copy(sb, sb + ns, out);
             last_match_ = sm;
@@ -582,18 +604,10 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     if (nl > 0) last_source_ = 1;
 
     if (shadow_sam_on_ && total >= static_cast<size_t>(min_match_ + 1) && !(nl >= max_k && last_match_ >= 12)) {
-        if (!sam_holder_) sam_holder_ = std::make_shared<SamHolder>();
-        if (sam_synced_ > n0) {
-            sam_holder_->sam.reset();
-            sam_synced_ = 0;
-        }
-        if (sam_synced_ < n0) {
-            sam_holder_->sam.append(hist_.data() + sam_synced_, n0 - sam_synced_);
-            sam_synced_ = n0;
-        }
-        int32_t sb[32];
+        sync_shadow_sam();
+        int32_t sb[kStackToksCap];
         int sm = 0;
-        const int ns = sam_holder_->sam.propose_after(extra, n_extra, std::min(max_k, 32), sb, &sm);
+        const int ns = sam_holder_->sam.propose_after(extra, n_extra, std::min(max_k, kStackToksCap), sb, &sm);
         if (sm >= min_match_ && ns > 0 && (nl == 0 || sm > last_match_ || (sm == last_match_ && ns > nl))) {
             std::copy(sb, sb + ns, out);
             last_match_ = sm;

@@ -164,6 +164,15 @@ public:
     /// pad_cap > 0 (learning, a deterministic proposal): a window may be longer than the proposal, up to pad_cap drafts, its extra rows filler
     /// that the verifier will most likely reject; only a learning stretch asks for one (see explore below).
     Pick choose(int t_mtp, int lookup_k, int match, int pad_cap = 0) const;
+    /// Roadmap #11: SAM/Suffix hybrid window selection guarded dynamically by `STRATA_SWIFT_SAM_HYBRID`.
+    /// Falls back verbatim to `choose(...)` when disabled; when enabled, allows high-confidence SAM matches to
+    /// bypass MTP drafting while respecting `allowed()` and `max_t_` (exact target verification, KLD = 0).
+    Pick choose_hybrid(int t_mtp, int lookup_k, int match, bool is_sam, int pad_cap = 0) const;
+    /// Optional cold-start MTP draft-head cost scale for task-specific compact draft vocabularies (default 1.0).
+    void set_task_vocab_scale(double scale) noexcept {
+        task_vocab_scale_ = (scale >= 0.25 && scale <= 2.0) ? scale : 1.0;
+    }
+    double task_vocab_scale() const noexcept { return task_vocab_scale_; }
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
     /// The round of a window run for its size's sake (Pick::pad > 0): its time goes to the learner and the cost of that size, its outcome to no statistic.
@@ -310,6 +319,7 @@ private:
 
     int max_t_;
     double margin_;
+    double task_vocab_scale_ = 1.0;
     unsigned sizes_ = ~0u;                                 // allowed window sizes (bit t)
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_{}, cost_n_{};   // round ms by context bucket and window size
     int bk_ = 0;                                           // the current context bucket

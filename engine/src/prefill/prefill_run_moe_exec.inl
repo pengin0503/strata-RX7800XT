@@ -369,8 +369,7 @@
                             // walk's `gg_nslots == 0 -> give_back(consumed)` then hands back everything up to here), so no slot of the open group
                             // can be refilled before it is read.  The stager is held back by those entries meanwhile: when the entries not yet
                             // handed back plus a full group would come near the ring, the early launch is kept.
-                            const char* i8_defer_env = std::getenv("STRATA_I8_DEFER");
-                            const bool i8_defer = i8_defer_env != nullptr && i8_defer_env[0] == '1';
+                            const bool i8_defer = env_cfg::i8_defer();
                             auto release_to = [&](int32_t e_stop) {
                                 while (k < kend && seq[k].e < e_stop) {
                                     const bool defer = i8_defer && i8_l && gg_nslots > 0 &&

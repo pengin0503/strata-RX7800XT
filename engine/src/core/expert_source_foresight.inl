@@ -212,9 +212,11 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     if (src == nullptr || !src->pinned(layer, expert)) return;   // async copies need the pinned arena
     const uint8_t* b = src->blob(layer, expert);
     if (b == nullptr) return;
+    const bool fs_antithrash = [] { const char* v = std::getenv("STRATA_FS_ANTITHRASH"); return v == nullptr || v[0] != '0'; }();
     int best = -1;
     uint64_t best_ref = ~0ull;
-    for (int s = 0; s < slots; ++s) {   // an empty slot, else the one used longest ago that no window can still read
+    uint8_t best_cnt = 255u;
+    for (int s = 0; s < slots; ++s) {   // an empty slot, else the coldest/oldest slot that no window can still read
         Slot& sl = slot[(size_t) (layer * slots + s)];
         if (sl.loading) {   // copied in but never asked for since: landed long ago -> an ordinary candidate
             if (sl.last_ref + (uint64_t) depth > now || !sl.issued.load(std::memory_order_acquire)) continue;
@@ -225,7 +227,19 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         }
         if (sl.expert == -1) { best = s; break; }      // never used (a dropped slot, kDropped, waits like a used one)
         if (sl.last_ref + (uint64_t) depth > now) continue;
-        if (sl.last_ref < best_ref) { best_ref = sl.last_ref; best = s; }
+        const uint8_t sl_cnt = (fs_antithrash && sl.expert >= 0 && sl.expert < n_expert)
+            ? miss_cnt[(size_t) (layer * n_expert + sl.expert)]
+            : uint8_t(0);
+        if (fs_antithrash) {
+            if (sl_cnt < best_cnt || (sl_cnt == best_cnt && sl.last_ref < best_ref)) {
+                best_cnt = sl_cnt;
+                best_ref = sl.last_ref;
+                best = s;
+            }
+        } else if (sl.last_ref < best_ref) {
+            best_ref = sl.last_ref;
+            best = s;
+        }
     }
     if (best < 0) { ++busy; return; }
     Slot& sl = slot[(size_t) (layer * slots + best)];

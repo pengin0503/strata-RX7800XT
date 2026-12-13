@@ -1,6 +1,7 @@
 // src/q4lite/q4_spec.hpp - the small device kernels of the graph-based speculative cycle (verify window -> accept -> commit -> drafter), launch-only (capturable).
 #pragma once
 
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace strata::q4lite::gpu {
@@ -45,5 +46,15 @@ void spec_commit_init(int* d_keep, int* d_next_tok_slot, int keep, int next_tok,
 void write_scalar_i32(int* dst, int val, cudaStream_t s);
 // Wave 8: single-launch batched row gather for segmented logits (chunked up to 32 rows per kernarg packet, zero H2D alloc)
 void gather_rows_f32(const float* src, float* dst, const int* h_row_idx, int n_rows, int D, cudaStream_t s);
+
+// Round-6 Lane 4: Bounded-cost tree speculative greedy path acceptance (<= 64 nodes, Wave32/Warp32 graph-capturable).
+// Traverses children_mask[N] from root (node 0), matching token_ids[child] == target_argmax[curr],
+// and emits *keep (1 + accepted drafts), accepted_nodes[0..*keep-1], *accepted_mask (uint64_t for CoW KV commit),
+// and *next_tok (target_argmax[deepest_accepted]).
+bool swift_tree_spec_enabled() noexcept;
+int  swift_tree_max_nodes(int fallback = 16) noexcept;
+void spec_tree_accept(const int* target_argmax, const int* token_ids, const std::uint64_t* children_mask,
+                      int N, int* keep, int* accepted_nodes, std::uint64_t* accepted_mask, int* next_tok,
+                      cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu

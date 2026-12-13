@@ -317,6 +317,12 @@ struct HipLtCachedAlgo {
     HipLtDescriptors desc;
 };
 
+struct HipLtSolutionEntry {
+    bool valid = false;
+    hipblasLtMatmulAlgo_t algo{};
+    std::string kernel_name;
+};
+
 struct HipLtState {
     // Cap reusable overflow workspace to 128 MiB on 16 GiB RX 7800 XT (and always <= UINT32_MAX per ROCm 10.2 hipBLASLt 1.5.0).
     static constexpr size_t kMaxOwnedWorkspace = 128ull << 20;
@@ -329,6 +335,7 @@ struct HipLtState {
     strata::prefill::hipblaslt::TuningTable table;
     strata::prefill::hipblaslt::SwiftWarm swift;
     std::unordered_map<HipLtCallKey, HipLtCachedAlgo, HipLtCallKeyHash> cache;
+    std::unordered_map<int, HipLtSolutionEntry> solution_cache;
     uint64_t lt_launches = 0;
     uint64_t fallbacks = 0;
     std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
@@ -380,6 +387,7 @@ struct HipLtState {
             }
         }
         cache.clear();
+        solution_cache.clear();
         if (owned_workspace) { (void) hipFree(owned_workspace); owned_workspace = nullptr; owned_workspace_bytes = 0; }
         if (handle) hipblasLtDestroy(handle);
     }
@@ -434,6 +442,7 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     // ROCm 10.2.0 Known Issue: hipBLASLt 1.5.0 workspace sizes > UINT32_MAX trigger 32-bit internal overflow / UB.
     state->workspace_bytes = std::min<size_t>(workspace_bytes, static_cast<size_t>(UINT32_MAX));
     state->cache.reserve(256);
+    state->solution_cache.reserve(64);
     if (hipblasLtCreate(&state->handle) != HIPBLAS_STATUS_SUCCESS) {
         std::fprintf(stderr, "prefill gemm: hipBLASLt handle creation failed; using hipBLASEx\n");
         return nullptr;
@@ -555,11 +564,23 @@ HipLtCachedAlgo& resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipb
         return state.cache.emplace(key, std::move(resolved)).first->second;
     }
 
-    std::vector<int> solution_ids{row->solution_id};
-    std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
-    if (hipblaslt_ext::getAlgosFromIndex(state.handle, solution_ids, candidates) != HIPBLAS_STATUS_SUCCESS ||
-        candidates.empty() || candidates.front().state != HIPBLAS_STATUS_SUCCESS ||
-        hipblaslt_ext::getIndexFromAlgo(candidates.front().algo) != row->solution_id) {
+    auto sol_it = state.solution_cache.find(row->solution_id);
+    if (sol_it == state.solution_cache.end()) {
+        HipLtSolutionEntry entry;
+        std::vector<int> solution_ids{row->solution_id};
+        std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
+        if (hipblaslt_ext::getAlgosFromIndex(state.handle, solution_ids, candidates) == HIPBLAS_STATUS_SUCCESS &&
+            !candidates.empty() && candidates.front().state == HIPBLAS_STATUS_SUCCESS &&
+            hipblaslt_ext::getIndexFromAlgo(candidates.front().algo) == row->solution_id) {
+            entry.valid = true;
+            entry.algo = candidates.front().algo;
+#if defined(HIPBLASLT_VERSION_MAJOR) && (HIPBLASLT_VERSION_MAJOR * 100000 + HIPBLASLT_VERSION_MINOR * 100 + HIPBLASLT_VERSION_PATCH >= 100500)
+            entry.kernel_name = hipblaslt_ext::getKernelNameFromAlgo(state.handle, entry.algo);
+#endif
+        }
+        sol_it = state.solution_cache.emplace(row->solution_id, std::move(entry)).first;
+    }
+    if (!sol_it->second.valid) {
         if (verbose) {
             std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d unavailable for T=%d N=%d K=%d ldy=%d\n",
                          row->solution_id, t, n, k, ldy);
@@ -567,10 +588,10 @@ HipLtCachedAlgo& resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipb
         return state.cache.emplace(key, std::move(resolved)).first->second;
     }
 
-    auto algo = candidates.front().algo;
+    auto algo = sol_it->second.algo;
 #if defined(HIPBLASLT_VERSION_MAJOR) && (HIPBLASLT_VERSION_MAJOR * 100000 + HIPBLASLT_VERSION_MINOR * 100 + HIPBLASLT_VERSION_PATCH >= 100500)
     if (!row->kernel_name.empty()) {
-        const std::string actual_name = hipblaslt_ext::getKernelNameFromAlgo(state.handle, algo);
+        const std::string& actual_name = sol_it->second.kernel_name;
         if (!actual_name.empty() && actual_name != row->kernel_name) {
             if (verbose) {
                 std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d kernel '%s' != V2 expected '%s'\n",
@@ -652,16 +673,13 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
         ++state->lt_launches;
         // Count evidence only after the actual Lt submission, not merely a
         // table match or descriptor creation. One line per distinct call key.
-        if (state->swift.probe && !resolved.swift_reported && beta == 0.0f && ldy == n && ldx <= k) {
-            for (const auto& shape : strata::prefill::hipblaslt::swift_shapes) {
-                if (shape.type != type || shape.n != n || shape.k != k) continue;
-                resolved.swift_reported = true;
-                auto algo = resolved.algo;
-                std::fprintf(stderr, "prefill gemm: Swift Lt launch warmed=%d dtype=%s T=%d N=%d K=%d solution=%d\n",
-                             int(resolved.swift_warmed), type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16",
-                             int(t), int(n), int(k), hipblaslt_ext::getIndexFromAlgo(algo));
-                break;
-            }
+        if (state->swift.probe && !resolved.swift_reported && beta == 0.0f && ldy == n && ldx <= k &&
+            strata::prefill::hipblaslt::is_swift_shape(type, (int) n, (int) k)) {
+            resolved.swift_reported = true;
+            auto algo = resolved.algo;
+            std::fprintf(stderr, "prefill gemm: Swift Lt launch warmed=%d dtype=%s T=%d N=%d K=%d solution=%d\n",
+                         int(resolved.swift_warmed), type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16",
+                         int(t), int(n), int(k), hipblaslt_ext::getIndexFromAlgo(algo));
         }
         return true;
     }

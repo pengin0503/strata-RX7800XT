@@ -515,6 +515,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const bool sub = dhead_ != nullptr;
         if (!sub && head_ == nullptr) { err = "mtp: head weights missing"; return false; }
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+#if defined(STRATA_USE_HIP)
+        if (dhead_q4_packed_ && !coupled_rec_ && !top2_env() && mtp_q4_fused_argmax_on()) {
+            strata::kernels::mtp_q4_packed::project_argmax_prob(
+                dhead_, xq_, (int) nv, T, sub ? dvocab_ : nullptr, arg_scratch_, out_ids_, probs_, cs);
+            g_mp.stamp(14, cs);
+            g_mp.stamp(15, cs);
+            return true;
+        }
+#endif
         project_draft_head((int) N, (int) nv, T, cs);
         g_mp.stamp(14, cs);
         if (coupled_rec_) {

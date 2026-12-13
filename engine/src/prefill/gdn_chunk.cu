@@ -85,23 +85,11 @@ void check(const char* what) {
 // with bit-exact __shfl_up_sync fallback on CUDA (sm_86) and other targets.
 __device__ __forceinline__ float gdn_wave32_inclusive_scan(float val, int lane) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-    const int row_lane = lane & 15;
-    {
-        const float u = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x111, 0xF, 0xF, true));
-        if (row_lane >= 1) val += u;
-    }
-    {
-        const float u = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x112, 0xF, 0xF, true));
-        if (row_lane >= 2) val += u;
-    }
-    {
-        const float u = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x114, 0xF, 0xF, true));
-        if (row_lane >= 4) val += u;
-    }
-    {
-        const float u = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x118, 0xF, 0xF, true));
-        if (row_lane >= 8) val += u;
-    }
+    // bound_ctrl=true zeroes OOB lanes (row_lane < d), enabling 4 branchless single-cycle DPP adds.
+    val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x111, 0xF, 0xF, true));
+    val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x112, 0xF, 0xF, true));
+    val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x114, 0xF, 0xF, true));
+    val += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), 0x118, 0xF, 0xF, true));
     const float half_carry = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(val), 15));
     if (lane >= 16) val += half_carry;
     return val;
@@ -125,7 +113,11 @@ __device__ __forceinline__ float gdn_wave32_inclusive_scan(float val, int lane) 
 // g_cumsum[lt * HV + h] = inclusive cumsum of gate over the segment's tokens (lt = segment-local token).
 // One block of 64 (2 Wave32 waves): intra-wave inclusive scan + single LDS barrier cross-wave carry
 // (reduces 12 barriers of LDS Kogge-Stone to 1 barrier on RX 7800 XT gfx1101).
-__global__ void __launch_bounds__(CH, 4) gdn_chunk_cumsum_kernel(float* __restrict__ gcum,
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(CH, 8) gdn_chunk_cumsum_kernel(
+#else
+__global__ void __launch_bounds__(CH, 4) gdn_chunk_cumsum_kernel(
+#endiffloat* __restrict__ gcum,
                                                                  const float* __restrict__ gate, int ntok) {
     const int h = blockIdx.y;
     const int tid = threadIdx.x;
@@ -184,8 +176,18 @@ __device__ __forceinline__ float kkt_dot_swizzled(const float* __restrict__ a, i
     return p0 + p1;
 }
 
+#if defined(__HIPCC__)
+// 64 KiB LDS limits gfx1101 to 1 WG/CU; 256 threads (8 Wave32 waves = 2 waves/SIMD) doubles occupancy vs 128 threads.
+constexpr int kKktThreads = 256;
+constexpr int kKktMinBlocks = 1;
+#else
+constexpr int kKktThreads = 128;
+constexpr int kKktMinBlocks = 2;
+#endif
+
 template <bool NT_STREAM = false>
-__global__ void __launch_bounds__(128, 2) gdn_chunk_kkt_kernel(float* __restrict__ A, float* __restrict__ P,
+__global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kernel(
+                                                               float* __restrict__ A, float* __restrict__ P,
                                                                const float* __restrict__ h,
                                                                const float* __restrict__ beta,
                                                                const float* __restrict__ gcum, int nchunks) {
@@ -215,14 +217,24 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_kkt_kernel(float* __restrict
     STRATA_HIP_LDS_BARRIER();
     float* Ap = A + ((size_t) ch * HV + hh) * CH * CH;
     float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
-    for (int p = threadIdx.x; p < CH * CH; p += blockDim.x) {
-        const int t = p / CH, s = p % CH;
-        if (s > t) continue;
+    // Folded-rectangle bijection over CH*(CH/2)=2048 lower-triangular pairs + 32 diagonal entries:
+    // eliminates 50% idle masked-off lanes while preserving bit-exact dot-product FMA order.
+    static_assert((CH & 1) == 0, "gdn_chunk_kkt_kernel folded triangular mapping requires even CH");
+    for (int p = threadIdx.x; p < CH * (CH / 2); p += blockDim.x) {
+        const int r = p / CH, c = p % CH;
+        const int t = (c <= r) ? r : (CH - 1 - r);
+        const int s = (c <= r) ? c : (CH - 1 - c);
         const float dec = gdn_safe_exp(__ldg(gcum + (base + t) * HV + hh) - __ldg(gcum + (base + s) * HV + hh));
         Pp[t * CH + s] = gdn_sanitize_finite(kkt_dot_swizzled(qs, t, ks, s) * dec);
         if (s < t) {
             Ap[t * CH + s] = gdn_sanitize_finite(kkt_dot_swizzled(ks, t, ks, s) * dec * __ldg(beta + (base + t) * HV + hh));
         }
+    }
+    if (threadIdx.x < (CH / 2)) {
+        const int t = (CH / 2) + threadIdx.x;
+        const float g = __ldg(gcum + (base + t) * HV + hh);
+        const float dec = gdn_safe_exp(g - g);
+        Pp[t * CH + t] = gdn_sanitize_finite(kkt_dot_swizzled(qs, t, ks, t) * dec);
     }
 }
 
@@ -254,7 +266,12 @@ __device__ __forceinline__ float wy_tri_fma(const float (&M)[CH][CH], const floa
 
 // The chunk-serial scan: one CTA per (v head, 32-column slice), state in registers, all chunks in order.
 template <bool NT_STREAM = false>
-__global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(float* __restrict__ state, float* __restrict__ oc,
+#if defined(__HIPCC__)
+// 43.5 KiB LDS limits gfx1101 to 1 WG/CU; minBlocks=1 avoids needless VGPR spilling on W[32].
+__global__ void __launch_bounds__(128, 1) gdn_chunk_fwd_kernel(
+#else
+__global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
+#endiffloat* __restrict__ state, float* __restrict__ oc,
                                                                const float* __restrict__ h,
                                                                const float* __restrict__ beta,
                                                                const float* __restrict__ gcum,
@@ -341,7 +358,7 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(float* __restrict
                 W[r + 3] = fmaf(kv.w, ds, W[r + 3]);
             }
         }
-        STRATA_HIP_LDS_BARRIER();
+        if (ch + 1 < nchunks) STRATA_HIP_LDS_BARRIER();
     }
 #pragma unroll
     for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = gdn_sanitize_finite(W[r]);
@@ -722,10 +739,10 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
 #endif
         {
             if (nt_stream) {
-                gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), 128, (size_t) kKktSmemBytes, cs>>>(
+                gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), kKktThreads, (size_t) kKktSmemBytes, cs>>>(
                     w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             } else {
-                gdn_chunk_kkt_kernel<false><<<dim3((unsigned) nch, HV), 128, (size_t) kKktSmemBytes, cs>>>(
+                gdn_chunk_kkt_kernel<false><<<dim3((unsigned) nch, HV), kKktThreads, (size_t) kKktSmemBytes, cs>>>(
                     w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             }
             check("kkt");

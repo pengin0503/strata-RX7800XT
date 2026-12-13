@@ -443,14 +443,17 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
 #ifdef STRATA_USE_HIP
-    // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
-    // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
-    static const bool wmma_on = [] {
-        const char* v = std::getenv("STRATA_WMMA_GEMM");
-        const char* v2 = std::getenv("STRATA_WMMA_GEMM_V2");
-        return (v && v[0] != 0 && v[0] != '0') || (v2 && std::atoi(v2) > 0);
-    }();
-    static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
+    // #313 (opt-in STRATA_WMMA_GEMM=1 / STRATA_WMMA_GEMM_V2=1 / STRATA_RDNA3_WMMA_SWIZZLE=1; STRATA_WMMA_BF16=0
+    // excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt; dynamic std::getenv for A/B switches.
+    const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
+    const char* wmma_v2 = std::getenv("STRATA_WMMA_GEMM_V2");
+    const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
+    const bool wmma_explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == ' ');
+    const bool wmma_on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') ||
+                         (wmma_v2 && std::atoi(wmma_v2) > 0) ||
+                         (!wmma_explicit_off && wmma_sw && std::atoi(wmma_sw) > 0);
+    const char* bf16_v = std::getenv("STRATA_WMMA_BF16");
+    const bool bf16_on = !bf16_v || (bf16_v[0] != 0 && bf16_v[0] != '0');
     if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
@@ -620,15 +623,19 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
-    // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
-    static const bool wmma_on = [] {
-        const char* v = std::getenv("STRATA_WMMA_GEMM");
-        const char* v2 = std::getenv("STRATA_WMMA_GEMM_V2");
-        return (v && v[0] != 0 && v[0] != '0') || (v2 && std::atoi(v2) > 0);
-    }();
-    static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
-    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
-    static const bool wmma_v2 = [] { const char* v = std::getenv("STRATA_WMMA_GEMM_V2"); return v && std::atoi(v) > 0; }();
+    // #313 (opt-in STRATA_WMMA_GEMM=1 / STRATA_WMMA_GEMM_V2=1 / STRATA_RDNA3_WMMA_SWIZZLE=1): RDNA3 / RDNA3.5 WMMA
+    // dense GEMM, before hipBLASLt (falls through when false); dynamic std::getenv for A/B switches.
+    const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
+    const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
+    const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
+    const bool wmma_explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == ' ');
+    const bool wmma_v2 = (wmma_v2_env && std::atoi(wmma_v2_env) > 0);
+    const bool wmma_on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') || wmma_v2 ||
+                         (!wmma_explicit_off && wmma_sw && std::atoi(wmma_sw) > 0);
+    const char* pf_v = std::getenv("STRATA_PF_GEMM");
+    const bool pf_on = (pf_v && pf_v[0] == '1');
+    const char* pf_min_v = std::getenv("STRATA_PF_SWITCH_MIN_T");
+    const int64_t pf_min_t = pf_min_v ? (int64_t) std::atoll(pf_min_v) : (int64_t) 0;
     if (wmma_v2 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;

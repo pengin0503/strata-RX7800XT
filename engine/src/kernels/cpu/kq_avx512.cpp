@@ -92,9 +92,10 @@ inline void q4k_expand(const block_q4_K* x, int nb, Q4KExp* e, int pf_mode) {
     static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     for (int i = 0; i < nb; ++i) {
-        if (pf_mode != 0 && i + 2 < nb) {
-            kq_prefetch_opt(&x[i + 2], pf_mode);
-            kq_prefetch_opt(reinterpret_cast<const uint8_t*>(&x[i + 2]) + 64, pf_mode);
+        if (i + 2 < nb) {
+            const int m = pf_mode != 0 ? pf_mode : 2;
+            kq_prefetch_opt(&x[i + 2], m);
+            kq_prefetch_opt(reinterpret_cast<const uint8_t*>(&x[i + 2]) + 64, m);
         }
         half2_at(&x[i], e[i].xd, e[i].xdmin);
         uint32_t utmp[4];
@@ -162,6 +163,73 @@ inline void q4k_tile_n(int k, const Q4KExp* e, int nb, const void* const* act, c
     }
 }
 
+// Zen 5 2-row Q4_K activation reuse: loads each 256B Q8_K superblock (y0..y3) and q8s once into ZMM/XMM registers
+// and feeds two independent vpdpbusd/vpdpwssd/vfmadd231ps chains (bit-exact with two q4k_tile calls).
+template <int NT>
+inline void q4k_tile_2row(const Q4KExp* e0, const Q4KExp* e1, int nb, const void* const* act,
+                          const __m128i* q8s_all, float* res0, float* res1) {
+    __m256 acc0[NT], acc1[NT];
+    __m128 acc_m0[NT], acc_m1[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc0[t] = acc1[t] = _mm256_setzero_ps();
+        acc_m0[t] = acc_m1[t] = _mm_setzero_ps();
+    }
+    const __m512i zero = _mm512_setzero_si512();
+    for (int i = 0; i < nb; ++i) {
+        const Q4KExp& b0 = e0[i];
+        const Q4KExp& b1 = e1[i];
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            if (i + 1 < nb) {
+                _mm_prefetch((const char*) ((y + 1)->qs), _MM_HINT_T0);
+                _mm_prefetch((const char*) ((y + 1)->qs + 128), _MM_HINT_T0);
+            }
+            const float yd = y->d;
+            const __m128i q8s = q8s_all[(size_t) t * (size_t) nb + (size_t) i];
+            acc_m0[t] = _mm_fmadd_ps(_mm_set1_ps(-yd * b0.xdmin), _mm_cvtepi32_ps(_mm_madd_epi16(b0.mins, q8s)), acc_m0[t]);
+            acc_m1[t] = _mm_fmadd_ps(_mm_set1_ps(-yd * b1.xdmin), _mm_cvtepi32_ps(_mm_madd_epi16(b1.mins, q8s)), acc_m1[t]);
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            __m512i a0 = _mm512_dpwssd_epi32(zero, b0.s[0], _mm512_dpbusd_epi32(zero, b0.w[0], y0));
+            __m512i a1 = _mm512_dpwssd_epi32(zero, b1.s[0], _mm512_dpbusd_epi32(zero, b1.w[0], y0));
+            a0 = _mm512_dpwssd_epi32(a0, b0.s[1], _mm512_dpbusd_epi32(zero, b0.w[1], y1));
+            a1 = _mm512_dpwssd_epi32(a1, b1.s[1], _mm512_dpbusd_epi32(zero, b1.w[1], y1));
+            a0 = _mm512_dpwssd_epi32(a0, b0.s[2], _mm512_dpbusd_epi32(zero, b0.w[2], y2));
+            a1 = _mm512_dpwssd_epi32(a1, b1.s[2], _mm512_dpbusd_epi32(zero, b1.w[2], y2));
+            a0 = _mm512_dpwssd_epi32(a0, b0.s[3], _mm512_dpbusd_epi32(zero, b0.w[3], y3));
+            a1 = _mm512_dpwssd_epi32(a1, b1.s[3], _mm512_dpbusd_epi32(zero, b1.w[3], y3));
+            const __m256i sumi0 = _mm256_add_epi32(_mm512_castsi512_si256(a0), _mm512_extracti64x4_epi64(a0, 1));
+            const __m256i sumi1 = _mm256_add_epi32(_mm512_castsi512_si256(a1), _mm512_extracti64x4_epi64(a1, 1));
+            acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(yd * b0.xd), _mm256_cvtepi32_ps(sumi0), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(yd * b1.xd), _mm256_cvtepi32_ps(sumi1), acc1[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        __m128 m0 = acc_m0[t];
+        m0 = _mm_add_ps(m0, _mm_movehl_ps(m0, m0));
+        m0 = _mm_add_ss(m0, _mm_movehdup_ps(m0));
+        res0[t] = hsum_float_8(acc0[t]) + _mm_cvtss_f32(m0);
+        __m128 m1 = acc_m1[t];
+        m1 = _mm_add_ps(m1, _mm_movehl_ps(m1, m1));
+        m1 = _mm_add_ss(m1, _mm_movehdup_ps(m1));
+        res1[t] = hsum_float_8(acc1[t]) + _mm_cvtss_f32(m1);
+    }
+}
+
+inline void q4k_tile_2row_n(int k, const Q4KExp* e0, const Q4KExp* e1, int nb, const void* const* act,
+                            const __m128i* q8s, float* res0, float* res1) {
+    switch (k) {
+        case 1: q4k_tile_2row<1>(e0, e1, nb, act, q8s, res0, res1); break;
+        case 2: q4k_tile_2row<2>(e0, e1, nb, act, q8s, res0, res1); break;
+        case 3: q4k_tile_2row<3>(e0, e1, nb, act, q8s, res0, res1); break;
+        case 4: q4k_tile_2row<4>(e0, e1, nb, act, q8s, res0, res1); break;
+        case 5: q4k_tile_2row<5>(e0, e1, nb, act, q8s, res0, res1); break;
+        default: q4k_tile_2row<6>(e0, e1, nb, act, q8s, res0, res1); break;
+    }
+}
+
 // ---- Q5_1 x Q8_1: ggml's AVX2 dot per token with the integer lanes from vpdpbusd (256-bit: a block's 32 values are one vector)
 struct alignas(64) Q51Exp {
     __m256i qx;
@@ -214,6 +282,51 @@ inline void q51_tile_n(int k, const Q51Exp* e, int nb, const void* const* act, c
     }
 }
 
+template <int NT>
+inline void q51_tile_2row(const Q51Exp* e0, const Q51Exp* e1, int nb, const void* const* act,
+                          const float* yt, float* res0, float* res1) {
+    __m256 acc0[NT], acc1[NT];
+    float summs0[NT], summs1[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc0[t] = acc1[t] = _mm256_setzero_ps();
+        summs0[t] = summs1[t] = 0.0f;
+    }
+    const __m256i zero = _mm256_setzero_si256();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256 dx0 = _mm256_set1_ps(e0[ib].dx), dx1 = _mm256_set1_ps(e1[ib].dx);
+        const float xm0 = e0[ib].xm, xm1 = e1[ib].xm;
+        const __m256i qx0 = e0[ib].qx, qx1 = e1[ib].qx;
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_1* y = (const block_q8_1*) act[t] + ib;
+            const float* yv = yt + 2 * ((size_t) t * (size_t) nb + (size_t) ib);
+            summs0[t] += xm0 * yv[1];
+            summs1[t] += xm1 * yv[1];
+            const __m256 dy = _mm256_set1_ps(yv[0]);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256 q0 = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, qx0, qy));
+            const __m256 q1 = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, qx1, qy));
+            acc0[t] = _mm256_fmadd_ps(q0, _mm256_mul_ps(dx0, dy), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(q1, _mm256_mul_ps(dx1, dy), acc1[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        res0[t] = hsum_float_8(acc0[t]) + summs0[t];
+        res1[t] = hsum_float_8(acc1[t]) + summs1[t];
+    }
+}
+
+inline void q51_tile_2row_n(int k, const Q51Exp* e0, const Q51Exp* e1, int nb, const void* const* act,
+                            const float* yt, float* res0, float* res1) {
+    switch (k) {
+        case 1: q51_tile_2row<1>(e0, e1, nb, act, yt, res0, res1); break;
+        case 2: q51_tile_2row<2>(e0, e1, nb, act, yt, res0, res1); break;
+        case 3: q51_tile_2row<3>(e0, e1, nb, act, yt, res0, res1); break;
+        case 4: q51_tile_2row<4>(e0, e1, nb, act, yt, res0, res1); break;
+        case 5: q51_tile_2row<5>(e0, e1, nb, act, yt, res0, res1); break;
+        default: q51_tile_2row<6>(e0, e1, nb, act, yt, res0, res1); break;
+    }
+}
+
 // ---- Q8_0 x Q8_0
 struct alignas(64) Q80Exp {
     __m256i qx, ax;
@@ -257,6 +370,44 @@ inline void q80_tile_n(int k, const Q80Exp* e, int nb, const void* const* act, c
         case 4: q80_tile<4>(e, nb, act, yd, res); break;
         case 5: q80_tile<5>(e, nb, act, yd, res); break;
         default: q80_tile<6>(e, nb, act, yd, res); break;
+    }
+}
+
+template <int NT>
+inline void q80_tile_2row(const Q80Exp* e0, const Q80Exp* e1, int nb, const void* const* act,
+                          const float* yd, float* res0, float* res1) {
+    __m256 acc0[NT], acc1[NT];
+    for (int t = 0; t < NT; ++t) acc0[t] = acc1[t] = _mm256_setzero_ps();
+    const __m256i zero = _mm256_setzero_si256();
+    for (int ib = 0; ib < nb; ++ib) {
+        const float xd0 = e0[ib].xd, xd1 = e1[ib].xd;
+        const __m256i qx0 = e0[ib].qx, ax0 = e0[ib].ax;
+        const __m256i qx1 = e1[ib].qx, ax1 = e1[ib].ax;
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            const float dy = yd[(size_t) t * (size_t) nb + (size_t) ib];
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256 q0 = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, ax0, _mm256_sign_epi8(qy, qx0)));
+            const __m256 q1 = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, ax1, _mm256_sign_epi8(qy, qx1)));
+            acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd0 * dy), q0, acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd1 * dy), q1, acc1[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        res0[t] = hsum_float_8(acc0[t]);
+        res1[t] = hsum_float_8(acc1[t]);
+    }
+}
+
+inline void q80_tile_2row_n(int k, const Q80Exp* e0, const Q80Exp* e1, int nb, const void* const* act,
+                            const float* yd, float* res0, float* res1) {
+    switch (k) {
+        case 1: q80_tile_2row<1>(e0, e1, nb, act, yd, res0, res1); break;
+        case 2: q80_tile_2row<2>(e0, e1, nb, act, yd, res0, res1); break;
+        case 3: q80_tile_2row<3>(e0, e1, nb, act, yd, res0, res1); break;
+        case 4: q80_tile_2row<4>(e0, e1, nb, act, yd, res0, res1); break;
+        case 5: q80_tile_2row<5>(e0, e1, nb, act, yd, res0, res1); break;
+        default: q80_tile_2row<6>(e0, e1, nb, act, yd, res0, res1); break;
     }
 }
 
@@ -340,8 +491,7 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         for (int t0 = 0; t0 < nt; t0 += kTile) {
             const int k = nt - t0 < kTile ? nt - t0 : kTile;
             float g[kTile], u[kTile];
-            q4k_tile_n(k, eg, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, g);
-            q4k_tile_n(k, eu, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, u);
+            q4k_tile_2row_n(k, eg, eu, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, g, u);
             // native_gu_rows' own SwiGLU expression: the same bits as the per-token path
             for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
@@ -354,20 +504,35 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     if (type == 12) {
         const int nb = n / QK_K;
         if (nb <= 0 || nb > kMaxNbK) { kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1); return; }
-        Q4KExp e[kMaxNbK];
+        Q4KExp e0[kMaxNbK], e1[kMaxNbK];
         alignas(64) __m128i q8s_stack[kQ8sStack];
         thread_local AlignedScratch q8s_tls;
         const size_t need = (size_t) nt * (size_t) nb;
         __m128i* q8s = need <= kQ8sStack ? q8s_stack : static_cast<__m128i*>(q8s_tls.get_bytes(need * sizeof(__m128i)));
         q8s_prep(act, nt, nb, q8s);
         const int pf_mode = kq_zen5_prefetch_mode();
-        for (int r = r0; r < r1; ++r) {
-            if (pf_mode != 0 && r + 1 < r1) kq_prefetch_opt(w + (size_t) (r + 1) * row_bytes, pf_mode);
-            q4k_expand((const block_q4_K*) (w + (size_t) r * row_bytes), nb, e, pf_mode);
+        int r = r0;
+        for (; r + 1 < r1; r += 2) {
+            if (r + 2 < r1) {
+                const int m = pf_mode != 0 ? pf_mode : 2;
+                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, m);
+                if (r + 3 < r1) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, m);
+            }
+            q4k_expand((const block_q4_K*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
+            q4k_expand((const block_q4_K*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float s0[kTile], s1[kTile];
+                q4k_tile_2row_n(k, e0, e1, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, s0, s1);
+                for (int t = 0; t < k; ++t) { out[t0 + t][r] = s0[t]; out[t0 + t][r + 1] = s1[t]; }
+            }
+        }
+        for (; r < r1; ++r) {
+            q4k_expand((const block_q4_K*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float s[kTile];
-                q4k_tile_n(k, e, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, s);
+                q4k_tile_n(k, e0, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, s);
                 for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
             }
         }
@@ -380,36 +545,58 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     }
     const int pf_mode = kq_zen5_prefetch_mode();
     if (type == 7) {
-        Q51Exp e[kMaxNb32];
+        Q51Exp e0[kMaxNb32], e1[kMaxNb32];
         alignas(64) float yt_stack[kYStack];
         thread_local AlignedScratch yt_tls;
         const size_t need = 2 * (size_t) nt * (size_t) nb;
         float* yt = need <= kYStack ? yt_stack : static_cast<float*>(yt_tls.get_bytes(need * sizeof(float)));
         q51_prep(act, nt, nb, yt);
-        for (int r = r0; r < r1; ++r) {
-            if (pf_mode != 0 && r + 1 < r1) kq_prefetch_opt(w + (size_t) (r + 1) * row_bytes, pf_mode);
-            q51_expand((const block_q5_1*) (w + (size_t) r * row_bytes), nb, e, pf_mode);
+        int r = r0;
+        for (; r + 1 < r1; r += 2) {
+            if (r + 2 < r1) kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, pf_mode != 0 ? pf_mode : 2);
+            q51_expand((const block_q5_1*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
+            q51_expand((const block_q5_1*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float s0[kTile], s1[kTile];
+                q51_tile_2row_n(k, e0, e1, nb, act + t0, yt + 2 * (size_t) t0 * (size_t) nb, s0, s1);
+                for (int t = 0; t < k; ++t) { out[t0 + t][r] = s0[t]; out[t0 + t][r + 1] = s1[t]; }
+            }
+        }
+        for (; r < r1; ++r) {
+            q51_expand((const block_q5_1*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float s[kTile];
-                q51_tile_n(k, e, nb, act + t0, yt + 2 * (size_t) t0 * (size_t) nb, s);
+                q51_tile_n(k, e0, nb, act + t0, yt + 2 * (size_t) t0 * (size_t) nb, s);
                 for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
             }
         }
     } else {
-        Q80Exp e[kMaxNb32];
+        Q80Exp e0[kMaxNb32], e1[kMaxNb32];
         alignas(64) float yd_stack[kYStack];
         thread_local AlignedScratch yd_tls;
         const size_t need = (size_t) nt * (size_t) nb;
         float* yd = need <= kYStack ? yd_stack : static_cast<float*>(yd_tls.get_bytes(need * sizeof(float)));
         q80_prep(act, nt, nb, yd);
-        for (int r = r0; r < r1; ++r) {
-            if (pf_mode != 0 && r + 1 < r1) kq_prefetch_opt(w + (size_t) (r + 1) * row_bytes, pf_mode);
-            q80_expand((const block_q8_0*) (w + (size_t) r * row_bytes), nb, e, pf_mode);
+        int r = r0;
+        for (; r + 1 < r1; r += 2) {
+            if (r + 2 < r1) kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, pf_mode != 0 ? pf_mode : 2);
+            q80_expand((const block_q8_0*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
+            q80_expand((const block_q8_0*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float s0[kTile], s1[kTile];
+                q80_tile_2row_n(k, e0, e1, nb, act + t0, yd + (size_t) t0 * (size_t) nb, s0, s1);
+                for (int t = 0; t < k; ++t) { out[t0 + t][r] = s0[t]; out[t0 + t][r + 1] = s1[t]; }
+            }
+        }
+        for (; r < r1; ++r) {
+            q80_expand((const block_q8_0*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float s[kTile];
-                q80_tile_n(k, e, nb, act + t0, yd + (size_t) t0 * (size_t) nb, s);
+                q80_tile_n(k, e0, nb, act + t0, yd + (size_t) t0 * (size_t) nb, s);
                 for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
             }
         }

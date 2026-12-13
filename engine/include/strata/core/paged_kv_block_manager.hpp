@@ -29,6 +29,11 @@ inline bool paged_kv_manager_enabled() noexcept {
     return sota_common::env_flag_enabled("STRATA_PAGED_KV_MANAGER");
 }
 
+inline bool paged_kv_dynamic_demotion_enabled() noexcept {
+    return !sota_common::runtime_invariants_violated() &&
+           sota_common::env_flag_enabled("STRATA_KV_DYNAMIC_DEMOTION");
+}
+
 // Physical KV placement tiers (strictly 0-SSD PASS; no SSD/NVMe tier).
 enum class PagedKvTier : uint8_t {
     PrimaryGpu   = 0,  // RX 7800 XT (gfx1101)
@@ -75,13 +80,16 @@ struct PagedKvBlockConfig {
 };
 
 struct PagedKvBlockMeta {
-    uint32_t    block_id          = kPagedKvInvalidBlockId;
-    uint32_t    tier_local_id     = 0;
-    PagedKvTier tier              = PagedKvTier::PrimaryGpu;
-    uint32_t    ref_count         = 0;
-    uint32_t    num_filled_tokens = 0;
-    uint64_t    content_hash      = 0;
-    bool        has_content_hash  = false;
+    uint32_t    block_id           = kPagedKvInvalidBlockId;
+    uint32_t    tier_local_id      = 0;
+    PagedKvTier tier               = PagedKvTier::PrimaryGpu;
+    uint32_t    ref_count          = 0;
+    uint32_t    num_filled_tokens  = 0;
+    uint64_t    content_hash       = 0;
+    bool        has_content_hash   = false;
+    float       attention_score_ema = 0.0f;
+    uint64_t    last_access_step   = 0;
+    bool        pinned_hot         = false;  // Sink / needle / local-window pin
 };
 
 struct PagedKvCowResult {
@@ -484,6 +492,240 @@ public:
         return sequences_.find(seq_id) != sequences_.end();
     }
 
+    PagedKvStatus set_block_pinned_hot(uint32_t block_id, bool pinned) noexcept {
+        if (!valid_) return PagedKvStatus::InvalidConfig;
+        if (block_id >= blocks_.size()) return PagedKvStatus::InvalidBlockIndex;
+        blocks_[block_id].meta.pinned_hot = pinned;
+        return PagedKvStatus::Ok;
+    }
+
+    PagedKvStatus update_block_attention_score(uint32_t block_id,
+                                               float score,
+                                               uint64_t step,
+                                               float ema_alpha = 0.25f) noexcept {
+        if (!valid_) return PagedKvStatus::InvalidConfig;
+        if (block_id >= blocks_.size()) return PagedKvStatus::InvalidBlockIndex;
+        const float safe_score = sota_common::sanitize_finite_f32(score, 0.0f);
+        const float alpha = sota_common::clamp_finite_f32(ema_alpha, 0.01f, 1.0f, 0.25f);
+        auto& m = blocks_[block_id].meta;
+        m.attention_score_ema = (m.last_access_step == 0)
+                                    ? safe_score
+                                    : (alpha * safe_score + (1.0f - alpha) * m.attention_score_ema);
+        m.last_access_step = step;
+        return PagedKvStatus::Ok;
+    }
+
+    /// Atomically demotes a single-ref, unpinned GPU block to PinnedRam (0-SSD) with zero-leak accounting.
+    PagedKvStatus demote_block_to_ram(uint64_t seq_id,
+                                      size_t logical_block_idx,
+                                      uint32_t* out_new_block_id = nullptr) {
+        if (!valid_) return PagedKvStatus::InvalidConfig;
+        if (!config_.allow_ram_spillover) return PagedKvStatus::OutOfMemory;
+        if (seq_id == kPagedKvInvalidSeqId) return PagedKvStatus::InvalidSequenceId;
+        auto it = sequences_.find(seq_id);
+        if (it == sequences_.end()) return PagedKvStatus::SequenceNotFound;
+        SequenceState& seq = it->second;
+        if (logical_block_idx >= seq.block_table.size()) return PagedKvStatus::InvalidBlockIndex;
+
+        const uint32_t old_bid = seq.block_table[logical_block_idx];
+        BlockSlot& old_slot = blocks_[old_bid];
+        if (old_slot.meta.tier == PagedKvTier::PinnedRam) {
+            if (out_new_block_id) *out_new_block_id = old_bid;
+            return PagedKvStatus::Ok;
+        }
+        if (old_slot.meta.pinned_hot || old_slot.meta.ref_count > 1u) {
+            return PagedKvStatus::InvalidArgument;
+        }
+
+        const uint32_t ram_bid = acquire_block_from_tier(paged_kv_tier_index(PagedKvTier::PinnedRam));
+        if (ram_bid == kPagedKvInvalidBlockId) {
+            ++oom_rollbacks_;
+            return PagedKvStatus::OutOfMemory;
+        }
+
+        BlockSlot& new_slot = blocks_[ram_bid];
+        new_slot.meta.num_filled_tokens = old_slot.meta.num_filled_tokens;
+        new_slot.meta.attention_score_ema = old_slot.meta.attention_score_ema;
+        new_slot.meta.last_access_step = old_slot.meta.last_access_step;
+        new_slot.meta.pinned_hot = false;
+
+        const bool had_hash = old_slot.meta.has_content_hash;
+        const uint64_t saved_hash = old_slot.meta.content_hash;
+        invalidate_block_hash(old_bid);
+        release_block_ref(old_bid);
+
+        if (had_hash && config_.enable_prefix_caching) {
+            new_slot.meta.content_hash = saved_hash;
+            new_slot.meta.has_content_hash = true;
+            hash_to_block_[saved_hash] = ram_bid;
+        }
+        seq.block_table[logical_block_idx] = ram_bid;
+        if (out_new_block_id) *out_new_block_id = ram_bid;
+        return PagedKvStatus::Ok;
+    }
+
+    /// Atomically promotes a single-ref PinnedRam block back to PrimaryGpu/SecondaryGpu with zero-leak accounting.
+    PagedKvStatus promote_block_to_gpu(uint64_t seq_id,
+                                       size_t logical_block_idx,
+                                       PagedKvTier target_tier = PagedKvTier::PrimaryGpu,
+                                       uint32_t* out_new_block_id = nullptr) {
+        if (!valid_) return PagedKvStatus::InvalidConfig;
+        if (target_tier == PagedKvTier::PinnedRam) return PagedKvStatus::InvalidArgument;
+        if (seq_id == kPagedKvInvalidSeqId) return PagedKvStatus::InvalidSequenceId;
+        auto it = sequences_.find(seq_id);
+        if (it == sequences_.end()) return PagedKvStatus::SequenceNotFound;
+        SequenceState& seq = it->second;
+        if (logical_block_idx >= seq.block_table.size()) return PagedKvStatus::InvalidBlockIndex;
+
+        const uint32_t old_bid = seq.block_table[logical_block_idx];
+        BlockSlot& old_slot = blocks_[old_bid];
+        if (old_slot.meta.tier == target_tier) {
+            if (out_new_block_id) *out_new_block_id = old_bid;
+            return PagedKvStatus::Ok;
+        }
+        if (old_slot.meta.ref_count > 1u) {
+            return PagedKvStatus::InvalidArgument;
+        }
+
+        const uint32_t gpu_bid = acquire_block_from_tier(paged_kv_tier_index(target_tier));
+        if (gpu_bid == kPagedKvInvalidBlockId) {
+            ++oom_rollbacks_;
+            return PagedKvStatus::OutOfMemory;
+        }
+
+        BlockSlot& new_slot = blocks_[gpu_bid];
+        new_slot.meta.num_filled_tokens = old_slot.meta.num_filled_tokens;
+        new_slot.meta.attention_score_ema = old_slot.meta.attention_score_ema;
+        new_slot.meta.last_access_step = old_slot.meta.last_access_step;
+        new_slot.meta.pinned_hot = old_slot.meta.pinned_hot;
+
+        const bool had_hash = old_slot.meta.has_content_hash;
+        const uint64_t saved_hash = old_slot.meta.content_hash;
+        invalidate_block_hash(old_bid);
+        release_block_ref(old_bid);
+
+        if (had_hash && config_.enable_prefix_caching) {
+            new_slot.meta.content_hash = saved_hash;
+            new_slot.meta.has_content_hash = true;
+            hash_to_block_[saved_hash] = gpu_bid;
+        }
+        seq.block_table[logical_block_idx] = gpu_bid;
+        if (out_new_block_id) *out_new_block_id = gpu_bid;
+        return PagedKvStatus::Ok;
+    }
+
+    /// Attention-score-driven dynamic hot/cold promotion & demotion for a sequence:
+    /// pins sink, local-window, and high-score needle blocks in PrimaryGpu and demotes
+    /// lowest-EMA unpinned blocks to PinnedRam to stay within `max_gpu_blocks`.
+    PagedKvStatus rebalance_hot_cold_for_sequence(uint64_t seq_id,
+                                                  uint32_t max_gpu_blocks,
+                                                  uint32_t sink_blocks,
+                                                  uint32_t local_window_blocks,
+                                                  float needle_score_threshold,
+                                                  uint32_t& out_promoted,
+                                                  uint32_t& out_demoted) {
+        out_promoted = 0;
+        out_demoted = 0;
+        if (!valid_) return PagedKvStatus::InvalidConfig;
+        auto it = sequences_.find(seq_id);
+        if (it == sequences_.end()) return PagedKvStatus::SequenceNotFound;
+        SequenceState& seq = it->second;
+        const size_t n = seq.block_table.size();
+        if (n == 0) return PagedKvStatus::Ok;
+
+        const size_t sink_end = std::min<size_t>(sink_blocks, n);
+        const size_t local_start = (n > local_window_blocks) ? (n - local_window_blocks) : 0;
+
+        // 1. Update pin flags (sink, local window, and needle blocks).
+        for (size_t i = 0; i < n; ++i) {
+            auto& m = blocks_[seq.block_table[i]].meta;
+            const bool is_sink = (i < sink_end);
+            const bool is_local = (i >= local_start);
+            const bool is_needle = std::isfinite(needle_score_threshold) &&
+                                   m.attention_score_ema >= needle_score_threshold;
+            m.pinned_hot = (is_sink || is_local || is_needle);
+        }
+
+        // Count current GPU blocks for this sequence.
+        auto count_gpu = [&]() -> uint32_t {
+            uint32_t c = 0;
+            for (uint32_t bid : seq.block_table) {
+                if (blocks_[bid].meta.tier == PagedKvTier::PrimaryGpu) ++c;
+            }
+            return c;
+        };
+
+        // 2. Collect demotable GPU blocks (lowest EMA first) and promotable RAM blocks (pinned/highest EMA first).
+        std::vector<size_t> demotable;
+        std::vector<size_t> promotable;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& m = blocks_[seq.block_table[i]].meta;
+            if (m.ref_count > 1u) continue;
+            if (m.tier == PagedKvTier::PrimaryGpu && !m.pinned_hot) {
+                demotable.push_back(i);
+            } else if (m.tier == PagedKvTier::PinnedRam &&
+                       (m.pinned_hot || (std::isfinite(needle_score_threshold) &&
+                                         m.attention_score_ema >= needle_score_threshold))) {
+                promotable.push_back(i);
+            }
+        }
+        std::sort(demotable.begin(), demotable.end(), [&](size_t a, size_t b) noexcept {
+            const auto& ma = blocks_[seq.block_table[a]].meta;
+            const auto& mb = blocks_[seq.block_table[b]].meta;
+            if (ma.attention_score_ema != mb.attention_score_ema) {
+                return ma.attention_score_ema < mb.attention_score_ema;
+            }
+            return ma.last_access_step < mb.last_access_step;
+        });
+        std::sort(promotable.begin(), promotable.end(), [&](size_t a, size_t b) noexcept {
+            const auto& ma = blocks_[seq.block_table[a]].meta;
+            const auto& mb = blocks_[seq.block_table[b]].meta;
+            if (ma.pinned_hot != mb.pinned_hot) return ma.pinned_hot > mb.pinned_hot;
+            return ma.attention_score_ema > mb.attention_score_ema;
+        });
+
+        // 3. Demote cold blocks first if over budget or to make room for pinned promotions.
+        size_t d_idx = 0;
+        uint32_t cur_gpu = count_gpu();
+        const uint32_t needed_for_promotions = static_cast<uint32_t>(promotable.size());
+        while (d_idx < demotable.size() &&
+               (cur_gpu + needed_for_promotions > max_gpu_blocks || cur_gpu > max_gpu_blocks)) {
+            if (demote_block_to_ram(seq_id, demotable[d_idx]) == PagedKvStatus::Ok) {
+                ++out_demoted;
+                --cur_gpu;
+            }
+            ++d_idx;
+        }
+
+        // 4. Promote pinned/high-attention RAM blocks into PrimaryGpu up to max_gpu_blocks.
+        for (size_t idx : promotable) {
+            if (cur_gpu >= max_gpu_blocks) break;
+            if (promote_block_to_gpu(seq_id, idx, PagedKvTier::PrimaryGpu) == PagedKvStatus::Ok) {
+                ++out_promoted;
+                ++cur_gpu;
+            }
+        }
+        return PagedKvStatus::Ok;
+    }
+
+    /// Verifies exact zero-leak slot accounting across all physical tiers.
+    bool verify_zero_leak_accounting() const noexcept {
+        if (!valid_) return false;
+        uint32_t sum_used = 0;
+        uint32_t sum_cap = 0;
+        for (size_t t = 0; t < kPagedKvTierCount; ++t) {
+            const auto& pool = tiers_[t];
+            const uint64_t accounted = static_cast<uint64_t>(pool.used) +
+                                       static_cast<uint64_t>(pool.uncached_free.size()) +
+                                       static_cast<uint64_t>(pool.evictable_lru.size());
+            if (accounted != static_cast<uint64_t>(pool.capacity)) return false;
+            sum_used += pool.used;
+            sum_cap += pool.capacity;
+        }
+        return (sum_used == total_used_blocks_) && (sum_cap == total_blocks_) &&
+               (total_used_blocks_ <= total_blocks_);
+    }
+
 private:
     struct BlockSlot {
         PagedKvBlockMeta meta{};
@@ -593,6 +835,9 @@ private:
         BlockSlot& slot = blocks_[bid];
         slot.meta.ref_count = 1;
         slot.meta.num_filled_tokens = 0;
+        slot.meta.attention_score_ema = 0.0f;
+        slot.meta.last_access_step = 0;
+        slot.meta.pinned_hot = false;
         ++pool.used;
         ++total_used_blocks_;
         ++total_allocations_;

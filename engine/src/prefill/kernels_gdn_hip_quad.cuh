@@ -16,13 +16,34 @@ __device__ __forceinline__ float gdn_permlanex16(float v) {
     const int iv = __float_as_int(v);
     return __int_as_float(__builtin_amdgcn_permlanex16(iv, iv, 0x76543210u, 0xfedcba98u, false, false));
 }
+// WGP-safe LDS-only barrier for gfx11/gfx12: waits on lgkmcnt(0) without draining in-flight global stores (vmcnt).
+__device__ __forceinline__ void gdn_quad_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ float gdn_quad_sum_all(float v, int g) {
     const float v8 = gdn_dpp_xor8(v);
     const float v16 = gdn_permlanex16(v);
     const float v24 = gdn_permlanex16(v8);
-    const float p01 = (g < 2) ? (v + v8) : (v16 + v24);
-    const float p2 = (g == 0) ? v16 : (g == 1) ? v24 : (g == 2) ? v : v8;
-    const float p3 = (g == 0) ? v24 : (g == 1) ? v16 : (g == 2) ? v8 : v;
+    const bool hi_half = (g >= 2);
+    const bool odd_g = (g & 1) != 0;
+    const float p01 = hi_half ? (v16 + v24) : (v + v8);
+    const float a = hi_half ? v : v16;
+    const float b = hi_half ? v8 : v24;
+    const float p2 = odd_g ? b : a;
+    const float p3 = odd_g ? a : b;
     return (p01 + p2) + p3;
 }
 __device__ __forceinline__ float gdn_quad_sum_g0(float v) {
@@ -105,7 +126,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_kernel(float* __restrict_
             *reinterpret_cast<float4*>(&sqk[b][tt][part][(row >> 5) * QRS + (row & 31)]) = pf[u];
         }
         if (tid < 2 * HT) sgb[b][tid / HT][tid % HT] = pgb;
-        __syncthreads();                               // chunk c staged (buffer b was last read two chunks ago)
+        gdn_quad_lds_barrier();                               // chunk c staged (buffer b was last read two chunks ago)
         if (c + 1 < nch) fetch(c + 1);
         const int64_t t0 = c * HT;
         const int nt = (int) (T - t0 < HT ? T - t0 : HT);
@@ -207,7 +228,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_pp_kernel(float* __restri
             *reinterpret_cast<float4*>(&sqk[b][tt][part][(row >> 5) * QRS + (row & 31)]) = pf[u];
         }
         if (tid < 2 * HT) sgb[b][tid / HT][tid % HT] = pgb;
-        __syncthreads();                               // chunk c staged (buffer b was last read two chunks ago)
+        gdn_quad_lds_barrier();                               // chunk c staged (buffer b was last read two chunks ago)
         if (c + 1 < nch) fetch(c + 1);
         const int64_t t0 = c * HT;
         const int nt = (int) (T - t0 < HT ? T - t0 : HT);
@@ -331,7 +352,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad2c_kernel(float* __restric
             *reinterpret_cast<float4*>(&sqk[b][tt][part][(row >> 5) * QRS + (row & 31)]) = pf[u];
         }
         if (tid < 2 * HT) sgb[b][tid / HT][tid % HT] = pgb;
-        __syncthreads();
+        gdn_quad_lds_barrier();
         if (c + 1 < nch) fetch(c + 1);
         const int64_t t0 = c * HT;
         const int nt = (int) (T - t0 < HT ? T - t0 : HT);
@@ -401,7 +422,7 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_loop_kernel(const float* __
         sp = __fadd_rn(sp, warp_xor_f32<2>(sp));
         sp = __fadd_rn(sp, warp_xor_f32<1>(sp));
         if ((col & 31) == 0) wsum[buf][col >> 5] = sp;
-        __syncthreads();
+        gdn_quad_lds_barrier();
         const float ss = wsum[buf][0] + wsum[buf][1] + wsum[buf][2] + wsum[buf][3];
         const float bp = oc * rsqrtf(ss / (float) S + eps) * gam, sg = sigm(z[at]);
         const size_t urow = (size_t) row;

@@ -42,6 +42,13 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/mtp_q4_packed.hpp"
+#if defined(STRATA_USE_HIP)
+namespace strata::kernels::mtp_q4_packed {
+void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int cols,
+                         const int32_t* dvocab, void* scratch, int32_t* out_ids,
+                         float* out_probs, void* stream);
+}  // namespace strata::kernels::mtp_q4_packed
+#endif
 
 #include <algorithm>
 #include <mutex>
@@ -331,12 +338,106 @@ void mtp_tail_destroy(const MtpDrafter* self) {
     }
     if (ev != nullptr) (void) cudaEventDestroy(ev);
 }
+
+#if defined(STRATA_USE_HIP)
+bool mtp_q4_fused_argmax_on() {
+    if (const char* v = std::getenv("STRATA_MTP_Q4_FUSED_ARGMAX"); v != nullptr && *v != '\0') {
+        return std::atoi(v) != 0;
+    }
+    return true;
+}
+#endif
+
+// Opt-in adaptive draft length with hysteresis (STRATA_MTP_ADAPTIVE_SPEC=1, Delta-KLD=0.0).
+// Tuned for JA (38-40% accept -> cap=1) vs Code/Needle (78% accept -> full max_steps).
+bool mtp_adaptive_spec_enabled() {
+    const char* v = std::getenv("STRATA_MTP_ADAPTIVE_SPEC");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const float x = std::strtof(v, &end);
+    return (end != v && *end == '\0' && x >= lo && x <= hi) ? x : def;
+}
+struct MtpAdaptiveSpec {
+    float ema_acc = 0.0f;
+    float ema_prop = 0.0f;
+    int cur_cap = 0;
+    int prev_prop = 0;
+    int cooldown = 0;
+    int full_streak = 0;
+    int64_t last_p = -1;
+};
+std::mutex& mtp_adaptive_mu() { static std::mutex m; return m; }
+std::unordered_map<const MtpDrafter*, MtpAdaptiveSpec>& mtp_adaptive_map() {
+    static std::unordered_map<const MtpDrafter*, MtpAdaptiveSpec> mp;
+    return mp;
+}
+void mtp_adaptive_spec_reset(const MtpDrafter* self) {
+    if (!mtp_adaptive_spec_enabled()) return;
+    std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
+    mtp_adaptive_map().erase(self);
+}
+void mtp_adaptive_spec_destroy(const MtpDrafter* self) {
+    std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
+    mtp_adaptive_map().erase(self);
+}
+int mtp_adaptive_spec_cap(const MtpDrafter* self, int64_t p, int a, int max_steps) {
+    if (max_steps <= 1 || !mtp_adaptive_spec_enabled()) return max_steps;
+    const float lo = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_LO", 0.45f, 0.05f, 0.90f);
+    const float hi = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_HI", 0.62f, lo + 0.05f, 0.98f);
+    std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
+    auto& st = mtp_adaptive_map()[self];
+    if (st.cur_cap <= 0 || p <= st.last_p) {
+        st = MtpAdaptiveSpec{};
+        st.cur_cap = max_steps;
+        return max_steps;
+    }
+    if (st.prev_prop > 0) {
+        const int acc = std::max(0, std::min(a, st.prev_prop));
+        constexpr float kAlpha = 0.25f;
+        st.ema_acc = (1.0f - kAlpha) * st.ema_acc + kAlpha * (float) acc;
+        st.ema_prop = (1.0f - kAlpha) * st.ema_prop + kAlpha * (float) st.prev_prop;
+        if (acc == st.prev_prop && st.prev_prop == st.cur_cap) {
+            ++st.full_streak;
+        } else {
+            st.full_streak = 0;
+        }
+        if (st.cooldown > 0) --st.cooldown;
+        if (st.full_streak >= 2 && st.cur_cap < max_steps) {
+            ++st.cur_cap;
+            st.full_streak = 0;
+            st.cooldown = 2;
+        } else if (st.cooldown == 0 && st.ema_prop >= 1.5f) {
+            const float rate = st.ema_acc / st.ema_prop;
+            if (rate < lo && st.cur_cap > 1) {
+                --st.cur_cap;
+                st.cooldown = 3;
+            } else if (rate > hi && st.cur_cap < max_steps) {
+                ++st.cur_cap;
+                st.cooldown = 3;
+            }
+        }
+    }
+    st.cur_cap = std::max(1, std::min(st.cur_cap, max_steps));
+    return st.cur_cap;
+}
+void mtp_adaptive_spec_record(const MtpDrafter* self, int64_t p, int n_proposed) {
+    if (!mtp_adaptive_spec_enabled()) return;
+    std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
+    auto& st = mtp_adaptive_map()[self];
+    st.last_p = p;
+    st.prev_prop = std::max(0, n_proposed);
+}
 }  // namespace
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     if (side_) cudaStreamSynchronize(side_);
     mtp_tail_destroy(this);
+    mtp_adaptive_spec_destroy(this);
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);

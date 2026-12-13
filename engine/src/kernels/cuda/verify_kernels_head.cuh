@@ -187,10 +187,43 @@ __device__ __forceinline__ void argmax_body(const float* __restrict__ logits, in
     int bad = 0;
     float bv = __int_as_float(0xff800000);   // -inf
     int bi = n;
-    for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
-        const float s = l[v];
-        if constexpr (Guard) bad |= guarded_head::nonfinite(__float_as_uint(s));
-        if (s > bv) { bv = s; bi = v; }
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && ((hi - lo) >= 4);
+    if (aligned4) {
+        const int lo4 = (lo + 3) & ~3;
+        const int hi4 = hi & ~3;
+        for (int v = lo + (int) threadIdx.x; v < lo4; v += (int) blockDim.x) {
+            const float s = l[v];
+            if constexpr (Guard) bad |= guarded_head::nonfinite(__float_as_uint(s));
+            if (s > bv) { bv = s; bi = v; }
+        }
+        const float4* l4 = reinterpret_cast<const float4*>(l);
+        const int v4_lo = lo4 >> 2;
+        const int v4_hi = hi4 >> 2;
+        for (int v4 = v4_lo + (int) threadIdx.x; v4 < v4_hi; v4 += (int) blockDim.x) {
+            const float4 q = __ldg(l4 + v4);
+            const int base = v4 << 2;
+            if constexpr (Guard) {
+                bad |= guarded_head::nonfinite(__float_as_uint(q.x)) |
+                       guarded_head::nonfinite(__float_as_uint(q.y)) |
+                       guarded_head::nonfinite(__float_as_uint(q.z)) |
+                       guarded_head::nonfinite(__float_as_uint(q.w));
+            }
+            if (q.x > bv) { bv = q.x; bi = base; }
+            if (q.y > bv) { bv = q.y; bi = base + 1; }
+            if (q.z > bv) { bv = q.z; bi = base + 2; }
+            if (q.w > bv) { bv = q.w; bi = base + 3; }
+        }
+        for (int v = hi4 + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
+            const float s = l[v];
+            if constexpr (Guard) bad |= guarded_head::nonfinite(__float_as_uint(s));
+            if (s > bv) { bv = s; bi = v; }
+        }
+    } else {
+        for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
+            const float s = l[v];
+            if constexpr (Guard) bad |= guarded_head::nonfinite(__float_as_uint(s));
+            if (s > bv) { bv = s; bi = v; }
+        }
     }
     // The publication barrier below also ends the first use of these
     // arrays. Reuse the same exchange in the last CTA's final reduction.
@@ -232,13 +265,18 @@ __device__ __forceinline__ void argmax_body(const float* __restrict__ logits, in
     }
 }
 
-__global__ void __launch_bounds__(kArgThreads) argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(kArgThreads, 2)
+#else
+__global__ void __launch_bounds__(kArgThreads)
+#endif
+argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
                                    ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
     argmax_body<false>(logits, n, per_block, idx_offset, rows, out_val, out, nullptr);
 }
 
 #if defined(STRATA_USE_HIP)
-__global__ void __launch_bounds__(kArgThreads)
+__global__ void __launch_bounds__(kArgThreads, 2)
 guarded_argmax_rows_kernel(const float* __restrict__ logits, int n, int span, ArgRow* __restrict__ rows,
                            int32_t* out, uint32_t* flags) {
     argmax_body<true>(logits, n, span, 0, rows, nullptr, out, flags);
@@ -545,8 +583,23 @@ __global__ void __launch_bounds__(256) logits_nonfinite_kernel(const float* __re
     const float* l = logits + (size_t) row * n;
     const int lo = b * per_block, hi = min(n, lo + per_block);
     int bad = 0;
-    for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x)
-        bad |= (__float_as_uint(l[v]) & 0x7f800000u) == 0x7f800000u;
+    if (((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && ((hi - lo) >= 4)) {
+        const int lo4 = (lo + 3) & ~3;
+        const int hi4 = hi & ~3;
+        for (int v = lo + (int) threadIdx.x; v < lo4; v += (int) blockDim.x)
+            bad |= (__float_as_uint(l[v]) & 0x7f800000u) == 0x7f800000u;
+        const uint4* u4 = reinterpret_cast<const uint4*>(l);
+        for (int v4 = (lo4 >> 2) + (int) threadIdx.x; v4 < (hi4 >> 2); v4 += (int) blockDim.x) {
+            const uint4 q = __ldg(u4 + v4);
+            bad |= ((q.x & 0x7f800000u) == 0x7f800000u) | ((q.y & 0x7f800000u) == 0x7f800000u) |
+                   ((q.z & 0x7f800000u) == 0x7f800000u) | ((q.w & 0x7f800000u) == 0x7f800000u);
+        }
+        for (int v = hi4 + (int) threadIdx.x; v < hi; v += (int) blockDim.x)
+            bad |= (__float_as_uint(l[v]) & 0x7f800000u) == 0x7f800000u;
+    } else {
+        for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x)
+            bad |= (__float_as_uint(l[v]) & 0x7f800000u) == 0x7f800000u;
+    }
     bad = __syncthreads_or(bad);
     if (threadIdx.x == 0) flags[(size_t) row * kNonfiniteBlocks + (size_t) b] = bad ? 1u : 0u;
 }

@@ -1,5 +1,6 @@
 // src/spec/draft_policy.cpp - see include/strata/spec/draft_policy.hpp.
 #include "strata/spec/draft_policy.hpp"
+#include "strata/spec/sam_drafter.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -711,6 +712,44 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     if (!fixed_ && t_full > p.t && t_full > 1 && (cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes || stale(t_full)) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
+    }
+    return p;
+}
+
+DraftPolicy::Pick DraftPolicy::choose_hybrid(int t_mtp, int lookup_k, int match, bool is_sam, int pad_cap) const {
+    Pick p = choose(t_mtp, lookup_k, match, pad_cap);
+    if (p.lookup || !is_sam || lookup_k < 2 || !swift_sam_hybrid_enabled()) return p;
+    const int skip_min = swift_sam_hybrid_skip_min(/*is_dflash2=*/false);
+    if (match < skip_min) return p;
+
+    const double q = lookup_rate(match);
+    if (q < 0.85) return p;
+
+    const int max_k = std::min(lookup_k, max_t_ - 1);
+    if (max_k < 2) return p;
+
+    const double c_base = cost_ms(p.t);
+    const double base_rate = is_valid_ms(c_base) ? (mtp_tokens(p.t) / c_base) : 0.0;
+    // Bypassing MTP avoids the sequential draft head pass (~10-15% of a short verify round on RX 7800 XT).
+    const double bypass_cost_factor = std::clamp(0.88 + 0.04 * (1.0 - task_vocab_scale_), 0.82, 0.96);
+
+    double e = 1.0, qi = 1.0, best_rate = 0.0;
+    int best_t = 0;
+    for (int k = 1; k <= max_k; ++k) {
+        qi *= q;
+        e += qi;
+        if (!allowed(k + 1)) continue;
+        const double ck = cost_ms(k + 1) * bypass_cost_factor;
+        const double r = is_valid_ms(ck) ? (e / ck) : 0.0;
+        if (std::isfinite(r) && r > best_rate) {
+            best_rate = r;
+            best_t = k + 1;
+        }
+    }
+    if (best_t >= 2 && (best_rate > base_rate || (match >= skip_min + 2 && q >= 0.88))) {
+        p.lookup = true;
+        p.t = best_t;
+        p.pad = 0;
     }
     return p;
 }

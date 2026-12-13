@@ -50,6 +50,8 @@ void reset_all_env() {
     set_env_var(kHipGraphBucketZeroSsdPassEnvVar, nullptr);
     set_env_var(kHipGraphBucketAllowSsdSpillEnvVar, nullptr);
     set_env_var(kHipGraphBucketGdnLinearOnlyEnvVar, nullptr);
+    set_env_var(kHipGraphBucketShapeCacheEnvVar, nullptr);
+    set_env_var(kHipGraphBucketMaxShapesEnvVar, nullptr);
 }
 
 strata::core::HipGraphBucketRequest make_valid_req(
@@ -661,6 +663,101 @@ void test_adversarial_regressions() {
     ++g_tests_passed;
 }
 
+void test_shape_specific_multi_shape_decode_mtp_and_invalidation() {
+    using namespace strata::core;
+    reset_all_env();
+
+    // 1. Dynamic STRATA_HIP_GRAPH_SHAPE_CACHE toggle (=0/false/off disables cleanly)
+    CHECK(!hip_graph_bucket_shape_cache_enabled());
+    set_env_var(kHipGraphBucketShapeCacheEnvVar, "false");
+    CHECK(!hip_graph_bucket_shape_cache_enabled());
+    set_env_var(kHipGraphBucketShapeCacheEnvVar, "off");
+    CHECK(!hip_graph_bucket_shape_cache_enabled());
+    set_env_var(kHipGraphBucketShapeCacheEnvVar, "1");
+    CHECK(hip_graph_bucket_shape_cache_enabled());
+
+    auto cfg = hip_graph_bucket_make_preset_config(HipGraphBucketBackend::HipRx7800XtGfx1101);
+    CHECK(cfg.vram_cap_bytes == kHipGraphBucketRx7800XtDisplayCapBytes);
+    HipGraphBucketPlanner planner(cfg);
+
+    // 2. Exact n_tok=1 decode and n_tok=2, 3, 4 MTP spec verify shapes coexist with zero thrashing!
+    auto make_shape_req = [](std::uint32_t n_tok, std::uint32_t kv_len, std::uint64_t gen,
+                             std::uint8_t spec_mode, std::uint64_t lora, std::uint64_t ptr_sig) {
+        auto r = make_valid_req(n_tok, kv_len, 240u, 0xCAFE0001ULL);
+        r.residency_gen = gen;
+        r.spec_mode = spec_mode;
+        r.active_lora_hash = lora;
+        r.pointer_signature = ptr_sig;
+        return r;
+    };
+
+    const auto d1 = planner.plan_step(make_shape_req(1u, 1024u, 10u, 0u, 0u, 0xAAA1ULL));
+    const auto d2 = planner.plan_step(make_shape_req(2u, 1024u, 10u, 1u, 0u, 0xAAA1ULL));
+    const auto d3 = planner.plan_step(make_shape_req(3u, 1024u, 10u, 1u, 0u, 0xAAA1ULL));
+    const auto d4 = planner.plan_step(make_shape_req(4u, 1024u, 10u, 1u, 0u, 0xAAA1ULL));
+    CHECK(d1.action == HipGraphBucketAction::CaptureAndCacheGraph);
+    CHECK(d2.action == HipGraphBucketAction::CaptureAndCacheGraph);
+    CHECK(d3.action == HipGraphBucketAction::CaptureAndCacheGraph);
+    CHECK(d4.action == HipGraphBucketAction::CaptureAndCacheGraph);
+    // Exact n_tok=3 bucket (no padding to 4!)
+    CHECK(d3.bucket.bucket_batch == 3u);
+    CHECK(std::fabs(d3.bucket.batch_pad_ratio) < 1e-12);
+    CHECK(planner.stats().entry_count == 4u);
+
+    // Alternate decode (n_tok=1) <-> MTP verify (n_tok=2..4) -> 100% cache hits, 0 evictions!
+    for (int i = 0; i < 30; ++i) {
+        const auto h_dec = planner.plan_step(make_shape_req(1u, 1024u, 10u, 0u, 0u, 0xAAA1ULL));
+        CHECK(h_dec.action == HipGraphBucketAction::ReplayCachedGraph);
+        CHECK(h_dec.graph_handle_id == d1.graph_handle_id);
+
+        const std::uint32_t nt = static_cast<std::uint32_t>(2 + (i % 3));
+        const auto h_mtp = planner.plan_step(make_shape_req(nt, 1024u, 10u, 1u, 0u, 0xAAA1ULL));
+        CHECK(h_mtp.action == HipGraphBucketAction::ReplayCachedGraph);
+    }
+    CHECK(planner.stats().evictions == 0u);
+    CHECK(planner.stats().captures == 4u);
+
+    // 3. Safe invalidation on residency_gen, kv_grow, pointer_signature, and LoRA changes.
+    const auto d_gen11 = planner.plan_step(make_shape_req(1u, 2048u, 11u, 0u, 0x5555ULL, 0xBBB2ULL));
+    CHECK(d_gen11.action == HipGraphBucketAction::CaptureAndCacheGraph);
+    CHECK(planner.invalidate_stale_residency(11u) == 4u);
+    CHECK(planner.stats().entry_count == 1u);
+    CHECK(planner.contains(d_gen11.key));
+
+    const auto d_kv1024 = planner.plan_step(make_shape_req(2u, 1024u, 11u, 1u, 0x5555ULL, 0xBBB2ULL));
+    CHECK(d_kv1024.action == HipGraphBucketAction::CaptureAndCacheGraph);
+    CHECK(planner.invalidate_on_kv_grow(2048u) == 1u);
+    CHECK(planner.stats().entry_count == 1u);
+
+    CHECK(planner.invalidate_on_pointer_change(0xCCC3ULL) == 1u);
+    CHECK(planner.stats().entry_count == 0u);
+
+    const auto d_lora1 = planner.plan_step(make_shape_req(1u, 2048u, 11u, 0u, 0x1111ULL, 0xCCC3ULL));
+    const auto d_lora2 = planner.plan_step(make_shape_req(1u, 2048u, 11u, 0u, 0x2222ULL, 0xCCC3ULL));
+    CHECK(d_lora1.action == HipGraphBucketAction::CaptureAndCacheGraph);
+    CHECK(d_lora2.action == HipGraphBucketAction::CaptureAndCacheGraph);
+    CHECK(planner.invalidate_on_lora_change(0x2222ULL) == 1u);
+    CHECK(planner.stats().entry_count == 1u);
+    CHECK(planner.contains(d_lora2.key));
+
+    // 4. Dynamic STRATA_HIP_GRAPH_MAX_SHAPES=0/off disables new captures cleanly (eager fallback).
+    set_env_var(kHipGraphBucketMaxShapesEnvVar, "off");
+    const auto d_off = planner.plan_step(make_shape_req(2u, 2048u, 11u, 1u, 0x2222ULL, 0xCCC3ULL));
+    CHECK(d_off.action == HipGraphBucketAction::FallbackEager);
+    CHECK(d_off.reason == HipGraphBucketFallbackReason::GraphExceedsVramBudget);
+    set_env_var(kHipGraphBucketMaxShapesEnvVar, nullptr);
+
+    // 5. 15360 MiB display-active live VRAM headroom cap -> clean eager fallback.
+    auto r_near_oom = make_shape_req(4u, 2048u, 11u, 1u, 0x2222ULL, 0xCCC3ULL);
+    r_near_oom.live_vram_used_bytes = kHipGraphBucketRx7800XtDisplayCapBytes - (64ULL * 1024ULL);
+    const auto d_oom = planner.plan_step(r_near_oom);
+    CHECK(d_oom.action == HipGraphBucketAction::FallbackEager);
+    CHECK(d_oom.reason == HipGraphBucketFallbackReason::GraphExceedsVramBudget);
+
+    reset_all_env();
+    ++g_tests_passed;
+}
+
 } // namespace
 
 int main() {
@@ -672,8 +769,9 @@ int main() {
     test_cpu_launch_overhead_estimator_and_profitability();
     test_model_agnostic_all_architectures();
     test_adversarial_regressions();
+    test_shape_specific_multi_shape_decode_mtp_and_invalidation();
 
-    std::printf("PASS: hip_graph_bucket_planner_test (%d/8 test groups passed)\n",
+    std::printf("PASS: hip_graph_bucket_planner_test (%d/9 test groups passed)\n",
                 g_tests_passed);
     return 0;
 }

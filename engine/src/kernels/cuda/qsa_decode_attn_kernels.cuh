@@ -465,7 +465,16 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     int c = 0;
     for (; c + 4 <= n_here; c += 4) {
         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
-        if ((r0 | r1 | r2 | r3) < 0) break;
+        if ((r0 | r1 | r2 | r3) < 0) {
+            for (int k = 0; k < 4; ++k) {
+                const long long rk = srow[c + k];
+                if (rk < 0) continue;
+                const float vk = load_v1<KV_MODE, NT_KV>(p, rk, t);
+#pragma unroll
+                for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c + k], vk, acc[h]);
+            }
+            continue;
+        }
         float v0, v1, v2, v3;
         if constexpr (KV_MODE == 4) {
             load_v4_tq4<NT_KV>(p, r0, r1, r2, r3, t, v0, v1, v2, v3);
@@ -809,10 +818,16 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     };
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
-    // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
+    // a group holding a masked cell (page -1, rare) folds that group scalarly without abandoning batching for later groups.
     for (; c + 4 <= n_here; c += 4) {
         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
-        if ((r0 | r1 | r2 | r3) < 0) break;
+        if ((r0 | r1 | r2 | r3) < 0) {
+            for (int k = 0; k < 4; ++k) {
+                const long long rk = srow[c + k];
+                if (rk >= 0) fold(c + k, load_v1<KV_MODE, NT_KV>(p, rk, t));
+            }
+            continue;
+        }
         float v0, v1, v2, v3;
         if constexpr (KV_MODE == 4) {
             load_v4_tq4<NT_KV>(p, r0, r1, r2, r3, t, v0, v1, v2, v3);

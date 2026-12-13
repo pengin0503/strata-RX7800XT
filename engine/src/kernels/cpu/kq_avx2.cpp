@@ -94,6 +94,10 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
     alignas(64) __m128 acc_m[MAXT];
     for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 2] + 64, _MM_HINT_T0);
+        }
         float xd, xdmin; half2_at(&x[i], xd, xdmin);
         alignas(64) uint32_t utmp[4];
         std::memcpy(utmp, x[i].scales, 12);
@@ -278,6 +282,97 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
     }
 }
 
+// 2-row Q4_K activation reuse in YMM registers: loads each Q8_K superblock (q8l/q8h + bsums) once for two rows,
+// bit-exact with two independent q4k_dot calls.
+void q4k_dot_2row(const block_q4_K* x0, const block_q4_K* x1, int nb, const void* const* act, int nt,
+                  float* res0, float* res1) {
+    static constexpr uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    alignas(64) __m256 acc0[MAXT], acc1[MAXT];
+    alignas(64) __m128 acc_m0[MAXT], acc_m1[MAXT];
+    for (int t = 0; t < nt; ++t) {
+        acc0[t] = acc1[t] = _mm256_setzero_ps();
+        acc_m0[t] = acc_m1[t] = _mm_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            _mm_prefetch((const char*) &x0[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x0[i + 2] + 64, _MM_HINT_T0);
+            _mm_prefetch((const char*) &x1[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x1[i + 2] + 64, _MM_HINT_T0);
+        }
+        float xd0, xdmin0, xd1, xdmin1;
+        half2_at(&x0[i], xd0, xdmin0);
+        half2_at(&x1[i], xd1, xdmin1);
+        auto unpack_sc = [](const uint8_t* scales_in, __m128i& mins_out, __m256i& scales_out) {
+            alignas(64) uint32_t utmp[4];
+            std::memcpy(utmp, scales_in, 12);
+            utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+            const uint32_t uaux = utmp[1] & kmask1;
+            utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+            utmp[2] = uaux;
+            utmp[0] &= kmask1;
+            const __m256i ms = _mm256_cvtepu8_epi16(_mm_set_epi32((int) utmp[3], (int) utmp[2],
+                                                                  (int) utmp[1], (int) utmp[0]));
+            mins_out = _mm256_extracti128_si256(ms, 1);
+            const __m128i sc128 = _mm256_extracti128_si256(ms, 0);
+            scales_out = _mm256_insertf128_si256(_mm256_castsi128_si256(sc128), sc128, 1);
+        };
+        __m128i mins0, mins1;
+        __m256i scales0, scales1;
+        unpack_sc(x0[i].scales, mins0, scales0);
+        unpack_sc(x1[i].scales, mins1, scales1);
+        alignas(64) __m256i sl0[4], sh0[4], q4l0[4], q4h0[4];
+        alignas(64) __m256i sl1[4], sh1[4], q4l1[4], q4h1[4];
+        for (int j = 0; j < QK_K / 64; ++j) {
+            const __m256i shuf_l = get_scale_shuffle_k4(2 * j + 0);
+            const __m256i shuf_h = get_scale_shuffle_k4(2 * j + 1);
+            sl0[j] = _mm256_shuffle_epi8(scales0, shuf_l);
+            sh0[j] = _mm256_shuffle_epi8(scales0, shuf_h);
+            sl1[j] = _mm256_shuffle_epi8(scales1, shuf_l);
+            sh1[j] = _mm256_shuffle_epi8(scales1, shuf_h);
+            const __m256i b0 = _mm256_loadu_si256((const __m256i*) (x0[i].qs + 32 * j));
+            const __m256i b1 = _mm256_loadu_si256((const __m256i*) (x1[i].qs + 32 * j));
+            q4l0[j] = _mm256_and_si256(b0, m4);
+            q4h0[j] = _mm256_and_si256(_mm256_srli_epi16(b0, 4), m4);
+            q4l1[j] = _mm256_and_si256(b1, m4);
+            q4h1[j] = _mm256_and_si256(_mm256_srli_epi16(b1, 4), m4);
+        }
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            if (i + 1 < nb) {
+                _mm_prefetch((const char*) ((y + 1)->qs), _MM_HINT_T0);
+                _mm_prefetch((const char*) ((y + 1)->qs + 128), _MM_HINT_T0);
+            }
+            const float yd = y->d;
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
+            const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
+            acc_m0[t] = _mm_fmadd_ps(_mm_set1_ps(-yd * xdmin0), _mm_cvtepi32_ps(_mm_madd_epi16(mins0, q8s)), acc_m0[t]);
+            acc_m1[t] = _mm_fmadd_ps(_mm_set1_ps(-yd * xdmin1), _mm_cvtepi32_ps(_mm_madd_epi16(mins1, q8s)), acc_m1[t]);
+            __m256i sumi0 = _mm256_setzero_si256(), sumi1 = _mm256_setzero_si256();
+            const int8_t* q8 = y->qs;
+            for (int j = 0; j < QK_K / 64; ++j) {
+                const __m256i q8l = _mm256_loadu_si256((const __m256i*) q8);
+                q8 += 32;
+                const __m256i p16l0 = _mm256_madd_epi16(sl0[j], _mm256_maddubs_epi16(q4l0[j], q8l));
+                const __m256i p16l1 = _mm256_madd_epi16(sl1[j], _mm256_maddubs_epi16(q4l1[j], q8l));
+                const __m256i q8h = _mm256_loadu_si256((const __m256i*) q8);
+                q8 += 32;
+                const __m256i p16h0 = _mm256_madd_epi16(sh0[j], _mm256_maddubs_epi16(q4h0[j], q8h));
+                const __m256i p16h1 = _mm256_madd_epi16(sh1[j], _mm256_maddubs_epi16(q4h1[j], q8h));
+                sumi0 = _mm256_add_epi32(sumi0, _mm256_add_epi32(p16l0, p16h0));
+                sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(p16l1, p16h1));
+            }
+            acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(yd * xd0), _mm256_cvtepi32_ps(sumi0), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(yd * xd1), _mm256_cvtepi32_ps(sumi1), acc1[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        res0[t] = hsum_float_8(acc0[t]) + hsum_float_4(acc_m0[t]);
+        res1[t] = hsum_float_8(acc1[t]) + hsum_float_4(acc_m1[t]);
+    }
+}
+
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
     if (!blob || !act || !ff || n <= 0 || nt <= 0 || r0 >= r1) return;
@@ -285,8 +380,14 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         alignas(64) float g[MAXT], u[MAXT];
         for (int r = r0; r < r1; ++r) {
-            dot_rows(type, blob + (size_t) r * gu_row, n, act + t0, m, g);
-            dot_rows(type, blob + up_off + (size_t) r * gu_row, n, act + t0, m, u);
+            if (type == 12) {
+                q4k_dot_2row((const block_q4_K*) (blob + (size_t) r * gu_row),
+                             (const block_q4_K*) (blob + up_off + (size_t) r * gu_row),
+                             n / QK_K, act + t0, m, g, u);
+            } else {
+                dot_rows(type, blob + (size_t) r * gu_row, n, act + t0, m, g);
+                dot_rows(type, blob + up_off + (size_t) r * gu_row, n, act + t0, m, u);
+            }
             // native_gu_rows' own SwiGLU expression: the same bits as the per-token ggml path
             for (int t = 0; t < m; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
@@ -298,8 +399,18 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     if (!w || !act || !out || n <= 0 || nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
+        int r = r0;
+        if (type == 12) {
+            alignas(64) float s0[MAXT], s1[MAXT];
+            for (; r + 1 < r1; r += 2) {
+                q4k_dot_2row((const block_q4_K*) (w + (size_t) r * row_bytes),
+                             (const block_q4_K*) (w + (size_t) (r + 1) * row_bytes),
+                             n / QK_K, act + t0, m, s0, s1);
+                for (int t = 0; t < m; ++t) { out[t0 + t][r] = s0[t]; out[t0 + t][r + 1] = s1[t]; }
+            }
+        }
         alignas(64) float s[MAXT];
-        for (int r = r0; r < r1; ++r) {
+        for (; r < r1; ++r) {
             dot_rows(type, w + (size_t) r * row_bytes, n, act + t0, m, s);
             for (int t = 0; t < m; ++t) out[t0 + t][r] = s[t];
         }

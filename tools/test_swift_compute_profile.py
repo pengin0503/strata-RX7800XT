@@ -61,3 +61,14 @@ class SwiftComputeProfile(unittest.TestCase):
             result = subprocess.run(["bash", str(SCRIPT), "--gpu-profile-only", "--card", "card2",
                                      "--sysfs-fixture", tmp, "--", "true"], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
+
+    def test_handles_uppercase_hex_and_whitespace_in_sysfs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            device = self.device(root, " 0 BOOTUP_DEFAULT*\n 5 COMPUTE\n", "auto  ")
+            (device / "vendor").write_text(" 0x1002 \n")
+            (device / "device").write_text(" 0x747E \n")
+            result = self.execute(root, "--card", "card2", "--", "strata", "--help")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("GPU profile 0 -> 5 -> 0", result.stdout)
+            self.assertIn("DPM auto -> manual -> auto", result.stdout)

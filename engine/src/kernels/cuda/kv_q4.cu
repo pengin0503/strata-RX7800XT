@@ -44,7 +44,13 @@ __device__ __forceinline__ float kvq4_shfl_xor_f32(float v) {
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
         return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
+#else
+        return __int_as_float(__builtin_amdgcn_ds_swizzle(x, (O << 10) | 0x1F));
+#endif
     }
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O, 32);
@@ -198,11 +204,8 @@ __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
 
 // Opt-in (default OFF, ΔKLD=0.0 when off): FP32-only 4-bit Gaussian Lloyd-Max V quantization for K8+TQ4(V).
 bool kv_v_tq4_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_KV_V_TQ4");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_KV_V_TQ4");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 // One 32-value group in one Wave32 (lane = element): FP32-only 4-bit Gaussian Lloyd-Max quantization

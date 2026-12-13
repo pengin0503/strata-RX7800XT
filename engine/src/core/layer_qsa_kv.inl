@@ -71,6 +71,9 @@ uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
 #ifndef _WIN32
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return nullptr;
+#if defined(MADV_HUGEPAGE)
+        if (n >= (2ULL << 20)) (void) madvise(m, (size_t) n, MADV_HUGEPAGE);
+#endif
         if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             (void) cudaGetLastError();
             munmap(m, (size_t) n);
@@ -257,7 +260,9 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
     } else {
-        const int64_t r = (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
+        // kv_stream.cu resolve_kernel requires n_slots >= 1024 (RT = 1024); enforce floor before entering streamed mode.
+        const int64_t r = std::max<int64_t>(
+            1024, (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size);
         if (r < p.pages) { p.mode = 1; p.slots = r; }
     }
     return p;

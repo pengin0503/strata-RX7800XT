@@ -4,15 +4,17 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 //
 // Accelerates large-vocabulary (e.g., 248,320 x 2,560) greedy argmax projection for T = 1..16 tokens on sm_80+
-// (Ampere RTX 3090 / A4000, Ada, Blackwell RTX 5090 / PRO 5000):
+// (Ampere RTX 3090 / A4000, Ada, Blackwell RTX 5090 / PRO 5000) and AMD RDNA3 Wave32 (RX 7800 XT / gfx1101):
 //   - Load-time lossless split of Q8_0 (8-bit -> hi4 + lo4 + per-row residual L2 norm rho) and Q6_K (6-bit -> hi4 +
 //     lo2 + per-row residual L2 norm rho).
 //   - Stage 1: streams ONLY the compact 4-bit hi_plane + scales using INT8 Tensor Cores (mma.m16n8k32 for Q8_0,
-//     mma.m16n8k16 for Q6_K) across all T tokens in one pass, maintaining a monotone global lower bound
-//     g_max_lo[t] = max_r (approx(r, t) - rho[r] * ||x_t||_2). Any row with approx(r, t) + rho[r] * ||x_t||_2 >=
-//     g_max_lo[t] is appended to a compact candidate list (mathematically guaranteed to contain the exact argmax).
-//   - Stage 2: filters candidates against the final g_max_lo[t] and evaluates the exact dot product ONLY on the
-//     surviving rows (typically 1..16 rows per token), returning the bitwise-exact greedy argmax token ids.
+//     mma.m16n8k16 for Q6_K on sm_80+) or Wave32 sdot4 + DPP butterfly (on gfx1101, with optional non-temporal
+//     loads when weights >= 32 MiB to avoid thrashing the 64 MiB MALL) across all T tokens in one pass, maintaining
+//     a monotone global lower bound g_max_lo[t] = max_r (approx(r, t) - rho[r] * ||x_t||_2) and per-tile upper bound
+//     tile_hi[t][tile] = max_{r in tile} (approx(r, t) + rho[r] * ||x_t||_2).
+//   - Stage 2: filters tiles with tile_hi[t][tile] >= g_max_lo[t] and evaluates the exact dot product ONLY on the
+//     surviving 16-row tiles (typically 1..4 tiles per token), returning the bitwise-exact greedy argmax token ids
+//     (KLD = 0 lossless target parity).
 #pragma once
 
 #include <cstddef>
@@ -22,10 +24,19 @@ namespace strata::kernels {
 
 struct BitplaneHeadHandle;
 
-/// True when the current CUDA device supports the exact bit-plane LM head (sm_80+, non-HIP).
+/// Threshold (32 MiB) above which large lm_head weight streams (e.g. Swift 248,320-row head) use non-temporal
+/// loads when STRATA_LM_HEAD_NT_STREAM=1 so they do not thrash RX 7800 XT's 64 MiB MALL (<= 52 MiB safe cap).
+inline constexpr uint64_t kLmHeadNtStreamThresholdBytes = 32ULL * 1024ULL * 1024ULL;
+
+/// Dynamic env switches (read via std::getenv on EVERY call; never static-cached, never presence-only).
+bool lm_head_nt_stream_enabled() noexcept;
+bool lm_head_wave32_opt_enabled() noexcept;
+bool vhead_bitplane_fast_enabled() noexcept;
+
+/// True when the current device supports the exact bit-plane LM head (CUDA sm_80+ or HIP Wave32 gfx1101+).
 bool vhead_bitplane_supported();
 
-/// True when STRATA_VHEAD_BITPLANE is enabled (default ON on sm_80+ when supported; =0 disables).
+/// True when STRATA_VHEAD_BITPLANE=1 or STRATA_VHEAD_BITPLANE_FAST=1 (read dynamically via std::getenv on every call).
 bool vhead_bitplane_enabled();
 
 /// Build a lossless bit-plane view from a device Q8_0 (ggml_type == 8) or Q6_K (ggml_type == 14) output.weight
@@ -42,7 +53,7 @@ size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h);
 /// `x_q8_1` holds `T` contiguous rows of `n_in / 32` `block_q8_1` structs (matching `native_quantize_q8_1`).
 /// Writes exact argmax token ids to `out_tokens[0..T-1]` (lowest index wins exact ties, matching `argmax_rows`).
 /// When `out_nonfinite != nullptr` (`nonfinite_stride > 0`), populates `out_nonfinite[t * nonfinite_stride + 0..stride-1]`
-/// with non-zero if token `t` produced a non-finite norm or winning logit (0 otherwise), matching `logits_nonfinite_rows`.
+/// with non-zero if token `t` produced a non-finite norm or logit (0 otherwise), matching `logits_nonfinite_rows`.
 /// Returns true if launched cleanly; false if fallback to full `native_mmvq` + `argmax_rows` is needed.
 bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int32_t* out_tokens, void* stream,
                            uint32_t* out_nonfinite = nullptr, int nonfinite_stride = 0);

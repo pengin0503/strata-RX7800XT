@@ -1,30 +1,161 @@
 // include/strata/spec/sam_drafter.hpp
 // Lossless (Delta KLD = 0.0000) O(1) Suffix Automaton Drafter (SamDrafter), SamLookupSource,
-// CascadeRouter, AdaptiveSpecController, and Wave 25 UnbiasedAdaptiveSpecController.
+// CascadeRouter, SAM/Suffix Hybrid Router (STRATA_SWIFT_SAM_HYBRID), AdaptiveSpecController,
+// and Wave 25 UnbiasedAdaptiveSpecController.
 #pragma once
 
 #include "strata/spec/draft_source.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace strata::spec {
 
+/// Dynamic parser for `STRATA_SWIFT_SAM_HYBRID` (never static-const cached, never presence-only).
+/// Returns true only for explicit "1", "on", or "true" (case-insensitive).
+inline bool swift_sam_hybrid_enabled() noexcept {
+    const char* raw = std::getenv("STRATA_SWIFT_SAM_HYBRID");
+    if (raw == nullptr || raw[0] == '\0') return false;
+    if (raw[0] == '1' && raw[1] == '\0') return true;
+    char buf[8];
+    size_t n = 0;
+    while (raw[n] != '\0' && n + 1 < sizeof(buf)) {
+        buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(raw[n])));
+        ++n;
+    }
+    buf[n] = '\0';
+    return std::strcmp(buf, "on") == 0 || std::strcmp(buf, "true") == 0;
+}
+
+/// Dynamic skip threshold for SAM/Suffix bypass of neural drafting (`STRATA_SWIFT_SAM_HYBRID_SKIP_MIN`, 2..32).
+/// Defaults to 4 for MTP and 6 for DFlash2.
+inline int swift_sam_hybrid_skip_min(bool is_dflash2) noexcept {
+    const int dflt = is_dflash2 ? 6 : 4;
+    if (!swift_sam_hybrid_enabled()) return dflt;
+    const char* s = std::getenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN");
+    if (s == nullptr || s[0] == '\0') return dflt;
+    int v = 0;
+    const char* end = s + std::strlen(s);
+    const auto res = std::from_chars(s, end, v);
+    return (res.ec == std::errc{} && res.ptr == end && v >= 2 && v <= 32) ? v : dflt;
+}
+
 /// Online O(1)-amortized Suffix Automaton over token IDs (no hash eviction; bounded sliding rebuild for 32GB RAM safety).
+/// Cache-optimized with a 4-entry inline edge table per state (>95% of states allocate zero heap memory for transitions).
 class SamDrafter {
 public:
     struct State {
+        static constexpr int kInlineCap = 4;
+
         int link = -1;
         int len = 0;
         int last_pos = -1;
         int prev_pos = -1;
-        std::unordered_map<int32_t, int> next;
+        uint8_t n_inline = 0;
+        int32_t inline_k[kInlineCap] = {};
+        int inline_v[kInlineCap] = {};
+        std::unique_ptr<std::unordered_map<int32_t, int>> overflow;
+
+        State() = default;
+        State(int lnk, int l, int lp, int pp) noexcept
+            : link(lnk), len(l), last_pos(lp), prev_pos(pp) {}
+
+        State(const State& o)
+            : link(o.link),
+              len(o.len),
+              last_pos(o.last_pos),
+              prev_pos(o.prev_pos),
+              n_inline(o.n_inline) {
+            for (int i = 0; i < kInlineCap; ++i) {
+                inline_k[i] = o.inline_k[i];
+                inline_v[i] = o.inline_v[i];
+            }
+            if (o.overflow) {
+                overflow = std::make_unique<std::unordered_map<int32_t, int>>(*o.overflow);
+            }
+        }
+
+        State& operator=(const State& o) {
+            if (this == &o) return *this;
+            link = o.link;
+            len = o.len;
+            last_pos = o.last_pos;
+            prev_pos = o.prev_pos;
+            n_inline = o.n_inline;
+            for (int i = 0; i < kInlineCap; ++i) {
+                inline_k[i] = o.inline_k[i];
+                inline_v[i] = o.inline_v[i];
+            }
+            if (o.overflow) {
+                overflow = std::make_unique<std::unordered_map<int32_t, int>>(*o.overflow);
+            } else {
+                overflow.reset();
+            }
+            return *this;
+        }
+
+        State(State&&) noexcept = default;
+        State& operator=(State&&) noexcept = default;
+
+        inline int find_edge(int32_t tok) const noexcept {
+            for (uint8_t i = 0; i < n_inline; ++i) {
+                if (inline_k[i] == tok) return inline_v[i];
+            }
+            if (overflow) [[unlikely]] {
+                const auto it = overflow->find(tok);
+                if (it != overflow->end()) return it->second;
+            }
+            return -1;
+        }
+
+        /// Returns existing target state >= 0 if `tok` was already present, else inserts `target` and returns -1.
+        inline int emplace_edge(int32_t tok, int target) {
+            for (uint8_t i = 0; i < n_inline; ++i) {
+                if (inline_k[i] == tok) return inline_v[i];
+            }
+            if (overflow) [[unlikely]] {
+                auto [it, inserted] = overflow->emplace(tok, target);
+                return inserted ? -1 : it->second;
+            }
+            if (n_inline < kInlineCap) {
+                inline_k[n_inline] = tok;
+                inline_v[n_inline] = target;
+                ++n_inline;
+                return -1;
+            }
+            overflow = std::make_unique<std::unordered_map<int32_t, int>>();
+            overflow->reserve(8);
+            overflow->emplace(tok, target);
+            return -1;
+        }
+
+        /// Replaces edge `tok -> old_target` with `new_target`. Returns true if replaced.
+        inline bool redirect_edge(int32_t tok, int old_target, int new_target) noexcept {
+            for (uint8_t i = 0; i < n_inline; ++i) {
+                if (inline_k[i] == tok) {
+                    if (inline_v[i] != old_target) return false;
+                    inline_v[i] = new_target;
+                    return true;
+                }
+            }
+            if (overflow) [[unlikely]] {
+                auto it = overflow->find(tok);
+                if (it == overflow->end() || it->second != old_target) return false;
+                it->second = new_target;
+                return true;
+            }
+            return false;
+        }
     };
 
     explicit SamDrafter(size_t reserve_tokens = 4096, size_t max_tokens = 65536)
@@ -69,14 +200,14 @@ public:
         const int pos = static_cast<int>(tokens_.size());
         tokens_.push_back(tok);
         const int cur = static_cast<int>(states_.size());
-        states_.push_back(State{-1, states_[last_state_].len + 1, pos, -1, {}});
+        states_.emplace_back(-1, states_[last_state_].len + 1, pos, -1);
 
         int p = last_state_;
         int q = -1;
         while (p != -1) {
-            auto [it, inserted] = states_[p].next.emplace(tok, cur);
-            if (!inserted) {
-                q = it->second;
+            const int existing = states_[p].emplace_edge(tok, cur);
+            if (existing >= 0) {
+                q = existing;
                 break;
             }
             p = states_[p].link;
@@ -90,10 +221,7 @@ public:
             State cloned = states_[q];
             cloned.len = states_[p].len + 1;
             states_.push_back(std::move(cloned));
-            while (p != -1) {
-                auto it = states_[p].next.find(tok);
-                if (it == states_[p].next.end() || it->second != q) break;
-                it->second = clone;
+            while (p != -1 && states_[p].redirect_edge(tok, q, clone)) {
                 p = states_[p].link;
             }
             states_[q].link = clone;
@@ -108,6 +236,17 @@ public:
             up = states_[up].link;
         }
         last_state_ = cur;
+    }
+
+    /// Zero-allocation draft into caller buffer `out[0..k-1]`. Returns number of tokens written.
+    int draft_into(size_t k, int32_t* out) const noexcept {
+        if (k == 0 || !out || match_len_ <= 0 || match_state_ <= 0) return 0;
+        const int end_pos = resolve_end_pos(match_state_, /*allow_tail=*/false);
+        if (end_pos < 0 || static_cast<size_t>(end_pos + 1) >= tokens_.size()) return 0;
+        const size_t start = static_cast<size_t>(end_pos + 1);
+        const size_t take = std::min(k, tokens_.size() - start);
+        std::memcpy(out, tokens_.data() + start, take * sizeof(int32_t));
+        return static_cast<int>(take);
     }
 
     /// Propose up to `k` draft tokens from the longest matching suffix occurrence in O(k).
@@ -156,9 +295,9 @@ public:
 private:
     void step_match(int32_t tok, int& s, int& l) const noexcept {
         while (s >= 0) {
-            const auto it = states_[s].next.find(tok);
-            if (it != states_[s].next.end()) {
-                s = it->second;
+            const int nxt = states_[s].find_edge(tok);
+            if (nxt >= 0) {
+                s = nxt;
                 ++l;
                 return;
             }
@@ -211,9 +350,47 @@ private:
     SamDrafter& sam_;
 };
 
-/// CascadeRouter: skips neural drafter (DFlash 2 / MTP) forward pass on strong SAM matches (L_skip: MTP=4, DFlash2=6).
+/// CascadeRouter: skips neural drafter (DFlash 2 / MTP) forward pass on strong SAM matches (L_skip: MTP=4, DFlash2=6,
+/// or dynamic STRATA_SWIFT_SAM_HYBRID_SKIP_MIN when STRATA_SWIFT_SAM_HYBRID=1).
 inline bool cascade_should_skip_neural_draft(int sam_match_len, bool is_dflash2) noexcept {
-    return sam_match_len >= (is_dflash2 ? 6 : 4);
+    return sam_match_len >= swift_sam_hybrid_skip_min(is_dflash2);
+}
+
+enum class HybridDraftMode : uint8_t {
+    MtpOnly = 0,     ///< No sufficient SAM/Suffix match: run MTP normally
+    AugmentMtp = 1,  ///< Moderate match: run MTP then append SAM/Suffix continuation (--lookup-chain)
+    BypassMtp = 2,   ///< High-confidence code / long-context needle span: bypass MTP forward pass (KLD = 0)
+};
+
+struct HybridDraftDecision {
+    HybridDraftMode mode = HybridDraftMode::MtpOnly;
+    int draft_len = 0;
+    int match_len = 0;
+    int skip_threshold = 4;
+};
+
+/// Evaluate whether a SAM/Suffix match should bypass MTP, augment MTP, or fall back to MTP-only.
+/// Strictly lossless: every proposed token is still verified by the exact target verifier (KLD = 0).
+inline HybridDraftDecision evaluate_sam_hybrid(int match_len, int draft_len, int min_match,
+                                               bool is_dflash2 = false,
+                                               int min_bypass_drafts = 2) noexcept {
+    HybridDraftDecision d;
+    d.draft_len = std::max(0, draft_len);
+    d.match_len = std::max(0, match_len);
+    d.skip_threshold = swift_sam_hybrid_skip_min(is_dflash2);
+    const int eff_min = std::max(1, min_match);
+    if (d.draft_len <= 0 || d.match_len < eff_min) {
+        d.mode = HybridDraftMode::MtpOnly;
+        return d;
+    }
+    if (swift_sam_hybrid_enabled() &&
+        d.match_len >= d.skip_threshold &&
+        d.draft_len >= std::max(1, min_bypass_drafts)) {
+        d.mode = HybridDraftMode::BypassMtp;
+        return d;
+    }
+    d.mode = HybridDraftMode::AugmentMtp;
+    return d;
 }
 
 /// Legacy Wave 11B AdaptiveSpecController (kept intact for backwards compatibility with v7_all_optimizations_test).

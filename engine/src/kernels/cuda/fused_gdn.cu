@@ -32,7 +32,7 @@ namespace {
 
 inline bool env_eq1(const char* name) {
     const char* e = std::getenv(name);
-    return e != nullptr && e[0] == '1';
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
 constexpr int S = 128;          // state size (rows = cols = 128)
@@ -244,7 +244,7 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
         std::exit(1);
     }
-    static const bool ab_smallblk = env_eq1("STRATA_GDN_AB_SMALLBLK");
+    const bool ab_smallblk = env_eq1("STRATA_GDN_AB_SMALLBLK");
     if (ab_smallblk) {
         gdn_ab_smallblk_kernel<<<(unsigned) (2 * h_v), 32, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
                                                                                         beta, n_embd, h_v);
@@ -504,13 +504,11 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec2Cols * RG, 2) gdn_step_split2
 
 namespace {
 bool gdn_step_split_enabled() {
-    static const bool v = env_eq1("STRATA_GDN_STEP_SPLIT");
-    return v;
+    return env_eq1("STRATA_GDN_STEP_SPLIT");
 }
 
 bool gdn_state_vec2_enabled() {
-    static const bool v = env_eq1("STRATA_GDN_STATE_VEC2");
-    return v;
+    return env_eq1("STRATA_GDN_STATE_VEC2");
 }
 
 template <bool SILU>
@@ -573,11 +571,7 @@ namespace {
 constexpr int kRx7800XtCUs = 60;
 
 bool gdn_vgpr_verify_enabled() noexcept {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_GDN_VGPR_VERIFY");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
-    }();
-    return on;
+    return env_eq1("STRATA_GDN_VGPR_VERIFY");
 }
 
 // Choose column split factor in {1, 2, 4} (dynamic num_warps in {16, 8, 4} Wave32s/block) so gridDim.x * gridDim.y

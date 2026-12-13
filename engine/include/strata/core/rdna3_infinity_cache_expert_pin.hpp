@@ -4,6 +4,7 @@
 // Wave M Package M1: AMD Radeon RX 7800 XT (gfx1101) 64 MiB Infinity Cache (MALL)
 // Lossless (Delta-KLD = 0.0) Cache-Policy Pinning & Non-Temporal Streaming Bypass.
 // Strictly opt-in, default OFF via STRATA_RDNA3_MALL_PIN=1.
+// Optional latency-weighted placement & per-layer residency floor via STRATA_LEARNED_EXPERT_PLACEMENT=1.
 
 #include "strata/core/strata_opt_common.hpp"
 
@@ -13,11 +14,13 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::core {
 
 inline constexpr const char* kEnvRdna3MallPin = "STRATA_RDNA3_MALL_PIN";
+inline constexpr const char* kEnvRdna3MallLearnedPlacement = "STRATA_LEARNED_EXPERT_PLACEMENT";
 
 #ifndef STRATA_CORE_KMIB_DEFINED
 #define STRATA_CORE_KMIB_DEFINED
@@ -70,6 +73,7 @@ struct MallTensorDescriptor {
     TensorRole role = TensorRole::RoutedExpert;
     uint64_t size_bytes = 0;
     double access_probability = 0.0;
+    double miss_latency_us = 1.0;
 };
 
 struct MallPolicyAssignment {
@@ -89,6 +93,8 @@ struct Rdna3MallConfig {
     double gddr6_bandwidth_gbs = kRx7800XtGddr6BandwidthGBs;
     double mall_bandwidth_gbs = kRx7800XtMallEffectiveBandwidthGBs;
     double decode_memory_bound_fraction = 0.85;
+    uint32_t per_layer_residency_floor = 0;
+    bool use_learned_placement = false;
 };
 
 struct MallPlanSummary {
@@ -113,6 +119,21 @@ struct MallPlanSummary {
 
 inline bool is_rdna3_mall_pin_enabled() noexcept {
     return env_flag_enabled(kEnvRdna3MallPin);
+}
+
+inline bool is_rdna3_mall_learned_placement_enabled() noexcept {
+    return env_flag_enabled(kEnvRdna3MallLearnedPlacement);
+}
+
+inline double mall_latency_weighted_utility(double access_probability, double miss_latency_us,
+                                            uint64_t size_bytes) noexcept {
+    if (!std::isfinite(access_probability) || !std::isfinite(miss_latency_us) ||
+        access_probability <= 0.0 || miss_latency_us <= 0.0 || size_bytes == 0u) {
+        return 0.0;
+    }
+    const double prob = std::clamp(access_probability, 0.0, 1.0);
+    const double util = (prob * miss_latency_us) / static_cast<double>(size_bytes);
+    return std::isfinite(util) ? util : 0.0;
 }
 
 class Rdna3InfinityCacheExpertPinPlanner {
@@ -164,6 +185,9 @@ public:
             return summary;
         }
 
+        const bool learned_placement =
+            config_.use_learned_placement || is_rdna3_mall_learned_placement_enabled();
+
         std::vector<std::size_t> order(tensors.size());
         std::iota(order.begin(), order.end(), 0);
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
@@ -172,6 +196,13 @@ public:
             const uint8_t pa = role_priority(ta.role);
             const uint8_t pb = role_priority(tb.role);
             if (pa != pb) return pa < pb;
+            if (learned_placement) {
+                const double ua = mall_latency_weighted_utility(
+                    ta.access_probability, ta.miss_latency_us, ta.size_bytes);
+                const double ub = mall_latency_weighted_utility(
+                    tb.access_probability, tb.miss_latency_us, tb.size_bytes);
+                if (ua != ub) return ua > ub;
+            }
             const double proba = sanitize_prob(ta.access_probability);
             const double probb = sanitize_prob(tb.access_probability);
             if (proba != probb) return proba > probb;
@@ -182,31 +213,57 @@ public:
         uint64_t used_mall_bytes = 0;
         double total_read_bytes = 0.0;
         double mall_hit_bytes = 0.0;
+        std::vector<uint8_t> decided(tensors.size(), 0u);
 
-        for (std::size_t idx : order) {
+        auto try_pin = [&](std::size_t idx) -> bool {
             const auto& t = tensors[idx];
-            const double expected_read =
-                static_cast<double>(t.size_bytes) * sanitize_prob(t.access_probability);
-            total_read_bytes += expected_read;
-
             const bool eligible_for_pin =
                 (t.role != TensorRole::ColdInfrequentWeight) &&
                 (t.size_bytes > 0) &&
                 (t.size_bytes <= config_.safe_pin_budget_bytes - used_mall_bytes);
+            if (!eligible_for_pin) return false;
+            const double expected_read =
+                static_cast<double>(t.size_bytes) * sanitize_prob(t.access_probability);
+            used_mall_bytes += t.size_bytes;
+            mall_hit_bytes += expected_read;
+            total_read_bytes += expected_read;
+            summary.pinned_tensor_count += 1;
+            summary.assignments[idx] = make_assignment(t, MallCachePolicy::TemporalMallPin, true);
+            decided[idx] = 1u;
+            return true;
+        };
 
-            if (eligible_for_pin) {
-                used_mall_bytes += t.size_bytes;
-                mall_hit_bytes += expected_read;
-                summary.pinned_tensor_count += 1;
-                summary.assignments[idx] = make_assignment(t, MallCachePolicy::TemporalMallPin, true);
-            } else {
-                const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
-                summary.bypassed_bytes = (t.size_bytes > max_u64 - summary.bypassed_bytes)
-                                             ? max_u64
-                                             : (summary.bypassed_bytes + t.size_bytes);
-                summary.bypassed_tensor_count += 1;
-                summary.assignments[idx] = make_assignment(t, MallCachePolicy::NonTemporalBypass, false);
+        // Pass 1 (learned placement with per-layer floor): protect high-miss-cost layers from starvation
+        // while strictly honoring the <= 52 MiB MALL pin cap.
+        if (learned_placement && config_.per_layer_residency_floor > 0u) {
+            std::unordered_map<uint32_t, uint32_t> layer_pinned;
+            for (std::size_t idx : order) {
+                const auto& t = tensors[idx];
+                if (t.role == TensorRole::ColdInfrequentWeight || t.size_bytes == 0u) continue;
+                uint32_t& count = layer_pinned[t.layer_id];
+                if (count >= config_.per_layer_residency_floor) continue;
+                if (try_pin(idx)) {
+                    ++count;
+                }
             }
+        }
+
+        // Pass 2: fill remaining <= 52 MiB MALL budget in utility/priority order; bypass the rest.
+        for (std::size_t idx : order) {
+            if (decided[idx] != 0u) continue;
+            if (try_pin(idx)) continue;
+
+            const auto& t = tensors[idx];
+            const double expected_read =
+                static_cast<double>(t.size_bytes) * sanitize_prob(t.access_probability);
+            total_read_bytes += expected_read;
+            const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+            summary.bypassed_bytes = (t.size_bytes > max_u64 - summary.bypassed_bytes)
+                                         ? max_u64
+                                         : (summary.bypassed_bytes + t.size_bytes);
+            summary.bypassed_tensor_count += 1;
+            summary.assignments[idx] = make_assignment(t, MallCachePolicy::NonTemporalBypass, false);
+            decided[idx] = 1u;
         }
 
         summary.pinned_working_set_bytes = used_mall_bytes;

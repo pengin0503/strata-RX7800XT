@@ -50,13 +50,42 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_flash_attn RDNA3/RDNA4 path
 #define STRATA_FA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), 1)
 #endif
 
+__device__ __forceinline__ void fa_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+template <int M>
+__device__ __forceinline__ float fa_shfl_xor(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    const int xi = __float_as_int(x);
+    if constexpr (M == 16) {
+        return __int_as_float(__builtin_amdgcn_permlanex16(xi, xi, 0x76543210u, 0xfedcba98u, false, false));
+    } else {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) ||     defined(__gfx1200__) || defined(__gfx1201__)
+        return __int_as_float(__builtin_amdgcn_mov_dpp(xi, 0x160 | M, 0xF, 0xF, false));
+#else
+        return __int_as_float(__builtin_amdgcn_ds_swizzle(xi, (M << 10) | 0x1F));
+#endif
+    }
+#else
+    return __shfl_xor_sync(kWarpFullMask, x, M, 32);
+#endif
+}
+
 template<int Width> __device__ __forceinline__ float warp_sum(float x) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    if constexpr (Width >= 32) x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
-    if constexpr (Width >= 16) x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false));
-    if constexpr (Width >= 8)  x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false));
-    if constexpr (Width >= 4)  x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
-    if constexpr (Width >= 2)  x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
+    if constexpr (Width >= 32) x += fa_shfl_xor<16>(x);
+    if constexpr (Width >= 16) x += fa_shfl_xor<8>(x);
+    if constexpr (Width >= 8)  x += fa_shfl_xor<4>(x);
+    if constexpr (Width >= 4)  x += fa_shfl_xor<2>(x);
+    if constexpr (Width >= 2)  x += fa_shfl_xor<1>(x);
     return x;
 #else
 #pragma unroll
@@ -69,11 +98,11 @@ template<int Width> __device__ __forceinline__ float warp_sum(float x) {
 template<int StartOffset = 16, int EndOffset = 1>
 __device__ __forceinline__ float warp_max_down(float x) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    if constexpr (StartOffset >= 16 && EndOffset <= 16) x = fmaxf(x, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false)));
-    if constexpr (StartOffset >= 8  && EndOffset <= 8)  x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false)));
-    if constexpr (StartOffset >= 4  && EndOffset <= 4)  x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false)));
-    if constexpr (StartOffset >= 2  && EndOffset <= 2)  x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false)));
-    if constexpr (StartOffset >= 1  && EndOffset <= 1)  x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false)));
+    if constexpr (StartOffset >= 16 && EndOffset <= 16) x = fmaxf(x, fa_shfl_xor<16>(x));
+    if constexpr (StartOffset >= 8  && EndOffset <= 8)  x = fmaxf(x, fa_shfl_xor<8>(x));
+    if constexpr (StartOffset >= 4  && EndOffset <= 4)  x = fmaxf(x, fa_shfl_xor<4>(x));
+    if constexpr (StartOffset >= 2  && EndOffset <= 2)  x = fmaxf(x, fa_shfl_xor<2>(x));
+    if constexpr (StartOffset >= 1  && EndOffset <= 1)  x = fmaxf(x, fa_shfl_xor<1>(x));
     return x;
 #else
 #pragma unroll
@@ -115,6 +144,8 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
     __shared__ float max_shared[32], sum_shared[32];
     static_assert(sizeof(tile) + sizeof(max_shared) + sizeof(sum_shared) <= kGfx1101MaxLdsBytes,
                   "native_flash_attn attend LDS exceeds gfx1101 64 KB/CU");
+    const bool k_aligned4 = (reinterpret_cast<std::uintptr_t>(k) & 3u) == 0u;
+    const bool v_aligned4 = (reinterpret_cast<std::uintptr_t>(v) & 3u) == 0u;
     float maximum = -FLT_MAX / 2.0f, sum = 0.0f;
 #pragma unroll
     for (int i0 = 0; i0 < 128; i0 += 32) {
@@ -138,8 +169,17 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int d = 2 * (i + j);
-                    const float a = cell < width ? __half2float(k[(cell * 2 + kv) * 256 + d]) : 0.0f;
-                    const float b = cell < width ? __half2float(k[(cell * 2 + kv) * 256 + d + 1]) : 0.0f;
+                    float a = 0.0f, b = 0.0f;
+                    if (cell < width) {
+                        const half* kp = k + (cell * 2 + kv) * 256 + d;
+                        if (k_aligned4) {
+                            const float2 kf = __half22float2(__ldg(reinterpret_cast<const half2*>(kp)));
+                            a = kf.x; b = kf.y;
+                        } else {
+                            a = __half2float(__ldg(kp));
+                            b = __half2float(__ldg(kp + 1));
+                        }
+                    }
                     dot += a * qreg[i0 / 8 + j].x;
                     dot += b * qreg[i0 / 8 + j].y;
                 }
@@ -155,7 +195,11 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
         score = safe_expf(score - maximum);
         sum = sum * rescale + score;
         tile[tid] = score;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+        __builtin_amdgcn_wave_barrier();
+#else
         __syncwarp();
+#endif
 #pragma unroll
         for (int k0 = 0; k0 < 32; k0 += 4) {
             const int local = warp * 32 + k0 + lane / 8, cell = base + local;
@@ -166,8 +210,17 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int d = 2 * (i + j);
-                    const float a = cell < width ? __half2float(v[(cell * 2 + kv) * 256 + d]) : 0.0f;
-                    const float b = cell < width ? __half2float(v[(cell * 2 + kv) * 256 + d + 1]) : 0.0f;
+                    float a = 0.0f, b = 0.0f;
+                    if (cell < width) {
+                        const half* vp = v + (cell * 2 + kv) * 256 + d;
+                        if (v_aligned4) {
+                            const float2 vf = __half22float2(__ldg(reinterpret_cast<const half2*>(vp)));
+                            a = vf.x; b = vf.y;
+                        } else {
+                            a = __half2float(__ldg(vp));
+                            b = __half2float(__ldg(vp + 1));
+                        }
+                    }
                     // The pinned sm120a binary contracts the old-accumulator
                     // rescale with the FIRST addition: fma(rescale,old,round(V*w)).
                     // Later columns use fma(V,w,acc). Explicit intrinsics retain
@@ -186,7 +239,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
     // Disjoint initialization of lanes 4..31 and warp outputs 0..3 eliminates one __syncthreads().
     if (warp == 0 && lane >= 4) { max_shared[lane] = -FLT_MAX / 2.0f; sum_shared[lane] = 0.0f; }
     if (lane == 0) max_shared[warp] = maximum;
-    __syncthreads();
+    fa_lds_barrier();
     const float global_max = warp_max_down<16, 1>(max_shared[lane]);
     const float rescale = safe_expf(maximum - global_max);
 #pragma unroll
@@ -206,7 +259,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
     sum *= rescale;
     sum = warp_sum<32>(sum);
     if (lane == 0) sum_shared[warp] = sum;
-    __syncthreads();
+    fa_lds_barrier();
     sum = warp_sum<32>(sum_shared[lane]);
     const bool valid_sum = (sum > 0.0f && isfinite(sum));
 #pragma unroll

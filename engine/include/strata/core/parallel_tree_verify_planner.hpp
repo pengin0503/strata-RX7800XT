@@ -72,6 +72,58 @@ inline bool parallel_tree_verify_enabled() noexcept {
     return env_flag_enabled(kEnvParallelTreeVerify);
 }
 
+#ifndef STRATA_CORE_SWIFT_TREE_ENV_DEFINED
+#define STRATA_CORE_SWIFT_TREE_ENV_DEFINED
+inline constexpr const char* kEnvSwiftTreeSpec = "STRATA_SWIFT_TREE_SPEC";
+inline constexpr const char* kEnvSwiftTreeMaxNodes = "STRATA_SWIFT_TREE_MAX_NODES";
+inline constexpr std::size_t kSwiftTreeHardMaxNodes = 64u;
+inline constexpr std::size_t kSwiftTreeDefaultMaxNodes = 16u;
+inline constexpr std::uint64_t kSwiftRx7800XtDisplayCapBytes = 15360ULL << 20;
+inline constexpr std::uint64_t kSwiftRx7800XtMallCapBytes = 52ULL << 20;
+
+// Dynamic runtime env toggle for Swift bounded-cost tree speculative verification.
+// Strict exact "1" enables; NEVER static-const cached.
+inline bool swift_tree_spec_enabled() noexcept {
+    return env_flag_enabled(kEnvSwiftTreeSpec);
+}
+
+// Dynamic max-nodes cap from STRATA_SWIFT_TREE_MAX_NODES (NEVER cached).
+inline std::size_t swift_tree_max_nodes(std::size_t fallback = kSwiftTreeDefaultMaxNodes) noexcept {
+    const std::size_t clamped_fb = std::clamp<std::size_t>(fallback, 1u, kSwiftTreeHardMaxNodes);
+    const int parsed = env_int(kEnvSwiftTreeMaxNodes, -1);
+    if (parsed <= 0) return clamped_fb;
+    return std::clamp<std::size_t>(static_cast<std::size_t>(parsed), 1u, kSwiftTreeHardMaxNodes);
+}
+#endif
+
+// Computes a bounded tree verification node cap that keeps verify latency and memory
+// within the RX 7800 XT 15360 MiB display cap and <= 52 MiB RDNA3 MALL working-set sweet spot.
+inline std::size_t compute_swift_bounded_tree_budget(
+    std::size_t requested_max_nodes,
+    std::uint64_t kv_slot_bytes,
+    std::uint64_t available_vram_bytes,
+    std::uint64_t per_node_activation_bytes = 262144ULL,
+    std::uint64_t mall_budget_bytes = kSwiftRx7800XtMallCapBytes) noexcept {
+    if (requested_max_nodes == 0u) return 0u;
+    std::size_t cap = std::min<std::size_t>(requested_max_nodes, kParallelTreeMaxNodes);
+    if (swift_tree_spec_enabled()) {
+        cap = std::min<std::size_t>(cap, swift_tree_max_nodes(cap));
+    }
+    if (kv_slot_bytes > 0u) {
+        const std::uint64_t safe_vram = std::min(available_vram_bytes, kSwiftRx7800XtDisplayCapBytes);
+        const std::uint64_t max_by_vram = safe_vram / kv_slot_bytes;
+        if (max_by_vram == 0u) return 1u;
+        cap = std::min<std::size_t>(cap, static_cast<std::size_t>(std::min<std::uint64_t>(max_by_vram, kParallelTreeMaxNodes)));
+    }
+    if (per_node_activation_bytes > 0u && mall_budget_bytes > 0u) {
+        const std::uint64_t safe_mall = std::min(mall_budget_bytes, kSwiftRx7800XtMallCapBytes);
+        const std::uint64_t max_by_mall = safe_mall / per_node_activation_bytes;
+        if (max_by_mall == 0u) return 1u;
+        cap = std::min<std::size_t>(cap, static_cast<std::size_t>(std::min<std::uint64_t>(max_by_mall, kParallelTreeMaxNodes)));
+    }
+    return std::max<std::size_t>(1u, cap);
+}
+
 namespace parallel_tree_detail {
 
 inline constexpr std::uint64_t bitmask_for_n_nodes(std::size_t n) noexcept {
@@ -479,29 +531,27 @@ inline CompiledTreeAttentionMask compile_tree_attention_mask(
     }
 
     // Children are already inserted in ascending node index order (0..n-1),
-    // ensuring deterministic BFS traversal.
-    std::queue<std::int32_t> q;
-    q.push(root);
+    // ensuring deterministic BFS traversal with zero heap queue allocations.
     out.depth[static_cast<std::size_t>(root)] = 0u;
     out.position_offset[static_cast<std::size_t>(root)] = 0;
     out.ancestor_mask[static_cast<std::size_t>(root)] = (1ULL << static_cast<std::size_t>(root));
+    out.topo_order.push_back(root);
 
     std::uint32_t max_d = 0u;
-    while (!q.empty()) {
-        const std::int32_t u_i32 = q.front();
-        q.pop();
-        const std::size_t u = static_cast<std::size_t>(u_i32);
-        out.topo_order.push_back(u_i32);
+    for (std::size_t head = 0u; head < out.topo_order.size(); ++head) {
+        const std::size_t u = static_cast<std::size_t>(out.topo_order[head]);
+        const std::uint32_t next_d = out.depth[u] + 1u;
+        const std::uint64_t u_anc = out.ancestor_mask[u];
 
         for (std::int32_t c_i32 : out.children[u]) {
             const std::size_t c = static_cast<std::size_t>(c_i32);
-            out.depth[c] = out.depth[u] + 1u;
-            out.position_offset[c] = static_cast<std::int32_t>(out.depth[c]);
-            out.ancestor_mask[c] = out.ancestor_mask[u] | (1ULL << c);
-            if (out.depth[c] > max_d) {
-                max_d = out.depth[c];
+            out.depth[c] = next_d;
+            out.position_offset[c] = static_cast<std::int32_t>(next_d);
+            out.ancestor_mask[c] = u_anc | (1ULL << c);
+            if (next_d > max_d) {
+                max_d = next_d;
             }
-            q.push(c_i32);
+            out.topo_order.push_back(c_i32);
         }
     }
 
@@ -865,6 +915,8 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
     std::int32_t curr = mask.root_idx;
     std::uint64_t acc_mask = 0ULL;
     double score_sum = 0.0;
+    std::vector<double> p_res;
+    std::vector<std::int32_t> ordered_children;
 
     while (curr >= 0) {
         const std::size_t u = static_cast<std::size_t>(curr);
@@ -879,8 +931,8 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
             return make_invalid_dist();
         }
 
-        // Normalize target distribution p_res at node u.
-        std::vector<double> p_res(p_raw.size(), 0.0);
+        // Normalize target distribution p_res at node u (reuses buffer capacity across depths).
+        p_res.resize(p_raw.size());
         double p_sum = 0.0;
         for (std::size_t v = 0; v < p_raw.size(); ++v) {
             const double pv = static_cast<double>(p_raw[v]);
@@ -893,14 +945,15 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
         if (!(p_sum > 0.0) || !std::isfinite(p_sum)) {
             return make_invalid_dist();
         }
+        const double inv_p_sum = 1.0 / p_sum;
         for (double& pv : p_res) {
-            pv /= p_sum;
+            pv *= inv_p_sum;
         }
 
         // Deterministic sibling ordering: descending draft_prob, then ascending node index.
-        std::vector<std::int32_t> ordered_children = mask.children[u];
+        ordered_children = mask.children[u];
         std::sort(ordered_children.begin(), ordered_children.end(),
-                  [&](std::int32_t a, std::int32_t b) {
+                  [&](std::int32_t a, std::int32_t b) noexcept {
                       const double qa = static_cast<double>(
                           input.child_draft_prob[static_cast<std::size_t>(a)]);
                       const double qb = static_cast<double>(
@@ -913,6 +966,10 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
 
         std::int32_t accepted_child = -1;
         double residual_mass = 1.0;
+        const bool has_full_q =
+            (input.draft_probs.size() == n && input.draft_probs[u].size() == p_res.size());
+        bool full_q_validated = false;
+        double inv_q_sum = 0.0;
 
         for (std::int32_t c_i32 : ordered_children) {
             const std::size_t c = static_cast<std::size_t>(c_i32);
@@ -932,23 +989,26 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
                 break;
             }
 
-            // Reject sibling: update residual distribution.
-            const bool has_full_q =
-                (input.draft_probs.size() == n && input.draft_probs[u].size() == p_res.size());
+            // Reject sibling: update residual distribution (hoists q_sum normalization once per node u).
             if (has_full_q) {
-                double q_sum = 0.0;
-                for (float qv : input.draft_probs[u]) {
-                    if (!std::isfinite(qv) || qv < 0.0f) {
+                if (!full_q_validated) {
+                    double q_sum = 0.0;
+                    for (float qv : input.draft_probs[u]) {
+                        if (!std::isfinite(qv) || qv < 0.0f) {
+                            return make_invalid_dist();
+                        }
+                        q_sum += static_cast<double>(qv);
+                    }
+                    if (!(q_sum > 0.0) || !std::isfinite(q_sum)) {
                         return make_invalid_dist();
                     }
-                    q_sum += static_cast<double>(qv);
-                }
-                if (!(q_sum > 0.0) || !std::isfinite(q_sum)) {
-                    return make_invalid_dist();
+                    inv_q_sum = 1.0 / q_sum;
+                    full_q_validated = true;
                 }
                 residual_mass = 0.0;
+                const auto& q_u = input.draft_probs[u];
                 for (std::size_t v = 0; v < p_res.size(); ++v) {
-                    const double q_norm = static_cast<double>(input.draft_probs[u][v]) / q_sum;
+                    const double q_norm = static_cast<double>(q_u[v]) * inv_q_sum;
                     p_res[v] = std::max(0.0, p_res[v] - q_norm);
                     residual_mass += p_res[v];
                 }
@@ -1037,6 +1097,23 @@ struct PackedVerificationBatch {
     std::vector<std::uint64_t> packed_ancestor_mask;
     std::vector<std::int32_t> packed_position_offset;
     std::vector<std::int32_t> packed_token_id;
+
+    // Export block-diagonal uint64_t masks split into Wave32/Warp32 32-bit lane halves.
+    void export_wave32_masks(std::vector<std::uint32_t>& lo_masks,
+                             std::vector<std::uint32_t>& hi_masks) const {
+        if (!has_packed_u64_mask) {
+            lo_masks.clear();
+            hi_masks.clear();
+            return;
+        }
+        const std::size_t n = packed_ancestor_mask.size();
+        lo_masks.resize(n);
+        hi_masks.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            lo_masks[i] = static_cast<std::uint32_t>(packed_ancestor_mask[i] & 0xFFFFFFFFULL);
+            hi_masks[i] = static_cast<std::uint32_t>(packed_ancestor_mask[i] >> 32u);
+        }
+    }
 };
 
 struct VerificationBatchPlan {

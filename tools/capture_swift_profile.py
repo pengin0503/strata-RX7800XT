@@ -108,8 +108,10 @@ async def protocol(proc, prompts, vocab):
 
 
 async def serve(cmd, env, prompts, vocab, log):
+    merged_env = {**bench.clean_env(), **env}
+    require("STRATA_DRIVE_TEMP" not in merged_env, "0-SSD violation: STRATA_DRIVE_TEMP must remain unset")
     with log.open("xb") as stderr:
-        proc = await asyncio.create_subprocess_exec(*cmd, env={**bench.clean_env(), **env},
+        proc = await asyncio.create_subprocess_exec(*cmd, env=merged_env,
                                                     stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=stderr)
         try:
@@ -121,7 +123,8 @@ async def serve(cmd, env, prompts, vocab, log):
                 except ProcessLookupError:
                     pass
                 await proc.wait()
-            proc.stdin.close()
+            if proc.stdin:
+                proc.stdin.close()
 
 
 def run(a):
@@ -139,16 +142,25 @@ def run(a):
         if kind != "holdout":
             prompts.append((kind, tokens))
 
+    vram_mode = getattr(a, "vram_profile", "display")
+    vram = (bench.detect_vram() if vram_mode == "auto"
+            else {"cap_mib": bench.DISPLAY_CAP_MIB, "reason": "display default"})
+    require(vram["cap_mib"] in bench.VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
+    headless = vram["cap_mib"] == bench.HEADLESS_CAP_MIB
+
     cmd = bench.engine_command(a, a.profile, ["--suffix-draft", 3]) + [
         "--serve", "--adapt-every", "16", "--adapt-swaps", "32", "--expert-profile-save-every", "0"]
-    env = bench.arm_env("profile")[0]
+    env = bench.arm_env("profile", vram["cap_mib"])[0]
     dest = a.out / "swift.bin"
     common = [arg for k in ASSETS for arg in ("--" + k, str(getattr(a, k)))]
+    vram_args = ["--vram-profile", "auto"] if vram_mode == "auto" else []
     comparisons = [[sys.executable, str(Path(bench.__file__).resolve()), *common, "--arm", "profile",
-                    "--candidate-profile", str(dest), "--tokens", str(path), "--out", str(a.out / f"ab-{i}")]
+                    *vram_args, "--candidate-profile", str(dest), "--tokens", str(path),
+                    "--out", str(a.out / f"ab-{i}")]
                    for i, path in enumerate(a.holdout)]
     report = {"status": "dry-run" if a.dry_run else "candidate only, not benchmarked",
-              "profile": "Linux-ROCm10.2-display", "env": env,
+              "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
+              "vram": vram, "env": env,
               "inputs_by_id_sha256": identities, "baseline_sha256": bench.sha(a.profile),
               "draft_tokens": draft, "comparisons": comparisons}
     report["command"] = cmd + ["--expert-profile-save", "<private-temporary-path>"]
@@ -158,15 +170,21 @@ def run(a):
 
     # The engine replaces the path supplied to --expert-profile-save. Only ever
     # give it a fresh private scratch name, even for interrupted runs.
+    if headless:
+        require(bench.detect_vram() == vram, "headless evidence changed; restart with display cap")
     a.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     log = a.out / "serve.log"
     with tempfile.TemporaryDirectory(dir=a.out) as tmp:
         scratch = Path(tmp) / "capture.bin"
         before = bench.swap()
+        swap_used_before = bench.swap_used_kib()
         info, requests = asyncio.run(serve(cmd + ["--expert-profile-save", str(scratch)],
                                            env, prompts, vocab, log))
         after = bench.swap()
+        swap_used_after = bench.swap_used_kib()
         require(before == after, f"swap changed: {before} -> {after}")
+        require(swap_used_after <= swap_used_before,
+                f"SwapUsed grew: {swap_used_before} KiB -> {swap_used_after} KiB")
         diagnostic = log.read_text(errors="replace")
         require(f"draft head over {draft} tokens " in diagnostic, "draft subset not loaded")
         require(f"strata serve: expert profile saved to {scratch} (exit)" in diagnostic,
@@ -181,7 +199,9 @@ def run(a):
         changes = sum(x != y for x, y in zip(prior, candidate))
         require(changes > 0, "unchanged routing ranks")
         report.update(info=info, requests=requests, changed_prior_ranks=changes,
-                      candidate_sha256=bench.sha(scratch), swap_before=before, swap_after=after)
+                      candidate_sha256=bench.sha(scratch), swap_before=before, swap_after=after,
+                      swap_used_kib_before=swap_used_before, swap_used_kib_after=swap_used_after,
+                      zero_ssd_pass=(before == after and swap_used_after == 0))
         with (a.out / "capture.json").open("x") as stream:
             json.dump(report, stream, indent=2)
         os.link(scratch, dest)  # atomic publication, refuses any pre-existing target
@@ -196,6 +216,8 @@ def main(argv=None):
         parser.add_argument("--" + arg, type=Path, required=True)
     for arg in ("train-ja", "train-code", "holdout"):
         parser.add_argument("--" + arg, type=Path, action="append", required=True)
+    parser.add_argument("--vram-profile", choices=("display", "auto"), default="display",
+                        help="auto: 15872 MiB only with verified iGPU display and headless HIP 0; otherwise 15360")
     parser.add_argument("--dry-run", action="store_true")
     try:
         run(parser.parse_args(argv))

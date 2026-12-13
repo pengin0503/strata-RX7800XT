@@ -53,6 +53,8 @@ namespace strata::core {
 // ---------------------------------------------------------------------------
 
 inline constexpr const char* kHipGraphBucketEnvVar = "STRATA_HIP_GRAPH_BUCKET";
+inline constexpr const char* kHipGraphBucketShapeCacheEnvVar = "STRATA_HIP_GRAPH_SHAPE_CACHE";
+inline constexpr const char* kHipGraphBucketMaxShapesEnvVar = "STRATA_HIP_GRAPH_MAX_SHAPES";
 inline constexpr const char* kHipGraphBucketHcQ8EnvVar = "STRATA_HC_Q8";
 inline constexpr const char* kHipGraphBucketKvFp8EnvVar = "STRATA_KV_FP8";
 inline constexpr const char* kHipGraphBucketZeroSsdPassEnvVar = "STRATA_ZERO_SSD_PASS";
@@ -74,6 +76,8 @@ inline constexpr double kHipGraphBucketDefaultMaxPadRatio = 0.50;
 
 // Hardware VRAM & conservative default graph-metadata budgets
 inline constexpr std::uint64_t kHipGraphBucketRx7800XtVramBytes = 16ULL << 30;       // 16 GiB
+inline constexpr std::uint64_t kHipGraphBucketRx7800XtDisplayCapBytes = 15360ULL << 20; // 15360 MiB dGPU display cap
+inline constexpr std::size_t kHipGraphBucketHardMaxShapes = 64u;
 inline constexpr std::uint64_t kHipGraphBucketRx7800XtDefaultBudgetBytes = 128ULL << 20; // 128 MiB
 inline constexpr std::uint64_t kHipGraphBucketRtx3060VramBytes = 12ULL << 30;        // 12 GiB
 inline constexpr std::uint64_t kHipGraphBucketRtx3060DefaultBudgetBytes = 96ULL << 20;   // 96 MiB
@@ -162,6 +166,53 @@ inline std::uint64_t hash_combine_u64(std::uint64_t seed, std::uint64_t v) noexc
 
 inline bool hip_graph_bucket_enabled() noexcept {
     return hip_graph_bucket_detail::env_exact_one(kHipGraphBucketEnvVar);
+}
+
+// Dynamic std::getenv toggle for multi-shape HIP graph caching (NEVER static-const cached).
+// Accepts 1/true/on/yes; 0/false/off/no/unset cleanly disables.
+inline bool hip_graph_bucket_shape_cache_enabled() noexcept {
+    return sota_common::env_flag_enabled(kHipGraphBucketShapeCacheEnvVar);
+}
+
+// Dynamic std::getenv max-shapes cap (NEVER static-const cached).
+// Returns 0 when explicitly disabled via 0/false/off/no; otherwise clamps to [1, 64]
+// and caps config_max when set.
+inline std::size_t hip_graph_bucket_effective_max_shapes(std::size_t config_max) noexcept {
+    const char* raw = hip_graph_bucket_detail::read_env_raw(kHipGraphBucketMaxShapesEnvVar);
+    if (raw == nullptr || raw[0] == '\0') {
+        return config_max;
+    }
+    if (sota_common::env_flag_explicitly_disabled(kHipGraphBucketMaxShapesEnvVar)) {
+        return 0u;
+    }
+    std::string_view sv(raw);
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.empty()) {
+        return config_max;
+    }
+    std::uint64_t parsed = 0u;
+    for (char c : sv) {
+        if (c < '0' || c > '9') {
+            return config_max;
+        }
+        const std::uint64_t d = static_cast<std::uint64_t>(c - '0');
+        if (parsed > ((std::numeric_limits<std::uint64_t>::max)() - d) / 10u) {
+            parsed = kHipGraphBucketHardMaxShapes;
+            break;
+        }
+        parsed = parsed * 10u + d;
+    }
+    if (parsed == 0u) {
+        return 0u;
+    }
+    const std::size_t env_cap = static_cast<std::size_t>(
+        parsed > kHipGraphBucketHardMaxShapes ? kHipGraphBucketHardMaxShapes : parsed);
+    return (config_max == 0u) ? 0u : std::min<std::size_t>(config_max, env_cap);
 }
 
 inline bool hip_graph_bucket_hc_q8_invariant_ok() noexcept {
@@ -297,6 +348,10 @@ struct HipGraphBucketKey {
     std::uint32_t stream_mask = 1u;        // Active stream topology bitmask
     std::uint16_t kv_dtype_tag = 0u;       // Encoded KV dtype tag
     std::uint16_t flags_tag = 0u;          // Extra execution mode tag (e.g. decode vs chunked)
+    std::uint64_t residency_gen = 0u;      // Expert/weight residency generation
+    std::uint8_t  spec_mode = 0u;          // 0=decode, 1=mtp_verify, 2=spec_verify, 3=prefill
+    std::uint64_t active_lora_hash = 0u;   // Active LoRA adapter hash (0 = none)
+    std::uint64_t pointer_signature = 0u;  // Device pointer / KV-base fingerprint
 
     bool operator==(const HipGraphBucketKey& rhs) const noexcept {
         return batch_bucket == rhs.batch_bucket &&
@@ -304,7 +359,11 @@ struct HipGraphBucketKey {
                topology_signature == rhs.topology_signature &&
                stream_mask == rhs.stream_mask &&
                kv_dtype_tag == rhs.kv_dtype_tag &&
-               flags_tag == rhs.flags_tag;
+               flags_tag == rhs.flags_tag &&
+               residency_gen == rhs.residency_gen &&
+               spec_mode == rhs.spec_mode &&
+               active_lora_hash == rhs.active_lora_hash &&
+               pointer_signature == rhs.pointer_signature;
     }
 };
 
@@ -317,6 +376,10 @@ struct HipGraphBucketKeyHash {
         h = hip_graph_bucket_detail::hash_combine_u64(h, k.stream_mask);
         h = hip_graph_bucket_detail::hash_combine_u64(
             h, (static_cast<std::uint64_t>(k.kv_dtype_tag) << 16u) | k.flags_tag);
+        h = hip_graph_bucket_detail::hash_combine_u64(h, k.residency_gen);
+        h = hip_graph_bucket_detail::hash_combine_u64(h, k.spec_mode);
+        h = hip_graph_bucket_detail::hash_combine_u64(h, k.active_lora_hash);
+        h = hip_graph_bucket_detail::hash_combine_u64(h, k.pointer_signature);
         return static_cast<std::size_t>(h);
     }
 };
@@ -324,6 +387,7 @@ struct HipGraphBucketKeyHash {
 struct HipGraphBucketConfig {
     HipGraphBucketBackend backend = HipGraphBucketBackend::HipRx7800XtGfx1101;
     std::uint64_t vram_metadata_budget_bytes = kHipGraphBucketRx7800XtDefaultBudgetBytes;
+    std::uint64_t vram_cap_bytes = kHipGraphBucketRx7800XtDisplayCapBytes; // 15360 MiB display-active safe cap
     std::size_t max_cached_graphs = kHipGraphBucketDefaultMaxCachedGraphs;
 
     // Exact padding-waste guard: combined padded work ratio (B'*K' - B*K) / (B*K)
@@ -367,6 +431,13 @@ struct HipGraphBucketRequest {
 
     // Capture-safety flags for current step.
     HipGraphBucketUnsafeOpFlags unsafe_op_flags = HipGraphBucketUnsafeOpFlags::None;
+
+    // Shape-specific cache key & live VRAM headroom fields (Roadmap #18).
+    std::uint64_t residency_gen = 0u;
+    std::uint8_t  spec_mode = 0u;          // 0=decode, 1=mtp_verify, 2=spec_verify, 3=prefill
+    std::uint64_t active_lora_hash = 0u;
+    std::uint64_t pointer_signature = 0u;
+    std::uint64_t live_vram_used_bytes = 0u; // Optional live VRAM footprint for 15360 MiB cap check
 
     // Policy & invariant fields.
     HipGraphBucketKvDtype kv_dtype = HipGraphBucketKvDtype::Fp16;
@@ -418,6 +489,7 @@ struct HipGraphBucketCacheStats {
     std::uint64_t misses = 0u;
     std::uint64_t captures = 0u;
     std::uint64_t evictions = 0u;
+    std::uint64_t invalidations = 0u;
     std::uint64_t eager_fallbacks = 0u;
     std::uint64_t invariant_rejections = 0u;
     std::uint64_t ssd_spill_bytes = 0u; // Strictly 0 (0-SSD PASS)
@@ -454,10 +526,12 @@ inline HipGraphBucketConfig hip_graph_bucket_make_preset_config(
         case HipGraphBucketBackend::HipRx7800XtGfx1101:
         case HipGraphBucketBackend::HipGeneric:
             cfg.vram_metadata_budget_bytes = kHipGraphBucketRx7800XtDefaultBudgetBytes;
+            cfg.vram_cap_bytes = kHipGraphBucketRx7800XtDisplayCapBytes;
             break;
         case HipGraphBucketBackend::CudaRtx3060Sm86:
         case HipGraphBucketBackend::CudaGeneric:
             cfg.vram_metadata_budget_bytes = kHipGraphBucketRtx3060DefaultBudgetBytes;
+            cfg.vram_cap_bytes = kHipGraphBucketRtx3060VramBytes;
             break;
         default:
             cfg.backend = HipGraphBucketBackend::HipRx7800XtGfx1101;
@@ -567,12 +641,17 @@ inline HipGraphBucketSelection hip_graph_bucket_select_bucket(
         return sel;
     }
 
-    // 1. Select batch bucket from {1, 2, 4, 8, 16, 32, 64}.
+    // 1. Select batch bucket: exact {1, 2, 3, 4} when shape-specific cache is active
+    //    (prevents MTP spec-verify n_tok=3 from padding to 4 or thrashing), else {1, 2, 4, 8, 16, 32, 64}.
     std::uint32_t chosen_batch = 0u;
-    for (std::uint32_t b : kHipGraphBucketBatchSizes) {
-        if (batch_size <= b) {
-            chosen_batch = b;
-            break;
+    if (hip_graph_bucket_shape_cache_enabled() && batch_size <= 4u) {
+        chosen_batch = batch_size;
+    } else {
+        for (std::uint32_t b : kHipGraphBucketBatchSizes) {
+            if (batch_size <= b) {
+                chosen_batch = b;
+                break;
+            }
         }
     }
     if (chosen_batch == 0u) {
@@ -718,9 +797,34 @@ public:
     }
 
     void invalidate_all() noexcept {
+        stats_.invalidations += lru_list_.size();
         lru_list_.clear();
         index_.clear();
         current_vram_bytes_ = 0u;
+    }
+
+    std::size_t invalidate_stale_residency(std::uint64_t current_residency_gen) noexcept {
+        return invalidate_matching([current_residency_gen](const HipGraphBucketKey& k) noexcept {
+            return k.residency_gen != current_residency_gen;
+        });
+    }
+
+    std::size_t invalidate_on_kv_grow(std::uint32_t min_valid_kv_bucket) noexcept {
+        return invalidate_matching([min_valid_kv_bucket](const HipGraphBucketKey& k) noexcept {
+            return k.kv_bucket < min_valid_kv_bucket;
+        });
+    }
+
+    std::size_t invalidate_on_pointer_change(std::uint64_t current_pointer_signature) noexcept {
+        return invalidate_matching([current_pointer_signature](const HipGraphBucketKey& k) noexcept {
+            return k.pointer_signature != current_pointer_signature;
+        });
+    }
+
+    std::size_t invalidate_on_lora_change(std::uint64_t active_lora_hash) noexcept {
+        return invalidate_matching([active_lora_hash](const HipGraphBucketKey& k) noexcept {
+            return k.active_lora_hash != active_lora_hash;
+        });
     }
 
     std::size_t invalidate_by_topology(std::uint64_t topology_signature) noexcept {
@@ -748,7 +852,7 @@ public:
         dec.overhead = hip_graph_bucket_estimate_cpu_overhead(config_, req.num_kernels);
 
         // 1. Dynamic runtime env toggle (NEVER static-const cached).
-        dec.env_enabled = hip_graph_bucket_enabled();
+        dec.env_enabled = hip_graph_bucket_enabled() || hip_graph_bucket_shape_cache_enabled();
         if (!dec.env_enabled) {
             dec.action = HipGraphBucketAction::BypassEnvDisabled;
             dec.reason = HipGraphBucketFallbackReason::EnvDisabled;
@@ -836,7 +940,7 @@ public:
             return dec;
         }
 
-        // 7. Build model-agnostic cache key.
+        // 7. Build shape-specific cache key: (n_tok/batch, kv_bucket, residency_gen, spec_mode, active_lora_hash, ptr_sig).
         HipGraphBucketKey key{};
         key.batch_bucket = dec.bucket.bucket_batch;
         key.kv_bucket = dec.bucket.bucket_kv_len;
@@ -844,6 +948,10 @@ public:
         key.stream_mask = req.stream_mask;
         key.kv_dtype_tag = static_cast<std::uint16_t>(req.kv_dtype);
         key.flags_tag = req.flags_tag;
+        key.residency_gen = req.residency_gen;
+        key.spec_mode = req.spec_mode;
+        key.active_lora_hash = req.active_lora_hash;
+        key.pointer_signature = req.pointer_signature;
         dec.key = key;
 
         ++tick_;
@@ -877,18 +985,25 @@ public:
             config_, req.num_kernels, req.explicit_graph_meta_bytes);
         dec.estimated_vram_meta_bytes = meta_bytes;
 
-        if (config_.max_cached_graphs == 0u ||
-            meta_bytes > config_.vram_metadata_budget_bytes) {
+        const std::size_t effective_max_graphs =
+            hip_graph_bucket_effective_max_shapes(config_.max_cached_graphs);
+        const bool live_vram_exceeds_cap =
+            req.live_vram_used_bytes > 0u &&
+            (req.live_vram_used_bytes > config_.vram_cap_bytes ||
+             meta_bytes > config_.vram_cap_bytes - req.live_vram_used_bytes);
+        if (effective_max_graphs == 0u ||
+            meta_bytes > config_.vram_metadata_budget_bytes ||
+            live_vram_exceeds_cap) {
             dec.action = HipGraphBucketAction::FallbackEager;
             dec.reason = HipGraphBucketFallbackReason::GraphExceedsVramBudget;
             ++stats_.eager_fallbacks;
             return dec;
         }
 
-        // Evict LRU entries until both VRAM metadata budget and max_cached_graphs are satisfied.
+        // Evict LRU entries until both VRAM metadata budget and effective_max_graphs are satisfied.
         std::uint64_t evicted_now = 0u;
         while (!lru_list_.empty() &&
-               (lru_list_.size() >= config_.max_cached_graphs ||
+               (lru_list_.size() >= effective_max_graphs ||
                 current_vram_bytes_ > config_.vram_metadata_budget_bytes - meta_bytes)) {
             const HipGraphBucketCacheEntry& victim = lru_list_.back();
             current_vram_bytes_ = (current_vram_bytes_ >= victim.vram_metadata_bytes)
@@ -927,6 +1042,25 @@ public:
     }
 
 private:
+    template <typename Pred>
+    std::size_t invalidate_matching(Pred&& pred) noexcept {
+        std::size_t removed = 0u;
+        for (auto it = lru_list_.begin(); it != lru_list_.end();) {
+            if (pred(it->key)) {
+                current_vram_bytes_ = (current_vram_bytes_ >= it->vram_metadata_bytes)
+                    ? (current_vram_bytes_ - it->vram_metadata_bytes)
+                    : 0u;
+                index_.erase(it->key);
+                it = lru_list_.erase(it);
+                ++removed;
+                ++stats_.invalidations;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
     HipGraphBucketConfig config_;
     std::list<HipGraphBucketCacheEntry> lru_list_{};
     std::unordered_map<

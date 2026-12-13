@@ -26,6 +26,23 @@ uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t c
     return room > margin ? room - margin : 0;
 }
 
+/// Bounds the RAM-first PLE Q8_0 cache below remaining DDR5 headroom after expert arena reservation
+/// so the PLE cache never induces host swap/spill (preserving 0-SSD PASS).
+[[maybe_unused]] uint64_t clamp_ple_ram_cache_budget(uint64_t requested_bytes, uint64_t available_ram,
+                                                     uint64_t expert_arena_bytes, uint64_t headroom_bytes) {
+    if (requested_bytes == 0) return 0;
+    const uint64_t reserved = arena_need_with_keep(expert_arena_bytes, headroom_bytes);
+    if (available_ram <= reserved) return 0;
+    return std::min(requested_bytes, available_ram - reserved);
+}
+
+/// Returns true only when a direct-IO read requires a page-alignment bounce buffer.
+[[maybe_unused]] bool direct_io_bounce_needed(uint64_t file_off, uint64_t length, uintptr_t dst_addr,
+                                              uint64_t align = 4096ull) {
+    const DirectIoSpanPlan plan = plan_direct_io_span(file_off, length, dst_addr, align);
+    return !plan.valid || !plan.zero_bounce_eligible;
+}
+
 uint64_t clamp_budget_to_shared_segment(uint64_t budget, uint64_t segment_left, uint64_t reserve) {
     const uint64_t cap = segment_left > reserve ? segment_left - reserve : 0;
     return budget > cap ? cap : budget;

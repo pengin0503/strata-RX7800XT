@@ -15,11 +15,12 @@
 namespace strata::core {
 struct SwiftResident {
     static float parse(const char* text) {
-        if (!text || !*text) return 0.f;
+        if (!text || !*text || static_cast<unsigned char>(text[0]) <= 0x20u) return 0.f;
         char* end = nullptr;
         const float val = std::strtof(text, &end);
-        return *end == '\0' && std::isfinite(val) && val > 0.f ? val : 0.f;
+        return end != text && *end == '\0' && std::isfinite(val) && val > 0.f ? val : 0.f;
     }
+    static float from_env() { return parse(std::getenv("STRATA_SWIFT_RESIDENT_MARGIN")); }
 
     struct Serial {
         STRATA_RES_HD void operator()(float&, int&) const {}
@@ -30,6 +31,8 @@ struct SwiftResident {
     template <int Width = 1, typename Reduce = Serial>
     STRATA_RES_HD static int route(const float* logits, int32_t* ids, float* weights, const int32_t* res,
                                    float margin, int lane = 0, Reduce reduce = {}) {
+        static_assert(Width > 0, "SwiftResident::route Width must be positive");
+        if (!logits || !ids || !weights || !res || lane < 0 || lane >= Width) return 0;
         if (!(margin > 0.f) || !std::isfinite(margin)) return 0;
         int picked[8];
         float total = 0.f;
@@ -58,7 +61,7 @@ struct SwiftResident {
                 if (!used) { best = score; choice = e; }
             }
             reduce(best, choice);
-            if (choice >= 0 && logits[old] - best <= margin) {
+            if (choice >= 0 && choice < 256 && std::isfinite(best) && logits[old] - best <= margin) {
                 picked[r] = choice;
                 ++changes;
             }
@@ -74,9 +77,11 @@ struct SwiftResident {
                 sum += w;
             }
             const float scale = total / sum;
-            for (int r = 0; r < 8; ++r) {
-                ids[r] = picked[r];
-                weights[r] = updated[r] * scale;
+            if (sum > 0.f && std::isfinite(scale)) {
+                for (int r = 0; r < 8; ++r) {
+                    ids[r] = picked[r];
+                    weights[r] = updated[r] * scale;
+                }
             }
         }
         return changes;

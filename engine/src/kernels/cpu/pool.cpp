@@ -48,34 +48,52 @@ namespace {
 // after the cycles, in the light C0.1 state; on a laptop the CPU then gives back the power the spin took, which the
 // GPU's share of the budget gets.  0 or unset (or no WAITPKG): the spin, unchanged.  STRATA_POOL_UMWAIT_C02=1: the
 // deeper C0.2 state (slower wake).  MSVC x64 only for now (the intrinsics need no target flag there); other builds spin.
+bool parse_nonneg_ll(const char* e, long long& out) noexcept {
+    if (e == nullptr || *e == '\0') return false;
+    char* end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    if (end == e || *end != '\0' || v < 0) return false;
+    out = v;
+    return true;
+}
+
+std::chrono::microseconds dynamic_pool_spin_us(std::chrono::microseconds fallback) noexcept {
+    long long v = 0;
+    if (parse_nonneg_ll(std::getenv("STRATA_CPU_POOL_SPIN_US"), v)) {
+        if (v > 60000000LL) v = 60000000LL;
+        return std::chrono::microseconds(v);
+    }
+    if (parse_nonneg_ll(std::getenv("STRATA_POOL_SPIN_US"), v)) {
+        if (v > 60000000LL) v = 60000000LL;
+        return std::chrono::microseconds(v);
+    }
+    return fallback;
+}
+
 uint64_t umwait_cycles() {
-    static const uint64_t c = [] {
-        const char* e = std::getenv("STRATA_POOL_UMWAIT");
-        if (e == nullptr || std::atoll(e) <= 0) return (uint64_t) 0;
+    long long v = 0;
+    if (!parse_nonneg_ll(std::getenv("STRATA_POOL_UMWAIT"), v) || v <= 0) return (uint64_t) 0;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
+    static const bool has_waitpkg = [] {
         int r[4] = {0, 0, 0, 0};
         __cpuidex(r, 7, 0);
-        if (((r[2] >> 5) & 1) == 0) {
-            std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
-            return (uint64_t) 0;
-        }
-        std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::atoll(e));
-        return (uint64_t) std::atoll(e);
-#else
-        return (uint64_t) 0;
-#endif
+        return ((r[2] >> 5) & 1) != 0;
     }();
-    return c;
+    if (!has_waitpkg) return (uint64_t) 0;
+    return (uint64_t) v;
+#else
+    return (uint64_t) 0;
+#endif
 }
 [[maybe_unused]] unsigned umwait_state() {
-    static const unsigned s = [] { const char* e = std::getenv("STRATA_POOL_UMWAIT_C02"); return e && *e == '1' ? 0u : 1u; }();
-    return s;   // 1 = C0.1 (light), 0 = C0.2
+    const char* e = std::getenv("STRATA_POOL_UMWAIT_C02");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0') ? 0u : 1u;   // 1 = C0.1 (light), 0 = C0.2
 }
 // STRATA_POOL_UMWAIT_ESC=<TSC cycles> (experimental): an escalating wait - C0.1 for the first cycles of a park, C0.2 after
 // (a wait that has lasted that long is a GPU phase, a draft or a prompt read, where a slower wake costs little).
 [[maybe_unused]] uint64_t umwait_escalate() {
-    static const uint64_t c = [] { const char* e = std::getenv("STRATA_POOL_UMWAIT_ESC"); return e ? (uint64_t) (std::max)(0LL, std::atoll(e)) : (uint64_t) 0; }();
-    return c;
+    long long v = 0;
+    return parse_nonneg_ll(std::getenv("STRATA_POOL_UMWAIT_ESC"), v) ? (uint64_t) v : (uint64_t) 0;
 }
 
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
@@ -85,12 +103,19 @@ constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
 alignas(64) std::atomic<int> g_host_core{(int) HostCore::First};
 
 bool zen5_adaptive_spin_on() noexcept {
-    static const bool on = strata::kernels::zen5_adaptive_spin_enabled();
-    return on;
+    return strata::kernels::zen5_adaptive_spin_enabled();
 }
 bool zen5_fast_pool_on() noexcept {
     const char* v = std::getenv("STRATA_ZEN5_FAST_POOL");
-    return (v != nullptr && v[0] == '1' && v[1] == '\0') || zen5_adaptive_spin_on();
+    if (v != nullptr && v[0] == '0' && v[1] == '\0') return false;
+    if (v != nullptr && v[0] == '1' && v[1] == '\0') return true;
+#if defined(__linux__)
+    // Default ON on Linux: direct FUTEX_WAIT_PRIVATE/WAKE_PRIVATE + 64B-isolated per-worker park flags
+    // eliminate sleep_mu_ contention and shared parked_ cache-line bouncing on 8C/16T Zen 5 bursts.
+    return true;
+#else
+    return zen5_adaptive_spin_on();
+#endif
 }
 bool zen5_phys_cap_on() noexcept {
     const char* v = std::getenv("STRATA_ZEN5_PHYS_CAP");
@@ -129,8 +154,7 @@ inline void linux_futex_wake(std::atomic<uint32_t>* addr, int count) noexcept {
 }
 #endif
 bool zen5_l2_tile_blocking_on() noexcept {
-    static const bool on = strata::kernels::zen5_l2_tile_blocking_enabled();
-    return on;
+    return strata::kernels::zen5_l2_tile_blocking_enabled();
 }
 
 }  // namespace
@@ -146,8 +170,13 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
-    if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
-        spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
+#if defined(__linux__)
+    if (detail::is_zen5_single_ccd_8c16t()) {
+        // Brief adaptive spin bridges 0.30-0.76 ms expert-miss bursts without holding cores during idle gaps.
+        spin_before_sleep_ = std::chrono::microseconds(1500);
+    }
+#endif
+    spin_before_sleep_ = dynamic_pool_spin_us(spin_before_sleep_);
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -475,44 +504,51 @@ void ExpertPool::worker(int id) {
         bool have_parked_at = false;
         std::chrono::steady_clock::time_point parked_at{};
         uint32_t spins = 0;
+        // Re-read STRATA_CPU_POOL_SPIN_US / STRATA_POOL_SPIN_US dynamically per park cycle (never static-cached).
+        const auto spin_budget = dynamic_pool_spin_us(spin_before_sleep_);
+        const bool park_adaptive = adaptive_spin || zen5_adaptive_spin_on();
+        const uint32_t poll_mask = spin_budget.count() < 500 ? 127u : 1023u;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
+        const uint64_t um_cur = umwait_cycles();
         const uint64_t um_esc = umwait_escalate();
-        const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
+        const uint64_t um_t0 = um_cur != 0 && um_esc != 0 ? __rdtsc() : 0;
 #endif
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_acquire)) return;
+            if (spin_budget.count() > 0) {
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
-            if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
-                _umonitor((void*) &epoch_);
-                if (epoch_.load(std::memory_order_acquire) != seen) break;
-                const uint64_t now = __rdtsc();
-                const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
-                _umwait(st, now + um);
-                if ((++spins & 15u) != 0) continue;   // each wait is ~um cycles: look at the clock more often
-            } else
+                if (um_cur != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um_cur` cycles
+                    _umonitor((void*) &epoch_);
+                    if (epoch_.load(std::memory_order_acquire) != seen) break;
+                    const uint64_t now = __rdtsc();
+                    const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
+                    _umwait(st, now + um_cur);
+                    if ((++spins & 15u) != 0) continue;   // each wait is ~um_cur cycles: look at the clock more often
+                } else
 #endif
-            if (adaptive_spin && spins >= spin_cfg.hot_spin_iters) {
-                // Stage 2 (opt-in STRATA_ZEN5_ADAPTIVE_SPIN=1): progressive PAUSE burst lowers bus/L2 coherency pressure.
-                for (uint32_t p = 0; p < spin_cfg.warm_pause_burst; ++p) strata_cpu_pause();
-                if ((++spins & 1023u) != 0) continue;
-            } else {
-                strata_cpu_pause();
-                if ((++spins & 1023u) != 0) continue;
-            }
-            const auto now_t = std::chrono::steady_clock::now();
-            if (!have_parked_at) { parked_at = now_t; have_parked_at = true; continue; }
-            const auto elapsed = now_t - parked_at;
-            if (elapsed < spin_before_sleep_) {
+                if (park_adaptive && spins >= spin_cfg.hot_spin_iters) {
+                    // Stage 2: progressive PAUSE burst lowers bus/L2 coherency pressure during short burst waits.
+                    for (uint32_t p = 0; p < spin_cfg.warm_pause_burst; ++p) strata_cpu_pause();
+                    if ((++spins & poll_mask) != 0) continue;
+                } else {
+                    strata_cpu_pause();
+                    if ((++spins & poll_mask) != 0) continue;
+                }
+                const auto now_t = std::chrono::steady_clock::now();
+                if (!have_parked_at) { parked_at = now_t; have_parked_at = true; continue; }
+                const auto elapsed = now_t - parked_at;
+                if (elapsed < spin_budget) {
 #if defined(_WIN32)
-                if (adaptive_spin && elapsed >= yield_after) {
-                    SwitchToThread();
-                }
+                    if (park_adaptive && elapsed >= yield_after) {
+                        SwitchToThread();
+                    }
 #elif defined(__linux__)
-                if (adaptive_spin && elapsed >= yield_after) {
-                    ::sched_yield();
-                }
+                    if (park_adaptive && elapsed >= yield_after) {
+                        ::sched_yield();
+                    }
 #endif
-                continue;
+                    continue;
+                }
             }
 #if defined(_WIN32) || defined(__linux__)
             if (fast_wake_) {

@@ -10,6 +10,8 @@ set -euo pipefail
 
 export STRATA_HC_Q8=0
 export STRATA_KV_FP8=0
+: "${STRATA_HIP_SAFE_CAP_MIB:=15360}"
+export STRATA_HIP_SAFE_CAP_MIB
 unset STRATA_DRIVE_TEMP || true
 
 DRY_RUN=0
@@ -42,7 +44,8 @@ Options:
   -h, --help           Show this help message.
 
 Notes:
-  - Leaves proven-stable 1050 mV undervolt (pp_od_clk_voltage) untouched.
+  - Leaves proven-stable 1050 mV undervolt (pp_od_clk_voltage / power1_cap) untouched.
+  - Defaults STRATA_HIP_SAFE_CAP_MIB to 15360 (display cap) if unset; preserves 15872 if caller set headless cap.
   - Restores pp_power_profile_mode=0, power_dpm_force_performance_level=auto, and original amd_pstate EPP on EXIT/INT/TERM.
 EOF
 }
@@ -119,7 +122,7 @@ write_sysfs() {
   local path="$1"
   local value="$2"
   case "$path" in
-    *pp_od_clk_voltage*|/opt/rocm*)
+    *pp_od_clk_voltage*|*power1_cap*|/opt/rocm*)
       echo "ERROR: Refusing write to protected path: ${path}" >&2
       return 1
       ;;
@@ -148,13 +151,18 @@ if [[ "$GPU_PROFILE_ONLY" -eq 1 ]]; then
     exit 2
   fi
   dev_dir="${DPM_LEVEL_PATH%/*}"
-  if [[ ! -r "$dev_dir/vendor" || ! -r "$dev_dir/device" ||
-        "$(<"$dev_dir/vendor")" != 0x1002 || "$(<"$dev_dir/device")" != 0x747e ]]; then
+  if [[ ! -r "$dev_dir/vendor" || ! -r "$dev_dir/device" ]]; then
+    echo "ERROR: $CARD is not the AMD Navi32 device selected for this Swift experiment" >&2
+    exit 2
+  fi
+  vendor_id="$(tr -d '[:space:]' < "$dev_dir/vendor" | tr '[:upper:]' '[:lower:]')"
+  device_id="$(tr -d '[:space:]' < "$dev_dir/device" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$vendor_id" != "0x1002" || "$device_id" != "0x747e" ]]; then
     echo "ERROR: $CARD is not the AMD Navi32 device selected for this Swift experiment" >&2
     exit 2
   fi
   table="$(<"$PROFILE_MODE_PATH")"
-  orig_dpm="$(<"$DPM_LEVEL_PATH")"
+  orig_dpm="$(tr -d '[:space:]' < "$DPM_LEVEL_PATH")"
   mapfile -t originals < <(awk '/\*/ && $1 ~ /^[0-9]+$/ {print $1}' <<< "$table")
   mapfile -t computes < <(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^COMPUTE([:*])?$/ {print $1}' <<< "$table")
   if [[ ${#originals[@]} -ne 1 || ${#computes[@]} -ne 1 || ! "$orig_dpm" =~ ^[a-z_]+$ ]]; then
@@ -171,16 +179,23 @@ if [[ "$GPU_PROFILE_ONLY" -eq 1 ]]; then
     echo "ERROR: pass a Swift command after --" >&2
     exit 2
   fi
+  GPU_DPM_MODIFIED=0
+  GPU_PROFILE_MODIFIED=0
   restore_gpu_profile_only() {
     local rc=$? restored=0
     trap - EXIT INT TERM
-    if ! write_sysfs "$PROFILE_MODE_PATH" "${originals[0]}"; then
-      echo "ERROR: failed to restore original GPU power profile" >&2
-      restored=1
+    set +e
+    if [[ "$GPU_PROFILE_MODIFIED" -eq 1 ]]; then
+      if ! write_sysfs "$PROFILE_MODE_PATH" "${originals[0]}"; then
+        echo "ERROR: failed to restore original GPU power profile" >&2
+        restored=1
+      fi
     fi
-    if ! write_sysfs "$DPM_LEVEL_PATH" "$orig_dpm"; then
-      echo "ERROR: failed to restore original GPU DPM setting" >&2
-      restored=1
+    if [[ "$GPU_DPM_MODIFIED" -eq 1 ]]; then
+      if ! write_sysfs "$DPM_LEVEL_PATH" "$orig_dpm"; then
+        echo "ERROR: failed to restore original GPU DPM setting" >&2
+        restored=1
+      fi
     fi
     if [[ "$rc" -eq 0 ]]; then rc="$restored"; fi
     exit "$rc"
@@ -189,7 +204,9 @@ if [[ "$GPU_PROFILE_ONLY" -eq 1 ]]; then
   trap 'exit 130' INT
   trap 'exit 143' TERM
   write_sysfs "$DPM_LEVEL_PATH" "manual"
+  GPU_DPM_MODIFIED=1
   write_sysfs "$PROFILE_MODE_PATH" "${computes[0]}"
+  GPU_PROFILE_MODIFIED=1
   after="$(<"$PROFILE_MODE_PATH")"
   if ! awk -v id="${computes[0]}" '$1 == id && /\*/ {ok=1} END {exit !ok}' <<< "$after"; then
     echo "ERROR: COMPUTE profile did not become active" >&2

@@ -17,6 +17,7 @@
 namespace strata::core {
 
 inline constexpr const char* kEnvEntropySpecDepth = "STRATA_ENTROPY_SPEC_DEPTH";
+inline constexpr const char* kEnvSwiftDynSpecDepth = "STRATA_SWIFT_DYN_SPEC_DEPTH";
 
 inline constexpr std::uint32_t kEntropySpecWaveSize = sota_common::kRx7800XtWaveSize;
 inline constexpr std::uint32_t kEntropySpecMinDepth = 1u;
@@ -25,9 +26,13 @@ inline constexpr std::uint32_t kEntropySpecMinBeamWidth = 1u;
 inline constexpr std::uint32_t kEntropySpecMaxBeamWidth = 4u;
 inline constexpr std::uint32_t kEntropySpecMaxVerifyNodeBudget = 64u;
 
-// Dynamic env toggle: default OFF; ONLY exact "1" enables.
+// Dynamic env toggles: default OFF; ONLY exact "1" enables (never cached).
 inline bool entropy_spec_depth_enabled() noexcept {
     return env_flag_enabled(kEnvEntropySpecDepth);
+}
+
+inline bool swift_dyn_spec_depth_enabled() noexcept {
+    return env_flag_enabled(kEnvSwiftDynSpecDepth);
 }
 
 enum class EntropySpecNumericStatus : std::uint8_t {
@@ -88,6 +93,7 @@ struct Wave32EntropyLaneState {
 
     void observe(double x, std::int32_t idx, double temperature = 1.0) noexcept {
         if (std::isnan(x)) { has_nan = true; return; }
+        if (!std::isfinite(temperature) || temperature <= 0.0) { has_nan = true; return; }
         if (std::isinf(x)) {
             if (x > 0.0) {
                 ++pos_inf_count;
@@ -232,10 +238,44 @@ struct EntropyAdaptiveSpecConfig {
     double draft_step_latency_us = 45.0;
     double verify_node_latency_us = 12.0;
 
+    // Partial-residency miss overhead & measured cost tracking (default 0 preserves legacy curves).
+    double residency_miss_base_us = 0.0;
+    double residency_miss_per_node_us = 0.0;
+    double latency_ema_alpha = 0.20;
+    double min_step_latency_us = 1.0;
+
+    // Anti-oscillation hysteresis for stateful plan_step_hysteresis().
+    double hysteresis_margin = 0.03;
+    std::uint32_t switch_cooldown_steps = 2u;
+
     double min_cumulative_prob = 0.05;
     double halt_step_entropy_nats = 3.0;
     double moderate_cum_prob_threshold = 0.20;
     double moderate_entropy_nats = 1.8;
+
+    /// Preset calibrated for RX 7800 XT (gfx1101, 15360 MiB cap, ~94-96% partial residency)
+    /// running Swift Qwen4 Heretic IQ3_XXS + MTP Q4 + 95K JA/Code draft vocab (K in 1..6).
+    static EntropyAdaptiveSpecConfig for_rx7800xt_swift() noexcept {
+        EntropyAdaptiveSpecConfig cfg{};
+        cfg.min_depth = 1u;
+        cfg.max_depth = 6u;
+        cfg.min_beam_width = 1u;
+        cfg.max_beam_width = 1u;
+        cfg.max_verify_node_budget = 8u;
+        cfg.fixed_fallback_depth = 3u;
+        cfg.fixed_fallback_beam_width = 1u;
+        cfg.ema_alpha = 0.18;
+        cfg.initial_ema_acceptance = 0.65;
+        cfg.verify_base_latency_us = 4800.0;
+        cfg.draft_step_latency_us = 350.0;
+        cfg.verify_node_latency_us = 280.0;
+        cfg.residency_miss_base_us = 400.0;
+        cfg.residency_miss_per_node_us = 60.0;
+        cfg.latency_ema_alpha = 0.20;
+        cfg.hysteresis_margin = 0.03;
+        cfg.switch_cooldown_steps = 2u;
+        return cfg;
+    }
 };
 
 struct EntropyAdaptiveSpecPlan {
@@ -271,12 +311,18 @@ public:
     EntropyAdaptiveSpecController() noexcept
         : config_(sanitize_config(EntropyAdaptiveSpecConfig{})),
           ema_acceptance_rate_(config_.initial_ema_acceptance),
-          last_step_acceptance_rate_(config_.initial_ema_acceptance) {}
+          last_step_acceptance_rate_(config_.initial_ema_acceptance),
+          measured_verify_base_us_(config_.verify_base_latency_us),
+          measured_miss_base_us_(config_.residency_miss_base_us),
+          last_hysteresis_depth_(config_.fixed_fallback_depth) {}
 
     explicit EntropyAdaptiveSpecController(const EntropyAdaptiveSpecConfig& cfg) noexcept
         : config_(sanitize_config(cfg)),
           ema_acceptance_rate_(config_.initial_ema_acceptance),
-          last_step_acceptance_rate_(config_.initial_ema_acceptance) {}
+          last_step_acceptance_rate_(config_.initial_ema_acceptance),
+          measured_verify_base_us_(config_.verify_base_latency_us),
+          measured_miss_base_us_(config_.residency_miss_base_us),
+          last_hysteresis_depth_(config_.fixed_fallback_depth) {}
 
     template <typename FloatT>
     static DraftLogitEntropyMetrics compute_logit_entropy_wave32(
@@ -408,11 +454,34 @@ public:
             (step_rate < config_.ema_throttle_threshold) ? (consecutive_low_accept_steps_ + 1u) : 0u;
     }
 
+    /// Records acceptance outcome together with measured round verification cost and
+    /// partial-residency miss overhead (microseconds). Zero/negative/non-finite costs are ignored.
+    void record_verify_outcome_with_cost(std::uint32_t drafted,
+                                         std::uint32_t accepted,
+                                         double measured_verify_us,
+                                         double measured_miss_us = 0.0) noexcept {
+        record_verify_outcome(drafted, accepted);
+        const double la = config_.latency_ema_alpha;
+        if (std::isfinite(measured_miss_us) && measured_miss_us >= 0.0) {
+            measured_miss_base_us_ =
+                (1.0 - la) * measured_miss_base_us_ + la * measured_miss_us;
+        }
+        if (std::isfinite(measured_verify_us) && measured_verify_us > 0.0) {
+            const double extra_nodes = static_cast<double>(drafted);
+            const double marginal = extra_nodes *
+                                    (config_.verify_node_latency_us + config_.residency_miss_per_node_us);
+            const double implied_base =
+                std::max(config_.min_step_latency_us, measured_verify_us - marginal - measured_miss_base_us_);
+            measured_verify_base_us_ =
+                (1.0 - la) * measured_verify_base_us_ + la * implied_base;
+        }
+    }
+
     EntropyAdaptiveSpecPlan plan_step(const DraftLogitEntropyMetrics& metrics) const noexcept {
         EntropyAdaptiveSpecPlan plan{};
         plan.metrics = metrics;
         plan.ema_acceptance_rate = ema_acceptance_rate_;
-        plan.env_enabled = entropy_spec_depth_enabled();
+        plan.env_enabled = entropy_spec_depth_enabled() || swift_dyn_spec_depth_enabled();
 
         const bool metrics_finite =
             std::isfinite(metrics.shannon_entropy) &&
@@ -508,6 +577,60 @@ public:
         return plan;
     }
 
+    /// Stateful plan_step with anti-oscillation hysteresis (relative gain deadband + cooldown).
+    EntropyAdaptiveSpecPlan plan_step_hysteresis(const DraftLogitEntropyMetrics& metrics) noexcept {
+        EntropyAdaptiveSpecPlan plan = plan_step(metrics);
+        if (plan.regime == EntropySpecRegime::NumericFallback) {
+            last_hysteresis_depth_ = plan.target_depth;
+            steps_since_depth_switch_ = 0u;
+            return plan;
+        }
+
+        const std::uint32_t prev_d =
+            std::clamp(last_hysteresis_depth_, config_.min_depth, config_.max_depth);
+        if (plan.target_depth == prev_d) {
+            ++steps_since_depth_switch_;
+            return plan;
+        }
+
+        const std::uint32_t prev_nodes = compute_node_budget(prev_d, plan.target_beam_width);
+        const double prev_acc = expected_accepted_geometric(plan.estimated_step_accept_prob, prev_d);
+        const double prev_lat = estimate_step_latency_us(prev_d, prev_nodes);
+        const double prev_score = prev_acc / prev_lat;
+        const double rel_gain = (prev_score > 0.0 && std::isfinite(prev_score))
+                                    ? ((plan.expected_tokens_per_us - prev_score) / prev_score)
+                                    : 1.0;
+
+        if (steps_since_depth_switch_ < config_.switch_cooldown_steps ||
+            rel_gain < config_.hysteresis_margin) {
+            ++steps_since_depth_switch_;
+            plan.target_depth = prev_d;
+            plan.verify_node_budget = prev_nodes;
+            plan.expected_accepted_tokens = prev_acc;
+            plan.expected_step_latency_us = prev_lat;
+            plan.expected_tokens_per_us = prev_score;
+        } else {
+            // Smooth step by at most +/-1 per transition to prevent thrashing.
+            const std::uint32_t next_d =
+                (plan.target_depth > prev_d) ? (prev_d + 1u) : (prev_d - 1u);
+            last_hysteresis_depth_ = std::clamp(next_d, config_.min_depth, config_.max_depth);
+            steps_since_depth_switch_ = 0u;
+            ++hysteresis_switches_;
+            if (last_hysteresis_depth_ != plan.target_depth) {
+                plan.target_depth = last_hysteresis_depth_;
+                plan.verify_node_budget =
+                    compute_node_budget(plan.target_depth, plan.target_beam_width);
+                plan.expected_accepted_tokens =
+                    expected_accepted_geometric(plan.estimated_step_accept_prob, plan.target_depth);
+                plan.expected_step_latency_us =
+                    estimate_step_latency_us(plan.target_depth, plan.verify_node_budget);
+                plan.expected_tokens_per_us =
+                    plan.expected_accepted_tokens / plan.expected_step_latency_us;
+            }
+        }
+        return plan;
+    }
+
     template <typename FloatT>
     EntropyAdaptiveSpecPlan plan_step(const FloatT* logits, std::size_t vocab_size,
                                       double temperature = 1.0) const noexcept {
@@ -522,7 +645,7 @@ public:
     template <typename FloatT>
     EntropyAdaptiveSpecPlan plan_step_gated(const FloatT* logits, std::size_t vocab_size,
                                             double temperature = 1.0) const noexcept {
-        if (!entropy_spec_depth_enabled()) {
+        if (!entropy_spec_depth_enabled() && !swift_dyn_spec_depth_enabled()) {
             EntropyAdaptiveSpecPlan fixed{};
             fixed.target_depth = config_.fixed_fallback_depth;
             fixed.target_beam_width = config_.fixed_fallback_beam_width;
@@ -577,10 +700,18 @@ public:
         ema_acceptance_rate_ = config_.initial_ema_acceptance;
         last_step_acceptance_rate_ = config_.initial_ema_acceptance;
         consecutive_low_accept_steps_ = 0u;
+        measured_verify_base_us_ = config_.verify_base_latency_us;
+        measured_miss_base_us_ = config_.residency_miss_base_us;
+        last_hysteresis_depth_ = config_.fixed_fallback_depth;
+        steps_since_depth_switch_ = 0u;
+        hysteresis_switches_ = 0u;
     }
 
     const EntropyAdaptiveSpecConfig& config() const noexcept { return config_; }
     double ema_acceptance_rate() const noexcept { return ema_acceptance_rate_; }
+    double measured_verify_base_us() const noexcept { return measured_verify_base_us_; }
+    double measured_miss_base_us() const noexcept { return measured_miss_base_us_; }
+    std::uint64_t hysteresis_switches() const noexcept { return hysteresis_switches_; }
 
     EntropyAdaptiveSpecTelemetry telemetry() const noexcept {
         return {verify_steps_, total_drafted_, total_accepted_,
@@ -595,6 +726,11 @@ private:
     static double sanitize_positive(double v, double fallback) noexcept {
         const double f = sota_common::sanitize_finite_f64(v, fallback);
         return (f > 0.0) ? f : fallback;
+    }
+
+    static double sanitize_nonneg(double v, double fallback) noexcept {
+        const double f = sota_common::sanitize_finite_f64(v, fallback);
+        return (f >= 0.0) ? f : fallback;
     }
 
     static EntropyAdaptiveSpecConfig sanitize_config(EntropyAdaptiveSpecConfig cfg) noexcept {
@@ -632,6 +768,12 @@ private:
         cfg.verify_base_latency_us = sanitize_positive(cfg.verify_base_latency_us, 850.0);
         cfg.draft_step_latency_us = sanitize_positive(cfg.draft_step_latency_us, 45.0);
         cfg.verify_node_latency_us = sanitize_positive(cfg.verify_node_latency_us, 12.0);
+        cfg.residency_miss_base_us = sanitize_nonneg(cfg.residency_miss_base_us, 0.0);
+        cfg.residency_miss_per_node_us = sanitize_nonneg(cfg.residency_miss_per_node_us, 0.0);
+        cfg.latency_ema_alpha = clamp_unit_range(cfg.latency_ema_alpha, 0.01, 1.0);
+        cfg.min_step_latency_us = sanitize_positive(cfg.min_step_latency_us, 1.0);
+        cfg.hysteresis_margin = clamp_unit_range(cfg.hysteresis_margin, 0.0, 0.50);
+        cfg.switch_cooldown_steps = std::min<std::uint32_t>(cfg.switch_cooldown_steps, 64u);
         cfg.min_cumulative_prob = clamp_unit_range(cfg.min_cumulative_prob, 1e-6, 0.99);
         cfg.halt_step_entropy_nats = sanitize_positive(cfg.halt_step_entropy_nats, 3.0);
         cfg.moderate_cum_prob_threshold =
@@ -655,9 +797,15 @@ private:
 
     double estimate_step_latency_us(std::uint32_t depth, std::uint32_t nodes) const noexcept {
         const double extra_nodes = (nodes > 1u) ? static_cast<double>(nodes - 1u) : 0.0;
-        return config_.verify_base_latency_us +
-               static_cast<double>(depth) * config_.draft_step_latency_us +
-               extra_nodes * config_.verify_node_latency_us;
+        const double total =
+            measured_verify_base_us_ +
+            measured_miss_base_us_ +
+            static_cast<double>(depth) * config_.draft_step_latency_us +
+            extra_nodes * (config_.verify_node_latency_us + config_.residency_miss_per_node_us);
+        if (!std::isfinite(total) || total < config_.min_step_latency_us) {
+            return config_.min_step_latency_us;
+        }
+        return total;
     }
 
     EntropyAdaptiveSpecConfig config_{};
@@ -667,6 +815,11 @@ private:
     std::uint64_t total_drafted_ = 0u;
     std::uint64_t total_accepted_ = 0u;
     std::uint32_t consecutive_low_accept_steps_ = 0u;
+    double measured_verify_base_us_ = 850.0;
+    double measured_miss_base_us_ = 0.0;
+    std::uint32_t last_hysteresis_depth_ = 4u;
+    std::uint32_t steps_since_depth_switch_ = 0u;
+    std::uint64_t hysteresis_switches_ = 0u;
 };
 
 }  // namespace strata::core

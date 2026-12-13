@@ -367,18 +367,14 @@ namespace {
 // same bits; checked bitwise on the 5070 for 0.1.40). Default off: a 10-pair interleaved decode A/B on the RTX 5070 (Q2_0,
 // default config) did not show the +2.8-3.5% of bench #832 (medians 0.97-0.99 of the off arm).
 bool gr_down_max4() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_GR_DOWN_MAX4");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    return on;
+    return fgr_env_bool_tri("STRATA_GR_DOWN_MAX4") == 1;
 }
 
 // the split norm with registers (gr_norm_split_fast_kernel): on by default on gfx11/gfx12; CUDA opt-in (measured on sm_70 only);
 // STRATA_GR_NORM_FAST=0 / 1 forces it off / on
 bool norm_fast_on(GrReadDevice device) {
 #if defined(__HIPCC__)
-    static const int env = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
+    const int env = fgr_env_bool_tri("STRATA_GR_NORM_FAST");
     if (env >= 0) return env != 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -394,21 +390,19 @@ bool norm_fast_on(GrReadDevice device) {
 #else
     (void) device;
     // CUDA: opt-in with STRATA_GR_NORM_FAST=1 (measured on sm_70 only)
-    static const bool on = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr && std::atoi(e) != 0; }();
-    return on;
+    return fgr_env_bool_tri("STRATA_GR_NORM_FAST") == 1;
 #endif
 }
 
 // STRATA_QFUSE_HC_LOCAL=0 puts the atomic-tail up kernel back under STRATA_QFUSE_HC (default: the 32-column kernel)
 bool qfuse_hc_local() {
-    const char* e = std::getenv("STRATA_QFUSE_HC_LOCAL");
-    return e == nullptr || std::atoi(e) != 0;
+    return fgr_env_bool_tri("STRATA_QFUSE_HC_LOCAL") != 0;
 }
 // Turing: gr_up75_kernel for 3+ tokens (bitwise gr_up_multi_kernel; fused_gr_bench cold on an RTX 2080 Ti, up incl. a
 // stamp: T 3 27.3 -> 24.6 us, T 4 33.2 -> 28.7, T 6 46.6 -> 36.6); STRATA_GR_UP75=0 / 1 forces it off / on
 bool up75_on() {
     if (LR != 320 && LR != 256) return false;   // 320 (Flash-Next) or 256 (q4_lite)
-    static const int env = [] { const char* v = std::getenv("STRATA_GR_UP75"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    const int env = fgr_env_bool_tri("STRATA_GR_UP75");
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     return false;   // default OFF on HIP; STRATA_GR_UP75=1 opts in on gfx1101
@@ -434,7 +428,7 @@ int down_tg(int ct) {
     (void) ct;
     return 0;
 #else
-    static const int env = [] { const char* v = std::getenv("STRATA_GR_DOWN_TG"); return v ? std::atoi(v) : -1; }();
+    const int env = fgr_env_int("STRATA_GR_DOWN_TG", -1);
     if (ct < 2) return 0;
     if (env >= 0) return env > 0 && env <= 3 && ct % env == 0 ? env : 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 sm_75, 3 sm_120 80+ SMs, 4 smaller sm_120
@@ -457,7 +451,7 @@ int down_tg(int ct) {
 // STRATA_GR_R2 (v3 read, 5..8-token launches; default 2): 0 = the generic kernels as before, 1 / 2 / 4 = the exact-T kernels with that many down
 // rows per warp (the same dots in the same order, so the same bits; fewer blocks stage the same activations less often)
 static int gr_r2() {
-    static const int v = [] { const char* e = std::getenv("STRATA_GR_R2"); return e != nullptr ? std::atoi(e) : 2; }();
+    const int v = fgr_env_int("STRATA_GR_R2", 2);
     return v == 1 || v == 2 || v == 4 ? v : 0;
 }
 
@@ -587,7 +581,7 @@ bool gr_v70_wanted() {
     if constexpr (!kV70Shape) {
         return false;
     } else {
-        static const bool env = [] { const char* v = std::getenv("STRATA_GR_V70"); return v != nullptr && std::atoi(v) != 0; }();
+        const bool env = fgr_env_bool_tri("STRATA_GR_V70") == 1;
         return env && cur_dev_volta();
     }
 }
@@ -664,10 +658,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     // n_out = tokens a down launch, ncols = tokens
     strata::dispatch::kernel(strata::dispatch::kHc, variant, m.a[0].s_down != nullptr ? 1 : 0, tv, chunk_tok, n_tok);
     const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
-    static const bool no_multi_gr = [] {
-        const char* no = std::getenv("STRATA_NO_MULTI_GR");
-        return no != nullptr && no[0] != '\0' && no[0] != '0';
-    }();
+    const bool no_multi_gr = fgr_env_bool_tri("STRATA_NO_MULTI_GR") == 1;
     const bool exact_t = !no_multi_gr;
     for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
         const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
@@ -781,14 +772,11 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
 
 /// STRATA_HC_SPLIT: unset or 2 = the newest the check accepts (staged), 1 = at most split, 0 = the plain read
 int env_variant() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_HC_SPLIT");
-        if (e == nullptr || e[0] == '\0') return kHcStaged;
-        if (e[0] == '0') return kHcPlain;
-        if (e[0] == '1') return kHcSplit;
-        return kHcStaged;
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_HC_SPLIT");
+    if (e == nullptr || e[0] == '\0') return kHcStaged;
+    if (fgr_env_bool_tri("STRATA_HC_SPLIT") == 0) return kHcPlain;
+    if (e[0] == '1') return kHcSplit;
+    return kHcStaged;
 }
 
 // per device: the variant `fused_gr_check` chose (0 = not checked yet)

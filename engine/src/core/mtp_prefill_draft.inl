@@ -395,7 +395,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!capture_round(T, cp, err)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
-    const int max_steps = (int) std::max<int64_t>(0, std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a)));
+    int max_steps = (int) std::max<int64_t>(0, std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a)));
+    const bool distill_cap = mtp_distill::capture_path() != nullptr;
+    if (!distill_cap) max_steps = mtp_adaptive_spec_cap(this, p, a, max_steps);
     for (int j = 1; j < max_steps; ++j)
         if (!capture_step(j, cp, err)) return false;
     if (!mtp_tail_wait(this, &err)) return false;
@@ -451,10 +453,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         pss->ple.table->prefetch_rows(rows16);
     };
 
-    const uint32_t poll_mask = strata::core::zero_sync_decode_enabled() ? 4095u : 1023u;
+    const bool zero_sync = strata::core::zero_sync_decode_enabled();
+    const bool eager_mode = mtp_hip_graph_disabled();
+    const uint32_t poll_mask = zero_sync ? 4095u : 1023u;
     int n = 0;
     auto launch_round = [&]() -> bool {
-        if (mtp_hip_graph_disabled()) {
+        if (eager_mode) {
             ScopedMtpEager se;
             return capture_round(T, cp, err);
         }
@@ -465,7 +469,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         return true;
     };
     auto launch_step = [&](int j) -> bool {
-        if (mtp_hip_graph_disabled()) {
+        if (eager_mode) {
             ScopedMtpEager se;
             return capture_step(j, cp, err);
         }
@@ -483,7 +487,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         (void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065
-        for (int j = 0; j + 1 < max_steps; ++j) {
+        for (int j = 0; j < max_steps; ++j) {
             uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] < 0) {
                 strata_cpu_pause();
@@ -494,14 +498,22 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
             prefetch_ple(drafts[j]);
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
         const int last = max_steps - 1;
-        drafts[last] = ((volatile int32_t*) h_out_)[last];
-        if (probs) probs[last] = ((volatile float*) h_prob_)[last];
-        prefetch_ple(drafts[last]);
+        const bool skip_fast_tail = zero_sync && !force_on_ && !distill_cap && drafts[last] >= 0;
+        if (skip_fast_tail) {
+            if (!mtp_tail_record(this, cs_) && cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else {
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            strata_load_fence();
+            drafts[last] = ((volatile int32_t*) h_out_)[last];
+            if (probs) probs[last] = ((volatile float*) h_prob_)[last];
+        }
         n = max_steps;
     } else if (max_steps > 0) {
         g_dt.init();
@@ -549,7 +561,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
         prefetch_ple(drafts[n - 1]);
         const Clock::time_point t_pre_sync = Clock::now();
-        const bool skip_tail_sync = strata::core::zero_sync_decode_enabled() && !dt && !g_mp.on && !force_on_;
+        const bool skip_tail_sync = zero_sync && !dt && !g_mp.on && !force_on_ && !distill_cap;
         if (skip_tail_sync) {
             if (!mtp_tail_record(this, cs_) && cudaStreamSynchronize(cs_) != cudaSuccess) {
                 err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
@@ -594,6 +606,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         c.position = p + a + 1;
         c.anchor = tokens[a];
     }
+    if (!distill_cap) mtp_adaptive_spec_record(this, p, n);
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     if (result) *result = {n, max_steps};
@@ -818,5 +831,6 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
         heap_toks.assign((size_t) T, token);
         tok_ptr = heap_toks.data();
     }
+    mtp_adaptive_spec_reset(this);
     return draft(T, tok_ptr, cell, 0, drafts, err, probs, min_p, n_drafts, result);
 }

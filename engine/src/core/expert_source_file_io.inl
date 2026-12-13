@@ -26,7 +26,7 @@ void advise_mapped_experts(void* view, size_t bytes, const std::string& path, in
 #if defined(__linux__)
     const bool on = [] {
         const char* v = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
-        return v != nullptr && v[0] == '1';
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     if (!on) return;
 #if defined(POSIX_FADV_SEQUENTIAL)
@@ -94,6 +94,41 @@ bool pread_full(int fd, uint8_t* dst, uint64_t n, uint64_t off) {
         if (r == 0) return false;
         done += (uint64_t) r;
     }
+    return true;
+}
+
+/// Zero-bounce page-aligned direct/pread helper: reads directly into `dst` when file offset,
+/// length, and destination pointer are already page-aligned; falls back to a minimal aligned
+/// thread-local bounce buffer only for unaligned spans.
+[[maybe_unused]] bool pread_aligned_zero_bounce(int fd, uint8_t* dst, uint64_t n, uint64_t off,
+                                                uint64_t align = 4096ull) {
+    if (n == 0) return true;
+    const DirectIoSpanPlan plan = plan_direct_io_span(off, n, reinterpret_cast<uintptr_t>(dst), align);
+    if (!plan.valid) return false;
+    if (plan.zero_bounce_eligible) {
+        return pread_full(fd, dst, n, off);
+    }
+    struct AlignedBounce {
+        uint8_t* ptr = nullptr;
+        size_t cap = 0;
+        ~AlignedBounce() { std::free(ptr); }
+        bool ensure(size_t need, size_t a) {
+            if (need <= cap) return true;
+            std::free(ptr);
+            ptr = nullptr;
+            cap = 0;
+            void* p = nullptr;
+            if (posix_memalign(&p, std::max<size_t>(a, sizeof(void*)), need) != 0) return false;
+            ptr = static_cast<uint8_t*>(p);
+            cap = need;
+            return true;
+        }
+    };
+    static thread_local AlignedBounce bounce;
+    if (plan.aligned_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+    if (!bounce.ensure(static_cast<size_t>(plan.aligned_len), static_cast<size_t>(align))) return false;
+    if (!pread_full(fd, bounce.ptr, plan.aligned_len, plan.aligned_off)) return false;
+    std::memcpy(dst, bounce.ptr + plan.head_pad, static_cast<size_t>(n));
     return true;
 }
 }  // namespace
@@ -214,7 +249,7 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
         const uint64_t budget = io_budget_now();
         // PR #11 Wave 3 (opt-in, default OFF): STRATA_IO_PF_SORT_CONF=1 sorts candidates by
         // descending router confidence so highest-value experts always win the NVMe I/O budget first.
-        const bool sort_conf = []() { const char* v = std::getenv("STRATA_IO_PF_SORT_CONF"); return v && v[0] == '1'; }();
+        const bool sort_conf = []() { const char* v = std::getenv("STRATA_IO_PF_SORT_CONF"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
         int ord[64];
         const bool use_ord = sort_conf && conf != nullptr && n > 1 && n <= 64;
         if (use_ord) {
@@ -324,9 +359,12 @@ void FileExpertSource::io_stop() {
 }
 
 void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
+    const size_t max_q = ple_predictive_prefetch_enabled()
+                             ? static_cast<size_t>(ple_predictive_queue_depth(kPleDefaultQueueDepth, kPleMaxQueueDepth))
+                             : 512u;
     {
         std::lock_guard<std::mutex> lk(io_mu_);
-        if (io_q_.size() >= 512) {   // the predictions run ahead of the reads: the oldest are the stalest
+        while (io_q_.size() >= max_q) {   // the predictions run ahead of the reads: the oldest are the stalest
             io_q_.pop_front();
             io_pf_dropped_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -395,35 +433,24 @@ void FileExpertSource::io_worker() {
             const double r = (double) b / us;
             io_bw_ = io_bw_ <= 0.0 ? r : 0.9 * io_bw_ + 0.1 * r;
         };
-        if (io_fill_) {   // read what is not cached into a scratch buffer: the pages stay in the page cache for the kernels
+        if (io_fill_) {   // read what is not cached into a bounded L2-friendly aligned scratch buffer: pages stay in the page cache
 #if defined(__linux__)
             struct IoScratch {
+                static constexpr size_t kFillChunk = 512u << 10;   // 512 KiB: L2-friendly, eliminates multi-MiB per-thread bounce buffers
                 uint8_t* ptr = nullptr;
                 size_t cap = 0;
                 ~IoScratch() { std::free(ptr); }
                 bool ensure(size_t need) {
-                    if (need <= cap) return true;
+                    const size_t target = std::min(need, kFillChunk);
+                    if (target <= cap) return true;
                     std::free(ptr);
                     ptr = nullptr;
                     cap = 0;
-                    constexpr size_t kHuge = 2u << 20;
-                    const size_t align = need >= kHuge ? kHuge : 4096u;
-                    if (need > std::numeric_limits<size_t>::max() - (align - 1)) return false;
-                    const size_t sz = (need + align - 1) & ~(align - 1);
-                    size_t alloc_sz = sz;
-                    bool huge_ok = (align >= kHuge);
+                    const size_t alloc_sz = (target + 4095u) & ~size_t(4095u);
                     void* p = nullptr;
-                    if (posix_memalign(&p, align, sz) != 0) {
-                        p = nullptr;
-                        huge_ok = false;
-                        alloc_sz = (need + 4095u) & ~size_t(4095);
-                        if (posix_memalign(&p, 4096u, alloc_sz) != 0) return false;
-                    }
+                    if (posix_memalign(&p, 4096u, alloc_sz) != 0) return false;
                     ptr = static_cast<uint8_t*>(p);
                     cap = alloc_sz;
-#if defined(MADV_HUGEPAGE)
-                    if (huge_ok && alloc_sz >= kHuge) (void) madvise(ptr, alloc_sz, MADV_HUGEPAGE);
-#endif
                     return true;
                 }
             };
@@ -434,15 +461,25 @@ void FileExpertSource::io_worker() {
             uint64_t got = 0;
             for (int i = 0; i < ns; ++i) {
                 if (sp[i].fd < 0 || resident_sampled_n(sp[i].p, sp[i].n)) continue;
-                if (!scratch.ensure((size_t) std::max<uint64_t>(sp[i].n, stage_blob_))) continue;
+                if (!scratch.ensure((size_t) std::min<uint64_t>(sp[i].n, IoScratch::kFillChunk))) continue;
                 const auto t0 = std::chrono::steady_clock::now();
-                if (pread_full(sp[i].fd, scratch.ptr, sp[i].n, sp[i].off)) {
-                    io_pread_bytes_.fetch_add(sp[i].n, std::memory_order_relaxed);
+                uint64_t done = 0;
+                bool span_ok = true;
+                while (done < sp[i].n) {
+                    const uint64_t chunk = std::min<uint64_t>(sp[i].n - done, scratch.cap);
+                    if (!pread_full(sp[i].fd, scratch.ptr, chunk, sp[i].off + done)) {
+                        span_ok = false;
+                        break;
+                    }
+                    done += chunk;
+                }
+                if (span_ok && done > 0) {
+                    io_pread_bytes_.fetch_add(done, std::memory_order_relaxed);
                     io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                                            std::memory_order_relaxed);
                     io_pread_n_.fetch_add(1, std::memory_order_relaxed);
                     any = true;
-                    got += sp[i].n;
+                    got += done;
                 }
             }
             if (any) {

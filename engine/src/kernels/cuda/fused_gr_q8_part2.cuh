@@ -764,11 +764,7 @@ static int hc_q8_tc_mode() {
 #if defined(__HIPCC__)
     return 0;
 #else
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_Q8_TC");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return std::atoi(v);
-    }();
+    const int env = fgr_env_int("STRATA_HC_Q8_TC", -1);
     if (env == 0) return 0;
     static int ok[64] = {};
     int dev = 0;
@@ -805,11 +801,7 @@ static int hc_q8_bf16tc_mode() {
 #if defined(__HIPCC__)
     return 0;
 #else
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_Q8_BF16TC");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return std::atoi(v);
-    }();
+    const int env = fgr_env_int("STRATA_HC_Q8_BF16TC", -1);
     if (env == 0) return 0;
     if (!hc_q8_sm80_fast()) return 0;
     return env > 0 ? env : 1;   // fallback when STRATA_HC_Q8_TC=0
@@ -849,23 +841,13 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     }
     // On CUDA sm_80+, default to the exact-FP32-activation gr_down_q8_fast_kernel<T, 4, true> + gr_up_q8_fast_kernel
     // (transposed butterfly + prefetched Q8_0 weights; beats BF16 HC across T=1..8 with 0 KLD loss on force_check.py).
-    const char* ts_v = std::getenv("STRATA_TSUM");
-    const int ts_env = ts_v ? std::atoi(ts_v) : -1;
-    static const int pfs_env = [] { const char* v = std::getenv("STRATA_GR_Q8_PFS"); return v ? std::atoi(v) : -1; }();
-    static const int down_mode = [] {
-        const char* v = std::getenv("STRATA_GR_Q8_DOWN_MODE");
-        const int x = v ? std::atoi(v) : 0;
-        return (x == 1 || x == 2) ? x : 0;
-    }();
-    static const int up_cols = [] {
-        const char* v = std::getenv("STRATA_GR_Q8_UP_COLS");
-        const int x = v ? std::atoi(v) : 0;
-        return (x == 16 || x == 8 || x == 4 || x == 2) ? x : 0;
-    }();
-    static const int up_mode = [] {
-        const char* v = std::getenv("STRATA_GR_Q8_UP_MODE");
-        return (v && std::atoi(v) == 2) ? 2 : 1;
-    }();
+    const int ts_env = fgr_env_bool_tri("STRATA_TSUM");
+    const int pfs_env = fgr_env_bool_tri("STRATA_GR_Q8_PFS");
+    const int down_mode_raw = fgr_env_int("STRATA_GR_Q8_DOWN_MODE", 0);
+    const int down_mode = (down_mode_raw == 1 || down_mode_raw == 2) ? down_mode_raw : 0;
+    const int up_cols_raw = fgr_env_int("STRATA_GR_Q8_UP_COLS", 0);
+    const int up_cols = (up_cols_raw == 16 || up_cols_raw == 8 || up_cols_raw == 4 || up_cols_raw == 2) ? up_cols_raw : 0;
+    const int up_mode = (fgr_env_int("STRATA_GR_Q8_UP_MODE", 1) == 2) ? 2 : 1;
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
@@ -883,7 +865,8 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
-        static const int upg = [] { const char* v = std::getenv("STRATA_GR_Q32_G"); const int g = v ? std::atoi(v) : 1; return g == 2 || g == 4 || g == 8 ? g : 1; }();
+        const int upg_raw = fgr_env_int("STRATA_GR_Q32_G", 1);
+        const int upg = (upg_raw == 2 || upg_raw == 4 || upg_raw == 8) ? upg_raw : 1;
         if (upg == 2) gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 4) gr_up_q8_q32_kernel<T, 4><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 8) gr_up_q8_q32_kernel<T, 8><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);

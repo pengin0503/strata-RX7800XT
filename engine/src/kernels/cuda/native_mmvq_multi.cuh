@@ -20,15 +20,16 @@ struct Q5KTraits {
     static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
     __device__ static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
     struct W { int vl[2], vh[2]; uint16_t aux[2]; half2 dm; int bq8_offset; };
-    __device__ static W load(const Block* __restrict__ bq5, int iqs) {
+    template<bool NT = false>
+    __device__ static W load_nt(const Block* __restrict__ bq5, int iqs) {
         W r;
         r.bq8_offset = 2 * ((iqs / 2) / 4);
         const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
         const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * ((iqs / 2) % 4));
-        r.vl[0] = ql[0];
-        r.vl[1] = ql[4];
-        r.vh[0] = qh[0] >> r.bq8_offset;
-        r.vh[1] = qh[4] >> r.bq8_offset;
+        r.vl[0] = load_int_aligned_nt<NT>(ql);
+        r.vl[1] = load_int_aligned_nt<NT>(ql + 4);
+        r.vh[0] = load_int_aligned_nt<NT>(qh) >> r.bq8_offset;
+        r.vh[1] = load_int_aligned_nt<NT>(qh + 4) >> r.bq8_offset;
         const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
         const int j = r.bq8_offset / 2;
         const int jm = j & 1;
@@ -41,6 +42,7 @@ struct Q5KTraits {
         r.dm = bq5->dm;
         return r;
     }
+    __device__ static W load(const Block* __restrict__ bq5, int iqs) { return load_nt<false>(bq5, iqs); }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
         int u[4];
         float d8[2];
@@ -62,12 +64,13 @@ struct Q4KTraits {
     static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
     __device__ static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
     struct W { int v[2]; uint16_t aux[2]; half2 dm; int bq8_offset; };
-    __device__ static W load(const Block* __restrict__ bq4, int iqs) {
+    template<bool NT = false>
+    __device__ static W load_nt(const Block* __restrict__ bq4, int iqs) {
         W r;
         r.bq8_offset = 2 * ((iqs / 2) / 4);
         const int* ql = reinterpret_cast<const int*>(bq4->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
-        r.v[0] = ql[0];
-        r.v[1] = ql[4];
+        r.v[0] = load_int_aligned_nt<NT>(ql);
+        r.v[1] = load_int_aligned_nt<NT>(ql + 4);
         const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq4->scales);
         const int j = r.bq8_offset / 2;
         const int jm = j & 1;
@@ -80,6 +83,7 @@ struct Q4KTraits {
         r.dm = bq4->dm;
         return r;
     }
+    __device__ static W load(const Block* __restrict__ bq4, int iqs) { return load_nt<false>(bq4, iqs); }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
         int u[4];
         float d8[2];
@@ -159,19 +163,23 @@ struct Q6KTraits {
     [[maybe_unused]] static constexpr int TYPE = 14;   // ggml type
     static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
     __device__ static int kqs(int tid) { return tid % 32; }
-    struct W { int vl, vh, sc0, sc1; float d; int bq8_offset; };
-    __device__ static W load(const Block* __restrict__ w, int iqs) {
+    struct W { int vi0, vi1, sc0, sc1; float d; int bq8_offset; };
+    template<bool NT = false>
+    __device__ static W load_nt(const Block* __restrict__ w, int iqs) {
         W r;
         r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
         const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
         const int vh_shift = 2 * ((iqs % 16) / 8);
-        r.vl = load_int_b2(w->ql, iqs);
-        r.vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+        const int vl = load_int_b2_nt<NT>(w->ql, iqs);
+        const int vh = load_int_b2_nt<NT>(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+        r.vi0 = mmvq_sub32_bytes((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
+        r.vi1 = mmvq_sub32_bytes(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
         r.sc0 = w->scales[scale_offset];
         r.sc1 = w->scales[scale_offset + 4];
         r.d = w->d;
         return r;
     }
+    __device__ static W load(const Block* __restrict__ w, int iqs) { return load_nt<false>(w, iqs); }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int u[2];
         float d8[2];
@@ -180,7 +188,9 @@ struct Q6KTraits {
             u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + 2 * i].qs)[iqs % 8];
             d8[i] = __low2float(x[r.bq8_offset + 2 * i].ds);
         }
-        return q6_q8_dot_sc(r.vl, r.vh, u, r.sc0, r.sc1, r.d, d8);
+        const float sumf = d8[0] * (mmvq_dp4a(r.vi0, u[0], 0) * r.sc0) +
+                           d8[1] * (mmvq_dp4a(r.vi1, u[1], 0) * r.sc1);
+        return r.d * sumf;
     }
 };
 struct IQ4XSTraits {
@@ -293,13 +303,15 @@ struct SmallTraits<Q80Block, 8> {
     static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
     __device__ static int kqs(int tid) { return 2 * (tid % 4); }
     struct W { int v[2]; float d0; };
-    __device__ static W load(const Block* __restrict__ w, int iqs) {
+    template<bool NT = false>
+    __device__ static W load_nt(const Block* __restrict__ w, int iqs) {
         W r;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) r.v[i] = load_int_b2(w->qs, iqs + i);
+        for (int i = 0; i < 2; ++i) r.v[i] = load_int_b2_nt<NT>(w->qs, iqs + i);
         r.d0 = w->d;
         return r;
     }
+    __device__ static W load(const Block* __restrict__ w, int iqs) { return load_nt<false>(w, iqs); }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
@@ -341,12 +353,26 @@ struct SmallTraits<IQ4NLBlock, 4> {
 bool g_multi_exact = true;
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
 int g_b6_rows = -1;
-int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
+int b6_rows_mode() {
+    if (g_b6_rows >= 0) return g_b6_rows;
+    const char* v = std::getenv("STRATA_B6_MMVQ_ROWS");
+    if (!v || v[0] == '\0' || mmvq_env_disabled(v)) return 0;
+    return std::atoi(v);
+}
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
-    return on;
+    return mmvq_env_flag("STRATA_TSUM", false);
+}
+
+template<typename F, bool NT>
+__device__ __forceinline__ typename F::W mmvq_trait_load(const typename F::Block* __restrict__ w, int kqs) {
+    if constexpr (std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits> ||
+                  std::is_same_v<F, Q6KTraits> || std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        return F::template load_nt<NT>(w, kqs);
+    } else {
+        return F::load(w, kqs);
+    }
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -356,7 +382,7 @@ static bool s26_tsum_on() {
 #endif
 // The normal, S26 pair and multi-projection grids differ only in which
 // matrix and *local* block number they supply. Keep a single reduction body.
-template<typename F, int NCOLS, int NW, int ROWS, bool TS>
+template<typename F, int NCOLS, int NW, int ROWS, bool TS, bool NT = false>
 __device__ __forceinline__ void native_mmvq_multi_block(const typename F::Block* __restrict__ w,
         const Q81Block* x_, float* y_, int n_in, int n_out, int bxi) {
     const Q81Block* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
@@ -376,7 +402,7 @@ __device__ __forceinline__ void native_mmvq_multi_block(const typename F::Block*
         if (kbx < blocks_per_row) {
 #pragma unroll
             for (int i = 0; i < ROWS; ++i)
-                if (row0 + i < n_out) w0[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                if (row0 + i < n_out) w0[i] = mmvq_trait_load<F, NT>(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
         }
         pdl_trigger();
         pdl_wait();
@@ -399,7 +425,7 @@ __device__ __forceinline__ void native_mmvq_multi_block(const typename F::Block*
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                const typename F::W wv = F::load(w + block, kqs);
+                const typename F::W wv = mmvq_trait_load<F, NT>(w + block, kqs);
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j)
                     tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
@@ -474,7 +500,7 @@ __device__ __forceinline__ void native_mmvq_multi_block(const typename F::Block*
 }
 
 // S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2.
-template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
+template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false, bool NT = false>
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : STRATA_MULTI_HI_ROWS_MIN_BLOCKS))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
@@ -483,7 +509,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     if constexpr (PAIR) {
         if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = w2; y_ = y2; }
     }
-    native_mmvq_multi_block<F, NCOLS, NW, ROWS, TS>(w, x_, y_, n_in, n_out, bxi);
+    native_mmvq_multi_block<F, NCOLS, NW, ROWS, TS, NT>(w, x_, y_, n_in, n_out, bxi);
 }
 
 int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 4 = gfx1101, 0 = the rest; lock-free per-device cache
@@ -520,16 +546,11 @@ bool q8_0_rows1(int n_in, int n_out) {
         (void) n_in; (void) n_out;
         return false;
     } else {
-        static const int env = [] {
-            const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
-            return v == nullptr || v[0] == '\0' ? -1 : v[0] != '0';
-        }();
-        if (env == 0) return false;
+        if (const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2"); v != nullptr && v[0] != '\0' && mmvq_env_disabled(v)) {
+            return false;
+        }
         const int c = dev_class();
-        static const bool sm120_rows1 = [] {   // BW-6a: opt-in until the engine A/B is read
-            const char* v = std::getenv("STRATA_Q80_ROWS1");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        const bool sm120_rows1 = mmvq_env_flag("STRATA_Q80_ROWS1", false);
         return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048) || (c == 3 && sm120_rows1);
     }
 }
@@ -540,7 +561,7 @@ template<typename F> struct B6X { static constexpr bool ok = false; };
 template<> struct B6X<Q6KTraits> {
     static constexpr bool ok = true;
     struct X { int u[2]; float d8[2]; };
-    struct W { int vl, vh, sc[2]; float d; };
+    struct W { int vi[2], sc[2]; float d; };
     __device__ static X xload(const Q81Block* x, int iqs) {
         X r;
         const int off = 4 * (iqs / 16) + (iqs % 16) / 8;
@@ -554,22 +575,16 @@ template<> struct B6X<Q6KTraits> {
     __device__ static W wload(const Q6KBlock* __restrict__ w, int iqs) {
         const Q6KTraits::W t = Q6KTraits::load(w, iqs);
         W r;
-        r.vl = t.vl;
-        r.vh = t.vh;
+        r.vi[0] = t.vi0;
+        r.vi[1] = t.vi1;
         r.sc[0] = t.sc0;
         r.sc[1] = t.sc1;
         r.d = t.d;
         return r;
     }
     __device__ static float dot(const W& w, const X& x) {
-        float sumf = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
-            const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
-            const int vi = mmvq_sub32_bytes(vil | vih);
-            sumf += x.d8[i] * (mmvq_dp4a(vi, x.u[i], 0) * w.sc[i]);
-        }
+        const float sumf = x.d8[0] * (mmvq_dp4a(w.vi[0], x.u[0], 0) * w.sc[0]) +
+                           x.d8[1] * (mmvq_dp4a(w.vi[1], x.u[1], 0) * w.sc[1]);
         return w.d * sumf;
     }
 };
@@ -761,7 +776,7 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w, const Q81
 #endif
 }
 bool q8_v70_on() {
-    static const bool env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool env = mmvq_env_flag("STRATA_Q8_V70", false);
     if (!env) return false;
     static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -804,11 +819,7 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
 }
 #endif
 inline bool mmvq_force_rows1() {
-    static const bool rows1 = [] {
-        const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
-    return rows1;
+    return mmvq_env_flag("STRATA_NO_MMVQ_ROWS2", false);
 }
 
 template<typename F, int NCOLS>
@@ -829,15 +840,29 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const dim3 threads(WARP, WARPS);
     const typename F::Block* const no_w2 = nullptr;
     float* const no_y2 = nullptr;
+    constexpr bool kHasNt = std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits> ||
+                            std::is_same_v<F, Q6KTraits> || std::is_same_v<F, SmallTraits<Q80Block, 8>>;
+    const std::size_t weight_bytes = std::size_t(n_out) * std::size_t(n_in / F::DIV) * sizeof(typename F::Block);
+    const bool use_nt = kHasNt && dev_class() == 4 && mmvq_nt_weights_enabled(weight_bytes);
     if ((mmvq_force_rows1() || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
-        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
-        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        if (use_nt) {
+            if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false, true>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+            else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false, true>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        } else {
+            if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+            else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        }
         return;
     }
     constexpr int ROWS = 2;
     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
-    if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
-    else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+    if (use_nt) {
+        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false, true>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false, true>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+    } else {
+        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+    }
 }
 
 template<typename F>

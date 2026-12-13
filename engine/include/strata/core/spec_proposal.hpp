@@ -13,7 +13,20 @@ enum class RowKind { MuOffer, PointOffer, NullTail, PlainBonus };
 #endif
 // Preconditions: 0 <= t < T, 0 <= nq <= T. The proposal API permits nq == T
 // for a NULL tail, which has no candidate token even when T == 1.
-STRATA_PROPOSAL_HD constexpr RowKind rowkind(int t, int T, int nq) {
+STRATA_PROPOSAL_HD constexpr bool valid_proposal_bounds(int t, int T, int nq) noexcept {
+    return T > 0 && t >= 0 && t < T && nq >= 0 && nq <= T;
+}
+
+STRATA_PROPOSAL_HD constexpr bool is_proposal_error_token(int32_t tok) noexcept {
+    return tok == kProposalSamplerErrorToken;
+}
+
+STRATA_PROPOSAL_HD constexpr int clamp_proposal_depth(int k, int max_k) noexcept {
+    const int hi = max_k < 1 ? 1 : max_k;
+    return k < 1 ? 1 : (k > hi ? hi : k);
+}
+
+STRATA_PROPOSAL_HD constexpr RowKind rowkind(int t, int T, int nq) noexcept {
     return t == T - 1 ? (nq == T ? RowKind::NullTail : RowKind::PlainBonus)
                       : (t < nq ? RowKind::MuOffer : RowKind::PointOffer);
 }

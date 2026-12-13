@@ -143,16 +143,19 @@ inline float hsum_ps(__m256 v) {
 // products built for eight blocks at a time; the weight-independent correction is one FMA per eight blocks.
 // The sum order differs from the 256-bit kernel (last-bit differences); the verify window and plain decode both
 // use this kernel, so speculative decode still reproduces plain decode exactly.
-static const bool kZmm = std::getenv("STRATA_CPU_YMM") == nullptr;
+// Dynamic env check (no namespace-scope runtime constructor in AVX-512 TU; value-aware, never presence-only).
+inline bool use_zmm() noexcept {
+    const char* v = std::getenv("STRATA_CPU_YMM");
+    if (v == nullptr || v[0] == '\0') return true;
+    return !(v[0] == '1' && v[1] == '\0') && std::atoi(v) == 0;
+}
 
 // Opt-in Zen 5 prefetch & L2 tile blocking controls (all default OFF -> Delta-KLD = 0).
 inline bool zen5_nta_on() noexcept {
-    static const bool on = strata::kernels::zen5_nta_prefetch_enabled();
-    return on;
+    return strata::kernels::zen5_nta_prefetch_enabled();
 }
 inline bool zen5_l2_tile_on() noexcept {
-    static const bool on = strata::kernels::zen5_l2_tile_blocking_enabled();
-    return on;
+    return strata::kernels::zen5_l2_tile_blocking_enabled();
 }
 inline void zen5_prefetch_line(const void* p) noexcept {
     if (zen5_nta_on()) {
@@ -317,7 +320,7 @@ inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const A
 /// 64-weight block (two 8-lane horizontal sums: a store plus 16 scalar adds) cost far more than the dot
 /// products themselves - it made the kernel compute-bound at 21 GB/s instead of DRAM-bound at 32.
 inline float row_dot(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
-    if (kZmm) return row_dot_z(codes, scales, a, nblocks);
+    if (use_zmm()) return row_dot_z(codes, scales, a, nblocks);
     __m256 acc = _mm256_setzero_ps();
     // The -sum(xhat) term is a SCALAR: broadcasting it into all 8 lanes and letting hsum_ps add them would
     // apply it eight times per block.
@@ -364,7 +367,7 @@ inline float row_dot_oracle(const uint8_t* codes, const uint8_t* scales, const A
 template<int NT>
 inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
                           float* res) {
-    if (kZmm) { row_dot_multi_z<NT>(codes, scales, a, nblocks, res); return; }
+    if (use_zmm()) { row_dot_multi_z<NT>(codes, scales, a, nblocks, res); return; }
     __m256 acc[NT];
     float corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.f; }
@@ -790,7 +793,7 @@ void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool q
 }
 
 bool q2_rows_512_ok() {
-    return kZmm && cpu_vnni_ok();
+    return use_zmm() && cpu_vnni_ok();
 }
 
 }  // namespace strata::kernels::cpu

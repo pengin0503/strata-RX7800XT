@@ -278,7 +278,7 @@ bool query_swizzle_gfx906_device() {
 
 #if defined(__HIPCC__)
 // Lock-free per-device HIP capability bitmask: calls hipGetDeviceProperties at most once per device across all helpers.
-// bit 0: initialized, bit 1: gfx103x, bit 3: PHOTON-Hopfield Wave32 supported.
+// bit 0: initialized, bit 1: gfx103x, bit 2: RDNA3/4 (gfx11/gfx12) Wave32, bit 3: PHOTON-Hopfield Wave32 supported.
 static inline uint32_t qsa_hip_dev_caps() {
     static std::atomic<uint32_t> caps[64]{};
     int dev = -1;
@@ -295,6 +295,10 @@ static inline uint32_t qsa_hip_dev_caps() {
         }
         v = 1u;
         if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) v |= 2u;
+        if (prop.warpSize == 32 &&
+            (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)) {
+            v |= 4u;
+        }
 #if !defined(STRATA_HIP_GFX906)
         const photon_hip::QsaPhotonHipConfig probe = photon_hip::resolve_qsa_photon_hip_config(
             /*cli_flag=*/false,
@@ -349,7 +353,7 @@ bool pre75_attn() {
 #if defined(__HIPCC__)
 static inline bool rdna3_dpp_attn() {
     const char* e = std::getenv("STRATA_ATTN_RDNA3_DPP");
-    const bool yes = e != nullptr && e[0] == '1';
+    const bool yes = (e != nullptr && e[0] == '1' && e[1] == '\0') && ((qsa_hip_dev_caps() & 4u) != 0u);
     static std::atomic<bool> logged{false};
     if (yes && !logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "strata qsa attn: RDNA3 Wave32 DPP NC=4 kernel active (STRATA_ATTN_RDNA3_DPP=1, bitwise)\n");

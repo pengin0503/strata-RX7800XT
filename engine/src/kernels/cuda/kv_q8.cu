@@ -115,7 +115,14 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
 #endif
     __shared__ float warp_max[2];
     if ((t & 31) == 0) warp_max[t >> 5] = a;
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
+    __builtin_amdgcn_s_waitcnt(0xc07f);   // lgkmcnt(0): warp_max LDS write only (no VMEM barrier needed)
+    __builtin_amdgcn_s_barrier();
+#else
     __syncthreads();
+#endif
     const float amax = fmaxf(warp_max[0], warp_max[1]);
     uint16_t sbits;
     int8_t code = 0;
@@ -140,24 +147,26 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
         }
         code = (int8_t) q;
     }
+    const bool ps4 = (page_size == 4);
+    const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
+    const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
+    const long long host_row = (pos_blk * kv_heads + h) * page_size + pos_off;
     // A cold write rounds once for BOTH the host and live slot. No change on cache eviction.
     if (host.cold.active()) {
-        const uint64_t row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        code = kv_cold_store(is_v ? host.v_q : host.k_q, host.cold, row * head_dim + g * KV_Q8_GROUP + t, code);
+        code = kv_cold_store(is_v ? host.v_q : host.k_q, host.cold, (uint64_t) host_row * head_dim + g * KV_Q8_GROUP + t, code);
     }
     // KV streaming: mirror to the VRAM page only if the block is resident
-    const long long page = (long long) __ldg(table + (pos / page_size));
+    const long long page = (long long) __ldg(table + pos_blk);
     if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        const long long row = (page * kv_heads + h) * page_size + pos_off;
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = code;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
     int8_t* hq = is_v ? host.v_q : host.k_q;
     uint16_t* hs = is_v ? host.v_scale : host.k_scale;
     if (hq != nullptr && hs != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        if (!host.cold.active()) hq[row * head_dim + g * KV_Q8_GROUP + t] = code;
-        if (t == 0) hs[row * groups + g] = sbits;
+        if (!host.cold.active()) hq[host_row * head_dim + g * KV_Q8_GROUP + t] = code;
+        if (t == 0) hs[host_row * groups + g] = sbits;
     }
 }
 
@@ -180,15 +189,16 @@ kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v
     const int rem = (int) (i % (kv_heads * (long long) per));
     const int h = rem / per, q4 = rem - h * per;
     const long long dst = (id * kv_heads + h) * (long long) per + q4;
+    const bool ps4 = (page_size == 4);
     const int cell = __ldg(ids + id);
-    const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
+    const long long page = (cell >= 0) ? (long long) __ldg(table + (ps4 ? (cell >> 2) : (cell / page_size))) : -1LL;
     if (page < 0) {
         const ushort4 zero4 = {0u, 0u, 0u, 0u};
         reinterpret_cast<ushort4*>(k_scratch)[dst] = zero4;
         reinterpret_cast<ushort4*>(v_scratch)[dst] = zero4;
         return;
     }
-    const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    const long long row = (page * kv_heads + h) * page_size + (ps4 ? (cell & 3) : (cell % page_size));
     const int d = q4 * 4;
     const int groups = head_dim / KV_Q8_GROUP;
     const float ks = sanitize_finite(f32_from_f16(kv_load_u16<NT_STREAM>(k_scale + row * groups + d / KV_Q8_GROUP)));
@@ -255,15 +265,16 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
     const int rem = (int) (i % (kv_heads * (long long) per));
     const int h = rem / per, q8 = rem - h * per;
     const long long dst = (id * kv_heads + h) * (long long) per + q8;
+    const bool ps4 = (page_size == 4);
     const int cell = __ldg(ids + id);
-    const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
+    const long long page = (cell >= 0) ? (long long) __ldg(table + (ps4 ? (cell >> 2) : (cell / page_size))) : -1LL;
     if (page < 0) {
         const uint4 zero4 = {0u, 0u, 0u, 0u};
         reinterpret_cast<uint4*>(k_scratch)[dst] = zero4;
         reinterpret_cast<uint4*>(v_scratch)[dst] = zero4;
         return;
     }
-    const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    const long long row = (page * kv_heads + h) * page_size + (ps4 ? (cell & 3) : (cell % page_size));
     const int d = q8 * 8;                    // 8 divides KV_Q8_GROUP, so all 8 values share the group's scale
     const int groups = head_dim / KV_Q8_GROUP;
     const float ks = sanitize_finite(f32_from_f16(kv_load_u16<NT_STREAM>(k_scale + row * groups + d / KV_Q8_GROUP)));

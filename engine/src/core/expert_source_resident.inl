@@ -1,6 +1,32 @@
 const uint8_t* FileExpertSource::resident_blob(size_t index) const {
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host;
-    return detail::cache_complement_blob_or_fallback(index, complement_offsets_, complement_host_, nullptr);
+    if (complement_host_ == nullptr || index >= complement_offsets_.size()) return nullptr;
+    const uint64_t off = complement_offsets_[index];
+    if (off == kNoComplement) return nullptr;
+    const uint8_t* ptr = complement_host_ + static_cast<size_t>(off);
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 3);
+#endif
+    return ptr;
+}
+
+PinnedRamComplementView FileExpertSource::fast_complement_lookup() const noexcept {
+    PinnedRamComplementView view{};
+    if (!complement_ready_ || exchange_storage_.active() || complement_host_ == nullptr ||
+        complement_offsets_.empty() || layer_blob_bytes_.empty() || n_layers_ <= 0 || n_expert_ <= 0) {
+        return view;
+    }
+    view.host_base = complement_host_;
+    view.device_base = complement_pinned_ ? complement_device_ : nullptr;
+    view.offsets = complement_offsets_.data();
+    view.offset_count = complement_offsets_.size();
+    view.layer_blob_bytes = layer_blob_bytes_.data();
+    view.complement_bytes = complement_bytes_;
+    view.pin_limit = complement_pin_limit_;
+    view.n_layers = n_layers_;
+    view.n_expert = n_expert_;
+    view.partial_pin = complement_partial_;
+    return view;
 }
 
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {

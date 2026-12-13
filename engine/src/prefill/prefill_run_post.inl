@@ -1,5 +1,5 @@
 // engine/src/prefill/prefill_run_post.inl - Post-chunk synchronization, two-pass stats, timing/KVA summary, and GDN state hash.
-    if (static const bool dbg_nan_on = env_cfg::dbg_nan(); dbg_nan_on) {   // debug: the state the prompt leaves for the token path
+    if (dbg_nan) {   // debug: the state the prompt leaves for the token path
         cudaStreamSynchronize(m.cs);
         auto bad = [&](const float* d, int64_t n) {
             std::vector<float> h((size_t) n);
@@ -61,7 +61,7 @@
     }
 #endif
     {
-        static const bool f16_range = env_cfg::f16_range();
+        const bool f16_range = env_cfg::f16_range();
         float xm = 0.0f, wy[2] = {0.0f, 0.0f}; unsigned long long xo = 0, wyo[2] = {0, 0};
         if (f16_range && f16_range_read(xm, xo, true) && gemm_f16_range_read(wy, wyo, true))
             std::fprintf(stderr, "strata f16 range: %lld tokens: activation images max |x| %.1f (%llu beyond 65504 or NaN), "
@@ -132,7 +132,7 @@
                          kva_why_not != nullptr ? kva_why_not : "not applicable", (long long) n, (long long) kva.min_prompt,
                          (long long) kva_suffix, (long long) kva_split);
     }
-    if (static const bool state_hash_gdn = std::getenv("STRATA_STATE_HASH_GDN") != nullptr; state_hash_gdn) {   // debug: the GDN states as the prompt path leaves them
+    if (env_cfg::state_hash_gdn()) {   // debug: the GDN states as the prompt path leaves them
         cudaStreamSynchronize(m.cs);
         std::vector<uint8_t> b((size_t) gdn_floats * 4);
         std::string line;

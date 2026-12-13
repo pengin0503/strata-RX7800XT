@@ -406,9 +406,25 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
 #endif
 }
 
+static inline bool gr_env_flag_enabled(const char* name, bool default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return false;
+    if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return true;
+    return std::atoi(v) != 0;
+}
+
 static inline bool no_multi_gr() {
-    const char* v = std::getenv("STRATA_NO_MULTI_GR");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    return gr_env_flag_enabled("STRATA_NO_MULTI_GR", false);
 }
 
 void gr_read_multi(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,

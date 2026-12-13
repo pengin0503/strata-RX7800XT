@@ -171,17 +171,50 @@ bool FileExpertSource::pin_cache_complement(
         const uint64_t comp_cap = budget_bytes - stage_lend_reserve;
         uint64_t at = 0;
         int64_t held = 0;
-        if (rank != nullptr)
-            for (const auto& pr : *rank) {
-                if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
-                const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
-                if (offsets[i] == kNoComplement || ranked[i] != kNoComplement) continue;   // on a GPU, or twice
-                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
-                if (b > comp_cap - at) continue;
-                ranked[i] = at;
-                at += b;
-                ++held;
+        int64_t total_complement_experts = 0;
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            if (offsets[i] != kNoComplement) ++total_complement_experts;
+        }
+        auto place_ranked_pair = [&](int32_t layer, int32_t expert) -> bool {
+            if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+            const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+            if (offsets[i] == kNoComplement || ranked[i] != kNoComplement) return false;
+            const uint64_t b = layer_blob_bytes_[(size_t) layer];
+            const uint64_t aligned_at = align_up_cacheline_64(at);
+            if (aligned_at < at || aligned_at > comp_cap || b > comp_cap - aligned_at) return false;
+            ranked[i] = aligned_at;
+            at = aligned_at + b;
+            ++held;
+            return true;
+        };
+        if (rank != nullptr) {
+            if (learned_expert_placement_from_env()) {
+                // Latency-weighted utility (hit_prob * miss_latency_us / expert_bytes) with per-layer residency floor
+                // so high-miss-cost layers do not starve under 15360 MiB partial residency.
+                std::vector<ExpertPlacementCandidate> candidates;
+                candidates.reserve(rank->size());
+                const double inv_n = rank->empty() ? 1.0 : (1.0 / static_cast<double>(rank->size()));
+                for (size_t r_idx = 0; r_idx < rank->size(); ++r_idx) {
+                    const auto& pr = (*rank)[r_idx];
+                    if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
+                    const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                    if (offsets[i] == kNoComplement) continue;
+                    const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                    const double hit_prob = std::max(inv_n, 1.0 - static_cast<double>(r_idx) * inv_n);
+                    const double miss_latency_us = std::max(1.0, static_cast<double>(b) / 24000.0);
+                    candidates.push_back(ExpertPlacementCandidate{pr.first, pr.second, hit_prob, miss_latency_us, b});
+                }
+                const auto ordered = plan_learned_expert_placement(candidates, n_layers_, /*per_layer_floor=*/1, comp_cap);
+                for (const auto& pr : ordered) (void) place_ranked_pair(pr.first, pr.second);
+            } else {
+                for (const auto& pr : *rank) (void) place_ranked_pair(pr.first, pr.second);
             }
+        }
+        if (strict_zero_ssd_from_env() && held < total_complement_experts) {
+            err = "FileExpertSource: STRATA_STRICT_ZERO_SSD=1 forbids partial RAM complement spilling " +
+                  std::to_string(total_complement_experts - held) + " experts to SSD";
+            return false;
+        }
         if (what_fits && held == 0 && stage_lend_reserve == 0) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy
             err = "FileExpertSource: available memory cannot hold any expert of the complement";
             return false;
@@ -208,10 +241,11 @@ bool FileExpertSource::pin_cache_complement(
                 const auto& pr = primary_gpu_pairs[i];
                 const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
                 const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
-                if (b > budget_bytes - at) break;   // a contiguous tail of the region: a short prompt lends only the last few
+                const uint64_t aligned_at = align_up_cacheline_64(at);
+                if (aligned_at < at || aligned_at > budget_bytes || b > budget_bytes - aligned_at) break;   // a contiguous tail of the region: a short prompt lends only the last few
                 if (ranked[idx] != kNoComplement) continue;
-                ranked[idx] = at;
-                at += b;
+                ranked[idx] = aligned_at;
+                at = aligned_at + b;
                 ++budget_lent;
             }
             std::fprintf(stderr, "FileExpertSource: the prompt path's lend region: %lld of its %lld slots keep their experts "
@@ -502,7 +536,16 @@ bool FileExpertSource::pin_cache_complement(
                 }
 #endif
             } else {
+#if !defined(_WIN32)
+                void* aligned64 = nullptr;
+                if (posix_memalign(&aligned64, kZen5CacheLineBytes, (size_t) bytes) == 0 && aligned64 != nullptr) {
+                    arena = aligned64;
+                } else {
+                    arena = std::malloc((size_t) bytes);
+                }
+#else
                 arena = std::malloc((size_t) bytes);
+#endif
             }
             if (arena == nullptr) {
                 const int allocation_errno = errno;

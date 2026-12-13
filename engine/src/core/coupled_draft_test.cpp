@@ -7,10 +7,12 @@
 //   2. the MTP cell of each draft predicts exactly the position that draft occupies in the next window;
 //   3. the penalty window each draft sees in the device ring (the staged base, then the chain's earlier drafts) is
 //      token for token the history row `penalty_rows` gives the verify row that checks it;
-//   4. the penalty window length matches the target's (serve caps the history at 4,096).
+//   4. the penalty window length matches the target's (serve caps the history at 4,096);
+//   5. dynamic env parsing (never cached, never presence-only) and integer/nullptr bounds guards.
 #include "strata/core/coupled_draft.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -23,6 +25,14 @@ void check(bool ok, const char* what, long long a = 0, long long b = 0) {
     ++g_checks;
     if (!ok) {
         if (++g_fail <= 20) std::printf("  FAIL %s (%lld vs %lld)\n", what, a, b);
+    }
+}
+
+void set_env_var(const char* name, const char* value) {
+    if (value == nullptr) {
+        ::unsetenv(name);
+    } else {
+        ::setenv(name, value, 1);
     }
 }
 
@@ -109,6 +119,57 @@ int main() {
         check(coupled_hist_len(pln, kCoupledHistCap) == target, "penalty window length = the target's",
               coupled_hist_len(pln, kCoupledHistCap), target);
     }
+
+    // ---- 5: dynamic env parsing (never cached, never presence-only) & bounds guards
+    reset_coupled_draft_override();
+    set_env_var("STRATA_SPEC_COUPLED", nullptr);
+    set_env_var("STRATA_SPEC_PROB", nullptr);
+    set_env_var("STRATA_SPEC_GUMBEL", nullptr);
+    set_env_var("STRATA_SWIFT_DYN_SPEC_DEPTH", nullptr);
+    check(!coupled_draft_env(), "env unset -> coupled off");
+    check(!spec_prob_env(), "env unset -> spec_prob off");
+    check(!coupled_gumbel_env(), "env unset -> gumbel off");
+    check(!swift_dyn_spec_depth_env(), "env unset -> swift dyn spec off");
+
+    set_env_var("STRATA_SPEC_COUPLED", "false");
+    set_env_var("STRATA_SPEC_PROB", "off");
+    set_env_var("STRATA_SPEC_GUMBEL", "no");
+    set_env_var("STRATA_SWIFT_DYN_SPEC_DEPTH", "0");
+    check(!coupled_draft_env(), "false/off/no/0 -> coupled off (not presence-only)");
+    check(!spec_prob_env(), "off -> spec_prob off");
+    check(!coupled_gumbel_env(), "no -> gumbel off");
+    check(!swift_dyn_spec_depth_env(), "0 -> swift dyn spec off");
+
+    set_env_var("STRATA_SPEC_COUPLED", "1");
+    check(coupled_draft_env(), "STRATA_SPEC_COUPLED=1 -> coupled on");
+    set_env_var("STRATA_SPEC_COUPLED", "0");
+    check(!coupled_draft_env(), "STRATA_SPEC_COUPLED=0 -> coupled off dynamically");
+    set_env_var("STRATA_SPEC_PROB", "true");
+    check(spec_prob_env() && coupled_draft_env(), "STRATA_SPEC_PROB=true -> coupled & prob on");
+    set_env_var("STRATA_SPEC_GUMBEL", "on");
+    check(coupled_gumbel_env(), "STRATA_SPEC_GUMBEL=on -> gumbel on");
+    set_env_var("STRATA_SWIFT_DYN_SPEC_DEPTH", "1");
+    check(swift_dyn_spec_depth_env(), "STRATA_SWIFT_DYN_SPEC_DEPTH=1 -> on");
+
+    set_env_var("STRATA_SPEC_COUPLED", nullptr);
+    set_env_var("STRATA_SPEC_PROB", nullptr);
+    set_env_var("STRATA_SPEC_GUMBEL", nullptr);
+    set_env_var("STRATA_SWIFT_DYN_SPEC_DEPTH", nullptr);
+
+    // Bounds & nullptr guards
+    check(coupled_draft_counter(-5) == 0ull, "negative cell clamps counter to 0");
+    check(coupled_draft_counter(-1) == 0ull, "cell -1 maps to counter 0");
+    check(coupled_hist_len(64, 0) == 0, "cap=0 -> hist_len 0");
+    check(coupled_hist_len(64, -10) == 0, "negative cap -> hist_len 0");
+    check(coupled_hist_valid(64, 0, 8, 6), "valid ring slice");
+    check(!coupled_hist_valid(64, 6, 8, 6), "j == max_drafts invalid");
+    check(!coupled_hist_valid(64, 0, 65, 6), "h > cap invalid");
+    check(!coupled_hist_valid(0, 0, 0, 6), "cap == 0 invalid");
+    coupled_hist_base(nullptr, 0, 42, 4, nullptr);  // must be a safe no-op
+    std::vector<int32_t> tiny_out(4, 0);
+    coupled_hist_base(nullptr, -5, 42, 4, tiny_out.data());
+    check(tiny_out[3] == 42, "null/negative tail safely pads next token");
+
     std::printf("  %lld checks, %d failed\n", (long long) g_checks, g_fail);
     std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

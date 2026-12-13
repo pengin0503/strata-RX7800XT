@@ -173,6 +173,14 @@ __device__ __forceinline__ typename WmmaTraits<ElemT>::vec_t load_frag_row(
     return frag;
 }
 
+template <typename ElemT>
+__device__ __forceinline__ typename WmmaTraits<ElemT>::vec_t load_lds_vec16(const ElemT* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
+    const uint4 ab[2] = {a, b};
+    return __builtin_bit_cast(typename WmmaTraits<ElemT>::vec_t, ab);
+}
+
 __device__ __forceinline__ void store_wmma_tile(
     const v8fp32& acc, float* __restrict__ Y, int m_base, int n_base,
     int64_t T, int64_t N, int64_t ldy, float beta, int lane_lo, int lane_hi) {
@@ -185,6 +193,41 @@ __device__ __forceinline__ void store_wmma_tile(
             float* dst = Y + (int64_t) out_m * ldy + out_n;
             *dst = (beta == 0.0f) ? acc[i] : (beta * (*dst) + acc[i]);
         }
+    }
+}
+
+// Coalesced 4-tile (16x64) epilogue: hoists bounds and beta==0 checks for interior tiles
+// so all 4 contiguous 64-byte half-wave stores share one row-pointer calculation per i.
+__device__ __forceinline__ void store_wmma_tile_x4(
+    const v8fp32 (&acc)[4], float* __restrict__ Y, int m_base, int n_base,
+    int64_t T, int64_t N, int64_t ldy, float beta, int lane_lo, int lane_hi) {
+    if (m_base + 15 < T && n_base + 63 < N) {
+        const int64_t stride2 = 2 * ldy;
+        float* row_ptr = Y + (int64_t) (m_base + lane_hi) * ldy + (n_base + lane_lo);
+        if (beta == 0.0f) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                row_ptr[0]  = acc[0][i];
+                row_ptr[16] = acc[1][i];
+                row_ptr[32] = acc[2][i];
+                row_ptr[48] = acc[3][i];
+                row_ptr += stride2;
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                row_ptr[0]  = fmaf(beta, row_ptr[0],  acc[0][i]);
+                row_ptr[16] = fmaf(beta, row_ptr[16], acc[1][i]);
+                row_ptr[32] = fmaf(beta, row_ptr[32], acc[2][i]);
+                row_ptr[48] = fmaf(beta, row_ptr[48], acc[3][i]);
+                row_ptr += stride2;
+            }
+        }
+        return;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        store_wmma_tile(acc[j], Y, m_base, n_base + j * 16, T, N, ldy, beta, lane_lo, lane_hi);
     }
 }
 
@@ -278,8 +321,7 @@ __global__ void __launch_bounds__(128, 4) gemm_wmma_64x64_4w(
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            vec_t b_frag;
-            __builtin_memcpy(&b_frag, &b_lds[cur_buf][j * 16 + lane_lo][0], sizeof(vec_t));
+            const vec_t b_frag = load_lds_vec16<ElemT>(&b_lds[cur_buf][j * 16 + lane_lo][0]);
             c_acc[j] = WmmaTraits<ElemT>::mma(a_frag, b_frag, c_acc[j]);
         }
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
@@ -291,10 +333,7 @@ __global__ void __launch_bounds__(128, 4) gemm_wmma_64x64_4w(
     }
 
     const int m_tile_wave = m_tile + wave_id * 16;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        store_wmma_tile(c_acc[j], Y, m_tile_wave, n_tile + j * 16, T, N, ldy, beta, lane_lo, lane_hi);
-    }
+    store_wmma_tile_x4(c_acc, Y, m_tile_wave, n_tile, T, N, ldy, beta, lane_lo, lane_hi);
 }
 
 // ===========================================================================
@@ -369,14 +408,15 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_v2_64x128x32(
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
-            vec_t a_frag;
-            __builtin_memcpy(&a_frag, &a_lds[cur_buf][m_lds][ks], sizeof(vec_t));
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                vec_t b_frag;
-                __builtin_memcpy(&b_frag, &b_lds[cur_buf][n_lds + j * 16][ks], sizeof(vec_t));
-                c_acc[j] = WmmaTraits<ElemT>::mma(a_frag, b_frag, c_acc[j]);
-            }
+            const vec_t a_frag = load_lds_vec16<ElemT>(&a_lds[cur_buf][m_lds][ks]);
+            const vec_t b0 = load_lds_vec16<ElemT>(&b_lds[cur_buf][n_lds + 0][ks]);
+            const vec_t b1 = load_lds_vec16<ElemT>(&b_lds[cur_buf][n_lds + 16][ks]);
+            c_acc[0] = WmmaTraits<ElemT>::mma(a_frag, b0, c_acc[0]);
+            const vec_t b2 = load_lds_vec16<ElemT>(&b_lds[cur_buf][n_lds + 32][ks]);
+            c_acc[1] = WmmaTraits<ElemT>::mma(a_frag, b1, c_acc[1]);
+            const vec_t b3 = load_lds_vec16<ElemT>(&b_lds[cur_buf][n_lds + 48][ks]);
+            c_acc[2] = WmmaTraits<ElemT>::mma(a_frag, b2, c_acc[2]);
+            c_acc[3] = WmmaTraits<ElemT>::mma(a_frag, b3, c_acc[3]);
         }
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
         if (more) {
@@ -387,10 +427,7 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_v2_64x128x32(
 
     const int m_tile_wave = m_tile + wm * 16;
     const int n_tile_wave = n_tile + wn * 64;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        store_wmma_tile(c_acc[j], Y, m_tile_wave, n_tile_wave + j * 16, T, N, ldy, beta, lane_lo, lane_hi);
-    }
+    store_wmma_tile_x4(c_acc, Y, m_tile_wave, n_tile_wave, T, N, ldy, beta, lane_lo, lane_hi);
 }
 
 // ===========================================================================
@@ -475,14 +512,15 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_rdna3_sb_64x128x64(
         STRATA_RDNA3_WMMA_SETPRIO(1);
         #pragma unroll
         for (int ks = 0; ks < 64; ks += 16) {
-            vec_t a_frag;
-            __builtin_memcpy(&a_frag, &a_lds[m_lds][ks], sizeof(vec_t));
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                vec_t b_frag;
-                __builtin_memcpy(&b_frag, &b_lds[n_lds + j * 16][ks], sizeof(vec_t));
-                c_acc[j] = WmmaTraits<ElemT>::mma(a_frag, b_frag, c_acc[j]);
-            }
+            const vec_t a_frag = load_lds_vec16<ElemT>(&a_lds[m_lds][ks]);
+            const vec_t b0 = load_lds_vec16<ElemT>(&b_lds[n_lds + 0][ks]);
+            const vec_t b1 = load_lds_vec16<ElemT>(&b_lds[n_lds + 16][ks]);
+            c_acc[0] = WmmaTraits<ElemT>::mma(a_frag, b0, c_acc[0]);
+            const vec_t b2 = load_lds_vec16<ElemT>(&b_lds[n_lds + 32][ks]);
+            c_acc[1] = WmmaTraits<ElemT>::mma(a_frag, b1, c_acc[1]);
+            const vec_t b3 = load_lds_vec16<ElemT>(&b_lds[n_lds + 48][ks]);
+            c_acc[2] = WmmaTraits<ElemT>::mma(a_frag, b2, c_acc[2]);
+            c_acc[3] = WmmaTraits<ElemT>::mma(a_frag, b3, c_acc[3]);
         }
         STRATA_RDNA3_WMMA_SETPRIO(0);
 
@@ -495,16 +533,17 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_rdna3_sb_64x128x64(
 
     const int m_tile_wave = m_tile + wm * 16;
     const int n_tile_wave = n_tile + wn * 64;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        store_wmma_tile(c_acc[j], Y, m_tile_wave, n_tile_wave + j * 16, T, N, ldy, beta, lane_lo, lane_hi);
-    }
+    store_wmma_tile_x4(c_acc, Y, m_tile_wave, n_tile_wave, T, N, ldy, beta, lane_lo, lane_hi);
 }
 
 // Opt-in (default OFF, ΔKLD=0.0 when unset) RDNA3 GroupSize=8 tile swizzling + s_setprio(1/0) + single-buffered LDS.
-static inline bool rdna3_wmma_swizzle_enabled() {
+static inline int rdna3_wmma_swizzle_mode() {
     const char* v = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
-    return v != nullptr && std::atoi(v) > 0;
+    return v != nullptr ? std::atoi(v) : 0;
+}
+
+static inline bool rdna3_wmma_swizzle_enabled() {
+    return rdna3_wmma_swizzle_mode() > 0;
 }
 
 static inline int wmma_gemm_v2_mode() {
@@ -683,7 +722,8 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     const char* bk64_env = std::getenv("STRATA_PF_BK64");
     const bool bk64 = !bk64_env || bk64_env[0] != '0';
-    const bool setprio = rdna3_wmma_swizzle_enabled();
+    // pfg kernels run at 1 WG/CU and already use GM=8 tile swizzling; reserve s_setprio for mode >= 2.
+    const bool setprio = rdna3_wmma_swizzle_mode() >= 2;
     if (N >= 1024 && bk64 && K % 64 == 0) {
         const int64_t grid64 = mt * ((N + 255) / 256);
         if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;

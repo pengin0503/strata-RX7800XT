@@ -35,6 +35,11 @@ inline bool shadowkv_quest_enabled() noexcept {
   return sota_common::env_flag_enabled(kShadowKvQuestEnvVar);
 }
 
+inline bool shadowkv_dynamic_demotion_enabled() noexcept {
+  return !sota_common::runtime_invariants_violated() &&
+         sota_common::env_flag_enabled("STRATA_KV_DYNAMIC_DEMOTION");
+}
+
 // Incremental per-page Key min/max bounding-box index for exact QUEST upper-bound scoring.
 class QuestPageIndex {
  public:
@@ -50,11 +55,16 @@ class QuestPageIndex {
 
   void reserve_pages(uint32_t expected_pages) {
     if (head_dim_ == 0 || expected_pages == 0) return;
+    // Cap speculative pre-reservation at 1M pages / 256 MiB per index vector to prevent OOM/ASan abort.
+    constexpr std::size_t kMaxReservePages = 1u << 20;
+    constexpr std::size_t kMaxReserveBytes = 256u * 1024u * 1024u;
     const std::size_t pages_sz = static_cast<std::size_t>(expected_pages);
     const std::size_t dim_sz = static_cast<std::size_t>(head_dim_);
+    if (pages_sz > kMaxReservePages) return;
     const std::size_t max_elems = std::min(k_min_.max_size(), k_max_.max_size());
     if (pages_sz > max_elems / dim_sz || pages_sz > page_token_counts_.max_size()) return;
     const std::size_t elems = pages_sz * dim_sz;
+    if (elems > kMaxReserveBytes / sizeof(float)) return;
     k_min_.reserve(elems);
     k_max_.reserve(elems);
     page_token_counts_.reserve(pages_sz);
@@ -391,5 +401,92 @@ class ShadowKvSparseSelector {
 
   ShadowKvSelectorConfig cfg_;
 };
+
+
+struct ShadowKvHotColdTransition {
+  std::vector<uint32_t> promote_to_hot;
+  std::vector<uint32_t> demote_to_cold;
+  std::vector<uint32_t> pinned_needle_pages;
+  uint32_t hot_count_after = 0;
+  uint32_t cold_count_after = 0;
+  bool zero_leak_verified = true;
+};
+
+/// Attention-score-driven dynamic hot/cold promotion & demotion planner using QUEST upper-bound
+/// scores, protecting sink, recent local-window, and high-score needle pages from demotion.
+inline ShadowKvHotColdTransition plan_shadowkv_hot_cold_transitions(
+    const ShadowKvSparseSelector& selector,
+    const QuestPageIndex& index,
+    const float* query,
+    std::size_t dim,
+    const std::vector<uint8_t>& current_hot_mask,
+    uint32_t hot_page_budget,
+    float needle_score_threshold = 4.0f) {
+  ShadowKvHotColdTransition out;
+  const uint32_t total_pages = index.num_pages();
+  if (total_pages == 0 || current_hot_mask.size() != total_pages) {
+    out.zero_leak_verified = (total_pages == 0);
+    return out;
+  }
+
+  const auto& cfg = selector.config();
+  const uint32_t budget = std::min(hot_page_budget, total_pages);
+  const uint32_t sink_end = std::min(cfg.sink_pages, total_pages);
+  const uint32_t recent_begin = (cfg.recent_pages >= total_pages) ? 0u : (total_pages - cfg.recent_pages);
+
+  std::vector<float> scores;
+  const bool scored = index.score_all_pages(query, dim, scores);
+
+  std::vector<uint8_t> target_hot(total_pages, 0);
+  uint32_t hot_used = 0;
+
+  // 1. Pin sink pages.
+  for (uint32_t p = 0; p < sink_end && hot_used < budget; ++p) {
+    target_hot[p] = 1;
+    ++hot_used;
+  }
+  // 2. Pin recent local-window pages.
+  for (uint32_t p = total_pages; p > recent_begin && hot_used < budget; --p) {
+    const uint32_t pid = p - 1;
+    if (!target_hot[pid]) {
+      target_hot[pid] = 1;
+      ++hot_used;
+    }
+  }
+  // 3. Pin high-score needle pages and rank remaining pages by QUEST score.
+  if (scored && hot_used < budget) {
+    struct Cand { float score; uint32_t pid; bool is_needle; };
+    std::vector<Cand> cands;
+    cands.reserve(total_pages - hot_used);
+    for (uint32_t p = 0; p < total_pages; ++p) {
+      if (target_hot[p]) continue;
+      const bool needle = std::isfinite(needle_score_threshold) && scores[p] >= needle_score_threshold;
+      cands.push_back(Cand{scores[p], p, needle});
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) noexcept {
+      if (a.is_needle != b.is_needle) return a.is_needle > b.is_needle;
+      if (a.score != b.score) return a.score > b.score;
+      return a.pid < b.pid;
+    });
+    for (const auto& c : cands) {
+      if (hot_used >= budget) break;
+      target_hot[c.pid] = 1;
+      ++hot_used;
+      if (c.is_needle) out.pinned_needle_pages.push_back(c.pid);
+    }
+  }
+
+  for (uint32_t p = 0; p < total_pages; ++p) {
+    const bool was_hot = (current_hot_mask[p] != 0);
+    const bool now_hot = (target_hot[p] != 0);
+    if (!was_hot && now_hot) out.promote_to_hot.push_back(p);
+    if (was_hot && !now_hot) out.demote_to_cold.push_back(p);
+    if (now_hot) ++out.hot_count_after;
+    else ++out.cold_count_after;
+  }
+  out.zero_leak_verified = (out.hot_count_after + out.cold_count_after == total_pages) &&
+                           (out.hot_count_after <= budget);
+  return out;
+}
 
 }  // namespace strata::core

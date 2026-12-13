@@ -313,22 +313,53 @@ struct alignas(64) NativeExpertCfg {
     int x4_mode = 0;
 #endif
 
+    static bool env_disabled(const char* name) noexcept {
+        const char* v = std::getenv(name);
+        if (v == nullptr || v[0] == '\0') return false;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        return std::atoi(v) != 0;
+    }
+
+    struct CpuIsaFacts {
+        bool cpu_vnni;
+        bool cpu_avx512;
+        bool cpu_avx2;
+        bool cpu_avx1;
+        bool flav_avx2;
+        bool flav_avx512;
+        bool gather_fast;
+        CpuIsaFacts()
+            : cpu_vnni(cpu_vnni_ok()),
+              cpu_avx512(cpu_avx512_ok()),
+              cpu_avx2(cpu_avx2_ok()),
+              cpu_avx1(!cpu_avx2 && cpu_avx1_ok()),
+              flav_avx2(flavour_avx2()),
+              flav_avx512(flavour_avx512()),
+              gather_fast(cpu_gather_fast()) {}
+    };
+
+    static const CpuIsaFacts& cpu_isa() {
+        static const CpuIsaFacts isa;
+        return isa;
+    }
+
     NativeExpertCfg() {
-        cpu_vnni = cpu_vnni_ok();
-        cpu_avx512 = cpu_avx512_ok();
-        cpu_avx2 = cpu_avx2_ok();
-        cpu_avx1 = !cpu_avx2 && cpu_avx1_ok();
-        flav_avx2 = flavour_avx2();
-        flav_avx512 = flavour_avx512();
-        avx512 = cpu_vnni && std::getenv("STRATA_NO_IQ512") == nullptr;
-        avx2 = cpu_avx2 && std::getenv("STRATA_NO_IQ256") == nullptr;
-        avx1 = cpu_avx1 && std::getenv("STRATA_NO_IQ128") == nullptr;
+        const CpuIsaFacts& isa = cpu_isa();
+        cpu_vnni = isa.cpu_vnni;
+        cpu_avx512 = isa.cpu_avx512;
+        cpu_avx2 = isa.cpu_avx2;
+        cpu_avx1 = isa.cpu_avx1;
+        flav_avx2 = isa.flav_avx2;
+        flav_avx512 = isa.flav_avx512;
+        avx512 = cpu_vnni && !env_disabled("STRATA_NO_IQ512");
+        avx2 = cpu_avx2 && !env_disabled("STRATA_NO_IQ256");
+        avx1 = cpu_avx1 && !env_disabled("STRATA_NO_IQ128");
         if (const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1")) {
             exact_one = v[0] == '1' && v[1] == '\0' && flav_avx2 && !flav_avx512;
         }
         iq3xxs_tier1_fast = env_int("STRATA_IQ3XXS_TIER1_FAST", 0) != 0;
-        x512_one = avx512 && std::getenv("STRATA_NO_IQ512X1") == nullptr;
-        iq4xs512 = avx512 && std::getenv("STRATA_NO_IQ4XS512") == nullptr;
+        x512_one = avx512 && !env_disabled("STRATA_NO_IQ512X1");
+        iq4xs512 = avx512 && !env_disabled("STRATA_NO_IQ4XS512");
         iq4xs512_min = env_int("STRATA_IQ4XS512_MIN", 1);
         fused_max = env_int("STRATA_IQ512_FUSED_MAX", 0);
         if (fused_max >= 2) {
@@ -344,19 +375,19 @@ struct alignas(64) NativeExpertCfg {
             }
         }
         kq256 = cpu_avx2 && env_int("STRATA_KQ256", 0) != 0;
-        kq512 = cpu_avx512 && std::getenv("STRATA_NO_KQ512") == nullptr;
+        kq512 = cpu_avx512 && !env_disabled("STRATA_NO_KQ512");
         kq512_min = env_int("STRATA_KQ512_MIN", 8);
-        q50_512 = cpu_vnni && std::getenv("STRATA_NO_Q50_512") == nullptr;
+        q50_512 = cpu_vnni && !env_disabled("STRATA_NO_Q50_512");
         q50_min = env_int("STRATA_Q50_512_MIN", 2);
-        iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
-        nvfp4_512 = cpu_avx512 && std::getenv("STRATA_NO_NVFP4_512") == nullptr;
-        nvfp4_256 = cpu_avx2 && std::getenv("STRATA_NO_NVFP4_256") == nullptr;
-        q8k_avx2 = cpu_avx2 && std::getenv("STRATA_NO_Q8K_AVX2") == nullptr;
-        q8k_avx1 = cpu_avx1 && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr;
+        iq4nl_mt = !env_disabled("STRATA_NO_IQ4NL");
+        nvfp4_512 = cpu_avx512 && !env_disabled("STRATA_NO_NVFP4_512");
+        nvfp4_256 = cpu_avx2 && !env_disabled("STRATA_NO_NVFP4_256");
+        q8k_avx2 = cpu_avx2 && !env_disabled("STRATA_NO_Q8K_AVX2");
+        q8k_avx1 = cpu_avx1 && !env_disabled("STRATA_NO_Q8K_AVX1");
         const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
-        iq_mt_min = mt_env ? std::atoi(mt_env) : 2;
-        iq3s_mt1 = mt_env == nullptr && std::getenv("STRATA_IQ3S_MT1") != nullptr && avx2 && !cpu_avx512 &&
-                   iq256_gather_setting() != 0 && cpu_gather_fast();
+        iq_mt_min = (mt_env != nullptr && mt_env[0] != '\0') ? std::atoi(mt_env) : 2;
+        iq3s_mt1 = (mt_env == nullptr || mt_env[0] == '\0') && env_int("STRATA_IQ3S_MT1", 0) != 0 &&
+                   avx2 && !cpu_avx512 && iq256_gather_setting() != 0 && isa.gather_fast;
         if (const char* e = std::getenv("STRATA_ROW_PF"); e != nullptr && e[0] != '\0') {
             row_pf_bytes = std::atoi(e);
         } else {
@@ -370,9 +401,9 @@ struct alignas(64) NativeExpertCfg {
     }
 };
 
-const NativeExpertCfg& native_cfg() {
-    static const NativeExpertCfg cfg;
-    return cfg;
+// Dynamic evaluation of STRATA_* env knobs (hardware CPUID facts remain cached in CpuIsaFacts).
+NativeExpertCfg native_cfg() {
+    return NativeExpertCfg{};
 }
 
 }  // namespace

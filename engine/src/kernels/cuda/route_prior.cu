@@ -85,8 +85,14 @@ __device__ __forceinline__ void warp_argmax_with_prob(float& best, int& be, floa
     warp_argmax_step<1>(best, be, bp);
 }
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#define STRATA_ROUTE_PRIOR_LB __launch_bounds__(kRoutePriorThreads, 8)
+#else
+#define STRATA_ROUTE_PRIOR_LB __launch_bounds__(kRoutePriorThreads)
+#endif
+
 // One Wave32 per token; 512 experts = 16 values per lane (as the native router).
-__global__ void __launch_bounds__(kRoutePriorThreads)
+__global__ void STRATA_ROUTE_PRIOR_LB
 route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res, float lambda,
               int32_t* __restrict__ ids, float* __restrict__ weights) {
     const float* lg = logits + (size_t) blockIdx.x * kRoutePriorExperts;
@@ -130,7 +136,13 @@ route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res,
         // A fully degenerate token row (every s NaN or -inf: garbage logits) leaves be at the sentinel on every
         // lane: be >> 5 would index far past s[16], and writing the sentinel into ids kills the request on the
         // host's range check.
-        if (be < kRoutePriorExperts && (be & 31) == lane) s[be >> 5] = -INFINITY;
+        if (be < kRoutePriorExperts && (be & 31) == lane) {
+            const int win_idx = be >> 5;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                if (i == win_idx) s[i] = -INFINITY;
+            }
+        }
         if (lane == rank) { sel_id = be; sel_p = bp; }
         sel_sum += bp;  // identical on every lane
         sel_n += (be < kRoutePriorExperts);
@@ -148,7 +160,7 @@ route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res,
 
 void route_prior_top10(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
                        int n_tok, void* stream) {
-    if (n_tok <= 0) return;
+    if (n_tok <= 0 || !logits || !res_layer || !ids || !weights || !std::isfinite(lambda)) return;
     route_prior_k<<<n_tok, kRoutePriorThreads, 0, (cudaStream_t) stream>>>(logits, res_layer, lambda, ids, weights);
 }
 

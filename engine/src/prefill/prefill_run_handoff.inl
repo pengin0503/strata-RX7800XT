@@ -1,16 +1,19 @@
 // engine/src/prefill/prefill_run_handoff.inl - Chunk epilogue: PLE release, issuer join, pipeline handoff, and diagnostics for Prefill::run_impl.
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
-        if (ple_on && ple_copy_stream_generic_on() && m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
-            cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
-            err = std::string("prefill: the PLE rows' release event failed: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+        // Defensive fallback: normally ple_raw_free was already recorded right after run_ple_block at layer 1.
+        if (ple_used_side_generic && m.ple_copy != nullptr && m.ple_raw_free != nullptr) {
+            if (cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+                err = std::string("prefill: the PLE rows' release event failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            ple_used_side_generic = false;
         }
         if (issuer.joinable()) {
             issuer.join();
             stats_.ms_experts_host += iss_ms;
             stats_.experts_streamed += iss_streamed;
             stats_.experts_dma += iss_dma;
-            if (static const bool trace_on = env_cfg::trace(); rs_on && trace_on) {
+            if (rs_on && env_cfg::trace()) {
                 std::fprintf(stderr, "strata trace: routed stream: chunk from token %lld (%lld tokens): %lld of %zu ring entries "
                                      "copied, %zu dropped (no token routes to them), depth %d\n", (long long) p0, (long long) T,
                              (long long) iss_streamed, seq.size(), rs_dropped, rs_depth);
@@ -121,7 +124,7 @@
             c = I8Count{};
         }
         dump_final_residuals_64(m.R, T, p0, c0, cs);
-        if (static const char* const dump = env_cfg::prefill_dump_r_all_path(); dump != nullptr) {
+        if (const char* const dump = env_cfg::prefill_dump_r_all_path(); dump != nullptr) {
             // S25 (draft-layer distillation data, opt-in): every position's final multi-stream residual as BF16
             // (round-to-nearest-even), rows in position order, appended across chunks and requests: [n][hc*n_embd]
             cudaStreamSynchronize(m.cs);

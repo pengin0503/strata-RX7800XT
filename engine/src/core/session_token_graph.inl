@@ -1,6 +1,163 @@
 // engine/src/core/session_token_graph.inl - split-stage replay profiling and whole-token graph runner
 // Included inside `namespace strata::core` by session.cpp.
 
+namespace {
+
+inline bool token_graph_ascii_iequals(const char* a, const char* b) noexcept {
+    if (a == nullptr || b == nullptr) return false;
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = static_cast<unsigned char>(*a++);
+        unsigned char cb = static_cast<unsigned char>(*b++);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+// Dynamic std::getenv guard for STRATA_HIP_GRAPH (never static-const cached,
+// never presence-only: 0/false/off/no disables cleanly with non-graph fallback).
+inline bool token_graph_hip_blocked(std::string& err) {
+#if (defined(_WIN32) && defined(STRATA_USE_HIP)) || (defined(_WIN32) && defined(__HIP_PLATFORM_AMD__))
+    err = "session_token_graph: HIP graphs disabled on Windows 11 ROCm 10 (STRATA_HIP_GRAPH=0)";
+    return true;
+#elif defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    const char* raw = std::getenv("STRATA_HIP_GRAPH");
+    if (raw != nullptr && raw[0] != '\0') {
+        if (token_graph_ascii_iequals(raw, "0") ||
+            token_graph_ascii_iequals(raw, "false") ||
+            token_graph_ascii_iequals(raw, "off") ||
+            token_graph_ascii_iequals(raw, "no")) {
+            err = "session_token_graph: HIP graphs disabled by STRATA_HIP_GRAPH; falling back to eager";
+            return true;
+        }
+    }
+    return false;
+#else
+    (void) err;
+    return false;
+#endif
+}
+
+inline uint64_t token_graph_mix64(uint64_t h, uint64_t v) noexcept {
+    v += 0x9e3779b97f4a7c15ULL;
+    v = (v ^ (v >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+    v = (v ^ (v >> 27u)) * 0x94d049bb133111ebULL;
+    v ^= (v >> 31u);
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+    return h;
+}
+
+// Fingerprint all device/host state pointers baked into a captured TokenGraph
+// so KV-grow reallocations, state arena moves, or doorbell/residency changes
+// trigger clean invalidation & non-graph fallback instead of stale replay.
+inline uint64_t token_graph_state_signature(const SessionState& s, const float* y_miss_host) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(y_miss_host));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.gdn_state));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.qsa_states));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.qsa_state_arena));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.qsa_buf_arena));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.moe_arena));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.block_arena));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.block.R));
+    h = token_graph_mix64(h, static_cast<uint64_t>(s.k));
+    h = token_graph_mix64(h, static_cast<uint64_t>(s.qsa_alloc));
+    if (s.db != nullptr) {
+        h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.db->d_flag));
+        h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.db->d_seq));
+    }
+    return h;
+}
+
+struct TokenGraphMetaEntry {
+    const TokenGraph* tg = nullptr;
+    uint64_t state_sig = 0u;
+    const void* parts_dev = nullptr;
+    const void* hits_res = nullptr;
+    const void* hits_cache = nullptr;
+};
+
+struct TokenGraphMetaStore {
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    std::vector<TokenGraphMetaEntry> entries;
+
+    void acquire() noexcept {
+        while (lock.test_and_set(std::memory_order_acquire)) {
+            STRATA_SPIN_PAUSE();
+        }
+    }
+    void release() noexcept {
+        lock.clear(std::memory_order_release);
+    }
+
+    void record(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) {
+        acquire();
+        const void* hr = hits ? static_cast<const void*>(hits->d_res) : nullptr;
+        const void* hc = hits ? static_cast<const void*>(hits->cache_base) : nullptr;
+        for (auto& e : entries) {
+            if (e.tg == tg) {
+                e.state_sig = sig;
+                e.parts_dev = parts_dev;
+                e.hits_res = hr;
+                e.hits_cache = hc;
+                release();
+                return;
+            }
+        }
+        entries.push_back(TokenGraphMetaEntry{tg, sig, parts_dev, hr, hc});
+        release();
+    }
+
+    bool matches_capture(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) {
+        acquire();
+        const void* hr = hits ? static_cast<const void*>(hits->d_res) : nullptr;
+        const void* hc = hits ? static_cast<const void*>(hits->cache_base) : nullptr;
+        for (const auto& e : entries) {
+            if (e.tg == tg) {
+                const bool ok = (e.state_sig == sig && e.parts_dev == parts_dev &&
+                                 e.hits_res == hr && e.hits_cache == hc);
+                release();
+                return ok;
+            }
+        }
+        release();
+        return false;
+    }
+
+    bool matches_runtime(const TokenGraph* tg, uint64_t sig) {
+        acquire();
+        for (const auto& e : entries) {
+            if (e.tg == tg) {
+                const bool ok = (e.state_sig == sig);
+                release();
+                return ok;
+            }
+        }
+        release();
+        return true;  // Legacy caller that populated TokenGraph externally
+    }
+
+    void erase(const TokenGraph* tg) {
+        acquire();
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].tg == tg) {
+                entries[i] = entries.back();
+                entries.pop_back();
+                break;
+            }
+        }
+        release();
+    }
+};
+
+inline TokenGraphMetaStore& token_graph_meta_store() {
+    static TokenGraphMetaStore store;
+    return store;
+}
+
+}  // namespace
+
 bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                      SessionGraphs& gr, void* stream, std::vector<double>& mixer_per_layer,
                                      double& ms_ffn, double& ms_post, std::string& err) {
@@ -189,11 +346,21 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, SessionState& s, float* parts_dev,
                            const float* y_miss_host, size_t parts_bytes, TokenGraph& tg, std::string& err,
                            const TokenHits* hits) {
+    if (token_graph_hip_blocked(err)) return false;
     if (hits != nullptr && !hits->on()) { err = "session_capture_token: incomplete hit configuration"; return false; }
-    if (tg.captured) return true;
     if (s.db == nullptr || s.db->d_flag == nullptr || s.db->d_seq == nullptr) {
         err = "session_capture_token: the doorbell has no flag";
         return false;
+    }
+    const uint64_t cur_sig = token_graph_state_signature(s, y_miss_host);
+    if (tg.captured) {
+        // Reuse existing captured graph only if all baked-in state/residency/parts pointers match;
+        // otherwise safely invalidate and recapture so stale pointers are never replayed.
+        if (tg.n_layers == g.n_layers && tg.y_src == y_miss_host && tg.parts_bytes == parts_bytes &&
+            token_graph_meta_store().matches_capture(&tg, cur_sig, parts_dev, hits)) {
+            return true;
+        }
+        token_graph_free(tg);
     }
     // This graph records every layer, not a pipeline stage. session_init
     // allocates by global ordinal, but only the owned states are initialized.
@@ -270,15 +437,23 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     tg.n_layers = g.n_layers;
     tg.y_src = y_miss_host;
     tg.parts_bytes = parts_bytes;
+    token_graph_meta_store().record(&tg, cur_sig, parts_dev, hits);
     return true;
 }
 
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
-    if (!tg.captured) { err = "session_run_token: not captured"; return false; }
+    if (token_graph_hip_blocked(err)) return false;
+    if (!tg.captured || tg.exec == nullptr) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     if (s.db == nullptr || s.db->h_seq == nullptr || s.db->h_flag == nullptr) {
         err = "session_run_token: the doorbell is not initialized";
+        return false;
+    }
+    const uint64_t cur_sig = token_graph_state_signature(s, y_miss_host);
+    if (!token_graph_meta_store().matches_runtime(&tg, cur_sig)) {
+        token_graph_free(tg);
+        err = "session_run_token: state/KV pointer signature changed; invalidated graph for recapture or eager fallback";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -346,7 +521,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
 }
 
 void token_graph_free(TokenGraph& tg) {
+    token_graph_meta_store().erase(&tg);
     if (tg.exec) cudaGraphExecDestroy(tg.exec);
     tg = TokenGraph{};
 }
-

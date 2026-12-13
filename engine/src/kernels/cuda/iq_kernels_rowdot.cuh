@@ -385,8 +385,19 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
-                sa[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                sb[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                const block_q8_1* xk = x + off[c] + kbx * (F::qk / 32);
+                if constexpr (kHasApplyU<TY>) {
+                    const block_q8_1& xb = xk[iqs / 2];
+                    int u[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u[j] = get_int_b4(xb.qs, j);
+                    const float d8 = __low2float(xb.ds);
+                    sa[c] += S::apply_u(wa, u, d8);
+                    sb[c] += S::apply_u(wb, u, d8);
+                } else {
+                    sa[c] += S::apply(wa, xk, iqs);
+                    sb[c] += S::apply(wb, xk, iqs);
+                }
             }
     }
     float a16[NC], b16[NC];
@@ -399,8 +410,19 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
-                a16[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                b16[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                const block_q8_1* xk = x + off[c] + kbx * (F::qk / 32);
+                if constexpr (kHasApplyU<TY>) {
+                    const block_q8_1& xb = xk[iqs / 2];
+                    int u[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u[j] = get_int_b4(xb.qs, j);
+                    const float d8 = __low2float(xb.ds);
+                    a16[c] += S::apply_u(wa, u, d8);
+                    b16[c] += S::apply_u(wb, u, d8);
+                } else {
+                    a16[c] += S::apply(wa, xk, iqs);
+                    b16[c] += S::apply(wb, xk, iqs);
+                }
             }
     }
 #pragma unroll
@@ -452,7 +474,8 @@ __device__ __forceinline__ void row_dot_64_sub16(const uint8_t* row, const block
 }
 
 // Dual-row 16-lane sub-warp row dot for K = nb * ipb == 64 (gate + up pair, bit-exact with row_dot_64_sub16).
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
+         bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ void row_dot2_64_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                   int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                   const uint32_t* __restrict__ s_grid = nullptr) {
@@ -463,13 +486,24 @@ __device__ __forceinline__ void row_dot2_64_sub16(const uint8_t* ra, const uint8
 #pragma unroll
     for (int k = t; k < 64; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+        const typename S::W wa = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(rb, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
-                sa[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                sb[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                const block_q8_1* xk = x + off[c] + kbx * (F::qk / 32);
+                if constexpr (kHasApplyU<TY>) {
+                    const block_q8_1& xb = xk[iqs / 2];
+                    int u[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u[j] = get_int_b4(xb.qs, j);
+                    const float d8 = __low2float(xb.ds);
+                    sa[c] += S::apply_u(wa, u, d8);
+                    sb[c] += S::apply_u(wb, u, d8);
+                } else {
+                    sa[c] += S::apply(wa, xk, iqs);
+                    sb[c] += S::apply(wb, xk, iqs);
+                }
             }
     }
     float a16[NC], b16[NC];
@@ -478,13 +512,24 @@ __device__ __forceinline__ void row_dot2_64_sub16(const uint8_t* ra, const uint8
 #pragma unroll
     for (int k = t + 16; k < 64; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+        const typename S::W wa = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(rb, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
-                a16[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                b16[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                const block_q8_1* xk = x + off[c] + kbx * (F::qk / 32);
+                if constexpr (kHasApplyU<TY>) {
+                    const block_q8_1& xb = xk[iqs / 2];
+                    int u[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u[j] = get_int_b4(xb.qs, j);
+                    const float d8 = __low2float(xb.ds);
+                    a16[c] += S::apply_u(wa, u, d8);
+                    b16[c] += S::apply_u(wb, u, d8);
+                } else {
+                    a16[c] += S::apply(wa, xk, iqs);
+                    b16[c] += S::apply(wb, xk, iqs);
+                }
             }
     }
 #pragma unroll
@@ -500,7 +545,8 @@ __device__ __forceinline__ void row_dot2_64_sub16(const uint8_t* ra, const uint8
 
 // Bit-exact 8-lane sub-warp row dot for K = nb * ipb == 16 (Qwen4 down n_ff 512): lane t (0..7) computes items
 // t and t + 8, merges with __fadd_rn (matching warp_sum's o = 8 step where lanes 16..31 are 0.0f), then 3 shuffles.
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
+         bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ void row_dot_16_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
                                                 int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
@@ -509,7 +555,7 @@ __device__ __forceinline__ void row_dot_16_sub8(const uint8_t* row, const block_
     {
         const int k = t;
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             s0[c] = (EXACT_N || c < n) ? __fadd_rn(0.0f, S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs)) : 0.0f;
@@ -517,7 +563,7 @@ __device__ __forceinline__ void row_dot_16_sub8(const uint8_t* row, const block_
     {
         const int k = t + 8;
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             s8[c] = (EXACT_N || c < n) ? __fadd_rn(0.0f, S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs)) : 0.0f;
@@ -531,7 +577,6 @@ __device__ __forceinline__ void row_dot_16_sub8(const uint8_t* row, const block_
     }
 }
 
-#if !STRATA_IQ3_SWAR_NEG
 // The sign-mask tables that follow the codebook words in a staged IQ3_XXS / IQ3_S table (see stage_iq_grid): the byte
 // masks of every 7-bit sign field (IQ3_XXS, 2 x 128 words at +256) and of a sign byte's bits 0-3 and 4-7 (IQ3_S, 2 x 256
 // words at +512).  Split<18>::load<true> and Split<21>::load<true> read them, so every kernel that stages these two
@@ -561,7 +606,6 @@ __device__ __forceinline__ void stage_iq3s_masks(uint32_t* s_buf, int tid, int n
         s_buf[768 + u] = mh;
     }
 }
-#endif
 
 __device__ __forceinline__ void stage_u32_vec128(uint32_t* __restrict__ dst, const void* __restrict__ src,
                                                  int n_u32, int tid, int nthreads) {

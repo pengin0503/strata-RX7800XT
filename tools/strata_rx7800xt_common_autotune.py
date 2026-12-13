@@ -37,7 +37,24 @@ CTX_MAX = 1048576
 FORBIDDEN_UNSET_ENV_VARS = (
     "GPU_MAX_HW_QUEUES",
     "HSA_OVERRIDE_GFX_VERSION",
+    "STRATA_DRIVE_TEMP",
 )
+
+SWIFT_DISPLAY_CAP_MIB = 15360
+SWIFT_HEADLESS_CAP_MIB = 15872
+SWIFT_VALID_CAP_MIBS = (SWIFT_DISPLAY_CAP_MIB, SWIFT_HEADLESS_CAP_MIB)
+SWIFT_MALL_SAFE_CAP_MIB = 52
+SWIFT_KLD_MAX = 0.006
+SWIFT_NEEDLE_REQUIRED = 3
+
+# Presence-only flags checked via `getenv(...) != nullptr` in C++:
+# MUST be omitted/unset when disabled, NEVER set to "0".
+PRESENCE_ONLY_ENV_VARS = frozenset({
+    "STRATA_RDNA_KQ_ALL",
+    "STRATA_KV_MAIN_OFF",
+    "STRATA_MOE_DECOUPLED_K1",
+    "STRATA_MOE_DECOUPLED_K2",
+})
 
 # Bytes per (token * kv_head) at head_dim=256 (scales linearly with head_dim / 256)
 KV_BYTES_PER_TOK_HEAD_D256: Dict[str, float] = {
@@ -79,10 +96,19 @@ class OsProfile:
 OS_PROFILES: Dict[str, OsProfile] = {
     "linux_rocm102": OsProfile(
         key="linux_rocm102",
-        name="Linux ROCm 10.2.0 (gfx1101)",
+        name="Linux ROCm 10.2.0 Headless (gfx1101, 15872 MiB)",
         shell="bash",
         vram_cap_gib=15.50,
         partial_pin_gib=14.75,
+        ram_cap_gib=27.50,
+        hip_graph="1",
+    ),
+    "linux_rocm102_display": OsProfile(
+        key="linux_rocm102_display",
+        name="Linux ROCm 10.2.0 Display (gfx1101, 15360 MiB)",
+        shell="bash",
+        vram_cap_gib=15.00,
+        partial_pin_gib=14.25,
         ram_cap_gib=27.50,
         hip_graph="1",
     ),
@@ -278,6 +304,30 @@ MODEL_PROFILES: Dict[str, ModelProfile] = {
         scratch_gib=0.60,
         dspark_gib=0.45,
     ),
+    "swift-q4lite-qwen4-heretic": ModelProfile(
+        key="swift-q4lite-qwen4-heretic",
+        family="swift_q4lite",
+        name="Swift Qwen4 Heretic IQ3_XXS + PLE-Q8_0 direct + MTP-rt-Q4 (95k JA/Code vocab)",
+        is_moe=True,
+        n_layers=40,
+        default_quant="IQ3_XXS",
+        quant_weights_gib={
+            "IQ3_XXS": 14.47,
+        },
+        default_kv="k8v4",
+        global_kv_layers=10,
+        global_kv_heads=2,
+        global_head_dim=256,
+        global_k_eq_v=False,
+        gdn_layers=30,
+        qsa_layers=10,
+        qsa_budget_tokens=2048,
+        non_expert_core_gib=2.85,
+        gdn_state_gib=0.065,
+        ple_ram_gib=4.00,
+        ple_quant="Q8_0",
+        scratch_gib=0.45,
+    ),
 }
 
 
@@ -450,6 +500,8 @@ def build_env_map(
         "STRATA_V8_MULTIMODEL": "1",
         "STRATA_PHOTON_SEMIGROUP_KV": "1" if photon_kv else "0",
         "STRATA_PHOTON_KV_LEVELS": "3" if photon_kv else "0",
+        "STRATA_HC_Q8": "0",
+        "STRATA_KV_FP8": "0",
     }
 
     if spec.family == "qwen4":
@@ -477,10 +529,32 @@ def build_env_map(
             "STRATA_MINICPM5_OCTAVE_KV": "1",
             "STRATA_MINICPM5_QUANT": quant,
         })
+    elif spec.family == "swift_q4lite":
+        env.update({
+            "STRATA_NATIVE_ROUTER_256": "1",
+            "STRATA_L2_PF": "2",
+            "STRATA_L2_PF_MIB": str(SWIFT_MALL_SAFE_CAP_MIB),
+            "STRATA_SWIFT_MALL_COLD": "1",
+            "STRATA_MTP_Q4_PACKED": "1",
+            "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": os_prof.hip_graph,
+            "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
+            "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
+            "STRATA_SWIFT_TREE_SPEC": "0",
+            "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
+            "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
+            "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
+            "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "1",
+            "STRATA_SWIFT_KV_ROTATED_Q4": "0",
+            "STRATA_KV_HOT_RECENT": "8192",
+            "STRATA_KV_HOT_SINK": "16",
+        })
 
-    # Enforce hard unset invariant
+    # Enforce hard unset invariant and zero "=0" pollution on presence-only flags
     for forbidden in FORBIDDEN_UNSET_ENV_VARS:
         env.pop(forbidden, None)
+    for po_flag in PRESENCE_ONLY_ENV_VARS:
+        if env.get(po_flag) in (None, "", "0", "false", "off"):
+            env.pop(po_flag, None)
 
     return env
 
@@ -502,6 +576,24 @@ def verify_plan_invariants(plan: Dict[str, object]) -> None:
         raise InvariantViolationError("SwapUsed must be strictly 0.0 GiB!")
     if "IQ2" in str(plan["quant"]).upper():
         raise InvariantViolationError("IQ2 quantization is strictly forbidden!")
+    if env.get("STRATA_HC_Q8", "0") != "0":
+        raise InvariantViolationError("STRATA_HC_Q8 must be '0'")
+    if env.get("STRATA_KV_FP8", "0") != "0":
+        raise InvariantViolationError("STRATA_KV_FP8 must be '0'")
+    if "STRATA_L2_PF_MIB" in env:
+        try:
+            mall_val = int(str(env["STRATA_L2_PF_MIB"]))
+        except ValueError as exc:
+            raise InvariantViolationError(f"Invalid STRATA_L2_PF_MIB={env['STRATA_L2_PF_MIB']!r}") from exc
+        if mall_val < 0 or mall_val > SWIFT_MALL_SAFE_CAP_MIB:
+            raise InvariantViolationError(
+                f"STRATA_L2_PF_MIB={mall_val} exceeds safe MALL cap {SWIFT_MALL_SAFE_CAP_MIB} MiB"
+            )
+    for po_flag in PRESENCE_ONLY_ENV_VARS:
+        if po_flag in env and str(env[po_flag]).strip().lower() in ("", "0", "false", "off"):
+            raise InvariantViolationError(
+                f"Presence-only flag {po_flag} must be omitted/unset when disabled, not {env[po_flag]!r}"
+            )
     if not bool(plan["zero_ssd_ok"]):
         raise InvariantViolationError(
             f"0-SSD budget exceeded: VRAM={plan['vram_used_gib']}/{plan['vram_cap_gib']} GiB, "
@@ -613,6 +705,296 @@ def format_export_env(plan: Dict[str, object]) -> str:
             lines.append(f"$env:{k} = '{safe_v}'")
     return "\n".join(lines)
 
+
+
+def _is_truthy_env(val: object) -> bool:
+    if val is None:
+        return False
+    return str(val).strip().lower() not in ("", "0", "false", "off")
+
+
+def sanitize_swift_env(env: Dict[str, object]) -> Dict[str, str]:
+    """Return a clean string env dict with forbidden vars stripped and zero '=0' presence-only pollution."""
+    cleaned: Dict[str, str] = {}
+    for k in sorted(env.keys()):
+        v = env[k]
+        if k in FORBIDDEN_UNSET_ENV_VARS or v is None:
+            continue
+        sv = str(v).strip()
+        if k in PRESENCE_ONLY_ENV_VARS:
+            if sv.lower() in ("", "0", "false", "off"):
+                continue
+            cleaned[k] = "1"
+            continue
+        cleaned[k] = sv
+    cleaned["STRATA_HC_Q8"] = "0"
+    cleaned["STRATA_KV_FP8"] = "0"
+    return cleaned
+
+
+def validate_swift_round6_gate(
+    env: Dict[str, object],
+    metrics: Dict[str, object],
+    *,
+    cap_mib: int = SWIFT_DISPLAY_CAP_MIB,
+) -> List[str]:
+    """Enforce Round-5/Round-6 Swift Q4Lite hard quality & memory acceptance gates."""
+    violations: List[str] = []
+    if isinstance(cap_mib, bool) or cap_mib not in SWIFT_VALID_CAP_MIBS:
+        violations.append(f"invalid_vram_cap_mib={cap_mib!r} (expected {SWIFT_VALID_CAP_MIBS})")
+
+    for forbidden in FORBIDDEN_UNSET_ENV_VARS:
+        val = env.get(forbidden)
+        if val is not None and str(val).strip() != "":
+            violations.append(f"forbidden_env_set:{forbidden}={val!r}")
+
+    if _is_truthy_env(env.get("STRATA_HC_Q8", "0")) or str(env.get("STRATA_HC_Q8", "0")).strip() != "0":
+        violations.append(f"STRATA_HC_Q8={env.get('STRATA_HC_Q8')!r} must be '0'")
+    if _is_truthy_env(env.get("STRATA_KV_FP8", "0")) or str(env.get("STRATA_KV_FP8", "0")).strip() != "0":
+        violations.append(f"STRATA_KV_FP8={env.get('STRATA_KV_FP8')!r} must be '0'")
+
+    if "STRATA_HIP_SAFE_CAP_MIB" in env:
+        try:
+            env_cap = int(str(env["STRATA_HIP_SAFE_CAP_MIB"]))
+            if env_cap not in SWIFT_VALID_CAP_MIBS or (cap_mib in SWIFT_VALID_CAP_MIBS and env_cap > cap_mib):
+                violations.append(f"STRATA_HIP_SAFE_CAP_MIB={env_cap} violates cap {cap_mib}")
+        except ValueError:
+            violations.append(f"invalid STRATA_HIP_SAFE_CAP_MIB={env['STRATA_HIP_SAFE_CAP_MIB']!r}")
+
+    for po_flag in sorted(PRESENCE_ONLY_ENV_VARS):
+        if po_flag in env:
+            raw = env[po_flag]
+            if raw is None or str(raw).strip().lower() in ("", "0", "false", "off"):
+                violations.append(f"presence_only_zero_pollution:{po_flag}={raw!r}")
+
+    if "STRATA_L2_PF_MIB" in env:
+        try:
+            pf_mib = int(str(env["STRATA_L2_PF_MIB"]))
+            if pf_mib < 0 or pf_mib > SWIFT_MALL_SAFE_CAP_MIB:
+                violations.append(f"STRATA_L2_PF_MIB={pf_mib} > {SWIFT_MALL_SAFE_CAP_MIB}")
+        except ValueError:
+            violations.append(f"invalid STRATA_L2_PF_MIB={env['STRATA_L2_PF_MIB']!r}")
+
+    # Finite metrics check
+    for mk, mv in sorted(metrics.items()):
+        if isinstance(mv, bool):
+            continue
+        if isinstance(mv, (int, float)) and not math.isfinite(float(mv)):
+            violations.append(f"non_finite_metric:{mk}={mv!r}")
+
+    # KLD <= 0.006 (reject missing, NaN, Inf, negative, or > 0.006)
+    if "kld" not in metrics:
+        violations.append("missing_kld")
+    else:
+        raw_kld = metrics["kld"]
+        if isinstance(raw_kld, bool) or not isinstance(raw_kld, (int, float)):
+            violations.append(f"invalid_kld={raw_kld!r}")
+        else:
+            kld_f = float(raw_kld)
+            if not math.isfinite(kld_f) or kld_f < 0.0 or kld_f > SWIFT_KLD_MAX:
+                violations.append(f"kld={kld_f!r} violates [0.0, {SWIFT_KLD_MAX}]")
+
+    # Needle 3/3 gate
+    n_pass = metrics.get("needle_passed")
+    n_tot = metrics.get("needle_total")
+    if (
+        isinstance(n_pass, bool) or isinstance(n_tot, bool)
+        or not isinstance(n_pass, int) or not isinstance(n_tot, int)
+        or n_tot != SWIFT_NEEDLE_REQUIRED or n_pass != SWIFT_NEEDLE_REQUIRED
+    ):
+        violations.append(f"needle_gate_failed:{n_pass}/{n_tot} (required {SWIFT_NEEDLE_REQUIRED}/{SWIFT_NEEDLE_REQUIRED})")
+
+    # 0-SSD SwapUsed == 0
+    swap_kib = metrics.get("swap_used_kib", 0)
+    swap_gib = metrics.get("swap_used_gib", 0.0)
+    if isinstance(swap_kib, bool) or not isinstance(swap_kib, (int, float)) or not math.isfinite(float(swap_kib)) or float(swap_kib) != 0.0:
+        violations.append(f"swap_used_kib={swap_kib!r} != 0 (0-SSD breach)")
+    if isinstance(swap_gib, bool) or not isinstance(swap_gib, (int, float)) or not math.isfinite(float(swap_gib)) or float(swap_gib) != 0.0:
+        violations.append(f"swap_used_gib={swap_gib!r} != 0.0 (0-SSD breach)")
+
+    # MALL <= 52 MiB
+    mall_mib = metrics.get("mall_mib", 0.0)
+    if isinstance(mall_mib, bool) or not isinstance(mall_mib, (int, float)) or not math.isfinite(float(mall_mib)) or float(mall_mib) < 0.0 or float(mall_mib) > SWIFT_MALL_SAFE_CAP_MIB:
+        violations.append(f"mall_mib={mall_mib!r} violates [0, {SWIFT_MALL_SAFE_CAP_MIB}]")
+
+    # VRAM <= cap_mib
+    vram_mib = metrics.get("vram_mib", 0.0)
+    if isinstance(vram_mib, bool) or not isinstance(vram_mib, (int, float)) or not math.isfinite(float(vram_mib)) or float(vram_mib) < 0.0 or (cap_mib in SWIFT_VALID_CAP_MIBS and float(vram_mib) > float(cap_mib)):
+        violations.append(f"vram_mib={vram_mib!r} exceeds cap_mib={cap_mib}")
+
+    return violations
+
+
+def build_swift_q4lite_round6_candidates(
+    cap_mib: int = SWIFT_DISPLAY_CAP_MIB,
+    *,
+    mall_mib: int = SWIFT_MALL_SAFE_CAP_MIB,
+    include_presence_only: bool = False,
+) -> List[Dict[str, object]]:
+    """Build deterministic Round-5 + Round-6 Swift Q4Lite autotuner search candidates."""
+    if isinstance(cap_mib, bool) or cap_mib not in SWIFT_VALID_CAP_MIBS:
+        raise InvariantViolationError(f"cap_mib must be in {SWIFT_VALID_CAP_MIBS}, got {cap_mib!r}")
+    if isinstance(mall_mib, bool) or not isinstance(mall_mib, int) or not (0 <= mall_mib <= SWIFT_MALL_SAFE_CAP_MIB):
+        raise InvariantViolationError(f"mall_mib must be in [0, {SWIFT_MALL_SAFE_CAP_MIB}], got {mall_mib!r}")
+
+    base_env: Dict[str, object] = {
+        "HIP_VISIBLE_DEVICES": "0",
+        "STRATA_HIP_SAFE_CAP_MIB": str(cap_mib),
+        "STRATA_HC_Q8": "0",
+        "STRATA_KV_FP8": "0",
+        "STRATA_NATIVE_ROUTER_256": "1",
+        "STRATA_HIP_GRAPH": "1",
+        "STRATA_L2_PF": "2",
+        "STRATA_L2_PF_MIB": str(mall_mib),
+        "STRATA_SWIFT_MALL_COLD": "1",
+        "STRATA_MTP_Q4_PACKED": "1",
+        "STRATA_GDN_COMMIT_SPLIT": "1",
+        "STRATA_SWIFT_HIPBLASLT_WARM": "1",
+        "STRATA_KV_HOT_RECENT": "8192",
+        "STRATA_KV_HOT_SINK": "16",
+    }
+
+    profiles: List[Tuple[str, str, Dict[str, object]]] = [
+        (
+            "r6_baseline_safe",
+            "Round-5 baseline with strict 15360/15872 cap and <=52 MiB MALL",
+            {
+                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "0",
+                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "0",
+                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "0",
+                "STRATA_SWIFT_TREE_SPEC": "0",
+                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "0",
+                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "0",
+                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "0",
+                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "0",
+                "STRATA_SWIFT_KV_ROTATED_Q4": "0",
+            },
+        ),
+        (
+            "r6_graph_lmhead_cpu",
+            "HIP graph shape cache + lm_head NT stream + Ryzen 9700X pool spin",
+            {
+                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
+                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
+                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
+                "STRATA_SWIFT_TREE_SPEC": "0",
+                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
+                "STRATA_CPU_SPIN_US": "50",
+                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
+                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
+                "STRATA_SWIFT_PLE_PREFETCH_DEPTH": "2",
+                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "0",
+                "STRATA_SWIFT_KV_ROTATED_Q4": "0",
+            },
+        ),
+        (
+            "r6_tree_spec_prefetch",
+            "Dynamic spec depth + bounded tree spec + learned expert placement + PLE prefetch",
+            {
+                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
+                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
+                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
+                "STRATA_SWIFT_TREE_SPEC": "1",
+                "STRATA_SWIFT_TREE_SPEC_WIDTH": "2",
+                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
+                "STRATA_CPU_SPIN_US": "50",
+                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
+                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
+                "STRATA_SWIFT_PLE_PREFETCH_DEPTH": "4",
+                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "1",
+                "STRATA_SWIFT_KV_ROTATED_Q4": "0",
+            },
+        ),
+        (
+            "r6_longctx_kv_demotion_rotq4",
+            "Full Round-6 stack with dynamic KV demotion + rotated Q4 cold KV",
+            {
+                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
+                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
+                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
+                "STRATA_SWIFT_TREE_SPEC": "1",
+                "STRATA_SWIFT_TREE_SPEC_WIDTH": "2",
+                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
+                "STRATA_CPU_SPIN_US": "100",
+                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
+                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
+                "STRATA_SWIFT_PLE_PREFETCH_DEPTH": "4",
+                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "1",
+                "STRATA_SWIFT_KV_ROTATED_Q4": "1",
+            },
+        ),
+    ]
+
+    if include_presence_only:
+        profiles.append((
+            "r6_kquant_presence_optin",
+            "Opt-in presence-only RDNA_KQ_ALL probe (only set when enabled, never =0)",
+            {
+                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
+                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
+                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
+                "STRATA_RDNA_Q6K": "1",
+                "STRATA_RDNA_KQ_ALL": "1",
+            },
+        ))
+
+    candidates: List[Dict[str, object]] = []
+    for cid, desc, overrides in profiles:
+        merged = dict(base_env)
+        merged.update(overrides)
+        clean = sanitize_swift_env(merged)
+        candidates.append({
+            "candidate_id": cid,
+            "description": desc,
+            "cap_mib": cap_mib,
+            "mall_mib": mall_mib,
+            "env": clean,
+        })
+    return candidates
+
+
+def swift_q4lite_dry_run_plan(
+    cap_mib: int = SWIFT_DISPLAY_CAP_MIB,
+    *,
+    mall_mib: int = SWIFT_MALL_SAFE_CAP_MIB,
+    include_presence_only: bool = False,
+) -> Dict[str, object]:
+    """Generate a deterministic, hardware-free dry-run autotuning plan for Swift Q4Lite."""
+    os_key = "linux_rocm102_display" if cap_mib == SWIFT_DISPLAY_CAP_MIB else "linux_rocm102"
+    base_plan = autotune_plan("swift-q4lite-qwen4-heretic", os_key=os_key, ctx=32768, photon_kv=False)
+    candidates = build_swift_q4lite_round6_candidates(
+        cap_mib=cap_mib,
+        mall_mib=mall_mib,
+        include_presence_only=include_presence_only,
+    )
+    return {
+        "schema_version": "swift-q4lite-r6-v1",
+        "dry_run": True,
+        "target_gpu": "RX 7800 XT",
+        "gfx_arch": "gfx1101",
+        "rocm_version": "10.2",
+        "cap_mib": cap_mib,
+        "mall_safe_cap_mib": SWIFT_MALL_SAFE_CAP_MIB,
+        "hard_gates": {
+            "kld_max": SWIFT_KLD_MAX,
+            "needle_required": f"{SWIFT_NEEDLE_REQUIRED}/{SWIFT_NEEDLE_REQUIRED}",
+            "swap_used_kib": 0,
+            "mall_max_mib": SWIFT_MALL_SAFE_CAP_MIB,
+            "vram_cap_mib": cap_mib,
+            "required_env": {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0"},
+            "forbidden_unset_env": list(FORBIDDEN_UNSET_ENV_VARS),
+            "presence_only_env": sorted(PRESENCE_ONLY_ENV_VARS),
+        },
+        "base_budget": {
+            "os": base_plan["os"],
+            "vram_used_gib": base_plan["vram_used_gib"],
+            "ram_used_gib": base_plan["ram_used_gib"],
+            "swap_used_gib": base_plan["swap_used_gib"],
+            "zero_ssd_ok": base_plan["zero_ssd_ok"],
+            "residency_mode": base_plan["residency_mode"],
+        },
+        "candidates": candidates,
+    }
 
 def run_self_test() -> None:
     # 1. All 6 target models across both OSes at 256K
@@ -745,6 +1127,29 @@ def main() -> int:
         help="Emit structured JSON output",
     )
     parser.add_argument(
+        "--swift-round6-plan",
+        action="store_true",
+        help="Emit deterministic Swift Q4Lite Round-6 hardware autotuner dry-run plan (JSON)",
+    )
+    parser.add_argument(
+        "--cap-mib",
+        type=int,
+        default=SWIFT_DISPLAY_CAP_MIB,
+        choices=SWIFT_VALID_CAP_MIBS,
+        help="Swift Q4Lite VRAM cap in MiB (15360 display or 15872 headless)",
+    )
+    parser.add_argument(
+        "--mall-mib",
+        type=int,
+        default=SWIFT_MALL_SAFE_CAP_MIB,
+        help=f"MALL prefetch budget in MiB (<= {SWIFT_MALL_SAFE_CAP_MIB})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Dry-run planning mode (no subprocess/GPU execution)",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in invariant and multi-model self-test suite",
@@ -753,6 +1158,15 @@ def main() -> int:
 
     if args.self_test:
         run_self_test()
+        return 0
+
+    if args.swift_round6_plan:
+        try:
+            r6_plan = swift_q4lite_dry_run_plan(cap_mib=args.cap_mib, mall_mib=args.mall_mib)
+        except InvariantViolationError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(r6_plan, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False))
         return 0
 
     try:
@@ -771,7 +1185,7 @@ def main() -> int:
     if args.export_env:
         print(format_export_env(plan))
     elif args.json:
-        print(json.dumps(plan, indent=2, ensure_ascii=False, allow_nan=False))
+        print(json.dumps(plan, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False))
     else:
         print(
             f"[{plan['model']}] os={plan['os']} ctx={plan['ctx_tokens']} "

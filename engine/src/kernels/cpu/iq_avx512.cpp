@@ -47,10 +47,51 @@ inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); retur
 // lookups on a Ryzen 5 7600 (Zen 4 gathers are microcoded), so opt-in: STRATA_IQ_GATHER=1
 // 0.2.5: DEFAULT on where gathers are fast (Intel server and HEDT cores with AVX-512: cpu_gather_fast), off on Zen 4 (microcoded);
 // STRATA_IQ_GATHER=1 / 0 force it either way.  The same words are loaded, so the results are bit for bit the scalar decode's.
-const bool gather = [] {
+inline bool iq_gather_env() noexcept {
     const char* v = std::getenv("STRATA_IQ_GATHER");
-    return v != nullptr && v[0] != '\0' ? std::atoi(v) != 0 : cpu_gather_fast();
-}();
+    if (v != nullptr && v[0] != '\0') {
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        return std::atoi(v) != 0;
+    }
+    return cpu_gather_fast();
+}
+inline int iq_prefetch_env() noexcept {
+    const char* v = std::getenv("STRATA_IQ_PREFETCH");
+    if (v == nullptr || v[0] == '\0') return 2048;
+    char* end = nullptr;
+    const long val = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0') return 2048;
+    return val < 0 ? 0 : (val > 65536 ? 65536 : (int) val);
+}
+struct IqRuntimeCfg {
+    bool gather;
+    int prefetch_ahead;
+    bool zen5_nta_pf;
+    bool zen5_l2_tile;
+};
+// Trivial constant-initialized TLS (zero namespace-scope runtime constructors in AVX-512 TU; #391 safe).
+// Refreshed dynamically via std::getenv on every public entry point so runtime toggles take effect immediately.
+inline thread_local IqRuntimeCfg tl_iq_cfg{false, 2048, false, false};
+inline void iq_refresh_cfg() noexcept {
+    tl_iq_cfg.gather = iq_gather_env();
+    tl_iq_cfg.prefetch_ahead = iq_prefetch_env();
+    tl_iq_cfg.zen5_nta_pf = strata::kernels::zen5_nta_prefetch_enabled();
+    tl_iq_cfg.zen5_l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+}
+struct IqGatherProxy {
+    operator bool() const noexcept { return tl_iq_cfg.gather; }
+};
+struct IqPrefetchProxy {
+    operator int() const noexcept { return tl_iq_cfg.prefetch_ahead; }
+};
+struct IqZen5NtaProxy {
+    operator bool() const noexcept { return tl_iq_cfg.zen5_nta_pf; }
+};
+struct IqZen5L2TileProxy {
+    operator bool() const noexcept { return tl_iq_cfg.zen5_l2_tile; }
+};
+constexpr IqGatherProxy gather{};
 // the grid lookups by one 64-bit gather of eight entries (IQ2_XXS / IQ2_XS / IQ2_S): `idx` = eight 32-bit indices
 inline __m512i gather64(__m256i idx, const void* grid) { return _mm512_i32gather_epi64(idx, grid, 8); }
 // 8x 64-bit table lookups assembled in vector registers (vbroadcastsd + vpblendd + vinserti64x4): avoids scalar GPR->ZMM packs when !gather
@@ -98,13 +139,10 @@ inline __m512i tab16_u32(const uint32_t* t, size_t i0, size_t i1, size_t i2, siz
 }
 // E-2: software prefetch distance in bytes (STRATA_IQ_PREFETCH; 0 = off): -2-3% gate/up time on IQ3_S decode
 // (the rows are read at ~30 GB/s by 6 cores, near what DDR5 with 4 KB pages gives: the pool is memory-bound)
-const int prefetch_ahead = [] {
-    const char* v = std::getenv("STRATA_IQ_PREFETCH");
-    return v ? std::atoi(v) : 2048;
-}();
+constexpr IqPrefetchProxy prefetch_ahead{};
 // Opt-in Zen 5 cold-expert streaming controls (default OFF -> exact original _MM_HINT_T0 behavior, Delta-KLD = 0).
-const bool zen5_nta_pf = strata::kernels::zen5_nta_prefetch_enabled();
-const bool zen5_l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+constexpr IqZen5NtaProxy zen5_nta_pf{};
+constexpr IqZen5L2TileProxy zen5_l2_tile{};
 
 inline void iq_prefetch_2lines(const uint8_t* addr) noexcept {
     if (zen5_nta_pf) {
@@ -575,6 +613,57 @@ inline void row_dot_x2(const uint8_t* row0, const uint8_t* row1, int nblocks, co
     }
 }
 
+// Zen 5 4-row activation reuse for NT == 1: loads each 64B Q8_K activation slice once into a ZMM register
+// and feeds four independent vpdpwssd/vfmadd231ps chains (bit-exact with row_dot_x and ggml AVX2).
+template <int TY>
+inline void row_dot_x4(const uint8_t* row0, const uint8_t* row1, const uint8_t* row2, const uint8_t* row3,
+                       int nblocks, const block_q8_K* y0, float& res0, float& res1, float& res2, float& res3) {
+    __m256 accf0 = _mm256_setzero_ps(), accf1 = _mm256_setzero_ps();
+    __m256 accf2 = _mm256_setzero_ps(), accf3 = _mm256_setzero_ps();
+    const __m512i zero = _mm512_setzero_si512();
+    const int pf = prefetch_ahead;
+    for (int i = 0; i < nblocks; ++i) {
+        const size_t boff = (size_t) i * FmtX<TY>::bytes;
+        const uint8_t* blk0 = row0 + boff;
+        const uint8_t* blk1 = row1 + boff;
+        const uint8_t* blk2 = row2 + boff;
+        const uint8_t* blk3 = row3 + boff;
+        if (pf > 0) {
+            iq_prefetch_1line(blk0 + (size_t) pf);
+            iq_prefetch_1line(blk1 + (size_t) pf);
+            iq_prefetch_1line(blk2 + (size_t) pf);
+            iq_prefetch_1line(blk3 + (size_t) pf);
+        }
+        if (i + 1 < nblocks) {
+            _mm_prefetch((const char*) (y0[i + 1].qs), _MM_HINT_T0);
+            _mm_prefetch((const char*) (y0[i + 1].qs + 128), _MM_HINT_T0);
+        }
+        __m512i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+        for (int j = 0; j < 4; ++j) {
+            __m512i g0, sc0, g1, sc1, g2, sc2, g3, sc3;
+            __mmask64 m0, m1, m2, m3;
+            FmtX<TY>::decode(blk0, j, g0, m0, sc0);
+            FmtX<TY>::decode(blk1, j, g1, m1, sc1);
+            FmtX<TY>::decode(blk2, j, g2, m2, sc2);
+            FmtX<TY>::decode(blk3, j, g3, m3, sc3);
+            const __m512i yv = _mm512_loadu_si512((const void*) (y0[i].qs + 64 * j));
+            a0 = _mm512_dpwssd_epi32(a0, _mm512_maddubs_epi16(g0, _mm512_mask_sub_epi8(yv, m0, zero, yv)), sc0);
+            a1 = _mm512_dpwssd_epi32(a1, _mm512_maddubs_epi16(g1, _mm512_mask_sub_epi8(yv, m1, zero, yv)), sc1);
+            a2 = _mm512_dpwssd_epi32(a2, _mm512_maddubs_epi16(g2, _mm512_mask_sub_epi8(yv, m2, zero, yv)), sc2);
+            a3 = _mm512_dpwssd_epi32(a3, _mm512_maddubs_epi16(g3, _mm512_mask_sub_epi8(yv, m3, zero, yv)), sc3);
+        }
+        const float dy = y0[i].d;
+        accf0 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blk0)) * dy), _mm256_cvtepi32_ps(fold256(a0)), accf0);
+        accf1 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blk1)) * dy), _mm256_cvtepi32_ps(fold256(a1)), accf1);
+        accf2 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blk2)) * dy), _mm256_cvtepi32_ps(fold256(a2)), accf2);
+        accf3 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blk3)) * dy), _mm256_cvtepi32_ps(fold256(a3)), accf3);
+    }
+    res0 = FmtX<TY>::K * hsum8_ggml(accf0);
+    res1 = FmtX<TY>::K * hsum8_ggml(accf1);
+    res2 = FmtX<TY>::K * hsum8_ggml(accf2);
+    res3 = FmtX<TY>::K * hsum8_ggml(accf3);
+}
+
 template <int TY, int NT>
 void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
@@ -584,6 +673,16 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         int r = rt;
+        if constexpr (NT == 1) {
+            for (; r + 3 < rt1; r += 4) {
+                if (zen5_l2_tile && r + 4 < rt1) {
+                    iq_prefetch_2lines(w + (size_t) (r + 4) * row_bytes);
+                }
+                row_dot_x4<TY>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes,
+                               w + (size_t) (r + 2) * row_bytes, w + (size_t) (r + 3) * row_bytes,
+                               nb, y[0], out[0][r], out[0][r + 1], out[0][r + 2], out[0][r + 3]);
+            }
+        }
         if constexpr (NT <= 2) {
             float res0[NT], res1[NT];
             for (; r + 1 < rt1; r += 2) {
@@ -706,6 +805,7 @@ static bool has_vpopcnt() {
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
     if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
+    iq_refresh_cfg();
     const bool vp = has_vpopcnt();
     switch (type) {
         case 16: vp ? gu_rows_nt<16, false, FmtX<16>>(nt, blob, gu_row, up_off, n, act, ff, r0, r1)
@@ -724,6 +824,7 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
+    iq_refresh_cfg();
     const bool vp = has_vpopcnt();
     switch (type) {
         case 18: vp ? gu_rows_nt<18, true, FmtX<18>>(nt, blob, gu_row, up_off, n, act, ff, r0, r1)
@@ -737,6 +838,7 @@ void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_
 void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
     if (!w || !act || !out || nt <= 0 || r0 >= r1 || n < 0) return;
+    iq_refresh_cfg();
     const bool vp = has_vpopcnt();
     switch (type) {
         case 16: vp ? dot_rows_nt<16, FmtX<16>>(nt, w, row_bytes, n, act, out, r0, r1)
@@ -751,7 +853,7 @@ void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     }
 }
 
-bool iq512_gather_on() noexcept { return gather; }
+bool iq512_gather_on() noexcept { return iq_gather_env(); }
 
 bool iq512x_supported(int type) noexcept {
     if (type == 19 || type == 29) return cpu_vnni_ok();
@@ -761,6 +863,7 @@ bool iq512x_supported(int type) noexcept {
 void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {
     if (!w || !act || !out || nt <= 0 || r0 >= r1 || n < 0) return;
+    iq_refresh_cfg();
     switch (type) {
         case 16: dot_rows_x_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_x_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
@@ -788,9 +891,77 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
     const int nb = n / QK_K;
     const __m512i zero = _mm512_setzero_si512();
     const int tile = iq_tile_rows(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K));
+    const int pf = prefetch_ahead;
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
-        for (int r = rt; r < rt1; ++r) {
+        int r = rt;
+        if constexpr (NT <= 2) {
+            // 2-row fused gate+up (4 weight rows sharing each 64B ZMM activation load) for Zen 5 dual-FMA/VNNI.
+            for (; r + 1 < rt1; r += 2) {
+                if (zen5_l2_tile && r + 2 < rt1) {
+                    iq_prefetch_2lines(blob + (size_t) (r + 2) * gu_row);
+                    iq_prefetch_2lines(blob + up_off + (size_t) (r + 2) * gu_row);
+                }
+                const uint8_t* gr0 = blob + (size_t) r * gu_row;
+                const uint8_t* gr1 = gr0 + gu_row;
+                const uint8_t* ur0 = blob + up_off + (size_t) r * gu_row;
+                const uint8_t* ur1 = ur0 + gu_row;
+                __m256 ag0[NT], au0[NT], ag1[NT], au1[NT];
+                for (int t = 0; t < NT; ++t) ag0[t] = au0[t] = ag1[t] = au1[t] = _mm256_setzero_ps();
+                for (int i = 0; i < nb; ++i) {
+                    const size_t boff = (size_t) i * FmtX<TY>::bytes;
+                    const uint8_t* gb0 = gr0 + boff;
+                    const uint8_t* gb1 = gr1 + boff;
+                    const uint8_t* ub0 = ur0 + boff;
+                    const uint8_t* ub1 = ur1 + boff;
+                    if (pf > 0) {
+                        iq_prefetch_1line(gb0 + (size_t) pf);
+                        iq_prefetch_1line(gb1 + (size_t) pf);
+                        iq_prefetch_1line(ub0 + (size_t) pf);
+                        iq_prefetch_1line(ub1 + (size_t) pf);
+                    }
+                    if (i + 1 < nb) {
+                        for (int t = 0; t < NT; ++t) {
+                            _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+                            _mm_prefetch((const char*) (y[t][i + 1].qs + 128), _MM_HINT_T0);
+                        }
+                    }
+                    __m512i ig0[NT], iu0[NT], ig1[NT], iu1[NT];
+                    for (int t = 0; t < NT; ++t) ig0[t] = iu0[t] = ig1[t] = iu1[t] = zero;
+                    for (int j = 0; j < 4; ++j) {
+                        __m512i gg0, gs0, ug0, us0, gg1, gs1, ug1, us1;
+                        __mmask64 gm0, um0, gm1, um1;
+                        FmtX<TY>::decode(gb0, j, gg0, gm0, gs0);
+                        FmtX<TY>::decode(ub0, j, ug0, um0, us0);
+                        FmtX<TY>::decode(gb1, j, gg1, gm1, gs1);
+                        FmtX<TY>::decode(ub1, j, ug1, um1, us1);
+                        for (int t = 0; t < NT; ++t) {
+                            const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                            ig0[t] = _mm512_dpwssd_epi32(ig0[t], _mm512_maddubs_epi16(gg0, _mm512_mask_sub_epi8(yv, gm0, zero, yv)), gs0);
+                            iu0[t] = _mm512_dpwssd_epi32(iu0[t], _mm512_maddubs_epi16(ug0, _mm512_mask_sub_epi8(yv, um0, zero, yv)), us0);
+                            ig1[t] = _mm512_dpwssd_epi32(ig1[t], _mm512_maddubs_epi16(gg1, _mm512_mask_sub_epi8(yv, gm1, zero, yv)), gs1);
+                            iu1[t] = _mm512_dpwssd_epi32(iu1[t], _mm512_maddubs_epi16(ug1, _mm512_mask_sub_epi8(yv, um1, zero, yv)), us1);
+                        }
+                    }
+                    const float dg0 = h2f(u16(gb0)), du0 = h2f(u16(ub0));
+                    const float dg1 = h2f(u16(gb1)), du1 = h2f(u16(ub1));
+                    for (int t = 0; t < NT; ++t) {
+                        const float yd = y[t][i].d;
+                        ag0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dg0 * yd), _mm256_cvtepi32_ps(fold256(ig0[t])), ag0[t]);
+                        au0[t] = _mm256_fmadd_ps(_mm256_set1_ps(du0 * yd), _mm256_cvtepi32_ps(fold256(iu0[t])), au0[t]);
+                        ag1[t] = _mm256_fmadd_ps(_mm256_set1_ps(dg1 * yd), _mm256_cvtepi32_ps(fold256(ig1[t])), ag1[t]);
+                        au1[t] = _mm256_fmadd_ps(_mm256_set1_ps(du1 * yd), _mm256_cvtepi32_ps(fold256(iu1[t])), au1[t]);
+                    }
+                }
+                for (int t = 0; t < NT; ++t) {
+                    const float g0 = FmtX<TY>::K * hsum8_ggml(ag0[t]), u0 = FmtX<TY>::K * hsum8_ggml(au0[t]);
+                    const float g1 = FmtX<TY>::K * hsum8_ggml(ag1[t]), u1 = FmtX<TY>::K * hsum8_ggml(au1[t]);
+                    ff[t][r] = (g0 / (1.f + std::exp(-g0))) * u0;
+                    ff[t][r + 1] = (g1 / (1.f + std::exp(-g1))) * u1;
+                }
+            }
+        }
+        for (; r < rt1; ++r) {
             if (zen5_l2_tile && r + 1 < rt1) {
                 iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row);
                 iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row);
@@ -865,6 +1036,7 @@ bool iq512f_supported(int type) noexcept {
 void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                          float* const* ff, int r0, int r1) {
     if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
+    iq_refresh_cfg();
     switch (type) {
         case 16: gu_fused_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_fused_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -880,6 +1052,7 @@ void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up
 
 void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) {
     if (!w || !hq || !out || nt <= 0 || r0 >= r1 || n < 0) return;
+    iq_refresh_cfg();
     qd_rows_nt(nt, w, row_bytes, n, hq, out, r0, r1);
 }
 

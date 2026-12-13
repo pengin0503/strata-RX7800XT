@@ -18,10 +18,10 @@ struct SwiftMidTopK {
 
     static SwiftMidTopK parse(const char* mid, const char* fraction) {
         if (mid && *mid) return (!fraction || !*fraction) && std::strcmp(mid, "6") == 0 ? SwiftMidTopK{0.f} : SwiftMidTopK{};
-        if (!fraction || !*fraction) return {};
+        if (!fraction || !*fraction || static_cast<unsigned char>(fraction[0]) <= 0x20u) return {};
         char* end = nullptr;
         const float m = std::strtof(fraction, &end);
-        return *end == '\0' && m >= .92f && m < 1.f ? SwiftMidTopK{m} : SwiftMidTopK{};
+        return end != fraction && *end == '\0' && m >= .92f && m < 1.f ? SwiftMidTopK{m} : SwiftMidTopK{};
     }
     static SwiftMidTopK from_env() {
         return parse(std::getenv("STRATA_SWIFT_TOPK_MID"), std::getenv("STRATA_SWIFT_TOPK_MASS"));
@@ -32,13 +32,13 @@ struct SwiftMidTopK {
     static bool middle(int layer) { return layer >= 6 && layer <= 33; }
     STRATA_SWIFT_HD bool enabled() const { return mass == 0.f || (mass >= .92f && mass < 1.f); }
     STRATA_SWIFT_HD static bool skip(const float* w, int i) {
-        return w && (i & 7) >= 5 && w[i] == 0.f;
+        return w && i >= 0 && (i & 7) >= 5 && w[i] == 0.f;
     }
 
     // One lane owns all 8 values of a token. Never rearrange ranks or IDs: the
     // hit plan, miss pool, staged rows and combine all use the original stride.
     STRATA_SWIFT_HD int prune(float* w) const {
-        if (!enabled()) return 8;
+        if (!w || !enabled()) return 8;
         float total = 0.f;
         for (int r = 0; r < 8; ++r) {
             if (!(w[r] >= 0.f && w[r] <= 1.f) || (r && w[r] > w[r - 1])) return 8;
@@ -50,6 +50,10 @@ struct SwiftMidTopK {
         for (int k = 1; k < 8; ++k) {
             kept += w[k - 1];
             if (mass == 0.f ? k < 6 : (k < 5 || kept < goal)) continue;
+            if (kept == total) {
+                for (int r = k; r < 8; ++r) w[r] = 0.f;
+                return k;
+            }
             const float scale = total / kept;
             for (int r = 0; r < 8; ++r) w[r] = r < k ? w[r] * scale : 0.f;
             return k;

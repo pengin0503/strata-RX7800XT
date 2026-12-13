@@ -401,6 +401,15 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        bool fused_done = false;
+#if defined(STRATA_USE_HIP)
+        if (dhead_q4_packed_ && !top2_env() && mtp_q4_fused_argmax_on()) {
+            strata::kernels::mtp_q4_packed::project_argmax_prob(
+                dhead_, xq_, (int) nv, T, sub ? dvocab_ : nullptr, arg_scratch_, out_ids_, probs_, cs);
+            fused_done = true;
+        }
+#endif
+        if (!fused_done) {
         project_draft_head((int) N, (int) nv, T, cs);
         const char* qwen4_dh2_v = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
         const bool qwen4_draft_head2_bm = qwen4_dh2_v != nullptr && qwen4_dh2_v[0] == '1' && qwen4_dh2_v[1] == '\0';
@@ -418,6 +427,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
             else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
             if (sub) map_ids(out_ids_, dvocab_, T, cs);
+        }
         }
         const MappedCopy out_c[2] = {{m_bm_out_, out_ids_, T}, {m_bm_prob_, probs_, T}};
         copy_from_mapped_multi(out_c, 2, cs);

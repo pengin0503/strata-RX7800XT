@@ -1,6 +1,7 @@
 // src/spec/draft_source.cpp - see include/strata/spec/draft_source.hpp.
 // Zen 5 optimized: zero per-call heap allocations (256-entry L1D stack scratch + monotonic thread_local fallback).
 #include "strata/spec/draft_source.hpp"
+#include "strata/spec/sam_drafter.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -67,6 +68,19 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
     if (match) *match = best_match;
     if (source) *source = best_source;
     return best;
+}
+
+int propose_hybrid_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int n_pending, int max_k,
+                                int min_match, int32_t* out, int* match, int* source, bool* bypass_mtp,
+                                bool is_dflash2) {
+    int local_match = 0;
+    const int k = propose_from_sources(own, tail, n_tail, n_pending, max_k, min_match, out, &local_match, source);
+    if (match) *match = local_match;
+    if (bypass_mtp) {
+        const auto decision = evaluate_sam_hybrid(local_match, k, min_match, is_dflash2);
+        *bypass_mtp = (decision.mode == HybridDraftMode::BypassMtp);
+    }
+    return k;
 }
 
 }  // namespace strata::spec

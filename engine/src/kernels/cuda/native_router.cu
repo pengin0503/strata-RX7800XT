@@ -197,6 +197,7 @@ __device__ __forceinline__ void route_warp_impl(const float* __restrict__ logits
     }
     const int k_scan = Decoupled ? (k2 > K ? k2 : K) : K;
     float selected = 0.0f, ref_sum = 0.0f;
+    int sel_id = 0;
     for (int rank = 0; rank < k_scan; ++rank) {
         float best = values[0];
         int expert = lane;
@@ -206,17 +207,24 @@ __device__ __forceinline__ void route_warp_impl(const float* __restrict__ logits
         }
         warp_argmax_xor(best, expert);
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
-            if (!Decoupled || rank < K) ids[rank] = expert;
+            const int win_idx = expert >> 5;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (i == win_idx) values[i] = -INFINITY;
+            }
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
             // Multiple selected experts in one lane add in selection order.
             if (!Decoupled || rank < k2) ref_sum += best;
         }
-        if (rank == lane && (!Decoupled || rank < k1)) selected = best;
+        if (rank == lane) {
+            if (!Decoupled || rank < K) sel_id = expert;
+            if (!Decoupled || rank < k1) selected = best;
+        }
     }
     ref_sum = fmaxf(warp_sum(ref_sum), kNormMinSum);
     const float inv_ref_sum = 1.0f / ref_sum;
     if (lane < K) {
+        ids[lane] = sel_id;
         const float w = (!Decoupled || lane < k1) ? (selected * inv_ref_sum) : 0.0f;
         weights[lane] = isfinite(w) ? w : 0.0f;
     }
@@ -240,6 +248,15 @@ __global__ void route_multi_k(const float* __restrict__ logits, int32_t* __restr
     if (tk >= n_tok) return;
     route_warp_impl<NE, K, Decoupled>(logits + std::size_t(tk) * NE, ids + std::size_t(tk) * K,
                                       weights + std::size_t(tk) * K, k1, k2);
+}
+
+// Small-batch decode/verify router (n_tok <= 16): 1 Wave32 per CTA spreads tokens across CUs with 0 idle waves.
+template <int NE, int K, bool Decoupled>
+STRATA_ROUTER_LAUNCH_BOUNDS(32, 8)
+__global__ void route_decode_k(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                               float* __restrict__ weights, int k1, int k2) {
+    const std::size_t tk = std::size_t(blockIdx.x);
+    route_warp_impl<NE, K, Decoupled>(logits + tk * NE, ids + tk * K, weights + tk * K, k1, k2);
 }
 
 inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int& k2) {
@@ -272,12 +289,19 @@ void launch_route_multi(const float* logits, int32_t* ids, float* weights, int n
     bool dec_active = false;
     int k1 = K, k2 = K;
     decoupled_env_params(NE, K, dec_active, k1, k2);
-    const unsigned grid = unsigned((int64_t(n_tok) + 7) / 8);
     const auto st = static_cast<cudaStream_t>(stream);
-    if (dec_active)
-        route_multi_k<NE, K, true><<<grid, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, k1, k2);
-    else
-        route_multi_k<NE, K, false><<<grid, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, K, K);
+    if (n_tok <= 16) {
+        if (dec_active)
+            route_decode_k<NE, K, true><<<unsigned(n_tok), 32, 0, st>>>(logits, ids, weights, k1, k2);
+        else
+            route_decode_k<NE, K, false><<<unsigned(n_tok), 32, 0, st>>>(logits, ids, weights, K, K);
+    } else {
+        const unsigned grid = unsigned((int64_t(n_tok) + 7) / 8);
+        if (dec_active)
+            route_multi_k<NE, K, true><<<grid, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, k1, k2);
+        else
+            route_multi_k<NE, K, false><<<grid, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, K, K);
+    }
     check_cuda_launch();
 }
 
@@ -334,10 +358,10 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
     for (int r = 0; r < 10; ++r) my[r] = id[r];
     int swaps = 0, tail = 0, before = 0;
     if (lane == 0)
-        for (int r = 0; r < 10; ++r) before += res[my[r]] < 0;
+        for (int r = 0; r < 10; ++r) before += (my[r] >= 0 && my[r] < 512 && res[my[r]] < 0);
     for (int r = lo; r <= hi && r < 10; ++r) {
         const int e = my[r];
-        if (res[e] >= 0) continue;                      // already resident: uniform across the warp
+        if (e < 0 || e >= 512 || res[e] >= 0) continue; // already resident or pruned: uniform across the warp
         if (lane == 0) ++tail;
         float bv = -INFINITY;
         int bi = -1;
@@ -355,17 +379,17 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
     }
     int after = 0;
     if (lane == 0) {
-        for (int r = 0; r < 10; ++r) after += res[my[r]] < 0;
+        for (int r = 0; r < 10; ++r) after += (my[r] >= 0 && my[r] < 512 && res[my[r]] < 0);
         if (swaps) {
             float m = -INFINITY;
             for (int r = 0; r < 10; ++r) {
-                const float lv = l[my[r]];
+                const float lv = (my[r] >= 0 && my[r] < 512) ? l[my[r]] : -INFINITY;
                 if (isfinite(lv)) m = fmaxf(m, lv);
             }
             const bool finite_m = isfinite(m);
             float ex[10], sum = 0.0f;
             for (int r = 0; r < 10; ++r) {
-                const float lv = l[my[r]];
+                const float lv = (my[r] >= 0 && my[r] < 512) ? l[my[r]] : -INFINITY;
                 ex[r] = (isfinite(lv) && finite_m) ? expf(lv - m) : 0.0f;
                 sum += ex[r];
             }

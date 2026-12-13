@@ -161,11 +161,18 @@ __global__ STRATA_SCORE_LAUNCH_BOUNDS(kHipScoreThreads, 4) void scalar_score_ker
     const int tid = static_cast<int>(threadIdx.x);
     if ((reinterpret_cast<std::uintptr_t>(query) & 15u) == 0u) {
         // HEADS * D / 4 == 128 == kHipScoreThreads: 1 coalesced 128-bit float4 load per thread.
-        reinterpret_cast<float4*>(s_query)[tid] = reinterpret_cast<const float4*>(query)[tid];
+        reinterpret_cast<float4*>(s_query)[tid] = __ldg(reinterpret_cast<const float4*>(query) + tid);
     } else {
-        for (int i = tid; i < HEADS * D; i += kHipScoreThreads) s_query[i] = query[i];
+        for (int i = tid; i < HEADS * D; i += kHipScoreThreads) s_query[i] = __ldg(query + i);
     }
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
+    __builtin_amdgcn_s_waitcnt(0xc07f);   // lgkmcnt(0): s_query LDS write only
+    __builtin_amdgcn_s_barrier();
+#else
     __syncthreads();
+#endif
 
     const int64_t row = row0 + int64_t(tid);
     if (row > full) return;
@@ -179,7 +186,7 @@ __global__ STRATA_SCORE_LAUNCH_BOUNDS(kHipScoreThreads, 4) void scalar_score_ker
         const float4* p4 = reinterpret_cast<const float4*>(p_row);
 #pragma unroll 4
         for (int d4 = 0; d4 < D / 4; ++d4) {
-            const float4 pv = p4[d4];
+            const float4 pv = __ldg(p4 + d4);
             const float4 qv0 = q0[d4];
             const float4 qv1 = q1[d4];
             const float4 qv2 = q2[d4];
@@ -192,7 +199,7 @@ __global__ STRATA_SCORE_LAUNCH_BOUNDS(kHipScoreThreads, 4) void scalar_score_ker
     } else {
 #pragma unroll 8
         for (int d = 0; d < D; ++d) {
-            const float pv = p_row[d];
+            const float pv = __ldg(p_row + d);
             acc0 = __fmaf_rn(pv, s_query[0 * D + d], acc0);
             acc1 = __fmaf_rn(pv, s_query[1 * D + d], acc1);
             acc2 = __fmaf_rn(pv, s_query[2 * D + d], acc2);

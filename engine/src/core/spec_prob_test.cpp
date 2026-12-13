@@ -15,10 +15,13 @@
 // Truncation regressions: a point-mass row inside a window that also has q rows (a lookup chain's tail) behaves as
 // exact match (accept probability p(d)), and "no list" is never "q = 0".
 #include "strata/core/spec_prob.hpp"
+#include "strata/core/spec_proposal.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -29,6 +32,14 @@ namespace {
 constexpr int V = 16;
 int g_fail = 0;
 int g_cases = 0;
+
+void set_env_var(const char* name, const char* value) {
+    if (value == nullptr) {
+        ::unsetenv(name);
+    } else {
+        ::setenv(name, value, 1);
+    }
+}
 
 struct Chain {
     int top_k;
@@ -361,6 +372,69 @@ int main() {
         ++g_cases;
         if (rej != 0) ++g_fail;
         std::printf("  %-4s p == q: every draft is accepted (%lld rejected)\n", rej == 0 ? "ok" : "FAIL", rej);
+    }
+
+    // ---- NaN/Inf/nullptr/zero-sum hardening, strict env parsing, and spec_proposal contract
+    {
+        std::printf("edge-case hardening & spec_proposal\n");
+        const double nan_d = std::numeric_limits<double>::quiet_NaN();
+        const double inf_d = std::numeric_limits<double>::infinity();
+        const float nan_f = std::numeric_limits<float>::quiet_NaN();
+        const float inf_f = std::numeric_limits<float>::infinity();
+
+        auto check_edge = [&](bool ok, const char* label) {
+            ++g_cases;
+            if (!ok) ++g_fail;
+            std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", label);
+        };
+
+        // Null/empty SpecP guards
+        check_edge(spec_sample(SpecP{nullptr, nullptr, 0}, 0.5f) == -1, "spec_sample empty returns -1");
+        check_edge(spec_pick(SpecP{nullptr, nullptr, 0}, nullptr, 0.0, 0.5f) == -1, "spec_pick empty returns -1");
+        const auto vr_empty = spec_verify_row(SpecP{nullptr, nullptr, 0}, 5, SpecQ{nullptr, nullptr, -1}, 0.5f, 0.5f);
+        check_edge(vr_empty.token == -1 && vr_empty.accepted == 0, "spec_verify_row empty returns {-1, 0}");
+
+        // NaN / Inf / negative probabilities in P and Q, and NaN draws
+        const int32_t ids[3] = {10, 20, 30};
+        const double bad_p[3] = {nan_d, 0.7, inf_d};
+        const float bad_q[3] = {nan_f, inf_f, 0.3f};
+        const SpecP sp_bad{ids, bad_p, 3};
+        const SpecQ sq_bad{ids, bad_q, 3};
+        const int32_t s_tok = spec_sample(sp_bad, nan_f);
+        check_edge(s_tok == 20, "spec_sample skips NaN/Inf and picks valid finite token");
+        const auto vr_bad = spec_verify_row(sp_bad, 10, sq_bad, nan_f, inf_f);
+        check_edge(vr_bad.accepted == 0 && vr_bad.token == 20, "spec_verify_row rejects NaN draft and picks finite residual");
+
+        // Strict dynamic env float parsing
+        set_env_var("STRATA_SPEC_PROB_DT", "1.25");
+        check_edge(std::fabs(spec_draft_temp_scale() - 1.25f) < 1e-6f, "STRATA_SPEC_PROB_DT=1.25");
+        set_env_var("STRATA_SPEC_PROB_DT", "1.5abc");
+        check_edge(std::fabs(spec_draft_temp_scale() - 1.0f) < 1e-6f, "STRATA_SPEC_PROB_DT malformed -> 1.0f");
+        set_env_var("STRATA_SPEC_PROB_DT", "nan");
+        check_edge(std::fabs(spec_draft_temp_scale() - 1.0f) < 1e-6f, "STRATA_SPEC_PROB_DT=nan -> 1.0f");
+        set_env_var("STRATA_SPEC_PROB_DT", nullptr);
+
+        set_env_var("STRATA_SPEC_MIN_TEMP", "0.75");
+        check_edge(std::fabs(spec_min_temp() - 0.75f) < 1e-6f, "STRATA_SPEC_MIN_TEMP=0.75");
+        set_env_var("STRATA_SPEC_MIN_TEMP", "-0.5");
+        check_edge(std::fabs(spec_min_temp() - 0.0f) < 1e-6f, "STRATA_SPEC_MIN_TEMP negative -> 0.0f");
+        set_env_var("STRATA_SPEC_MIN_TEMP", nullptr);
+
+        // spec_proposal.hpp helpers
+        using namespace strata::core::proposal;
+        check_edge(valid_proposal_bounds(0, 4, 2) && !valid_proposal_bounds(4, 4, 2) &&
+                       !valid_proposal_bounds(0, 0, 0) && !valid_proposal_bounds(0, 4, 5),
+                   "proposal::valid_proposal_bounds");
+        check_edge(is_proposal_error_token(kProposalSamplerErrorToken) && !is_proposal_error_token(-1),
+                   "proposal::is_proposal_error_token");
+        check_edge(clamp_proposal_depth(0, 6) == 1 && clamp_proposal_depth(9, 6) == 6 &&
+                       clamp_proposal_depth(3, 6) == 3 && clamp_proposal_depth(3, 0) == 1,
+                   "proposal::clamp_proposal_depth");
+        check_edge(rowkind(0, 4, 2) == RowKind::MuOffer &&
+                       rowkind(2, 4, 2) == RowKind::PointOffer &&
+                       rowkind(3, 4, 2) == RowKind::PlainBonus &&
+                       rowkind(3, 4, 4) == RowKind::NullTail,
+                   "proposal::rowkind all 4 kinds");
     }
 
     std::printf("spec_prob_test: %d cases, %d failed\n", g_cases, g_fail);

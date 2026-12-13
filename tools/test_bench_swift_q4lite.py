@@ -303,5 +303,40 @@ class SwiftBench(SwiftFiles):
             self.assertNotEqual(self.run_bench(*extra), 0)
 
 
+    def test_round5_kld_nan_swap_used_needle_and_mall_cap(self):
+        # NaN on row 1+ must NEVER be swallowed by max([0.0, nan]) <= 0.006.
+        with self.assertRaises(ValueError):
+            bench.check_kld_gate([0.0, float("nan")])
+        self.assertEqual(bench.check_kld_gate([0.0, 0.006]), 0.006)
+
+        # mall-cold arm must carry <= 52 MiB safe cap.
+        a, b = bench.arm_env("mall-cold")
+        self.assertEqual(b["STRATA_L2_PF_MIB"], "52")
+        self.assertEqual(a["STRATA_L2_PF"], "0")
+
+        # SwapUsed growth during a launch must abort the run.
+        with patch.object(bench, "swap", return_value=(0, 0)),                 patch.object(bench, "swap_used_kib", side_effect=[0, 256]):
+            self.assertEqual(bench.main(self.args + ["--out", str(self.paths["out"].with_name("swap-grow"))]), 1)
+        self.assertIn("SwapUsed grew", self.stderr.getvalue())
+
+        # Structured gates reporting including Needle 3/3.
+        with patch.object(bench, "swap", return_value=(0, 0)),                 patch.object(bench, "swap_used_kib", return_value=0):
+            self.assertEqual(bench.main(self.args + [
+                "--out", str(self.paths["out"].with_name("gated")),
+                "--needle-passed", "3", "--needle-total", "3",
+            ]), 0)
+        report = json.loads((self.paths["out"].with_name("gated") / "report.json").read_text())
+        self.assertTrue(report["gates"]["kld"]["pass"])
+        self.assertEqual(report["gates"]["kld"]["limit"], 0.006)
+        self.assertTrue(report["gates"]["zero_ssd"]["pass"])
+        self.assertEqual(report["gates"]["zero_ssd"]["max_swap_used_kib"], 0)
+        self.assertTrue(report["gates"]["needle"]["pass"])
+        self.assertEqual(report["gates"]["needle"]["status"], "pass")
+
+        # Invalid partial or out-of-range needle flags are rejected.
+        self.assertEqual(self.run_bench("--dry-run", "--needle-passed", "3"), 1)
+        self.assertEqual(self.run_bench("--dry-run", "--needle-passed", "4", "--needle-total", "3"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

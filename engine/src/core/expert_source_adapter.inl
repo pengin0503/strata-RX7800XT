@@ -185,14 +185,51 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) strata::kernels::kWindowMaxT);
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
-    if (native && d.nact_multi.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
-        d.nact_multi.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
+    if (native && d.nact_multi.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes + 64u)
+        d.nact_multi.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes + 64u);
+    uint8_t* const nact_base = native
+        ? reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(d.nact_multi.data()) + 63u) & ~uintptr_t(63u))
+        : nullptr;
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (strata::kernels::kWindowMaxT * k));
     const bool ptrace = std::getenv("STRATA_POOL_TRACE") != nullptr;
     auto pt = [&](const char* what, long long a = -1) {
         if (ptrace) { std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) d.layers, what, a); std::fflush(stderr); }
     };
+    const int64_t n = n_tok * k;
+    const float* swift_weights = d.plan && d.plan->device_hits_only && k == 8 && d.n_expert == 256 &&
+                                 n <= d.plan->cap && SwiftMidTopK::middle(d.layers) ? d.plan->swift_weights : nullptr;
+    const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool host_zero_hits = [] { const char* v = std::getenv("STRATA_HOST_ZERO_HITS"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool partial_fastpath = [] { const char* v = std::getenv("STRATA_PARTIAL_RES_FASTPATH"); return v == nullptr || v[0] != '0'; }();
+    // 94-96% partial-residency 0-miss fast path (dev_hits / copy_rows_from_mapped zeroes hit rows on GPU):
+    // when every routed expert in this layer is VRAM-resident, skip dedup/clock/memset overhead completely.
+    if (partial_fastpath && !ptrace && !host_zero_hits && dec_batch &&
+        d.plan != nullptr && d.plan->device_hits_only && n <= kMaxWindowEntries && n <= d.plan->cap &&
+        d.peer == nullptr && d.remote_count == 0 && d.host_res != nullptr &&
+        std::getenv("STRATA_ROUTE_DUMP") == nullptr) {
+        const int32_t* const lres = d.host_res + (size_t) d.layers * (size_t) d.n_expert;
+        bool all_vram_hits = true;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if (e < 0 || e >= d.n_expert || lres[e] < 0 || SwiftMidTopK::skip(swift_weights, (int) i)) {
+                all_vram_hits = false;
+                break;
+            }
+        }
+        if (all_vram_hits) {
+            d.src->begin_layer(d.layers, ids, n);
+            if (!d.usage.empty()) {
+                float* const luse = d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+                for (int64_t i = 0; i < n; ++i) luse[(size_t) ids[i]] += 1.0f;
+            }
+            d.plan->cpu_jobs = 0;
+            d.cache_hits += n;
+            ++d.layers;
+            d.experts += n;
+            return;
+        }
+    }
     const auto c0 = std::chrono::steady_clock::now();
     const FileExpertSource::DecodeScope decode_scope;   // 149 STRATA_IO_PF_GATE: this thread reads for the decode
     // 149-cold STRATA_COLD_OVERLAP: 0 off, 1 overlap, 2 measure only, 3 overlap + zero-copy, 4 zero-copy only.
@@ -203,17 +240,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }();
     d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
     pt("begin");
-    d.src->begin_layer(d.layers, ids, n_tok * k);
-    const float* swift_weights = d.plan && d.plan->device_hits_only && k == 8 && d.n_expert == 256 &&
-                                 n_tok * k <= d.plan->cap && SwiftMidTopK::middle(d.layers) ? d.plan->swift_weights : nullptr;
+    d.src->begin_layer(d.layers, ids, n);
     pt("begun");
     if (!d.usage.empty())
-        for (int64_t i = 0; i < n_tok * k; ++i)
+        for (int64_t i = 0; i < n; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert && !SwiftMidTopK::skip(swift_weights, (int) i))
                 d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
-    const int64_t n = n_tok * k;
     alignas(64) int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         alignas(64) int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
@@ -412,10 +446,36 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 1;
+            // Anti-thrash 2-stage admission filter: require an expert to appear in >= min_win distinct windows
+            // before evicting a resident VRAM slot, preventing one-hit-wonder draft bursts from thrashing 94-96% slots.
+            const bool antithrash = [] { const char* v = std::getenv("STRATA_ADAPT_ANTITHRASH"); return v == nullptr || v[0] != '0'; }();
+            const int min_win = [] { const char* v = std::getenv("STRATA_ADAPT_MIN_WINDOWS"); const int x = v ? std::atoi(v) : 2; return x < 1 ? 1 : x; }();
+            static thread_local std::vector<uint8_t> adapt_win_cnt;
+            static thread_local std::vector<uint32_t> adapt_last_win;
+            static thread_local uint32_t adapt_win_epoch = 0;
+            static thread_local int64_t adapt_prev_layer = -1;
+            if (antithrash && min_win > 1) {
+                if (d.layers <= adapt_prev_layer || adapt_win_epoch == 0) ++adapt_win_epoch;
+                adapt_prev_layer = d.layers;
+                const size_t need_sz = lb + (size_t) d.n_expert;
+                if (adapt_win_cnt.size() < need_sz) {
+                    adapt_win_cnt.resize(need_sz, 0);
+                    adapt_last_win.resize(need_sz, 0);
+                }
+            }
             int cq[64], nc = 0;
             for (int q = 0; q < fetches; ++q) {
                 const int32_t e = ids[pcie_i0[q]];
-                if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
+                bool win_ok = true;
+                if (antithrash && min_win > 1) {
+                    const size_t kidx = lb + (size_t) e;
+                    if (adapt_last_win[kidx] != adapt_win_epoch) {
+                        adapt_last_win[kidx] = adapt_win_epoch;
+                        if (adapt_win_cnt[kidx] < 255u) ++adapt_win_cnt[kidx];
+                    }
+                    win_ok = (int) adapt_win_cnt[kidx] >= min_win;
+                }
+                if (win_ok && use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
             int32_t vic[64];
@@ -493,15 +553,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
-    const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
-    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
-    const bool device_plan = [] {
+    // The GPU's copy_rows_from_mapped[_after] zeroes hit rows itself (both normal dec_batch and dev_hits).
+    // Only STRATA_VERIFY_DEVICE_PLAN (!device_hits_only) uses copy_or_zero_from_mapped, where the host must zero hits.
+    const bool device_plan_only = (d.plan == nullptr || !d.plan->device_hits_only) && [] {
         const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    const bool gpu_zeroes_hits = (!host_zero_hits && d.plan != nullptr && n <= kMaxWindowEntries &&
+                                  n <= d.plan->cap && dec_batch && !device_plan_only);
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
@@ -523,8 +583,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (n_tok > 1 && !expert_activation_needed(kind + t * k, k, dump, ep)) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-            else if (native)
-                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
+            else if (native) {
+#if defined(__GNUC__) || defined(__clang__)
+                const uint8_t* xf_b = reinterpret_cast<const uint8_t*>(x_f + (size_t) t * H);
+                for (size_t pf = 0; pf < 256u; pf += 64u) __builtin_prefetch(xf_b + pf, 0, 1);
+#endif
+                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, nact_base + (size_t) t * kNativeActBytes);
+            }
             else
                 act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
         }
@@ -651,6 +716,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 #if defined(__GNUC__) || defined(__clang__)
                 __builtin_prefetch(b, 0, 3);
                 __builtin_prefetch(b + 64, 0, 3);
+                __builtin_prefetch(b + 128, 0, 3);
+                __builtin_prefetch(b + 192, 0, 3);
 #endif
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
@@ -659,7 +726,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (zc) {   // 149-cold mode 3: the gate rows are the blob; up and down at their distance in the mapping
 #if defined(__GNUC__) || defined(__clang__)
                     __builtin_prefetch(zp[1], 0, 3);
+                    __builtin_prefetch(zp[1] + 64, 0, 3);
                     __builtin_prefetch(zp[2], 0, 3);
+                    __builtin_prefetch(zp[2] + 64, 0, 3);
 #endif
                     if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
                     strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
@@ -683,7 +752,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
-            jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
+            jb.nact[jb.nt] = native ? nact_base + (size_t) t * kNativeActBytes : nullptr;
             jb.out[jb.nt] = row;
             ++jb.nt;
             ++d.multi_entries;
@@ -748,6 +817,33 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
+#if defined(__GNUC__) || defined(__clang__)
+    // Overlap next-layer non-resident RAM-complement expert L2/L3 warmup with GPU combine + next-layer attention.
+    // Lock-free, zero-syscall, 0-SSD: only touches experts already resident in the host RAM complement.
+    if (native && d.host_res != nullptr && d.src != nullptr && d.layers + 1 < (int64_t) lay.fmt.size() &&
+        ([] { const char* v = std::getenv("STRATA_NEXT_LAYER_MISS_PF"); return v == nullptr || v[0] != '0'; }())) {
+        static thread_local const ExpertSource* pf_last_src = nullptr;
+        static thread_local const FileExpertSource* pf_last_fs = nullptr;
+        if (d.src != pf_last_src) {
+            pf_last_src = d.src;
+            pf_last_fs = dynamic_cast<const FileExpertSource*>(d.src);
+        }
+        if (pf_last_fs != nullptr) {
+            const int64_t nl = d.layers + 1;
+            const int32_t* const nl_res = d.host_res + (size_t) nl * (size_t) d.n_expert;
+            int prefetched = 0;
+            for (int64_t e = 0; e < d.n_expert && prefetched < 4; ++e) {
+                if (nl_res[e] >= 0) continue;
+                const uint8_t* nb = pf_last_fs->resident_blob(nl, e);
+                if (nb != nullptr) {
+                    __builtin_prefetch(nb, 0, 2);
+                    __builtin_prefetch(nb + 64, 0, 2);
+                    ++prefetched;
+                }
+            }
+        }
+    }
+#endif
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)

@@ -146,6 +146,7 @@ template<int TY> inline bool split_off() { return kq_type<TY> && !g_kq_split; }
 template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
 // the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (compute capability 6.0)
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 22 || TY == 29 || kTqType<TY>);
+template<int TY> inline constexpr bool kHasApplyU = (TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 22);
 
 // LDS-only barrier (#3259, bsorensen110): the staging barriers of the grid / activation tables need the shared-memory stores to be
 // visible, not a global-memory fence; on gfx12 __syncthreads() is s_wait_loadcnt_dscnt 0; s_barrier; global_inv scope:SCOPE_SE.
@@ -302,25 +303,28 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
 template<> inline constexpr bool kSplit<18> = true;
 template<> struct Split<18> {   // IQ3_XXS
     struct W { int g[8]; int ls; float dw; };
-    template<bool STAGE_GRID = false>
+    template<bool STAGE_GRID = false, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
-        const int2 q3_packed = make_int2(get_int_b2_nt(bq3->qs, iqs), get_int_b2_nt(bq3->qs, iqs + 1));
-        const uint8_t* q3 = (const uint8_t*) &q3_packed;
-        const uint32_t aux32 = get_int_b2_nt(bq3->qs, QK_K / 16 + iqs / 2);
+        const uint32_t q3_0 = static_cast<uint32_t>(get_int_b2_nt_t<NT_LOAD>(bq3->qs, iqs));
+        const uint32_t q3_1 = static_cast<uint32_t>(get_int_b2_nt_t<NT_LOAD>(bq3->qs, iqs + 1));
+        const uint32_t aux32 = static_cast<uint32_t>(get_int_b2_nt_t<NT_LOAD>(bq3->qs, QK_K / 16 + iqs / 2));
         const uint32_t* grid = STAGE_GRID ? s_grid : iq3xxs_grid;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
-#if STRATA_IQ3_SWAR_NEG
-            // Every iq3xxs_grid byte is >= 4, so SWAR negation is exact and avoids sign-mask LDS lookups and __vcmpne4/__vsub4.
-            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
-            const uint32_t s = v | ((__popc(v) & 1u) << 7);
-            r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, s);
-            r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, s >> 4);
-#else
-            if constexpr (STAGE_GRID) {
+            const uint32_t qword = (l0 < 4) ? q3_0 : q3_1;
+            const int bshift = (l0 & 2) * 8;
+            const uint32_t idx0 = (qword >> bshift) & 0xFFu;
+            const uint32_t idx1 = (qword >> (bshift + 8)) & 0xFFu;
+            const int2 grid_pos = make_int2(grid[idx0], grid[idx1]);
+            if constexpr (SWAR_NEG) {
+                // Every iq3xxs_grid byte is >= 4, so SWAR negation is exact and avoids sign-mask LDS lookups and __vcmpne4/__vsub4.
+                const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+                const uint32_t s = v | ((__popc(v) & 1u) << 7);
+                r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, s);
+                r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, s >> 4);
+            } else if constexpr (STAGE_GRID) {
                 // The staged tables hold one mask per 7-bit sign field; bit 7 of the field is the next group's
                 // first sign, which unpack_ksigns cancels, so masking it off is the same value.
                 const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7f;
@@ -334,7 +338,6 @@ template<> struct Split<18> {   // IQ3_XXS
                 const int signs1 = __vcmpne4(signs & 0x80402010, 0);
                 r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
             }
-#endif
         }
         r.ls = aux32 >> 28;
         r.dw = __half2float(bq3->d);
@@ -360,7 +363,7 @@ template<> struct Split<18> {   // IQ3_XXS
 template<> inline constexpr bool kSplit<21> = true;
 template<> struct Split<21> {   // IQ3_S
     struct W { int g[8]; int ls; float dw; };
-    template<bool STAGE_GRID = false>
+    template<bool STAGE_GRID = false, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0)>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
         const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
@@ -374,13 +377,12 @@ template<> struct Split<21> {   // IQ3_S
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
                                             grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-#if STRATA_IQ3_SWAR_NEG
-            // Every iq3s_grid byte is odd (>= 1), so SWAR negation is exact and avoids sign-mask LDS lookups and __vcmpne4/__vsub4.
-            const uint32_t sb = signs_packed_8[l0 / 2];
-            r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, sb);
-            r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, sb >> 4);
-#else
-            if constexpr (STAGE_GRID) {
+            if constexpr (SWAR_NEG) {
+                // Every iq3s_grid byte is odd (>= 1), so SWAR negation is exact and avoids sign-mask LDS lookups and __vcmpne4/__vsub4.
+                const uint32_t sb = signs_packed_8[l0 / 2];
+                r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, sb);
+                r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, sb >> 4);
+            } else if constexpr (STAGE_GRID) {
                 // The staged tables hold the byte masks of a sign byte's bits 0-3 and 4-7; every iq3s_grid byte is
                 // odd, so (g ^ mask) + (mask & 0x01010101) negates the masked bytes with no carry into the next.
                 const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]], mh = s_grid[768 + signs_packed_8[l0 / 2]];
@@ -392,7 +394,6 @@ template<> struct Split<21> {   // IQ3_S
                 r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
                 r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
             }
-#endif
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
         r.dw = __half2float(bq3->d);
@@ -535,10 +536,19 @@ template<> struct Split<42> {   // Q2_0
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int q = qs[j];
+#if defined(__HIP_PLATFORM_AMD__)
+            const uint32_t ql = static_cast<uint32_t>(q);
+            const uint32_t qh = ql >> 8;
+            const uint32_t sx = (ql & 0x03u) | ((ql & 0x0Cu) << 6) | ((ql & 0x30u) << 12) | ((ql & 0xC0u) << 18);
+            const uint32_t sy = (qh & 0x03u) | ((qh & 0x0Cu) << 6) | ((qh & 0x30u) << 12) | ((qh & 0xC0u) << 18);
+            r.qx[j] = static_cast<int>(__builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, sx));
+            r.qy[j] = static_cast<int>(__builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, sy));
+#else
             const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
             const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
             r.qx[j] = __byte_perm(qe, qo, 0x5140);
             r.qy[j] = __byte_perm(qe, qo, 0x7362);
+#endif
         }
         return r;
     }
@@ -865,4 +875,16 @@ template<> struct Split<147> : SplitTqp<147> {};
 template<> struct Split<148> : SplitTqp<148> {};
 template<> struct Split<149> : SplitTqp<149> {};
 
+
+template<int TY, bool STAGE_GRID = false, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+__device__ __forceinline__ typename Split<TY>::W iq_split_load(const void* __restrict__ vbq, int kbx, int iqs,
+                                                               const uint32_t* __restrict__ s_grid = nullptr) {
+    if constexpr (TY == 18) {
+        return Split<18>::template load<STAGE_GRID, SWAR_NEG, NT_LOAD>(vbq, kbx, iqs, s_grid);
+    } else if constexpr (TY == 21) {
+        return Split<21>::template load<STAGE_GRID, SWAR_NEG>(vbq, kbx, iqs, s_grid);
+    } else {
+        return Split<TY>::template load<STAGE_GRID>(vbq, kbx, iqs, s_grid);
+    }
+}
 }  // namespace

@@ -420,6 +420,10 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) {
         for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) allowed.push_back((int) i);
     }
+    if (detail::is_zen5_single_ccd_8c16t()) {
+        // Ensure physical-core-first ordering on 8C/16T Zen 5 even if sysfs core_id is unavailable or interleaved.
+        allowed = detail::zen5_physical_core_order(allowed);
+    }
 
     struct CoreLinux {
         int cpu = -1;
@@ -698,7 +702,7 @@ int64_t now_ns() {
 // STRATA_DIAG_POOL=1: time the parts of run_split_multi_native (measuring build only)
 bool diag_pool_on() {
     const char* v = std::getenv("STRATA_DIAG_POOL");
-    return v != nullptr && v[0] == '1';
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 // CBA: one plain global, written by the constructor and destructor of the pool that owns it; fine while pools are
 // built and destroyed on one thread (generate's measure pools, then the main one), an atomic owner if that changes.

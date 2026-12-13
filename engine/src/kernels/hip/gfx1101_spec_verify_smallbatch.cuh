@@ -155,9 +155,22 @@ inline GuardrailStatus check_guardrails(float tau = 0.0f) noexcept {
 }
 
 inline bool smallbatch_verify_enabled(float tau = 0.0f) noexcept {
-    static const GuardrailStatus cached_no_tau = check_guardrails(0.0f);
-    if (tau <= 0.0f) return cached_no_tau.enabled;
     return check_guardrails(tau).enabled;
+}
+
+inline bool swift_tree_spec_enabled() noexcept {
+    const char* v = std::getenv("STRATA_SWIFT_TREE_SPEC");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline int swift_tree_max_nodes(int fallback = 16) noexcept {
+    const int fb = (fallback < 1) ? 1 : (fallback > 64 ? 64 : fallback);
+    const char* v = std::getenv("STRATA_SWIFT_TREE_MAX_NODES");
+    if (v == nullptr || v[0] == '\0') return fb;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed <= 0) return fb;
+    return (parsed > 64) ? 64 : static_cast<int>(parsed);
 }
 
 // ============================================================================
@@ -285,12 +298,18 @@ __device__ __forceinline__ float w32_sum_f32(float v) {
     return v;
 }
 
+__device__ __forceinline__ float w32_fmax_safe(float a, float b) {
+    if (isnan(a)) return b;
+    if (isnan(b)) return a;
+    return fmaxf(a, b);
+}
+
 __device__ __forceinline__ float w32_max_f32(float v) {
-    v = fmaxf(v, w32_shfl_xor_f32<16>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<8>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<4>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<2>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<1>(v));
+    v = w32_fmax_safe(v, w32_shfl_xor_f32<16>(v));
+    v = w32_fmax_safe(v, w32_shfl_xor_f32<8>(v));
+    v = w32_fmax_safe(v, w32_shfl_xor_f32<4>(v));
+    v = w32_fmax_safe(v, w32_shfl_xor_f32<2>(v));
+    v = w32_fmax_safe(v, w32_shfl_xor_f32<1>(v));
     return v;
 }
 
@@ -315,7 +334,8 @@ __device__ __forceinline__ void w32_argmax_reduce(float& val, int32_t& idx) {
         constexpr int O = decltype(tag)::value;
         const float   ov = w32_shfl_xor_f32<O>(val);
         const int32_t oi = static_cast<int32_t>(w32_shfl_xor_i32<O>(static_cast<int>(idx)));
-        if (ov > val || (ov == val && oi < idx)) {
+        const bool better = (!isnan(ov)) && (isnan(val) || ov > val || (ov == val && oi < idx));
+        if (better) {
             val = ov;
             idx = oi;
         }
@@ -385,8 +405,8 @@ quantize_q8_1_smallbatch_kernel(const float* __restrict__ X, VerifyBlockQ8_1* __
     VerifyBlockQ8_1* dst = Y + static_cast<std::size_t>(tok) * nb + blk_idx;
     if (lane == 0) {
         constexpr float kHMax = 65504.0f;
-        const float df = fabsf(d)   > kHMax ? copysignf(kHMax, d)   : d;
-        const float sf = fabsf(sum) > kHMax ? copysignf(kHMax, sum) : sum;
+        const float df = !isfinite(d)   ? 0.0f : (fabsf(d)   > kHMax ? copysignf(kHMax, d)   : d);
+        const float sf = !isfinite(sum) ? 0.0f : (fabsf(sum) > kHMax ? copysignf(kHMax, sum) : sum);
         dst->ds = __halves2half2(__float2half(df), __float2half(sf));
     }
     int8_t q = 0;
@@ -411,8 +431,10 @@ __global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                            const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                            int n_in, int n_out, int out_stride, float global_scale) {
-    // 16 q8_1 blocks = 512 elements per tile; N_TOK <= 5 => <= 2880 B LDS
-    __shared__ VerifyBlockQ8_1 sx[N_TOK][16];
+    // 16 q8_1 blocks = 512 elements per tile; SoA stride-10 qs eliminates 2-way LDS bank conflicts
+    // (for even b = 2*g, bank = (20*g + q8_sub) mod 32 hits all 32 banks exactly once; <= 3520 B LDS).
+    __shared__ __half2 sx_ds[N_TOK][16];
+    __shared__ int     sx_qs[N_TOK][16][10];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -442,17 +464,16 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
     for (int sb0 = 0; sb0 < n_sb; sb0 += 2) {
         const int sb_rem = (sb0 + 2 <= n_sb) ? 2 : 1;
         const int n_q8   = sb_rem * 8;
-        // Cooperative LDS load of N_TOK x n_q8 VerifyBlockQ8_1 (9 int32s per block)
-        const int total_i32 = N_TOK * n_q8 * 9;
-        auto* sx_i32 = reinterpret_cast<int*>(sx);
-        for (int idx = tid; idx < total_i32; idx += 256) {
-            const int blk_flat = idx / 9;
-            const int w_off    = idx - blk_flat * 9;
-            const int t        = blk_flat / n_q8;
-            const int b        = blk_flat - t * n_q8;
-            const auto* src_i32 = reinterpret_cast<const int*>(
-                X + static_cast<std::size_t>(t) * xb + sb0 * 8 + b);
-            sx_i32[(t * 16 + b) * 9 + w_off] = src_i32[w_off];
+        // Cooperative SoA LDS load of N_TOK x n_q8 blocks (zero integer division, shift-only indexing)
+        const int total_q8_words = N_TOK * n_q8 * 8;
+        for (int idx = tid; idx < total_q8_words; idx += 256) {
+            const int blk_flat = idx >> 3;
+            const int w_off    = idx & 7;
+            const int t        = (n_q8 == 16) ? (blk_flat >> 4) : (blk_flat >> 3);
+            const int b        = (n_q8 == 16) ? (blk_flat & 15) : (blk_flat & 7);
+            const VerifyBlockQ8_1* src_b = X + static_cast<std::size_t>(t) * xb + sb0 * 8 + b;
+            sx_qs[t][b][w_off] = reinterpret_cast<const int*>(src_b->qs)[w_off];
+            if (w_off == 0) sx_ds[t][b] = src_b->ds;
         }
         gfx11_lds_barrier();
 
@@ -477,10 +498,8 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                 const int base_b = sb_local * 8 + bq8_off;
 #pragma unroll
                 for (int t = 0; t < N_TOK; ++t) {
-                    const VerifyBlockQ8_1* b0 = &sx[t][base_b + 0];
-                    const VerifyBlockQ8_1* b1 = &sx[t][base_b + 1];
-                    const int* q8_0 = reinterpret_cast<const int*>(b0->qs) + q8_sub;
-                    const int* q8_1 = reinterpret_cast<const int*>(b1->qs) + q8_sub;
+                    const int* q8_0 = &sx_qs[t][base_b + 0][q8_sub];
+                    const int* q8_1 = &sx_qs[t][base_b + 1][q8_sub];
                     const int u0_0 = q8_0[0], u1_0 = q8_0[4];
                     const int u0_1 = q8_1[0], u1_1 = q8_1[4];
 
@@ -489,8 +508,8 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                     const int d1_1 = w32_dp4a(v1_1, u1_1, w32_dp4a(v0_1, u0_1, 0));
                     const int d2_1 = w32_dp4a(0x01010101, u1_1, w32_dp4a(0x01010101, u0_1, 0));
 
-                    const float d8_0 = __low2float(b0->ds);
-                    const float d8_1 = __low2float(b1->ds);
+                    const float d8_0 = __low2float(sx_ds[t][base_b + 0]);
+                    const float d8_1 = __low2float(sx_ds[t][base_b + 1]);
                     const float sumf_d = d8_0 * static_cast<float>(d1_0 * sc0) +
                                          d8_1 * static_cast<float>(d1_1 * sc1);
                     const float sumf_m = d8_0 * static_cast<float>(d2_0 * m0) +
@@ -520,8 +539,9 @@ __global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                            const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                            int n_in, int n_out, int out_stride, float global_scale) {
-    // 8 q8_1 blocks = 256 elements per tile (4 items/block x 8 blocks = 32 lanes)
-    __shared__ VerifyBlockQ8_1 sx[N_TOK][8];
+    // 8 q8_1 blocks = 256 elements per tile; XOR-swizzled SoA (col ^ (b >> 2)) gives 0 LDS bank conflicts.
+    __shared__ __half2 sx_ds[N_TOK][8];
+    __shared__ int     sx_qs[N_TOK][8][8];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -544,16 +564,15 @@ verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
 
     for (int b0 = 0; b0 < xb; b0 += 8) {
         const int n_q8 = (b0 + 8 <= xb) ? 8 : (xb - b0);
-        const int total_i32 = N_TOK * n_q8 * 9;
-        auto* sx_i32 = reinterpret_cast<int*>(sx);
-        for (int idx = tid; idx < total_i32; idx += 256) {
-            const int blk_flat = idx / 9;
-            const int w_off    = idx - blk_flat * 9;
-            const int t        = blk_flat / n_q8;
-            const int b        = blk_flat - t * n_q8;
-            const auto* src_i32 = reinterpret_cast<const int*>(
-                X + static_cast<std::size_t>(t) * xb + b0 + b);
-            sx_i32[(t * 8 + b) * 9 + w_off] = src_i32[w_off];
+        const int total_q8_words = N_TOK * n_q8 * 8;
+        for (int idx = tid; idx < total_q8_words; idx += 256) {
+            const int blk_flat = idx >> 3;
+            const int w_off    = idx & 7;
+            const int t        = (n_q8 == 8) ? (blk_flat >> 3) : (blk_flat / n_q8);
+            const int b        = (n_q8 == 8) ? (blk_flat & 7)  : (blk_flat - t * n_q8);
+            const VerifyBlockQ8_1* src_b = X + static_cast<std::size_t>(t) * xb + b0 + b;
+            sx_qs[t][b][w_off ^ (b >> 2)] = reinterpret_cast<const int*>(src_b->qs)[w_off];
+            if (w_off == 0) sx_ds[t][b] = src_b->ds;
         }
         gfx11_lds_barrier();
 
@@ -565,12 +584,12 @@ verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                 const int w1 = ld_u16_pair_as_i32(blk->qs, iqs + 1);
                 const float dw = __half2float(blk->d);
 #pragma unroll
+                const int c0 = (iqs + 0) ^ (b_local >> 2);
+                const int c1 = (iqs + 1) ^ (b_local >> 2);
                 for (int t = 0; t < N_TOK; ++t) {
-                    const VerifyBlockQ8_1* bx = &sx[t][b_local];
-                    const int* q8 = reinterpret_cast<const int*>(bx->qs);
-                    int sumi = w32_dp4a(w0, q8[iqs + 0], 0);
-                    sumi     = w32_dp4a(w1, q8[iqs + 1], sumi);
-                    acc[t]  += dw * __low2float(bx->ds) * static_cast<float>(sumi);
+                    int sumi = w32_dp4a(w0, sx_qs[t][b_local][c0], 0);
+                    sumi     = w32_dp4a(w1, sx_qs[t][b_local][c1], sumi);
+                    acc[t]  += dw * __low2float(sx_ds[t][b_local]) * static_cast<float>(sumi);
                 }
             };
             if (r0_ok) run_row(wr0, acc0);
@@ -596,7 +615,8 @@ __global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __restrict__ ep,
                                   const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                                   int n_in, int n_out, int out_stride) {
-    __shared__ VerifyBlockQ8_1 sx[N_TOK][8];  // 256 elements (1 superblock) per tile
+    __shared__ __half2 sx_ds[N_TOK][8];  // 256 elements (1 superblock) per tile, 0 LDS bank conflicts
+    __shared__ int     sx_qs[N_TOK][8][8];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -617,16 +637,15 @@ verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __r
     for (int t = 0; t < N_TOK; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
 
     for (int sb = 0; sb < n_sb; ++sb) {
-        const int total_i32 = N_TOK * 8 * 9;
-        auto* sx_i32 = reinterpret_cast<int*>(sx);
-        for (int idx = tid; idx < total_i32; idx += 256) {
-            const int blk_flat = idx / 9;
-            const int w_off    = idx - blk_flat * 9;
+        const int total_q8_words = N_TOK * 8 * 8;
+        for (int idx = tid; idx < total_q8_words; idx += 256) {
+            const int blk_flat = idx >> 3;
+            const int w_off    = idx & 7;
             const int t        = blk_flat >> 3;
             const int b        = blk_flat & 7;
-            const auto* src_i32 = reinterpret_cast<const int*>(
-                X + static_cast<std::size_t>(t) * xb + sb * 8 + b);
-            sx_i32[idx] = src_i32[w_off];
+            const VerifyBlockQ8_1* src_b = X + static_cast<std::size_t>(t) * xb + sb * 8 + b;
+            sx_qs[t][b][w_off ^ (b >> 2)] = reinterpret_cast<const int*>(src_b->qs)[w_off];
+            if (w_off == 0) sx_ds[t][b] = src_b->ds;
         }
         gfx11_lds_barrier();
 
@@ -636,12 +655,12 @@ verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __r
                 q + static_cast<std::size_t>(r) * n_in + sb * 256 + q8_b * 32) + sub;
             const int w0 = wp[0], w1 = wp[1];
 #pragma unroll
+            const int c0 = (sub + 0) ^ (q8_b >> 2);
+            const int c1 = (sub + 1) ^ (q8_b >> 2);
             for (int t = 0; t < N_TOK; ++t) {
-                const VerifyBlockQ8_1* bx = &sx[t][q8_b];
-                const int* xq = reinterpret_cast<const int*>(bx->qs) + sub;
-                int sumi = w32_dp4a(w0, xq[0], 0);
-                sumi     = w32_dp4a(w1, xq[1], sumi);
-                acc[t]  += eff * __low2float(bx->ds) * static_cast<float>(sumi);
+                int sumi = w32_dp4a(w0, sx_qs[t][q8_b][c0], 0);
+                sumi     = w32_dp4a(w1, sx_qs[t][q8_b][c1], sumi);
+                acc[t]  += eff * __low2float(sx_ds[t][q8_b]) * static_cast<float>(sumi);
             }
         };
         if (r0_ok) run_row(row0, acc0);
@@ -667,7 +686,8 @@ __global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
                                   const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                                   int n_in, int n_out, int out_stride) {
-    __shared__ VerifyBlockQ8_1 sx[N_TOK][8];  // 256 weights per superblock tile
+    __shared__ __half2 sx_ds[N_TOK][8];  // 256 weights per superblock tile, 0 LDS bank conflicts
+    __shared__ int     sx_qs[N_TOK][8][8];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -689,16 +709,15 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
     for (int t = 0; t < N_TOK; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
 
     for (int sb = 0; sb < n_sb; ++sb) {
-        const int total_i32 = N_TOK * 8 * 9;
-        auto* sx_i32 = reinterpret_cast<int*>(sx);
-        for (int idx = tid; idx < total_i32; idx += 256) {
-            const int blk_flat = idx / 9;
-            const int w_off    = idx - blk_flat * 9;
+        const int total_q8_words = N_TOK * 8 * 8;
+        for (int idx = tid; idx < total_q8_words; idx += 256) {
+            const int blk_flat = idx >> 3;
+            const int w_off    = idx & 7;
             const int t        = blk_flat >> 3;
             const int b        = blk_flat & 7;
-            const auto* src_i32 = reinterpret_cast<const int*>(
-                X + static_cast<std::size_t>(t) * xb + sb * 8 + b);
-            sx_i32[idx] = src_i32[w_off];
+            const VerifyBlockQ8_1* src_b = X + static_cast<std::size_t>(t) * xb + sb * 8 + b;
+            sx_qs[t][b][w_off ^ (b >> 2)] = reinterpret_cast<const int*>(src_b->qs)[w_off];
+            if (w_off == 0) sx_ds[t][b] = src_b->ds;
         }
         gfx11_lds_barrier();
 
@@ -721,12 +740,12 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
             __builtin_memcpy(&w0, wq + 0, 4);
             __builtin_memcpy(&w1, wq + 4, 4);
 #pragma unroll
+            const int c0 = (sub + 0) ^ (q8_b >> 2);
+            const int c1 = (sub + 1) ^ (q8_b >> 2);
             for (int t = 0; t < N_TOK; ++t) {
-                const VerifyBlockQ8_1* bx = &sx[t][q8_b];
-                const int* xq = reinterpret_cast<const int*>(bx->qs) + sub;
-                int sumi = w32_dp4a(w0, xq[0], 0);
-                sumi     = w32_dp4a(w1, xq[1], sumi);
-                acc[t]  += eff_half * __low2float(bx->ds) * static_cast<float>(sumi);
+                int sumi = w32_dp4a(w0, sx_qs[t][q8_b][c0], 0);
+                sumi     = w32_dp4a(w1, sx_qs[t][q8_b][c1], sumi);
+                acc[t]  += eff_half * __low2float(sx_ds[t][q8_b]) * static_cast<float>(sumi);
             }
         };
         if (r0_ok) run_row(row0, acc0);

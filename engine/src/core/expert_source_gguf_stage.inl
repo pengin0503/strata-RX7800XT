@@ -169,7 +169,9 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
             if (role_ptr_[i] == nullptr) return false;
 #if defined(__GNUC__) || defined(__clang__)
             if (r + 1 < 3 && role_ptr_[i + 1] != nullptr) {
-                __builtin_prefetch(role_ptr_[i + 1] + (size_t) ((uint64_t) expert * role_bytes_[i + 1]), 0, 0);
+                const uint8_t* nxt = role_ptr_[i + 1] + (size_t) ((uint64_t) expert * role_bytes_[i + 1]);
+                const uint64_t nbytes = role_bytes_[i + 1];
+                for (uint64_t pf = 0; pf < nbytes && pf < 256u; pf += 64u) __builtin_prefetch(nxt + pf, 0, 1);
             }
 #endif
             const uint64_t per = role_bytes_[i];

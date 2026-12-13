@@ -266,13 +266,11 @@ bool p1a_wanted() {
 }
 bool h11p_wanted() {
 #if defined(__HIPCC__)
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PF_F16");
-        const char* fd = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
-        const bool fd_on = (D_ROWS_K % 256 == 0) && fd != nullptr && fd[0] == '1';
-        return ((v != nullptr && v[0] == '2') || fd_on) && dev_info().g11_wmma && !dev_info().w12;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_F16");
+    const char* fd = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+    const bool f16_2 = v != nullptr && v[0] == '2' && v[1] == '\0';
+    const bool fd_on = (D_ROWS_K % 256 == 0) && fd != nullptr && fd[0] == '1' && fd[1] == '\0';
+    return (f16_2 || fd_on) && dev_info().g11_wmma && !dev_info().w12;
 #else
     return false;
 #endif
@@ -286,10 +284,8 @@ bool h11p_takes_pair(int gu_type, int d_type) {
                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
     bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0;
     if constexpr (D_ROWS_K % 256 == 0) {
-        static const bool fd_on = [] {
-            const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
-            return v != nullptr && v[0] == '1';
-        }();
+        const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+        const bool fd_on = v != nullptr && v[0] == '1' && v[1] == '\0';
         if (fd_on) {
             d_ok = d_ok || d_type == T_IQ2_XXS || d_type == T_IQ2_XS || d_type == T_IQ2_S ||
                    d_type == T_IQ3_XXS || d_type == T_IQ3_S || d_type == T_IQ4_XS ||

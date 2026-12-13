@@ -150,9 +150,11 @@ template<int TG>
 __device__ __forceinline__ void nib_pass_s(block_q8_1* s_x, const uint4* crow, const uint8_t* srow, const __half* drow,
                                            const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
                                            int e, int n, int t, float* dst, int r) {
-    int tok[GRP_NC];
-#pragma unroll
-    for (int c = 0; c < GRP_NC; ++c) tok[c] = ent_tok[e + min(c, n - 1)];
+    static_assert(GRP_NC == 4, "nib_pass_s expects GRP_NC == 4");
+    const int tok0 = ent_tok[e];
+    const int tok1 = ent_tok[e + min(1, n - 1)];
+    const int tok2 = ent_tok[e + min(2, n - 1)];
+    const int tok3 = ent_tok[e + min(3, n - 1)];
     nib_sync_lds();
     constexpr int blocks = (int) nibk::kItems;
     constexpr int words = blocks * (int) sizeof(block_q8_1) / 4;
@@ -161,13 +163,15 @@ __device__ __forceinline__ void nib_pass_s(block_q8_1* s_x, const uint4* crow, c
     if (((uintptr_t) xq & 15u) == 0u) {
         int4* s_x4 = reinterpret_cast<int4*>(s_x);
         for (int i = threadIdx.x; i < n * vectors; i += 256) {
-            const int c = i / vectors, rem = i % vectors;
-            s_x4[i] = reinterpret_cast<const int4*>(xq + (size_t) tok[c] * blocks)[rem];
+            const int c = i / vectors, rem = i - c * vectors;
+            const int tk = (c == 0) ? tok0 : (c == 1 ? tok1 : (c == 2 ? tok2 : tok3));
+            s_x4[i] = reinterpret_cast<const int4*>(xq + (size_t) tk * blocks)[rem];
         }
     } else {
         for (int i = threadIdx.x; i < n * words; i += 256) {
-            const int c = i / words, rem = i % words;
-            ((int*) s_x)[i] = ((const int*) (xq + (size_t) tok[c] * blocks))[rem];
+            const int c = i / words, rem = i - c * words;
+            const int tk = (c == 0) ? tok0 : (c == 1 ? tok1 : (c == 2 ? tok2 : tok3));
+            ((int*) s_x)[i] = ((const int*) (xq + (size_t) tk * blocks))[rem];
         }
     }
     nib_sync_lds();
@@ -178,17 +182,76 @@ __device__ __forceinline__ void nib_pass_s(block_q8_1* s_x, const uint4* crow, c
     } else if (n == 2) {
         const int o[2] = { 0, blocks }; float s[2];
         nib_row_dot_s<TG, 2>(crow, srow, drow, s_x, o, t, s);
-        if (t < 2) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
+        if (t < 2) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : s[1];
     } else if (n == 3) {
         const int o[3] = { 0, blocks, 2 * blocks }; float s[3];
         nib_row_dot_s<TG, 3>(crow, srow, drow, s_x, o, t, s);
-        if (t < 3) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
+        if (t < 3) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : (t == 1 ? s[1] : s[2]);
     } else {
         const int o[4] = { 0, blocks, 2 * blocks, 3 * blocks }; float s[4];
         nib_row_dot_s<TG, 4>(crow, srow, drow, s_x, o, t, s);
-        if (t < 4) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
+        if (t < 4) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : (t == 1 ? s[1] : (t == 2 ? s[2] : s[3]));
     }
 }
+
+#if defined(STRATA_HIP_NIBBLE_MIRROR)
+template<int TG>
+__device__ __forceinline__ constexpr size_t nib_raw_block_bytes() {
+    if constexpr (TG == 18) return sizeof(block_iq3_xxs);
+    else if constexpr (TG == 21) return sizeof(block_iq3_s);
+    else return sizeof(block_iq2_s);
+}
+
+// Raw GGUF fallback for unmirrored experts when running a budget-capped subset mirror:
+// stages s_x identically to nib_pass_s and evaluates row_dot_64_sub16 (bit-exact with nib_row_dot_s).
+template<int TG>
+__device__ __forceinline__ void nib_pass_raw_fallback(block_q8_1* s_x, const uint8_t* wrow,
+                                                      const int32_t* __restrict__ ent_tok,
+                                                      const block_q8_1* __restrict__ xq,
+                                                      int e, int n, int t, float* dst, int r) {
+    static_assert(GRP_NC == 4, "nib_pass_raw_fallback expects GRP_NC == 4");
+    const int tok0 = ent_tok[e];
+    const int tok1 = ent_tok[e + min(1, n - 1)];
+    const int tok2 = ent_tok[e + min(2, n - 1)];
+    const int tok3 = ent_tok[e + min(3, n - 1)];
+    nib_sync_lds();
+    constexpr int blocks = (int) nibk::kItems;
+    constexpr int words = blocks * (int) sizeof(block_q8_1) / 4;
+    constexpr int vectors = words / 4;
+    if (((uintptr_t) xq & 15u) == 0u) {
+        int4* s_x4 = reinterpret_cast<int4*>(s_x);
+        for (int i = threadIdx.x; i < n * vectors; i += 256) {
+            const int c = i / vectors, rem = i - c * vectors;
+            const int tk = (c == 0) ? tok0 : (c == 1 ? tok1 : (c == 2 ? tok2 : tok3));
+            s_x4[i] = reinterpret_cast<const int4*>(xq + (size_t) tk * blocks)[rem];
+        }
+    } else {
+        for (int i = threadIdx.x; i < n * words; i += 256) {
+            const int c = i / words, rem = i - c * words;
+            const int tk = (c == 0) ? tok0 : (c == 1 ? tok1 : (c == 2 ? tok2 : tok3));
+            ((int*) s_x)[i] = ((const int*) (xq + (size_t) tk * blocks))[rem];
+        }
+    }
+    nib_sync_lds();
+    if (n == 1) {
+        const int o[1] = { 0 }; float s[1];
+        row_dot_64_sub16<TG, 1, true, false>(wrow, s_x, o, 1, t, s, nullptr);
+        if (t == 0) dst[(size_t) e * nibk::kNFf + r] = s[0];
+    } else if (n == 2) {
+        const int o[2] = { 0, blocks }; float s[2];
+        row_dot_64_sub16<TG, 2, true, false>(wrow, s_x, o, 2, t, s, nullptr);
+        if (t < 2) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : s[1];
+    } else if (n == 3) {
+        const int o[3] = { 0, blocks, 2 * blocks }; float s[3];
+        row_dot_64_sub16<TG, 3, true, false>(wrow, s_x, o, 3, t, s, nullptr);
+        if (t < 3) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : (t == 1 ? s[1] : s[2]);
+    } else {
+        const int o[4] = { 0, blocks, 2 * blocks, 3 * blocks }; float s[4];
+        row_dot_64_sub16<TG, 4, true, false>(wrow, s_x, o, 4, t, s, nullptr);
+        if (t < 4) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : (t == 1 ? s[1] : (t == 2 ? s[2] : s[3]));
+    }
+}
+#endif
 
 // P skeleton: x as two LDS.128 per item and entry, ds as the float __low2float gives
 struct NibXQ { int4 a, b; };
@@ -304,13 +367,13 @@ __device__ __forceinline__ void nib_group_p(NibXQ* s_x, float* s_d, int* s_xs, c
             if (t == 0) dst[(size_t) e * nibk::kNFf + r] = s[0];
         } else if (n == 2) {
             float s[2]; nib_row_dot_p<TG, 2>(q, sc, dh, s_x, s_d, s_xs, t, s);
-            if (t < 2) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
+            if (t < 2) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : s[1];
         } else if (n == 3) {
             float s[3]; nib_row_dot_p<TG, 3>(q, sc, dh, s_x, s_d, s_xs, t, s);
-            if (t < 3) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
+            if (t < 3) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : (t == 1 ? s[1] : s[2]);
         } else {
             float s[4]; nib_row_dot_p<TG, 4>(q, sc, dh, s_x, s_d, s_xs, t, s);
-            if (t < 4) dst[(size_t) (e + t) * nibk::kNFf + r] = s[t];
+            if (t < 4) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : (t == 1 ? s[1] : (t == 2 ? s[2] : s[3]));
         }
     }
 }
@@ -344,10 +407,20 @@ __global__ void STRATA_NIB_LB(256, 2) nib_gu_kernel(const unsigned long long* __
         const uint8_t* slot = (const uint8_t*) grp_ptr[g];
 #if defined(STRATA_HIP_NIBBLE_MIRROR)
         if (mirror != nullptr) {
-            if (grp_start[g] == grp_start[g + 1]) continue;
-            const int expert = strata::core::swift_nibble::expert(ids, dst_index, grp_start[g]);
+            const int e0_m = grp_start[g], e1_m = grp_start[g + 1];
+            if (e0_m >= e1_m) continue;
+            const int expert = strata::core::swift_nibble::expert(ids, dst_index, e0_m);
             if (expert < 0) __builtin_trap();   // corrupted routing plan: never read past the mirror
-            slot = mirror + (size_t) expert * nibk::kGuBytes;
+            bool invalid_magic = false;
+            const uint8_t* mslot = strata::core::swift_nibble::resolve_slot(mirror, expert, invalid_magic);
+            if (invalid_magic) __builtin_trap();   // corrupted mirror header: never read garbage
+            if (mslot == nullptr) {
+                const uint8_t* wrow = slot + (size_t) row * (nibk::kSuper * nib_raw_block_bytes<TG>());
+                for (int e = e0_m; e < e1_m; e += GRP_NC)
+                    nib_pass_raw_fallback<TG>((block_q8_1*) s_buf, wrow, ent_tok, xq, e, min(GRP_NC, e1_m - e), t, dst, r);
+                continue;
+            }
+            slot = mslot;
         }
 #endif
         const uint4* crow = (const uint4*) (slot + nibk::kCodesOff) + (size_t) row * nibk::kItems;

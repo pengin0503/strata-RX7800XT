@@ -7,7 +7,9 @@
 #include "sota_common_primitives.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
@@ -71,6 +73,21 @@ struct SpecKvCowConfig {
     uint32_t max_draft_nodes      = 64;
     uint32_t max_sequence_slots   = 1024;
     bool     auto_rollback_on_oom = true;
+
+    // Dynamically caps max_draft_nodes when STRATA_SWIFT_TREE_SPEC=1 using
+    // STRATA_SWIFT_TREE_MAX_NODES (never cached, clamped to [1, 64]).
+    void apply_swift_tree_budget() noexcept {
+        if (!sota_common::env_flag_enabled("STRATA_SWIFT_TREE_SPEC")) return;
+        const char* v = std::getenv("STRATA_SWIFT_TREE_MAX_NODES");
+        if (v == nullptr || v[0] == '\0') return;
+        char* end = nullptr;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0' || parsed <= 0) return;
+        const uint32_t cap = static_cast<uint32_t>(std::clamp<long long>(parsed, 1LL, 64LL));
+        if (max_draft_nodes == 0 || max_draft_nodes > cap) {
+            max_draft_nodes = cap;
+        }
+    }
 };
 
 struct SpecKvSlotMeta {
@@ -166,6 +183,20 @@ public:
     [[nodiscard]] uint32_t committed_slot_count() const noexcept { return static_cast<uint32_t>(committed_slots_.size()); }
     [[nodiscard]] uint32_t active_draft_slot_count() const noexcept { return static_cast<uint32_t>(draft_nodes_.size()); }
     [[nodiscard]] uint32_t used_slot_count() const noexcept { return committed_slot_count() + active_draft_slot_count(); }
+    [[nodiscard]] uint64_t committed_kv_bytes() const noexcept {
+        return valid_ ? sota_common::saturating_mul_u64(committed_slots_.size(), cfg_.slot_bytes) : 0ull;
+    }
+    [[nodiscard]] uint64_t speculative_kv_bytes() const noexcept {
+        return valid_ ? sota_common::saturating_mul_u64(draft_nodes_.size(), cfg_.slot_bytes) : 0ull;
+    }
+    [[nodiscard]] uint64_t active_kv_bytes() const noexcept {
+        return sota_common::saturating_add_u64(committed_kv_bytes(), speculative_kv_bytes());
+    }
+    [[nodiscard]] bool fits_vram_budget(uint64_t vram_cap_bytes, uint32_t additional_nodes = 0u) const noexcept {
+        if (!valid_) return false;
+        const uint64_t extra = sota_common::saturating_mul_u64(additional_nodes, cfg_.slot_bytes);
+        return sota_common::saturating_add_u64(active_kv_bytes(), extra) <= vram_cap_bytes;
+    }
     [[nodiscard]] const std::vector<uint32_t>& committed_slots() const noexcept { return committed_slots_; }
     [[nodiscard]] const std::vector<SpecKvDraftNode>& draft_nodes() const noexcept { return draft_nodes_; }
 
@@ -331,9 +362,16 @@ public:
             return summary;
         }
 
-        std::vector<uint8_t> accepted_mask(draft_nodes_.size(), 0);
+        const size_t num_drafts = draft_nodes_.size();
+        const bool use_u64_fast = (num_drafts <= 64u);
+        uint64_t accepted_bits = 0ULL;
+        size_t fast_indices[64];
+        std::vector<uint8_t> accepted_mask;
         std::vector<size_t> accepted_indices;
-        accepted_indices.reserve(accepted_len);
+        if (!use_u64_fast) {
+            accepted_mask.assign(num_drafts, 0);
+            accepted_indices.reserve(accepted_len);
+        }
 
         uint32_t expected_parent = kSpecKvRootNodeId;
         for (size_t i = 0; i < accepted_len; ++i) {
@@ -348,34 +386,70 @@ public:
                 return summary;
             }
             const size_t idx = it->second;
-            if (accepted_mask[idx] != 0) {
-                summary.status = SpecKvStatus::DuplicateNodeId;
-                return summary;
+            if (use_u64_fast) {
+                const uint64_t bit = 1ULL << idx;
+                if ((accepted_bits & bit) != 0ULL) {
+                    summary.status = SpecKvStatus::DuplicateNodeId;
+                    return summary;
+                }
+                if (draft_nodes_[idx].parent_node_id != expected_parent) {
+                    summary.status = SpecKvStatus::InvalidAcceptedPath;
+                    return summary;
+                }
+                accepted_bits |= bit;
+                fast_indices[i] = idx;
+            } else {
+                if (accepted_mask[idx] != 0) {
+                    summary.status = SpecKvStatus::DuplicateNodeId;
+                    return summary;
+                }
+                if (draft_nodes_[idx].parent_node_id != expected_parent) {
+                    summary.status = SpecKvStatus::InvalidAcceptedPath;
+                    return summary;
+                }
+                accepted_mask[idx] = 1;
+                accepted_indices.push_back(idx);
             }
-            if (draft_nodes_[idx].parent_node_id != expected_parent) {
-                summary.status = SpecKvStatus::InvalidAcceptedPath;
-                return summary;
-            }
-            accepted_mask[idx] = 1;
-            accepted_indices.push_back(idx);
             expected_parent = nid;
         }
 
         committed_slots_.reserve(static_cast<size_t>(final_committed_u64));
-        for (const size_t idx : accepted_indices) {
-            const uint32_t slot = draft_nodes_[idx].physical_slot;
-            SpecKvSlotMeta& meta = slot_meta_[slot];
-            meta.state = SpecKvSlotState::Committed;
-            meta.ref_count = 1;
-            meta.owner_node = kSpecKvRootNodeId;
-            committed_slots_.push_back(slot);
+        if (use_u64_fast) {
+            for (size_t i = 0; i < accepted_len; ++i) {
+                const uint32_t slot = draft_nodes_[fast_indices[i]].physical_slot;
+                SpecKvSlotMeta& meta = slot_meta_[slot];
+                meta.state = SpecKvSlotState::Committed;
+                meta.ref_count = 1;
+                meta.owner_node = kSpecKvRootNodeId;
+                committed_slots_.push_back(slot);
+            }
+        } else {
+            for (const size_t idx : accepted_indices) {
+                const uint32_t slot = draft_nodes_[idx].physical_slot;
+                SpecKvSlotMeta& meta = slot_meta_[slot];
+                meta.state = SpecKvSlotState::Committed;
+                meta.ref_count = 1;
+                meta.owner_node = kSpecKvRootNodeId;
+                committed_slots_.push_back(slot);
+            }
         }
 
         uint32_t rejected_count = 0;
-        for (size_t idx = 0; idx < draft_nodes_.size(); ++idx) {
-            if (accepted_mask[idx] == 0) {
+        if (use_u64_fast) {
+            const uint64_t valid_bits = (num_drafts == 64u) ? ~0ULL : ((1ULL << num_drafts) - 1ULL);
+            uint64_t rej = valid_bits & ~accepted_bits;
+            while (rej != 0ULL) {
+                const unsigned idx = static_cast<unsigned>(std::countr_zero(rej));
                 recycle_slot_unchecked(draft_nodes_[idx].physical_slot);
                 ++rejected_count;
+                rej &= (rej - 1ULL);
+            }
+        } else {
+            for (size_t idx = 0; idx < num_drafts; ++idx) {
+                if (accepted_mask[idx] == 0) {
+                    recycle_slot_unchecked(draft_nodes_[idx].physical_slot);
+                    ++rejected_count;
+                }
             }
         }
 
@@ -403,6 +477,98 @@ public:
 
     SpecKvStatus commit_accepted_path(const std::vector<uint32_t>& accepted_node_ids) {
         return commit_accepted_path_detailed(accepted_node_ids).status;
+    }
+
+    // Zero-copy CoW commit directly from a 64-bit bitmask over draft_nodes_[0..N-1] (N <= 64).
+    // Validates that the selected bits form a single contiguous root-anchored parent chain,
+    // promotes accepted slots in ascending depth order (0 KV bytes copied), and recycles
+    // all rejected slots in O(popcount).
+    SpecKvCommitSummary commit_accepted_bitmask_detailed(uint64_t accepted_draft_bitmask) {
+        SpecKvCommitSummary summary{};
+        summary.new_committed_len = committed_slot_count();
+        if (!valid_) { summary.status = SpecKvStatus::InvalidConfig; return summary; }
+        if (!tree_active_) { summary.status = SpecKvStatus::NoActiveTree; return summary; }
+        const size_t num_drafts = draft_nodes_.size();
+        if (num_drafts > 64u) { summary.status = SpecKvStatus::TreeLimitExceeded; return summary; }
+
+        const uint64_t valid_bits = (num_drafts == 64u) ? ~0ULL : ((1ULL << num_drafts) - 1ULL);
+        if ((accepted_draft_bitmask & ~valid_bits) != 0ULL) {
+            summary.status = SpecKvStatus::InvalidNodeId;
+            return summary;
+        }
+
+        const size_t accepted_len = static_cast<size_t>(std::popcount(accepted_draft_bitmask));
+        const uint64_t final_committed_u64 =
+            sota_common::saturating_add_u64(committed_slots_.size(), accepted_len);
+        if (final_committed_u64 > cfg_.max_sequence_slots) {
+            summary.status = SpecKvStatus::Overflow;
+            return summary;
+        }
+
+        // Order selected indices by depth (1..accepted_len) and validate contiguous parent chain.
+        size_t ordered[64];
+        for (size_t i = 0; i < accepted_len; ++i) ordered[i] = num_drafts;
+        uint64_t bits = accepted_draft_bitmask;
+        while (bits != 0ULL) {
+            const unsigned idx = static_cast<unsigned>(std::countr_zero(bits));
+            const uint32_t d = draft_nodes_[idx].depth;
+            if (d == 0u || d > accepted_len || ordered[d - 1u] != num_drafts) {
+                summary.status = SpecKvStatus::InvalidAcceptedPath;
+                return summary;
+            }
+            ordered[d - 1u] = idx;
+            bits &= (bits - 1ULL);
+        }
+
+        uint32_t expected_parent = kSpecKvRootNodeId;
+        for (size_t i = 0; i < accepted_len; ++i) {
+            const SpecKvDraftNode& node = draft_nodes_[ordered[i]];
+            if (node.parent_node_id != expected_parent) {
+                summary.status = SpecKvStatus::InvalidAcceptedPath;
+                return summary;
+            }
+            expected_parent = node.node_id;
+        }
+
+        committed_slots_.reserve(static_cast<size_t>(final_committed_u64));
+        for (size_t i = 0; i < accepted_len; ++i) {
+            const uint32_t slot = draft_nodes_[ordered[i]].physical_slot;
+            SpecKvSlotMeta& meta = slot_meta_[slot];
+            meta.state = SpecKvSlotState::Committed;
+            meta.ref_count = 1;
+            meta.owner_node = kSpecKvRootNodeId;
+            committed_slots_.push_back(slot);
+        }
+
+        uint32_t rejected_count = 0;
+        uint64_t rej = valid_bits & ~accepted_draft_bitmask;
+        while (rej != 0ULL) {
+            const unsigned idx = static_cast<unsigned>(std::countr_zero(rej));
+            recycle_slot_unchecked(draft_nodes_[idx].physical_slot);
+            ++rejected_count;
+            rej &= (rej - 1ULL);
+        }
+
+        draft_nodes_.clear();
+        node_index_.clear();
+        tree_active_ = false;
+        base_committed_len_ = static_cast<uint32_t>(committed_slots_.size());
+
+        const uint64_t bytes_avoided =
+            sota_common::saturating_mul_u64(static_cast<uint64_t>(accepted_len), cfg_.slot_bytes);
+        stats_.commits = sota_common::saturating_add_u64(stats_.commits, 1);
+        stats_.total_accepted_slots = sota_common::saturating_add_u64(stats_.total_accepted_slots, accepted_len);
+        stats_.total_rejected_slots = sota_common::saturating_add_u64(stats_.total_rejected_slots, rejected_count);
+        stats_.pointer_promotions = sota_common::saturating_add_u64(stats_.pointer_promotions, accepted_len);
+        stats_.kv_bytes_copy_avoided = sota_common::saturating_add_u64(stats_.kv_bytes_copy_avoided, bytes_avoided);
+
+        summary.status = SpecKvStatus::Ok;
+        summary.accepted_slots = static_cast<uint32_t>(accepted_len);
+        summary.rejected_recycled = rejected_count;
+        summary.new_committed_len = base_committed_len_;
+        summary.kv_bytes_copied = 0;
+        summary.kv_bytes_copy_avoided = bytes_avoided;
+        return summary;
     }
 
     SpecKvStatus abort_speculative_tree() {

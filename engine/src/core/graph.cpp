@@ -1,4 +1,4 @@
-// src/core/graph.cpp - P2.S5: the GraphRegistry implementation.
+// src/core/graph.cpp - P2.S5: the GraphRegistry implementation + Roadmap #18 shape-specific LRU cache.
 #include "strata/core/graph.hpp"
 
 #include "strata/platform/cpu_relax.hpp"
@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 
 namespace strata::core {
 namespace {
@@ -19,18 +20,15 @@ bool fail(std::string& err, const char* what, cudaError_t e) {
 // 0xC0000374 heap corruption during capture, instantiation, or teardown.
 // Guarded to HIP builds only so CUDA (e.g. RTX 3060 sm_86) graphs are never blocked.
 bool hip_graph_blocked(std::string& err) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
-#if defined(_WIN32)
+#if (defined(_WIN32) && defined(STRATA_USE_HIP)) || (defined(_WIN32) && defined(__HIP_PLATFORM_AMD__))
     err = "HIP graphs are strictly disabled on Windows 11 ROCm 10 (STRATA_HIP_GRAPH=0)";
     return true;
-#else
-    const char* v = std::getenv("STRATA_HIP_GRAPH");
-    if (v != nullptr && v[0] == '0' && v[1] == '\0') {
+#elif defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    if (hip_graph_explicitly_disabled()) {
         err = "HIP graph capture/launch is disabled by STRATA_HIP_GRAPH=0";
         return true;
     }
     return false;
-#endif
 #else
     (void) err;
     return false;
@@ -133,9 +131,41 @@ bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<voi
     if (hip_graph_blocked(err)) return false;
     if (!body) { err = "record: null capture body"; return false; }
     if (n_tokens <= 0) { err = "record: n_tokens must be positive"; return false; }
+    return record_shape(make_legacy_key(type, n_tokens), body, err);
+}
 
-    const Key k{(int) type, n_tokens};
-    if (graphs_.count(k)) return true;
+bool GraphRegistry::record_shape(const ShapeGraphKey& key,
+                                 const std::function<void()>& body,
+                                 std::string& err,
+                                 uint64_t est_vram_bytes,
+                                 uint64_t live_vram_used_bytes) {
+    if (hip_graph_blocked(err)) return false;
+    if (!body) { err = "record: null capture body"; return false; }
+    if (key.n_tok <= 0) { err = "record: n_tokens must be positive"; return false; }
+
+    // Cache hit: promote to MRU without recapturing.
+    const auto hit = graphs_.find(key);
+    if (hit != graphs_.end()) {
+        lru_order_.splice(lru_order_.begin(), lru_order_, hit->second.lru_it);
+        return true;
+    }
+
+    // Dynamic STRATA_HIP_GRAPH_MAX_SHAPES cap & bounded 15360 MiB VRAM safety.
+    const size_t env_max = shape_graph_max_shapes(max_shapes_);
+    const size_t effective_max = (max_shapes_ == 0u || env_max == 0u)
+        ? 0u
+        : (env_max < max_shapes_ ? env_max : max_shapes_);
+    if (effective_max == 0u) {
+        err = "record_shape: shape graph cache disabled (STRATA_HIP_GRAPH_MAX_SHAPES=0); use eager fallback";
+        return false;
+    }
+    if (est_vram_bytes > vram_budget_bytes_ ||
+        (live_vram_used_bytes > 0u &&
+         (live_vram_used_bytes > vram_cap_bytes_ ||
+          est_vram_bytes > vram_cap_bytes_ - live_vram_used_bytes))) {
+        err = "record_shape: graph exceeds bounded VRAM cap; use eager fallback";
+        return false;
+    }
 
     CapturedGraph g;
     if (!g.begin(stream_, err)) return false;
@@ -158,14 +188,40 @@ bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<voi
     abort_guard.active = false;
     if (!g.end(stream_, err)) return false;
 
-    graphs_.emplace(k, std::move(g));
+    // Evict LRU entries only after new capture succeeds to avoid thrashing on capture error.
+    while (!lru_order_.empty() &&
+           (graphs_.size() >= effective_max ||
+            current_vram_bytes_ > vram_budget_bytes_ - est_vram_bytes)) {
+        const ShapeGraphKey victim_key = lru_order_.back();
+        lru_order_.pop_back();
+        const auto vit = graphs_.find(victim_key);
+        if (vit != graphs_.end()) {
+            if (current_vram_bytes_ >= vit->second.est_vram_bytes) {
+                current_vram_bytes_ -= vit->second.est_vram_bytes;
+            } else {
+                current_vram_bytes_ = 0u;
+            }
+            graphs_.erase(vit);
+            ++evictions_;
+        }
+    }
+
+    lru_order_.push_front(key);
+    graphs_.emplace(key, Entry{std::move(g), lru_order_.begin(), est_vram_bytes});
+    current_vram_bytes_ += est_vram_bytes;
     ++captures_;
     return true;
 }
 
 const CapturedGraph* GraphRegistry::find(LayerType type, int n_tokens) const {
-    const auto it = graphs_.find(Key{(int) type, n_tokens});
-    return it == graphs_.end() ? nullptr : &it->second;
+    return find_shape(make_legacy_key(type, n_tokens));
+}
+
+const CapturedGraph* GraphRegistry::find_shape(const ShapeGraphKey& key) const {
+    const auto it = graphs_.find(key);
+    if (it == graphs_.end()) return nullptr;
+    lru_order_.splice(lru_order_.begin(), lru_order_, it->second.lru_it);
+    return &it->second.graph;
 }
 
 bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::string& err) const {
@@ -180,6 +236,77 @@ bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::st
     if (!g->launch(stream_, err)) return false;
     if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
     return true;
+}
+
+bool GraphRegistry::launch_shape(const ShapeGraphKey& key, int timeout_ms, std::string& err) const {
+    if (hip_graph_blocked(err)) return false;
+    const CapturedGraph* g = find_shape(key);
+    if (g == nullptr) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf,
+                      "launch_shape: no graph recorded for n_tok=%d kv=%u gen=%llu spec=%u",
+                      key.n_tok,
+                      key.kv_bucket,
+                      static_cast<unsigned long long>(key.residency_gen),
+                      static_cast<unsigned>(key.spec_mode));
+        err = buf;
+        return false;
+    }
+    if (!g->launch(stream_, err)) return false;
+    if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
+    return true;
+}
+
+void GraphRegistry::invalidate_all() {
+    invalidations_ += graphs_.size();
+    graphs_.clear();
+    lru_order_.clear();
+    current_vram_bytes_ = 0u;
+}
+
+template <typename Pred>
+size_t GraphRegistry::invalidate_matching(Pred&& pred) {
+    size_t removed = 0u;
+    for (auto it = graphs_.begin(); it != graphs_.end();) {
+        if (pred(it->first)) {
+            if (current_vram_bytes_ >= it->second.est_vram_bytes) {
+                current_vram_bytes_ -= it->second.est_vram_bytes;
+            } else {
+                current_vram_bytes_ = 0u;
+            }
+            lru_order_.erase(it->second.lru_it);
+            it = graphs_.erase(it);
+            ++removed;
+            ++invalidations_;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
+size_t GraphRegistry::invalidate_residency_gen(uint64_t current_residency_gen) {
+    return invalidate_matching([current_residency_gen](const ShapeGraphKey& k) noexcept {
+        return k.residency_gen != current_residency_gen;
+    });
+}
+
+size_t GraphRegistry::invalidate_kv_grow(uint32_t min_valid_kv_bucket) {
+    return invalidate_matching([min_valid_kv_bucket](const ShapeGraphKey& k) noexcept {
+        return k.kv_bucket < min_valid_kv_bucket;
+    });
+}
+
+size_t GraphRegistry::invalidate_ptr_signature(uint64_t current_ptr_signature) {
+    return invalidate_matching([current_ptr_signature](const ShapeGraphKey& k) noexcept {
+        return k.ptr_signature != current_ptr_signature;
+    });
+}
+
+size_t GraphRegistry::invalidate_lora(uint64_t current_lora_hash) {
+    return invalidate_matching([current_lora_hash](const ShapeGraphKey& k) noexcept {
+        return k.active_lora_hash != current_lora_hash;
+    });
 }
 
 }  // namespace strata::core

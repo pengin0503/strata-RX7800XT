@@ -181,6 +181,28 @@ void unit_tests() {
         check(bad == 0, "randomized proposals are real continuations within bounds");
         check(proposals > 1000, "randomized test exercised proposals");
     }
+    {   // Roadmap #11: dynamic STRATA_SWIFT_SAM_HYBRID via configure_from_env() + should_bypass_mtp()
+        unsetenv("STRATA_SHADOW_SAM");
+        unsetenv("STRATA_SWIFT_SAM_HYBRID");
+        SuffixDrafter d(3, 32, 256);
+        d.configure_from_env();
+        check(!d.shadow_sam_enabled(), "STRATA_SWIFT_SAM_HYBRID unset keeps shadow SAM off");
+
+        setenv("STRATA_SWIFT_SAM_HYBRID", "1", 1);
+        d.configure_from_env();
+        check(d.shadow_sam_enabled(), "STRATA_SWIFT_SAM_HYBRID=1 enables shadow SAM");
+        std::vector<int32_t> seq = {11, 12, 13, 100, 101, 102, 103, 104, 105, 106};
+        for (int r = 0; r < 6; ++r) seq.insert(seq.end(), {500 + r, 100, 101, 102, 600 + r});
+        seq.insert(seq.end(), {11, 12, 13, 100, 101, 102});
+        d.append(seq.data(), seq.size());
+        int32_t out[8] = {};
+        const int k = d.propose(4, out);
+        check(k == 4 && d.last_source() == 3 && d.last_match() == 6 && out[0] == 103 && out[3] == 106,
+              "shadow SAM recovers evicted long-context needle span");
+        check(d.should_bypass_mtp(k, false), "high-confidence SAM match enables MTP bypass");
+        unsetenv("STRATA_SWIFT_SAM_HYBRID");
+        check(!d.should_bypass_mtp(k, false), "unsetting STRATA_SWIFT_SAM_HYBRID disables bypass dynamically");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

@@ -69,10 +69,28 @@ verify_greedy_fused_w32_kernel(const float* __restrict__ logits,
         gfx11_lds_barrier();
 
         if (compute_top1_conf && r < N - 1) {
-            const float mx = sh_val[0];
+            const double mx = static_cast<double>(sh_val[0]);
             double sum = 0.0;
-            for (int i = tid; i < V; i += 512) {
-                sum += exp(static_cast<double>(row[i]) - static_cast<double>(mx));
+            if (isfinite(mx)) {
+                if (aligned16) {
+                    const float4* row4 = reinterpret_cast<const float4*>(row);
+                    for (int i4 = tid; i4 < V4; i4 += 512) {
+                        const float4 v = row4[i4];
+                        if (isfinite(v.x)) sum += exp(static_cast<double>(v.x) - mx);
+                        if (isfinite(v.y)) sum += exp(static_cast<double>(v.y) - mx);
+                        if (isfinite(v.z)) sum += exp(static_cast<double>(v.z) - mx);
+                        if (isfinite(v.w)) sum += exp(static_cast<double>(v.w) - mx);
+                    }
+                    for (int i = (V4 << 2) + tid; i < V; i += 512) {
+                        const float x = row[i];
+                        if (isfinite(x)) sum += exp(static_cast<double>(x) - mx);
+                    }
+                } else {
+                    for (int i = tid; i < V; i += 512) {
+                        const float x = row[i];
+                        if (isfinite(x)) sum += exp(static_cast<double>(x) - mx);
+                    }
+                }
             }
             sum = w32_sum_f64(sum);
             if (lane == 0) sh_sum[warp] = sum;
@@ -80,7 +98,7 @@ verify_greedy_fused_w32_kernel(const float* __restrict__ logits,
             if (tid < 32) {
                 double t = (tid < 16) ? sh_sum[tid] : 0.0;
                 t = w32_sum_f64(t);
-                if (tid == 0) sh_conf[r] = static_cast<float>(1.0 / t);
+                if (tid == 0) sh_conf[r] = (t > 0.0 && isfinite(t)) ? static_cast<float>(1.0 / t) : 0.0f;
             }
             gfx11_lds_barrier();
         }
@@ -121,6 +139,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                                    int N, int V, SpecSampleParams sp,
                                    SpecVerifyResult* __restrict__ out) {
     __shared__ float   sh_max[16];
+    __shared__ int32_t sh_idx[16];
     __shared__ double  sh_sum[16];
     __shared__ int32_t sh_top_id[kMaxTopK];
     __shared__ float   sh_top_val[kMaxTopK];
@@ -148,10 +167,30 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
 
     const int K_drafts = N - 1;
 
-    // Helper: compute exact row max in sh_max[0]
+    // Helper: compute exact finite row max in sh_max[0] (float4 vectorized, NaN/+Inf safe)
     auto reduce_row_max = [&](const float* row) {
+        const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+        const int V4 = V >> 2;
         float mx = -3.402823466e38f;
-        for (int i = tid; i < V; i += 512) mx = fmaxf(mx, row[i]);
+        if (aligned16) {
+            const float4* row4 = reinterpret_cast<const float4*>(row);
+            for (int i4 = tid; i4 < V4; i4 += 512) {
+                const float4 v = row4[i4];
+                if (isfinite(v.x)) mx = fmaxf(mx, v.x);
+                if (isfinite(v.y)) mx = fmaxf(mx, v.y);
+                if (isfinite(v.z)) mx = fmaxf(mx, v.z);
+                if (isfinite(v.w)) mx = fmaxf(mx, v.w);
+            }
+            for (int i = (V4 << 2) + tid; i < V; i += 512) {
+                const float x = row[i];
+                if (isfinite(x)) mx = fmaxf(mx, x);
+            }
+        } else {
+            for (int i = tid; i < V; i += 512) {
+                const float x = row[i];
+                if (isfinite(x)) mx = fmaxf(mx, x);
+            }
+        }
         mx = w32_max_f32(mx);
         if (lane == 0) sh_max[warp] = mx;
         gfx11_lds_barrier();
@@ -177,14 +216,15 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                 }
                 if (taken) continue;
                 const float x = row[i];
+                if (!isfinite(x)) continue;
                 if (x > best_v || (x == best_v && i < best_i)) { best_v = x; best_i = i; }
             }
             w32_argmax_reduce(best_v, best_i);
-            if (lane == 0) { sh_max[warp] = best_v; sh_sum[warp] = static_cast<double>(best_i); }
+            if (lane == 0) { sh_max[warp] = best_v; sh_idx[warp] = best_i; }
             gfx11_lds_barrier();
             if (tid < 32) {
                 float   v = (tid < 16) ? sh_max[tid] : -3.402823466e38f;
-                int32_t i = (tid < 16) ? static_cast<int32_t>(sh_sum[tid]) : 0x7FFFFFFF;
+                int32_t i = (tid < 16) ? sh_idx[tid] : 0x7FFFFFFF;
                 w32_argmax_reduce(v, i);
                 if (tid == 0) { sh_top_val[rank] = v; sh_top_id[rank] = i; }
             }
@@ -233,14 +273,29 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
         gfx11_lds_barrier();
     };
 
-    // Helper: full-vocab exact FP64 softmax partition sum Z in sh_sum[0]
+    // Helper: full-vocab exact FP64 softmax partition sum Z in sh_sum[0] (float4 vectorized, NaN/+Inf safe)
     auto reduce_full_softmax_z = [&](const float* row, double mx) {
+        const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+        const int V4 = V >> 2;
         double s = 0.0;
         if (isfinite(mx)) {
-            for (int i = tid; i < V; i += 512) {
-                const float x = row[i];
-                if (!isnan(x)) {
-                    s += exp((static_cast<double>(x) - mx) * inv_t);
+            if (aligned16) {
+                const float4* row4 = reinterpret_cast<const float4*>(row);
+                for (int i4 = tid; i4 < V4; i4 += 512) {
+                    const float4 v = row4[i4];
+                    if (isfinite(v.x)) s += exp((static_cast<double>(v.x) - mx) * inv_t);
+                    if (isfinite(v.y)) s += exp((static_cast<double>(v.y) - mx) * inv_t);
+                    if (isfinite(v.z)) s += exp((static_cast<double>(v.z) - mx) * inv_t);
+                    if (isfinite(v.w)) s += exp((static_cast<double>(v.w) - mx) * inv_t);
+                }
+                for (int i = (V4 << 2) + tid; i < V; i += 512) {
+                    const float x = row[i];
+                    if (isfinite(x)) s += exp((static_cast<double>(x) - mx) * inv_t);
+                }
+            } else {
+                for (int i = tid; i < V; i += 512) {
+                    const float x = row[i];
+                    if (isfinite(x)) s += exp((static_cast<double>(x) - mx) * inv_t);
                 }
             }
         }
@@ -265,9 +320,10 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
         for (int i = 0; i < V; ++i) {
             if (i == skip_id && q_row == nullptr) continue;
             const float x = row[i];
-            if (isnan(x)) continue;
+            if (!isfinite(x)) continue;
             const double pv = exp((static_cast<double>(x) - mx) * inv_t) / Z;
-            const double qv = (q_row != nullptr) ? static_cast<double>(q_row[i]) : 0.0;
+            const float raw_q = (q_row != nullptr) ? q_row[i] : 0.0f;
+            const double qv = (isfinite(raw_q) && raw_q > 0.0f) ? static_cast<double>(raw_q) : 0.0;
             const double diff = pv - qv;
             if (diff > 0.0) res_z += diff;
         }
@@ -277,9 +333,10 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
         for (int i = 0; i < V; ++i) {
             if (i == skip_id && q_row == nullptr) continue;
             const float x = row[i];
-            if (isnan(x)) continue;
+            if (!isfinite(x)) continue;
             const double pv = exp((static_cast<double>(x) - mx) * inv_t) / Z;
-            const double qv = (q_row != nullptr) ? static_cast<double>(q_row[i]) : 0.0;
+            const float raw_q = (q_row != nullptr) ? q_row[i] : 0.0f;
+            const double qv = (isfinite(raw_q) && raw_q > 0.0f) ? static_cast<double>(raw_q) : 0.0;
             const double diff = pv - qv;
             if (diff <= 0.0) continue;
             last = i;
@@ -317,7 +374,9 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                     for (int i = 0; i < cut; ++i) {
                         const int32_t vid = sh_top_id[i];
                         if (vid < 0 || vid >= V) continue;
-                        const double qv = q_row ? static_cast<double>(q_row[vid]) : ((vid == d) ? 1.0 : 0.0);
+                        const float raw_q = q_row ? q_row[vid] : 0.0f;
+                        const double qv = q_row ? ((isfinite(raw_q) && raw_q > 0.0f) ? static_cast<double>(raw_q) : 0.0)
+                                                : ((vid == d) ? 1.0 : 0.0);
                         const double diff = sh_top_pr[i] - qv;
                         if (diff > 0.0) z_res += diff;
                     }
@@ -327,7 +386,9 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                         for (int i = 0; i < cut; ++i) {
                             const int32_t vid = sh_top_id[i];
                             if (vid < 0 || vid >= V) continue;
-                            const double qv = q_row ? static_cast<double>(q_row[vid]) : ((vid == d) ? 1.0 : 0.0);
+                            const float raw_q = q_row ? q_row[vid] : 0.0f;
+                        const double qv = q_row ? ((isfinite(raw_q) && raw_q > 0.0f) ? static_cast<double>(raw_q) : 0.0)
+                                                : ((vid == d) ? 1.0 : 0.0);
                             const double diff = sh_top_pr[i] - qv;
                             if (diff <= 0.0) continue;
                             picked = vid;
@@ -347,7 +408,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
             if (tid == 0) {
                 const double Z   = sh_sum[0];
                 const bool d_ok = (d >= 0 && d < V);
-                const double p_d = (d_ok && Z > 0.0 && isfinite(Z)) ? (exp((static_cast<double>(row[d]) - mx) * inv_t) / Z) : 0.0;
+                const double p_d = (d_ok && Z > 0.0 && isfinite(Z) && isfinite(row[d])) ? (exp((static_cast<double>(row[d]) - mx) * inv_t) / Z) : 0.0;
                 const double q_d = (q_row && d_ok) ? static_cast<double>(q_row[d]) : (d_ok ? 1.0 : 0.0);
                 const double alpha = (d_ok && isfinite(p_d) && p_d > 0.0 && isfinite(q_d) && q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
                 const double u_acc = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j));

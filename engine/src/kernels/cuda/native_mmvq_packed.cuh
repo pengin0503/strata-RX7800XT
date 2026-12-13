@@ -75,35 +75,32 @@ bool q8_sm60_on() {
 #if defined(__HIPCC__)
     return false;   // a CUDA kernel for one NVIDIA chip: HIP builds never compile it
 #else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q8_SM60");
-        const bool yes = v && v[0] == '1' && v[1] == '\0';
-        if (yes) std::fprintf(stderr, "strata q8 sm60: Q8_0 decode GEMVs on the Pascal kernel (STRATA_Q8_SM60=1)\n");
-        return yes;
-    }();
-    return on;
+    const bool yes = mmvq_env_flag("STRATA_Q8_SM60", false);
+    if (yes) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata q8 sm60: Q8_0 decode GEMVs on the Pascal kernel (STRATA_Q8_SM60=1)\n");
+    }
+    return yes;
 #endif
 }
 bool q8_inplace_on() {
 #if defined(__HIPCC__)
     return false;
 #else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q8_INPLACE");
-        const bool yes = v && v[0] == '1' && v[1] == '\0';
-        if (yes) std::fprintf(stderr, "strata q8 inplace: eligible dense Q8_0 matrices packed in-place (+0 MiB VRAM)\n");
-        return yes;
-    }();
-    return on;
+    const bool yes = mmvq_env_flag("STRATA_Q8_INPLACE", false);
+    if (yes) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata q8 inplace: eligible dense Q8_0 matrices packed in-place (+0 MiB VRAM)\n");
+    }
+    return yes;
 #endif
 }
 int q8_inplace_min_out() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_Q8_INPLACE_MIN_OUT");
-        const int n = e ? std::atoi(e) : 0;
-        return n >= 1 ? n : 640;
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_Q8_INPLACE_MIN_OUT");
+    const int n = (e && !mmvq_env_disabled(e)) ? std::atoi(e) : 0;
+    return n >= 1 ? n : 640;
 }
 #if !defined(__HIPCC__)
 #include "q8_sm60.cuh"
@@ -192,11 +189,9 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
-    static const int q8p_grid = [] {
-        const char* e = std::getenv("STRATA_Q8P_GRID");
-        const int v = e ? std::atoi(e) : 0;
-        return v > 0 ? v : Q8P_PERSIST_GRID;
-    }();
+    const char* e_grid = std::getenv("STRATA_Q8P_GRID");
+    const int v_grid = (e_grid && !mmvq_env_disabled(e_grid)) ? std::atoi(e_grid) : 0;
+    const int q8p_grid = v_grid > 0 ? v_grid : (dev_class() == 4 ? 720 : Q8P_PERSIST_GRID);
     const int grid = persist ? (std::min)(w.n_out, q8p_grid) : w.n_out;
     if (s26_tsum_on())
         native_q8_0_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
@@ -283,12 +278,9 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 int g_q6p_grid_override = 0;   // the self-test's grid sweep (STRATA_Q6P_SELFTEST=2)
 int q6p_grid() {
     if (g_q6p_grid_override > 0) return g_q6p_grid_override;
-    static const int grid = [] {
-        const char* v = std::getenv("STRATA_Q6P_GRID");
-        const int g = v ? std::atoi(v) : 0;
-        return g > 0 ? g : 640;
-    }();
-    return grid;
+    const char* v = std::getenv("STRATA_Q6P_GRID");
+    const int g = (v && !mmvq_env_disabled(v)) ? std::atoi(v) : 0;
+    return g > 0 ? g : (dev_class() == 4 ? 720 : 640);
 }
 
 template<int NCOLS, bool TS = false>
@@ -313,20 +305,27 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
             const std::size_t block = std::size_t(row) * nb + kbx;
             const int vl = STRATA_Q8P_LOAD(ql + block * 32 + iqs);
             const int vh = STRATA_Q8P_LOAD(qh + block * 16 + qh_word) >> vh_shift;
+            const int vi0 = mmvq_sub32_bytes((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
+            const int vi1 = mmvq_sub32_bytes(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
             const int8_t* scales = sc + block * 16 + scale_offset;
+            const int sc0 = scales[0];
+            const int sc1 = scales[4];
+#if defined(__HIPCC__)
+            const float d = __half2float(__ushort_as_half(STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(dpl + block))));
+#else
             const float d = dpl[block];
+#endif
             const int kby = kbx * 8;
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 const Q81Block* xb = x + std::size_t(j) * x_stride + kby;
-                int u[2];
-                float d8[2];
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    u[i] = reinterpret_cast<const int*>(xb[bq8_offset + 2 * i].qs)[iqs % 8];
-                    d8[i] = __low2float(xb[bq8_offset + 2 * i].ds);
-                }
-                tmp[j] += q6_q8_dot_impl(vl, vh, u, scales, d, d8);
+                const int u0 = reinterpret_cast<const int*>(xb[bq8_offset].qs)[iqs % 8];
+                const int u1 = reinterpret_cast<const int*>(xb[bq8_offset + 2].qs)[iqs % 8];
+                const float d80 = __low2float(xb[bq8_offset].ds);
+                const float d81 = __low2float(xb[bq8_offset + 2].ds);
+                const float sumf = d80 * (mmvq_dp4a(vi0, u0, 0) * sc0) +
+                                   d81 * (mmvq_dp4a(vi1, u1, 0) * sc1);
+                tmp[j] += d * sumf;
             }
         }
         if (threadIdx.y > 0) {
@@ -421,11 +420,7 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 } // namespace
 
 bool native_q8_0_packed_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_Q8_PACKED");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled || q8_sm60_on();
+    return mmvq_env_flag("STRATA_Q8_PACKED", false) || q8_sm60_on();
 }
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {
@@ -583,11 +578,7 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
 }
 
 bool native_q6_k_packed_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_Q6_PACKED");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
+    return mmvq_env_flag("STRATA_Q6_PACKED", false);
 }
 
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {

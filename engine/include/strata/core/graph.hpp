@@ -1,7 +1,9 @@
-// include/strata/core/graph.hpp - P2.S5: the GraphRegistry.
+// include/strata/core/graph.hpp - P2.S5: the GraphRegistry + Roadmap #18 shape-specific LRU cache.
 //
-// `GraphRegistry`: capture/replay wrappers keyed by `(layer_type, n_tokens)`, with static input/output
-// buffers at fixed addresses.
+// `GraphRegistry`: capture/replay wrappers keyed by `ShapeGraphKey`
+// `(n_tok, kv_bucket, residency_gen, spec_mode, active_lora_hash, layer_family, ptr_signature)`
+// (with legacy `(layer_type, n_tokens)` overloads preserved), static input/output buffers at fixed addresses,
+// bounded LRU eviction, and safe invalidation on residency-gen / KV-grow / pointer changes.
 //
 // THREE THINGS ARE BAKED INTO THIS INTERFACE, and each one is a measurement rather than a preference.  All
 // three come from `bench/micro/graph_capture.cu`, which was written to answer the phase's own instruction -
@@ -31,9 +33,12 @@
 // into the driver on this machine, and a layer with 8 submissions is ~0.1 ms of round trip.
 #pragma once
 
+#include "strata/core/batch_graph_key.hpp"
+
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <map>
 #include <string>
 #include <vector>
@@ -84,34 +89,85 @@ private:
     size_t nodes_ = 0;
 };
 
-/// Capture-once, replay-many, keyed by `(layer_type, n_tokens)`.
+/// Capture-once, replay-many, bounded multi-shape LRU registry.
 ///
-/// `record` is given a CALLABLE that launches the layer's ops.  On the first call for a key it captures;
-/// afterwards it returns the cached graph and does NOT run the callable - so a caller that mutates state
-/// inside the body will be surprised, which is why the body must only launch.
+/// Keyed by `ShapeGraphKey` `(n_tok, kv_bucket, residency_gen, spec_mode, active_lora_hash,
+/// layer_family, ptr_signature)` so transitions between `n_tok=1` decode and `n_tok=2..4` MTP
+/// spec verify do not thrash or recapture graphs. Legacy `(layer_type, n_tokens)` overloads
+/// remain 100% source-compatible.
 class GraphRegistry {
 public:
-    explicit GraphRegistry(void* stream) : stream_(stream) {}
+    explicit GraphRegistry(void* stream,
+                           size_t max_shapes = kShapeGraphDefaultMaxShapes,
+                           uint64_t vram_budget_bytes = kShapeGraphDefaultMetaBudgetBytes,
+                           uint64_t vram_cap_bytes = kShapeGraphDisplayVramCapBytes)
+        : stream_(stream),
+          max_shapes_(max_shapes),
+          vram_budget_bytes_(vram_budget_bytes),
+          vram_cap_bytes_(vram_cap_bytes) {}
 
-    /// Capture `body` for `key` if it is not already recorded.  Returns false and fills `err` on failure.
-    /// Recording the same key twice is a no-op and is NOT an error - that is the point of a registry, and a
-    /// regression test asserts that the body runs exactly once across many calls.
+    /// Legacy capture entrypoint keyed by `(type, n_tokens)`.
     bool record(LayerType type, int n_tokens, const std::function<void()>& body, std::string& err);
 
+    /// Shape-specific capture entrypoint with bounded LRU eviction and VRAM-cap safety.
+    bool record_shape(const ShapeGraphKey& key,
+                      const std::function<void()>& body,
+                      std::string& err,
+                      uint64_t est_vram_bytes = 256ULL * 1024ULL,
+                      uint64_t live_vram_used_bytes = 0u);
+
     const CapturedGraph* find(LayerType type, int n_tokens) const;
+    const CapturedGraph* find_shape(const ShapeGraphKey& key) const;
 
     /// Launch and wait, in that order, the two things the host loop does per layer.
     bool launch(LayerType type, int n_tokens, int timeout_ms, std::string& err) const;
+    bool launch_shape(const ShapeGraphKey& key, int timeout_ms, std::string& err) const;
+
+    /// Safe invalidation hooks (residency generation, KV-grow, pointer changes, LoRA switch).
+    void invalidate_all();
+    size_t invalidate_residency_gen(uint64_t current_residency_gen);
+    size_t invalidate_kv_grow(uint32_t min_valid_kv_bucket);
+    size_t invalidate_ptr_signature(uint64_t current_ptr_signature);
+    size_t invalidate_lora(uint64_t current_lora_hash);
+
+    void set_max_shapes(size_t max_shapes) { max_shapes_ = max_shapes; }
+    void set_vram_budget_bytes(uint64_t bytes) { vram_budget_bytes_ = bytes; }
+    void set_vram_cap_bytes(uint64_t bytes) { vram_cap_bytes_ = bytes; }
 
     size_t size() const { return graphs_.size(); }
-    /// How many times a BODY was actually captured.  With a working cache this equals `size()`.
+    /// How many times a BODY was actually captured.
     size_t captures() const { return captures_; }
+    size_t evictions() const { return evictions_; }
+    size_t invalidations() const { return invalidations_; }
+    uint64_t current_vram_bytes() const { return current_vram_bytes_; }
 
 private:
-    using Key = std::pair<int, int>;
+    struct Entry {
+        CapturedGraph graph;
+        std::list<ShapeGraphKey>::iterator lru_it;
+        uint64_t est_vram_bytes = 0u;
+    };
+
+    static ShapeGraphKey make_legacy_key(LayerType type, int n_tokens) noexcept {
+        ShapeGraphKey k{};
+        k.n_tok = n_tokens;
+        k.layer_family = static_cast<uint8_t>(static_cast<int>(type) + 1);
+        return k;
+    }
+
+    template <typename Pred>
+    size_t invalidate_matching(Pred&& pred);
+
     void* stream_ = nullptr;
-    std::map<Key, CapturedGraph> graphs_;
+    size_t max_shapes_ = kShapeGraphDefaultMaxShapes;
+    uint64_t vram_budget_bytes_ = kShapeGraphDefaultMetaBudgetBytes;
+    uint64_t vram_cap_bytes_ = kShapeGraphDisplayVramCapBytes;
+    mutable std::list<ShapeGraphKey> lru_order_;
+    std::map<ShapeGraphKey, Entry> graphs_;
+    uint64_t current_vram_bytes_ = 0u;
     size_t captures_ = 0;
+    size_t evictions_ = 0;
+    size_t invalidations_ = 0;
 };
 
 }  // namespace strata::core

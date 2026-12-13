@@ -50,7 +50,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #if defined(_WIN32)
     const bool arena_mmap = false;   // POSIX mmap/madvise: Linux only for now
 #else
-    const bool arena_mmap = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v && v[0] == '1'; }();
+    const bool arena_mmap = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v != nullptr && std::strcmp(v, "1") == 0; }();
     if (arena_mmap && want <= std::numeric_limits<uint64_t>::max() - (uint64_t) blob) {
         const uint64_t file_bytes = want + (uint64_t) blob;
         uint64_t have = 0;
@@ -305,12 +305,23 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         struct Ext { uint64_t off, len; size_t rank; int tier; };
         std::vector<Ext> ex;
         ex.reserve(pin_pairs_.size());
+        const bool learned_pin = learned_expert_placement_from_env();
         std::vector<uint8_t> seen((size_t) (n_layers * n_expert), 0);
+        std::vector<uint8_t> layer_floor_hit((size_t) n_layers, 0);
         for (size_t i = 0; i < pin_pairs_.size(); ++i) {
             const int64_t l = pin_pairs_[i].first, e = pin_pairs_[i].second;
             if (l < 0 || l >= n_layers || e < 0 || e >= n_expert || seen[(size_t) (l * n_expert + e)]) continue;
             seen[(size_t) (l * n_expert + e)] = 1;
-            ex.push_back({arena_off(l, e), pad_.stride[(size_t) l], i, i < pin_first_ ? 0 : 1});
+            int tier = i < pin_first_ ? 0 : 1;
+            size_t rank = i;
+            if (learned_pin && layer_floor_hit[(size_t) l] == 0) {
+                layer_floor_hit[(size_t) l] = 1;
+                tier = 0;
+                rank = (size_t) l;  // per-layer residency floor boosted ahead of global tail
+            } else if (learned_pin) {
+                rank = (size_t) n_layers + i;
+            }
+            ex.push_back({arena_off(l, e), pad_.stride[(size_t) l], rank, tier});
         }
         std::sort(ex.begin(), ex.end(), [](const Ext& a, const Ext& b) { return a.off < b.off; });
         std::vector<Ext> merged;
@@ -479,7 +490,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #if defined(__linux__)
     const bool allow_mmap_write = [] {
         const char* v = std::getenv("STRATA_ALLOW_ARENA_MMAP_WRITE");
-        return v != nullptr && v[0] == '1';
+        return v != nullptr && std::strcmp(v, "1") == 0;
     }();
     if (arena_mmap && from_gguf && !allow_mmap_write)
         std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: skipping write of %s (read-only NVMe 0 B write guard; "

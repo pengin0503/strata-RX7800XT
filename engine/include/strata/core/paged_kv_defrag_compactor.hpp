@@ -39,6 +39,15 @@ inline bool paged_kv_defrag_enabled() noexcept {
 #endif
 }
 
+inline bool paged_kv_defrag_dynamic_demotion_enabled() noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return false;
+#else
+    return !sota_common::runtime_invariants_violated() &&
+           sota_common::env_flag_enabled("STRATA_KV_DYNAMIC_DEMOTION");
+#endif
+}
+
 enum class PagedKvDefragStatus : std::uint8_t {
     Ok = 0, Disabled = 1, InvariantViolated = 2, InvalidConfig = 3,
     UnsupportedKvDtype = 4, DiskSpillForbidden = 5, InvalidBlockMap = 6,
@@ -118,6 +127,8 @@ struct PagedKvDefragBlockDesc {
     bool pinned_in_mall = false;
     bool locked = false;  // In-flight DMA or active decode step; do not relocate
     std::uint64_t last_access_step = 0u;
+    bool protected_sink_or_needle = false;  // Never demote sink / needle / local-window blocks
+    float attention_score_ema = 0.0f;
 
     bool is_live() const noexcept { return ref_count > 0u; }
     bool is_free() const noexcept { return ref_count == 0u; }
@@ -503,6 +514,45 @@ class PagedKvDefragCompactor {
         }
     }
 
+    /// Selects unpinned, unlocked, non-MALL-pinned, non-sink/needle live blocks ordered by
+    /// lowest attention EMA score (tie-break oldest last_access_step) for zero-leak demotion
+    /// from GPU VRAM to PinnedRam (0-SSD PASS).
+    static std::vector<std::uint32_t> select_cold_demotion_candidates(
+        const PagedKvDefragConfig& cfg,
+        const std::vector<PagedKvDefragBlockDesc>& blocks,
+        PagedKvDefragTier source_tier,
+        std::uint32_t max_candidates,
+        float needle_score_floor = 4.0f) {
+        std::vector<std::uint32_t> out;
+        if (max_candidates == 0u || source_tier == PagedKvDefragTier::PinnedRam) return out;
+        if (validate_config(cfg) != PagedKvDefragStatus::Ok) return out;
+
+        struct Cand {
+            std::uint32_t bid;
+            float ema;
+            std::uint64_t step;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(blocks.size());
+        for (const auto& b : blocks) {
+            if (b.tier != source_tier || !b.is_live() || b.locked || b.ref_count > 1u) continue;
+            if (b.protected_sink_or_needle) continue;
+            if (cfg.preserve_mall_pinned_blocks && b.pinned_in_mall) continue;
+            const float ema = sota_common::sanitize_finite_f32(b.attention_score_ema, 0.0f);
+            if (std::isfinite(needle_score_floor) && ema >= needle_score_floor) continue;
+            cands.push_back(Cand{b.physical_block_id, ema, b.last_access_step});
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) noexcept {
+            if (a.ema != b.ema) return a.ema < b.ema;
+            if (a.step != b.step) return a.step < b.step;
+            return a.bid > b.bid;
+        });
+        const std::size_t take = std::min<std::size_t>(max_candidates, cands.size());
+        out.reserve(take);
+        for (std::size_t i = 0; i < take; ++i) out.push_back(cands[i].bid);
+        return out;
+    }
+
   private:
     static void relocate_slot(PagedKvDefragBlockDesc& src, PagedKvDefragBlockDesc& dst) noexcept {
         dst.sequence_id = src.sequence_id;
@@ -510,11 +560,15 @@ class PagedKvDefragCompactor {
         dst.ref_count = src.ref_count;
         dst.pinned_in_mall = src.pinned_in_mall;
         dst.last_access_step = src.last_access_step;
+        dst.protected_sink_or_needle = src.protected_sink_or_needle;
+        dst.attention_score_ema = src.attention_score_ema;
         src.sequence_id = kPagedKvDefragInvalidSeqId;
         src.logical_block_idx = 0u;
         src.ref_count = 0u;
         src.pinned_in_mall = false;
         src.last_access_step = 0u;
+        src.protected_sink_or_needle = false;
+        src.attention_score_ema = 0.0f;
     }
 };
 

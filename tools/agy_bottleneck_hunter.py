@@ -4,7 +4,7 @@
 Parses rocprofv3 --kernel-trace CSV output, buckets wall-clock GPU time into
 Qwen4-35B-A3B verify-window categories (GDN, QSA, MoE, lm_head_lora, MTP, other),
 compares against the Win11 2026-12-07 anchor (11.935 ms/round), filters out
-confirmed permanent dead ends, and ranks the top actionable optimization keys.
+unchanged historical failures, and ranks the top actionable optimization keys.
 """
 
 from __future__ import annotations
@@ -45,13 +45,13 @@ OPTIMIZATION_PLAYBOOK: dict[str, dict[str, Any]] = {
         "key": "QSA KV-cache coalesced Wave32 read + KFD STRATA_HIP_GRAPH=1 launch-overhead cut",
         "expected_gain_pct": 8.5,
         "verify_cmd": "bash tools/ROCM-HIPGRAPH-AB-LINUX.sh",
-        "guardrail": "Never enable STRATA_KV_FP8=1 or STRATA_QSA_SEL_BATCH=64 (confirmed dead ends).",
+        "guardrail": "Avoid unchanged FP8 KV and QSA batch 64 trials; redesigned mechanisms require quality and A/B validation.",
     },
     "lm_head_lora": {
         "key": "lm_head + GPU LoRA fused epilogue with Wave32 occupancy-safe unroll (MAX_T<=4)",
         "expected_gain_pct": 7.0,
         "verify_cmd": "python3 tools/audit_rdna3_roofline.py",
-        "guardrail": "Never use MAX_T=8 (VGPR spill & occupancy collapse on gfx1101).",
+        "guardrail": "Prior MAX_T=8 caused VGPR spill; retest only with changed register allocation or scheduling.",
     },
     "mtp": {
         "key": "MTP draft/verify overlap under Linux KFD HIP Graph (decoupled STRATA_MTP_HIP_GRAPH)",
@@ -63,7 +63,7 @@ OPTIMIZATION_PLAYBOOK: dict[str, dict[str, Any]] = {
         "key": "Host-device launch latency reduction via KFD HIP Graph & kernel fusion",
         "expected_gain_pct": 5.0,
         "verify_cmd": "bash tools/ROCM-HIPGRAPH-AB-LINUX.sh",
-        "guardrail": "Never set GPU_MAX_HW_QUEUES=1/6 or STRATA_HC_Q8=1.",
+        "guardrail": "Keep GPU_MAX_HW_QUEUES unset; HC Q8 redesign requires quality and A/B validation.",
     },
 }
 

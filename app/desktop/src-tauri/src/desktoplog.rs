@@ -100,14 +100,14 @@ pub struct Ring(Arc<Mutex<VecDeque<String>>>);
 
 impl Ring {
     pub fn push(&self, line: String) {
-        let mut q = self.0.lock().unwrap();
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= RING_LINES {
             q.pop_front();
         }
         q.push_back(line);
     }
     pub fn tail(&self, n: usize) -> Vec<String> {
-        let q = self.0.lock().unwrap();
+        let q = self.0.lock().unwrap_or_else(|e| e.into_inner());
         q.iter().skip(q.len().saturating_sub(n)).cloned().collect()
     }
 }

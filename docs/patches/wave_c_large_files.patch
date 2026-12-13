@@ -1,0 +1,210 @@
+diff --git a/app/host/server/index.mjs b/app/host/server/index.mjs
+index 79b3943..6cb51fd 100644
+--- a/app/host/server/index.mjs
++++ b/app/host/server/index.mjs
+@@ -80,6 +80,7 @@ import { SYSTEM_PROMPT, createTurnSubsystem } from './index-turns.mjs';
+ import { createCoreApiRoutes } from './index-routes-core.mjs';
+ import { createWorkspaceApiRoutes } from './index-routes-workspace.mjs';
+ import { createAgentAndOpenAiRoutes } from './index-routes-agent.mjs';
++import { createRx7800xtRouter } from './rx7800xt/router.mjs';
+ 
+ const HERE = fileURLToPath(new URL('.', import.meta.url));
+ const ROOT = resolve(HERE, '..');
+@@ -600,7 +601,13 @@ const { handleAgentApi, openai } = createAgentAndOpenAiRoutes({
+   savedChat, chatHelperRow, runTurn, clientName, trialByChat, stopTrial, state,
+ });
+ 
++const handleRx7800xtApi = createRx7800xtRouter({ workspaceRoot: WORKSPACE });
++
+ async function api(req, res, path, method, url) {
++  if (path === '/api/rx7800xt' || path.startsWith('/api/rx7800xt/')) {
++    await handleRx7800xtApi(req, res);
++    return undefined;
++  }
+   if ((await handleCoreApi(req, res, path, method, url)) !== false) return undefined;
+   if ((await handleWorkspaceApi(req, res, path, method, url)) !== false) return undefined;
+   if ((await handleAgentApi(req, res, path, method, url)) !== false) return undefined;
+@@ -796,7 +803,7 @@ async function api(req, res, path, method, url) {
+         sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
+         remoteModel: body.remoteModel ?? null,
+         nativeModelId:body.nativeModelId,
+-        images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>0?Math.min(body.thinkingBudget,262144):0,
++        images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>0?Math.min(body.thinkingBudget,262144):0,rx7800xtAutoTune:(body.rx7800xtAutoTune&&typeof body.rx7800xtAutoTune==='object'&&!Array.isArray(body.rx7800xtAutoTune))?body.rx7800xtAutoTune:null,
+       });
+     } finally {
+       res.off('close', onPlainClose);
+diff --git a/app/host/src/lib/mixServeDesktopBridge.mjs b/app/host/src/lib/mixServeDesktopBridge.mjs
+index 2ffbc41..3d3b908 100644
+--- a/app/host/src/lib/mixServeDesktopBridge.mjs
++++ b/app/host/src/lib/mixServeDesktopBridge.mjs
+@@ -1518,7 +1518,7 @@ export function buildDesktopMixRuntimeConfig({
+     STRATA_MIX_PREFILL_CHUNK: String(budget.prefillChunk),
+     STRATA_THINK_DEFAULT_BUDGET: String(targetThink),
+     STRATA_MTP_FRSPEC_PROFILE: targetFrspec,
+-    STRATA_MTP_REJECTION_SAMPLING: mtpMode === "rejection" ? "1" : "0",
++    STRATA_SPEC_PROB: mtpMode === "rejection" ? "1" : "0",
+   };
+   if (targetFrspec === "default") {
+     env.STRATA_MTP_FRSPEC_48K = "1";
+diff --git a/app/host/tests/mix-serve-desktop-bridge.test.mjs b/app/host/tests/mix-serve-desktop-bridge.test.mjs
+index 0565b29..22a1ba0 100644
+--- a/app/host/tests/mix-serve-desktop-bridge.test.mjs
++++ b/app/host/tests/mix-serve-desktop-bridge.test.mjs
+@@ -100,7 +100,7 @@ test("buildDesktopMixRuntimeConfig enforces Dual-OS separation, 0-SSD, and MTP r
+   assert.equal(linuxChat.thinkBudget, 768);
+   assert.equal(linuxChat.env.STRATA_THINK_DEFAULT_BUDGET, "768");
+   assert.equal(linuxChat.env.STRATA_HIP_GRAPH, "1");
+-  assert.equal(linuxChat.env.STRATA_MTP_REJECTION_SAMPLING, "1");
++  assert.equal(linuxChat.env.STRATA_SPEC_PROB, "1");
+   assert.equal(linuxChat.env.STRATA_HC_Q8, "0");
+   assert.equal(linuxChat.env.STRATA_KV_FP8, "0");
+   assert.deepEqual(linuxChat.unsetEnv, ["STRATA_DRIVE_TEMP"]);
+diff --git a/terminal/serve/mix_serve_adapter.py b/terminal/serve/mix_serve_adapter.py
+index 37281a9..53b6c84 100644
+--- a/terminal/serve/mix_serve_adapter.py
++++ b/terminal/serve/mix_serve_adapter.py
+@@ -594,9 +594,9 @@ def build_mix_serve_plan(
+ 
+     # Keep MTP active at temperature > 0 via rejection sampling instead of disabling MTP.
+     if temperature > 0.0 and enable_mtp_rejection_sampling:
+-        env["STRATA_MTP_REJECTION_SAMPLING"] = "1"
++        env["STRATA_SPEC_PROB"] = "1"
+     else:
+-        env["STRATA_MTP_REJECTION_SAMPLING"] = "0"
++        env["STRATA_SPEC_PROB"] = "0"
+ 
+     return MixServeLaunchPlan(
+         argv=argv,
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index c057cba..a6f7ec0 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -6274,6 +6274,8 @@ class Service:
+         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
+         # greedy requests (Qwen3.6, http_api.GREEDY_FOR_DRAFTS) stays greedy, so the MTP drafts are not silently disabled by the model card.
+         # Every other family keeps the card (#7070: Flash-Next / Gyro drafts sampled requests fine).
++        if isinstance(sampling, dict) and isinstance(sampling.get("rx7800xtAutoTune"), dict):
++            sampling = apply_rx7800xt_autotune_request_overrides(sampling, sampling)
+         mtp_greedy = mtp_greedy_default(self.model_arch, self.has_mtp, sampling, self.shared, self.sampling_defaults)
+         if mtp_greedy and not getattr(self, "_mtp_greedy_said", False):
+             self._mtp_greedy_said = True
+@@ -8723,6 +8725,8 @@ def make_handler(svc: Service):
+             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+             check_request_sampling(req)                       # ... and a sampling field of the wrong type
++            if isinstance(req.get("rx7800xtAutoTune"), dict):
++                req = apply_rx7800xt_autotune_request_overrides(req, req)
+             cancel = threading.Event()
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+@@ -9025,6 +9029,8 @@ def make_handler(svc: Service):
+             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+             check_request_sampling(req)                       # ... and a sampling field of the wrong type
++            if isinstance(req.get("rx7800xtAutoTune"), dict):
++                req = apply_rx7800xt_autotune_request_overrides(req, req)
+             cancel = threading.Event()
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+             try:
+diff --git a/terminal/serve/server_parts/engines.py b/terminal/serve/server_parts/engines.py
+index a92cf68..7a569ff 100644
+--- a/terminal/serve/server_parts/engines.py
++++ b/terminal/serve/server_parts/engines.py
+@@ -1224,7 +1224,9 @@ def prepare_mix_serve_launch(
+     base_env: dict | None = None,
+ ) -> tuple[list[str], dict[str, str]]:
+     """Build sanitized ``strata-mix --serve`` args (without leading binary/--serve) and env."""
++    import math
+     from serve import mix_serve_adapter
++    from serve.server_parts.engines_mix import apply_mix_track1_4_env, ensure_rocm_ld_library_path
+ 
+     model_path = str(cfg.get("model") or cfg.get("mix_model") or "")
+     ple_path = str(cfg.get("ple") or cfg.get("ple_path") or "")
+@@ -1236,7 +1238,15 @@ def prepare_mix_serve_launch(
+     )
+     frspec_profile = str(cfg.get("frspec_profile") or "default")
+     sampling = cfg.get("sampling") if isinstance(cfg.get("sampling"), dict) else {}
+-    temperature = float(sampling.get("temperature", cfg.get("temperature", 0.6)))
++    raw_temp = sampling.get("temperature")
++    if raw_temp is None:
++        raw_temp = cfg.get("temperature")
++    try:
++        temperature = 0.6 if raw_temp is None else float(raw_temp)
++    except (TypeError, ValueError):
++        temperature = 0.6
++    if not math.isfinite(temperature) or temperature < 0.0:
++        temperature = 0.6
+     requested_chunk = int(cfg.get("prefill_chunk") or 2048)
+     use_hip_graph = bool(cfg.get("use_hip_graph", sys.platform != "win32"))
+     raw_loras = cfg.get("loras")
+@@ -1268,6 +1278,8 @@ def prepare_mix_serve_launch(
+     env = dict(plan.env)
+     for k in plan.unset_env:
+         env.pop(k, None)
++    apply_mix_track1_4_env(cfg, env)
++    ensure_rocm_ld_library_path(env, exe=exe)
+     _record_mix_launch_loras(args, build_mix_lora_metadata(plan.loras))
+     return args, env
+ 
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index f78a057..1c36389 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -1116,12 +1116,17 @@ def _send_lora_json(handler, code: int, obj: dict) -> None:
+ 
+ 
+ def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]:
++    _MAX_LORA_BODY_BYTES = 1024 * 1024  # 1 MiB cap for fallback reader
+     try:
+-        if hasattr(handler, "_read_body") and callable(handler._read_body):
++        if hasattr(handler, "_body") and callable(handler._body):
++            raw = handler._body()
++        elif hasattr(handler, "_read_body") and callable(handler._read_body):
+             raw = handler._read_body()
+         else:
+             raw_len = handler.headers.get("Content-Length") if handler.headers else None
+             length = int(raw_len) if raw_len is not None and str(raw_len).strip().isdigit() else 0
++            if length > _MAX_LORA_BODY_BYTES:
++                raise BadBody(413, f"request body exceeds {_MAX_LORA_BODY_BYTES} bytes")
+             raw = handler.rfile.read(length) if length > 0 else b""
+     except BadBody as exc:
+         return None, (
+diff --git a/tests/test_mix_serve_adapter.py b/tests/test_mix_serve_adapter.py
+index c9cbb13..f1ac139 100644
+--- a/tests/test_mix_serve_adapter.py
++++ b/tests/test_mix_serve_adapter.py
+@@ -125,7 +125,7 @@ class MixServeAdapterTests(unittest.TestCase):
+         self.assertEqual(plan.env["STRATA_KV_FP8"], "0")
+         self.assertEqual(plan.env["STRATA_HIP_SAFE_CAP_MIB"], "15360")
+         self.assertEqual(plan.env["STRATA_MTP_FRSPEC_PROFILE"], "48k-ja")
+-        self.assertEqual(plan.env["STRATA_MTP_REJECTION_SAMPLING"], "1")
++        self.assertEqual(plan.env["STRATA_SPEC_PROB"], "1")
+         self.assertIn("--serve", plan.argv)
+         self.assertIn("int8", plan.argv)
+ 
+diff --git a/tools/BENCH-LONGCTX-RX7800XT-LINUX.sh b/tools/BENCH-LONGCTX-RX7800XT-LINUX.sh
+index e60fda2..9f9cb8a 100644
+--- a/tools/BENCH-LONGCTX-RX7800XT-LINUX.sh
++++ b/tools/BENCH-LONGCTX-RX7800XT-LINUX.sh
+@@ -448,7 +448,7 @@ apply_base_env() {
+   export STRATA_PF_KQ_OCC="1"
+   export STRATA_DP4A_K_USE_DSY="1"
+   export STRATA_Q8_WAVE="1"
+-  export STRATA_ATTN_RDNA3_DPP="1"
++  export STRATA_ATTN_RDNA3_DPP="0"
+   export STRATA_AVG_BLOB_SIZING="1"
+   export STRATA_KV_GROW_COLD_VICTIM="1"
+   export STRATA_SHADOW_SAM="1"
+diff --git a/tools/BENCH-WAVE-XY-AB-LINUX.sh b/tools/BENCH-WAVE-XY-AB-LINUX.sh
+index 2731ff5..caa1101 100644
+--- a/tools/BENCH-WAVE-XY-AB-LINUX.sh
++++ b/tools/BENCH-WAVE-XY-AB-LINUX.sh
+@@ -574,7 +574,7 @@ apply_base_w9_env() {
+   export STRATA_PF_KQ_OCC="1"
+   export STRATA_DP4A_K_USE_DSY="1"
+   export STRATA_Q8_WAVE="1"
+-  export STRATA_ATTN_RDNA3_DPP="1"
++  export STRATA_ATTN_RDNA3_DPP="0"
+   export STRATA_AVG_BLOB_SIZING="1"
+   export STRATA_KV_GROW_COLD_VICTIM="1"
+   export STRATA_SHADOW_SAM="1"

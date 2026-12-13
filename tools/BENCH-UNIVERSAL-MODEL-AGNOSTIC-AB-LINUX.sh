@@ -23,8 +23,9 @@
 #   - STRATA_ALLOW_SSD_KV_SPILL=0
 #   - STRATA_GDN_QUANT_UNSAFE=0
 #   - env -u STRATA_DRIVE_TEMP
-#   - 0-SSD PASS verification (/proc/vmstat pswpin/pswpout/pgmajfault delta == 0,
-#     vm.swappiness == 0, SwapTotal == 0, plus /proc/diskstats NVMe write delta)
+#   - 0-SSD PASS verification (/proc/vmstat pswpin/pswpout delta == 0,
+#     SwapTotal == 0, sampled workload VmSwap == 0; major faults and writes diagnostic)
+#     STRATA_BENCH_SWAP_PSS=1 additionally samples SwapPss (page-table walks; diagnostic runs only).
 # ==============================================================================
 
 set -euo pipefail
@@ -53,6 +54,8 @@ MAX_CTX="${STRATA_BENCH_MAX_CTX:-8192}"
 VRAM_RESERVE_MIB="${STRATA_VRAM_RESERVE_MIB:-512}"
 TIMEOUT_SEC="${STRATA_BENCH_TIMEOUT_SEC:-600}"
 SAMPLE_INTERVAL_S="0.1"
+CHECK_SWAP_PSS="${STRATA_BENCH_SWAP_PSS:-0}"
+[[ "$CHECK_SWAP_PSS" == 0 || "$CHECK_SWAP_PSS" == 1 ]] || { echo "STRATA_BENCH_SWAP_PSS must be 0 or 1" >&2; exit 1; }
 
 if [[ -t 1 ]]; then
   C_CYAN='\033[0;36m'; C_GREEN='\033[0;32m'; C_YELLOW='\033[0;33m'
@@ -91,6 +94,10 @@ Execution & I/O Options:
                                Markdown A/B table without requiring a GPU binary.
   --bin <path>                 Path to Strata binary (auto-discovers ROCm 10.2
                                build under build-gfx1101-linux/ or PATH).
+                               Adapters must exec the measured binary and set
+                               REAL_BIN to its path in the caller's environment.
+  STRATA_BENCH_SWAP_PSS=1      Optional diagnostic: sample SwapPss too; can
+                               perturb timing. VmSwap is always sampled.
   --model <path>               Path to any GGUF model (Dense / MoE / Hybrid).
   --prompt-file <path>         Path to prompt text/token file (optional).
   --gen-tokens <N>             Decode tokens per arm (default: 128).
@@ -449,53 +456,66 @@ read_total_dgpu_vram_used_bytes() {
 
 # --- 0-SSD Invariant Telemetry (/proc/vmstat + /proc/meminfo + /proc/diskstats) ---
 read_vmstat_triple() {
-  if [[ -r /proc/vmstat ]]; then
-    awk '/^(pswpin|pswpout|pgmajfault) /{v[$1]=$2} END{printf "%d %d %d\n", v["pswpin"]+0, v["pswpout"]+0, v["pgmajfault"]+0}' /proc/vmstat
-  else
-    printf 'UNREADABLE\n'
-  fi
+  # Keep decimal text: awk %d can saturate at 2^31-1. Missing, duplicated
+  # or malformed counters are never observations of zero.
+  awk '
+    $1 ~ /^(pswpin|pswpout|pgmajfault)$/ {
+      if (++seen[$1] != 1 || NF != 2 || $2 !~ /^[0-9]+$/) bad=1
+      v[$1]=$2
+    }
+    END {
+      if (bad || !seen["pswpin"] || !seen["pswpout"] || !seen["pgmajfault"]) exit 1
+      printf "%s %s %s\n",v["pswpin"],v["pswpout"],v["pgmajfault"]
+    }' "${1:-/proc/vmstat}" 2>/dev/null || printf 'UNREADABLE\n'
 }
 
 read_nvme_write_sectors() {
-  if [[ -r /proc/diskstats ]]; then
-    # Field 10 in /proc/diskstats is sectors written (512 bytes/sector) for whole nvme*n* devices
-    awk '$3 ~ /^nvme[0-9]+n[0-9]+$/ {s += $10} END {printf "%d\n", s+0}' /proc/diskstats
-  else
-    printf '0\n'
-  fi
+  awk '$3 ~ /^nvme[0-9]+n[0-9]+$/ && $10 ~ /^[0-9]+$/ {s += $10; found=1}
+       END {if (!found) exit 1; printf "%.0f\n",s}' /proc/diskstats 2>/dev/null || printf 'null\n'
 }
 
 check_static_zero_ssd_env() {
-  local swappiness swap_total ok=1
-  local -a reasons=()
-  if [[ -r /proc/sys/vm/swappiness ]]; then
-    swappiness="$(awk 'NR==1 {printf "%d\n", $1+0}' /proc/sys/vm/swappiness 2>/dev/null || true)"
-    if [[ ! "${swappiness}" =~ ^[0-9]+$ ]]; then
-      ok=0; reasons+=("vm.swappiness=unreadable")
-    elif (( 10#${swappiness} != 0 )); then
-      ok=0; reasons+=("vm.swappiness=$((10#${swappiness}))")
-    fi
-  else
-    ok=0; reasons+=("vm.swappiness=unreadable")
-  fi
-  if [[ -r /proc/meminfo ]]; then
-    swap_total="$(awk '/^SwapTotal:/ {v=$2+0; found=1} END {if (found) printf "%d\n", v+0}' /proc/meminfo 2>/dev/null || true)"
-    if [[ ! "${swap_total}" =~ ^[0-9]+$ ]]; then
-      ok=0; reasons+=("SwapTotal=unreadable")
-    elif (( 10#${swap_total} != 0 )); then
-      ok=0; reasons+=("SwapTotal=$((10#${swap_total}))kB")
-    fi
-  else
-    ok=0; reasons+=("SwapTotal=unreadable")
-  fi
+  # SwapTotal includes zram. With no configured swap, swappiness cannot
+  # cause paging to swap. Do not touch or require global tuning knobs.
+  local swap_total
+  swap_total="$(awk '$1=="SwapTotal:" && $2 ~ /^[0-9]+$/ && $3=="kB" {print $2}' "${1:-/proc/meminfo}" 2>/dev/null || true)"
   if [[ -n "${STRATA_DRIVE_TEMP:-}" ]]; then
-    ok=0; reasons+=("STRATA_DRIVE_TEMP_set")
-  fi
-  if (( ok == 1 )); then
+    printf 'FAIL(STRATA_DRIVE_TEMP_set)\n'
+  elif [[ "${swap_total}" == 0 ]]; then
     printf 'PASS\n'
+  elif [[ "${swap_total}" =~ ^[0-9]+$ ]]; then
+    printf 'FAIL(SwapTotal=%skB)\n' "${swap_total}"
   else
-    printf 'FAIL(%s)\n' "$(IFS=,; echo "${reasons[*]}")"
+    printf 'UNMEASURED\n'
   fi
+}
+
+read_workload_swap() {
+  # $1 is timeout, NOT the engine. Require one direct workload (an
+  # adapter must exec the binary). Ignore ambiguous startup/wrapper PIDs.
+  local parent=$1 proc=${2:-/proc} check_pss=${3:-0} pid="" other="" child vm=null pss=null
+  local expected="$4" key value unit rest owner=""
+  if [[ -r "$proc/$parent/task/$parent/children" ]]; then
+    read -r pid other 2>/dev/null < "$proc/$parent/task/$parent/children" || true  # no trailing newline
+  elif [[ "$proc" == /proc ]]; then
+    # Some Linux kernels omit /proc/.../children. Still verify PPid and the executable below.
+    pid="$(pgrep -P "$parent" 2>/dev/null || true)"
+  fi
+  if [[ ! "$pid" =~ ^[0-9]+$ || -n "$other" ]]; then printf 'null null\n'; return; fi
+  child="$proc/$pid"
+  if [[ ! "$child/exe" -ef "$expected" ]]; then printf 'null null\n'; return; fi
+  while read -r key value unit rest; do
+    case "$key" in
+      PPid:) owner=$value ;;
+      VmSwap:) [[ "$unit" == kB && "$value" =~ ^[0-9]+$ ]] && vm=$value ;;
+    esac
+  done 2>/dev/null < "$child/status" || true
+  if [[ "$owner" != "$parent" || ! "$child/exe" -ef "$expected" ]]; then printf 'null null\n'; return; fi
+  if [[ "$check_pss" == 1 ]]; then
+    pss="$(awk '$1=="SwapPss:" && $2 ~ /^[0-9]+$/ && $3=="kB" {print $2}' "$child/smaps_rollup" 2>/dev/null || true)"
+    [[ "$pss" =~ ^[0-9]+$ ]] || pss=null
+  fi
+  printf '%s %s\n' "$vm" "$pss"
 }
 
 # --- Build Arm List ---
@@ -840,6 +860,11 @@ trap cleanup EXIT INT TERM
 # --- Run Each Arm with Real Telemetry & 0-SSD Delta Verification ---
 STATIC_ZERO_SSD="$(check_static_zero_ssd_env)"
 printf "\n Static 0-SSD Precheck: %s\n" "${STATIC_ZERO_SSD}"
+if [[ "$STATIC_ZERO_SSD" != PASS ]]; then
+  printf '[ERROR] No-swap precheck failed or unavailable; no workload started.
+' >&2
+  exit 1
+fi
 ANY_ARM_FAILED=0
 ANY_ZERO_SSD_FAILED=0
 
@@ -857,6 +882,14 @@ for idx in "${!ARM_IDS[@]}"; do
   printf "  env %s %s %s\n" "$(format_shell_args "${SCRUB_STRATA_ARGS[@]}")" "$(format_shell_args "${env_arr[@]}")" "$(format_shell_args "${cmd_arr[@]}")"
 
   vm_before="$(read_vmstat_triple)"
+  if [[ "$vm_before" == UNREADABLE || "$(check_static_zero_ssd_env)" != PASS ]]; then
+    printf '[ERROR] No-swap evidence unavailable before %s; stopping.
+' "$arm_id" >&2
+    exit 1
+  fi
+  peak_vm=null
+  peak_pss=null
+  sample_tick=0
   nvme_before="$(read_nvme_write_sectors)"
   t_start="$(date +%s.%N)"
 
@@ -874,6 +907,13 @@ for idx in "${!ARM_IDS[@]}"; do
     if [[ "${cur_vram}" =~ ^[0-9]+$ ]] && (( 10#${cur_vram} > 10#${peak_vram_bytes} )); then
       peak_vram_bytes="$((10#${cur_vram}))"
     fi
+    # Read cheap VmSwap on every poll; only walk page tables when requested.
+    sample_pss=0
+    if [[ "$CHECK_SWAP_PSS" == 1 ]] && (( sample_tick == 1 || sample_tick % 10 == 0 )); then sample_pss=1; fi
+    read -r vm pss <<< "$(read_workload_swap "$ACTIVE_CHILD_PID" /proc "$sample_pss" "${REAL_BIN:-$STRATA_BIN}")"
+    if [[ "$vm" != null && ( "$peak_vm" == null || "$vm" -gt "$peak_vm" ) ]]; then peak_vm=$vm; fi
+    if [[ "$pss" != null && ( "$peak_pss" == null || "$pss" -gt "$peak_pss" ) ]]; then peak_pss=$pss; fi
+    sample_tick=$((sample_tick + 1))
     sleep "${SAMPLE_INTERVAL_S}"
   done
 
@@ -886,32 +926,12 @@ for idx in "${!ARM_IDS[@]}"; do
   vm_after="$(read_vmstat_triple)"
   nvme_after="$(read_nvme_write_sectors)"
 
-  nvme_write_kib=0
+  nvme_write_kib=null
   if [[ "${nvme_before}" =~ ^[0-9]+$ && "${nvme_after}" =~ ^[0-9]+$ ]] && (( 10#${nvme_after} >= 10#${nvme_before} )); then
     nvme_write_kib=$(( (10#${nvme_after} - 10#${nvme_before}) / 2 ))
   fi
 
-  zero_ssd_status="PASS"
-  if [[ "${vm_before}" == "UNREADABLE" || "${vm_after}" == "UNREADABLE" ]]; then
-    zero_ssd_status="FAIL(vmstat=unreadable,env=${STATIC_ZERO_SSD})"
-    ANY_ZERO_SSD_FAILED=1
-  else
-    read -r bp_in bp_out b_maj <<< "${vm_before}"
-    read -r ap_in ap_out a_maj <<< "${vm_after}"
-    if [[ ! "${bp_in}" =~ ^[0-9]+$ || ! "${bp_out}" =~ ^[0-9]+$ || ! "${b_maj}" =~ ^[0-9]+$ ||
-          ! "${ap_in}" =~ ^[0-9]+$ || ! "${ap_out}" =~ ^[0-9]+$ || ! "${a_maj}" =~ ^[0-9]+$ ]]; then
-      zero_ssd_status="FAIL(vmstat=malformed,env=${STATIC_ZERO_SSD})"
-      ANY_ZERO_SSD_FAILED=1
-    else
-      d_in=$((10#${ap_in} - 10#${bp_in}))
-      d_out=$((10#${ap_out} - 10#${bp_out}))
-      d_maj=$((10#${a_maj} - 10#${b_maj}))
-      if [[ "${STATIC_ZERO_SSD}" != "PASS" ]] || (( d_in > 0 || d_out > 0 || d_maj > 0 )); then
-        zero_ssd_status="FAIL(in=${d_in},out=${d_out},maj=${d_maj},env=${STATIC_ZERO_SSD})"
-        ANY_ZERO_SSD_FAILED=1
-      fi
-    fi
-  fi
+  zero_ssd_status="$(check_static_zero_ssd_env)"
   if (( rc != 0 )); then
     ANY_ARM_FAILED=1
   fi
@@ -922,11 +942,35 @@ for idx in "${!ARM_IDS[@]}"; do
   fi
 
   screen_status="$(python3 - "${RESULTS_JSONL}" "${arm_id}" "${arm_kind}" "${rc}" "${wall_s}" "${peak_vram_mib}" \
-    "${zero_ssd_status}" "${nvme_write_kib}" "${log_file}" <<'PYPARSE'
+    "${zero_ssd_status}" "${nvme_write_kib}" "${log_file}" \
+    "$vm_before" "$vm_after" "$peak_vm" "$peak_pss" "$CHECK_SWAP_PSS" <<'PYPARSE'
 import json, math, re, sys
 from pathlib import Path
 
 out_jsonl, arm_id, arm_kind, rc_s, wall_s, pv_s, zssd, nvme_kib_s, log_path = sys.argv[1:10]
+vm_before, vm_after, vm_peak, pss_peak, check_pss = sys.argv[10:15]
+
+def counters(raw):
+    parts = raw.split()
+    if len(parts) == 3 and all(re.fullmatch("[0-9]+", x) for x in parts):
+        return tuple(map(int, parts))
+    return None
+
+before, after = counters(vm_before), counters(vm_after)
+d_in = d_out = d_maj = None
+if before and after:
+    d_in, d_out, d_maj = (a - b for a, b in zip(after, before))
+vm = int(vm_peak) if vm_peak.isdigit() else None
+pss = int(pss_peak) if pss_peak.isdigit() else None
+# Global counters cannot identify the responsible process. Any swap
+# activity contaminates the trial. File-backed major faults, e.g. cold
+# mmap PLE reads, are I/O diagnostics and not proof of paging to swap.
+if zssd == "PASS":
+    if vm or pss or (d_in is not None and (d_in > 0 or d_out > 0)):
+        zssd = "FAIL(swap activity)"
+    elif d_in is None or min(d_in, d_out, d_maj) < 0 or vm is None or (check_pss == "1" and pss is None):
+        zssd = "UNMEASURED"
+
 txt = Path(log_path).read_text(encoding="utf-8", errors="replace")
 
 def safe_float(s):
@@ -967,6 +1011,8 @@ elif m_vram_alt:
 
 if int(rc_s):
     status = f"ERR({int(rc_s)})"
+elif zssd == "UNMEASURED":
+    status = "UNMEASURED"
 elif zssd != "PASS":
     status = "FAIL"
 elif any(v is None or v <= 0 for v in (prefill_tps, decode_tps, ttft_ms, peak_vram)):
@@ -985,7 +1031,13 @@ rec = {
     "ttft_ms": ttft_ms,
     "peak_vram_mib": peak_vram,
     "zero_ssd": zssd,
-    "nvme_write_kib": int(nvme_kib_s),
+    "nvme_write_kib": int(nvme_kib_s) if nvme_kib_s.isdigit() else None,
+    "pswpin_delta": d_in,
+    "pswpout_delta": d_out,
+    "pgmajfault_delta": d_maj,
+    "peak_vmswap_kib": vm,
+    "peak_swappss_kib": pss,
+    "swappss_requested": check_pss == "1",
     "log_file": log_path,
 }
 with open(out_jsonl, "a", encoding="utf-8") as fh:
@@ -993,13 +1045,15 @@ with open(out_jsonl, "a", encoding="utf-8") as fh:
 print(status)
 PYPARSE
 )"
-  if [[ "${screen_status}" == "UNMEASURED" ]]; then
-    printf '[ERROR] Missing or nonpositive decode, prefill, TTFT or peak VRAM for %s.\n' "${arm_id}" >&2
+  if [[ "$screen_status" == FAIL ]]; then
+    ANY_ZERO_SSD_FAILED=1
+  elif [[ "${screen_status}" == "UNMEASURED" ]]; then
+    printf '[ERROR] Missing/invalid decode, prefill, TTFT, peak VRAM or no-swap evidence for %s.\n' "${arm_id}" >&2
     ANY_ARM_FAILED=1
   fi
 
-  printf "  rc=%d | wall=%ss | peak_vram=%s MiB | 0-SSD=%s | nvme_wr=%d KiB\n" \
-    "${rc}" "${wall_s}" "${peak_vram_mib}" "${zero_ssd_status}" "${nvme_write_kib}"
+  printf "  rc=%d | wall=%ss | peak_vram=%s MiB | status=%s | nvme_wr=%s KiB\n" \
+    "${rc}" "${wall_s}" "${peak_vram_mib}" "${screen_status}" "${nvme_write_kib}"
 done
 
 # --- Generate Markdown A/B Comparison Table ---
@@ -1031,6 +1085,7 @@ def fmt_delta(val, bval):
 lines = [
     "# Strata 100% Model-Agnostic Universal Profiles A/B Benchmark Report",
     "",
+    "SwapPss is opt-in (STRATA_BENCH_SWAP_PSS=1); use exec adapters so the measured process is the engine.",
     "SCREENED is not adoption: verify path activation, accepted tokens, RAM, KLD, Needle, stability and spill separately.",
     "",
     f"- **Timestamp (UTC)**: `{stamp}`",
@@ -1061,6 +1116,14 @@ for r in rows:
         f"{fmt_num(r['prefill_tps'], '.2f')} | {d_pf} | {fmt_num(r['ttft_ms'], '.1f')} | {d_ttft} | "
         f"{fmt_num(r['peak_vram_mib'], '.1f')} | {d_vram} | {r['zero_ssd']} |"
     )
+
+lines.extend(["", "Host swap deltas cover all processes. Workload KiB are sampled peaks, not continuous monitoring.",
+              "Major faults and NVMe writes are diagnostics, not proof of swap or of deliberate PLE placement.", "",
+              "| Arm | pswpin Δ | pswpout Δ | Major faults Δ | VmSwap KiB | SwapPss KiB | NVMe writes KiB |",
+              "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"])
+for r in rows:
+    vals = [r[k] for k in ("pswpin_delta", "pswpout_delta", "pgmajfault_delta", "peak_vmswap_kib", "peak_swappss_kib", "nvme_write_kib")]
+    lines.append("| " + r["arm"] + " | " + " | ".join("UNMEASURED" if v is None else str(v) for v in vals) + " |")
 
 print("\n".join(lines))
 PYREPORT

@@ -66,6 +66,8 @@ done
 - ハーネスは継承した `STRATA_*` を消す。例のラッパーで cap を両側に復元している。他にも必須設定がある場合は同じ値を両側に明記する。`STRATA_REFILL_BLOCKING` は **0 でも有効**なので未設定にする。
 - 各プロセスは新規。ABBA を温度・負荷を揃えて反復し、**同じ arm 名同士を別ビルド間で比較**。各レポートの Delta は同一ビルド内での OFF → ON にすぎない。常時有効の重み変更は BaselineOff 同士、再充填の実装差は ON 同士で比較する。OFF（未設定）で従来の legacy stream 経路に戻る。
 - 生ログの `weights loaded from` と `lent slots refilled`（件数も）を別々に確認。前者は 0.1 秒単位で丸められる。必要なら別採取の ROCm トレースで転送バイト数、回数、イベント、ストリーム待ちを照合。成功したプロセスでも貸出・再充填がなければこの経路は未測定。再充填なしの dense モデル、非所有デバイスの legacy fallback にはリング改善を帰属させない。52 MiB はホスト側リング単独の上限で、総 VRAM の削減値ではない。
+- 32 GB RAM での試行は SwapTotal=0 を前提とし、zram を含む swap 有効時は実行前に中止。swappiness は変更しない。実行中のホスト全体の pswpin/out 増加、または対象プロセスの VmSwap が 1 KiB でもあれば失敗。対象の PID は `timeout` ではなく、上記ラッパーが `exec` した `REAL_BIN` の実体と照合する。確認不能は UNMEASURED。SwapPss はページテーブル走査の負荷があるため通常は未測定。別の診断試行でのみ `STRATA_BENCH_SWAP_PSS=1` を付ける。
+- これらは観測値で、他プロセスの影響やサンプル間の短い変動は区別できない。KV の暗黙退避を禁止する試行では `STRATA_ZERO_SSD_PASS=1` または `STRATA_ALLOW_SSD_KV_SPILL=0` により常駐サーバーの会話キャッシュの SSD 層も無効化する。`--conversation-spill-mib` の正値は競合して起動エラー。指定した PLE の読込みや利用者の明示的な SAVE は別扱い。
 - 最初の cold load は別記録。warm 比較は常駐条件をそろえ、`pgmajfault` はホスト全体の major fault で swap 専用ではないため、他プロセスや意図した PLE SSD 読込の影響を切り分ける。各 arm で別プロセスを起動するので、warm は OS ページキャッシュ等の状態であり常駐サーバーの warm TTFT ではない。失敗した arm を PASS に書き換えず、混入を除いた組を再測定。swap、KV 退避、想定外の RAM/SSD spill を別途確認。
 
 ## 採用条件と旧スライスの切り分け

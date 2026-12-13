@@ -24,13 +24,60 @@ class UniversalEvidence(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.records = pathlib.Path(tmp.name) / "records.jsonl"
 
-    def parse(self, text, arm="BaselineOff", rc="0", peak="14200", spill="PASS"):
+    def parse(self, text, arm="BaselineOff", rc="0", peak="14200", spill="PASS",
+              before="0 0 0", after="0 0 0", vm="0", pss="0", check_pss="0"):
         path = self.records.with_suffix(".log")
         path.write_text(text, encoding="utf-8")
-        status = run_block("PYPARSE", self.records, arm, "baseline", rc, "2", peak, spill, "0", path)
+        status = run_block("PYPARSE", self.records, arm, "baseline", rc, "2", peak, spill, "0", path, before, after, vm, pss, check_pss)
         rec = json.loads(self.records.read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(status, rec["screen_status"])
         return rec
+
+    def test_no_swap_vmstat_and_file_faults(self):
+        log = TIMING + "TTFT: 165.3 ms"
+        row = self.parse(log, before="4294967297 20 7", after="4294967297 20 88")
+        self.assertEqual(row["screen_status"], "SCREENED")
+        self.assertEqual(row["pgmajfault_delta"], 81)
+        self.assertEqual(row["pswpin_delta"], 0)
+        for bad in ("21 20 7", "20 21 7", "19 20 7", "20 20 6", "20 x 7", "20 20", "UNREADABLE"):
+            self.assertNotEqual(self.parse(log, before="20 20 7", after=bad)["screen_status"], "SCREENED")
+        self.assertEqual(self.parse(log, vm="1")["screen_status"], "FAIL")
+        self.assertEqual(self.parse(log, pss="1", check_pss="1")["screen_status"], "FAIL")
+        self.assertEqual(self.parse(log, pss="null")["screen_status"], "SCREENED")
+        self.assertEqual(self.parse(log, pss="null", check_pss="1")["screen_status"], "UNMEASURED")
+        row = self.parse(log, vm="null")
+        self.assertIsNone(row["peak_vmswap_kib"])
+        self.assertEqual(row["screen_status"], "UNMEASURED")
+
+    def test_proc_readers(self):
+        root = self.records.parent
+        functions = SCRIPT[SCRIPT.index("read_vmstat_triple()"):SCRIPT.index("# ---", SCRIPT.index("check_static_zero_ssd_env()"))]
+        def run(command):
+            return subprocess.check_output(["bash", "-c", functions + "\n" + command, "sh", str(root)], text=True).strip()
+        vm = root / "vmstat"
+        vm.write_text("pgmajfault 43\npswpin 4294967298\npswpout 9\n")
+        self.assertEqual(run('read_vmstat_triple "$1/vmstat"'), "4294967298 9 43")
+        for invalid in ("pswpin 0\npgmajfault 22\n", "pswpout invalid\n", "pswpin 1\npswpin 0\npswpout 0\npgmajfault 3\n"):
+            vm.write_text(invalid)
+            self.assertEqual(run('read_vmstat_triple "$1/vmstat"'), "UNREADABLE")
+        (root / "meminfo").write_text("SwapTotal: 0 kB\n")
+        self.assertEqual(run('unset STRATA_DRIVE_TEMP; check_static_zero_ssd_env "$1/meminfo"'), "PASS")
+        (root / "meminfo").write_text("SwapTotal: 1 kB\n")
+        self.assertNotEqual(run('check_static_zero_ssd_env "$1/meminfo"'), "PASS")
+        # A zero in timeout's own status is no evidence for its workload.
+        for pid, child in ((11, "12 "), (12, "")):
+            folder = root / str(pid)
+            task = folder / "task" / str(pid)
+            task.mkdir(parents=True)
+            (task / "children").write_text(child)
+            (folder / "exe").write_text("fixture")
+            (folder / "status").write_text(f"PPid: 11\nVmSwap: {int(pid == 12)} kB\n")
+            (folder / "smaps_rollup").write_text(f"SwapPss: {3 if pid == 12 else 0} kB\n")
+        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/12/exe"'), "1 3")
+        self.assertEqual(run('read_workload_swap 11 "$1" 0 "$1/12/exe"'), "1 null")
+        (root / "12" / "smaps_rollup").write_text("")
+        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/12/exe"'), "1 null")
+        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/11/exe"'), "null null")
 
     def test_prefill_is_not_ttft(self):
         row = self.parse(TIMING)

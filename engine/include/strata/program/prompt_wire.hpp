@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -21,12 +22,11 @@ inline bool read_prompt_key(char*& p, std::string& tok, size_t& eq) {
     return true;
 }
 
-inline bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
+inline bool parse_i64_range(const char* s, size_t slen, std::vector<int64_t>& out, std::string& err) {
     out.clear();
     if (s == nullptr) { err = "token list was empty"; return false; }
     // Scan in place with identical comma/whitespace delimiters and [0, INT32_MAX] validation
     // as istringstream, without duplicating a multi-megabyte prompt line on the heap.
-    const size_t slen = std::strlen(s);
     if (slen >= 64) out.reserve(slen / 5);
     const char* p = s;
     const char* const end = s + slen;
@@ -48,6 +48,10 @@ inline bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string
     }
     if (out.empty()) { err = "token list was empty"; return false; }
     return true;
+}
+
+inline bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
+    return parse_i64_range(s, s ? std::strlen(s) : 0, out, err);
 }
 
 // idsuffix1 on an ordered, single-writer pipe. @serial:base:total:csv
@@ -86,13 +90,19 @@ public:
             clear();
             return Result::miss;  // explicit, pre-generation legacy retry only
         }
-        if (*p && !parse_i64_list(p, ids, err)) return bad();
+        if (*p && !parse_i64_range(p, static_cast<size_t>(end - p), ids, err)) return bad();
         if (base) {
             if (previous_.size() > total || ids.size() != total - previous_.size()) return bad();
             ids.insert(ids.begin(), previous_.begin(), previous_.end());
+            // The validated prefix is already in previous_. Only narrow
+            // the new IDs; cap geometric vector growth at the protocol limit.
+            if (previous_.capacity() < total)
+                previous_.reserve(std::max<size_t>(total, std::min<size_t>(524288, previous_.capacity() * 2)));
+            previous_.insert(previous_.end(), ids.begin() + previous_.size(), ids.end());
+        } else {
+            if (ids.size() != total) return bad();
+            previous_.assign(ids.begin(), ids.end());
         }
-        if (ids.size() != total) return bad();
-        previous_.assign(ids.begin(), ids.end());
         return Result::ok;
     }
 

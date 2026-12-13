@@ -15572,33 +15572,31 @@ int main(int argc, char** argv) {
             // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
             // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
             // std::exit) would hang in exit() on Linux, and the server would wait for it forever
-            std::string l, buf;
-            size_t scanned = 0;
+            // Append directly into the string handed to the queue. A long GEN
+            // no longer leaves a second high-water copy resident in the reader;
+            // short commands coalesced in one read advance a cursor, not erase().
+            std::string l;
             char chunk[65536];
+            size_t cursor = 0, end = 0;
             auto getline_fd = [&](std::string& out) -> bool {
+                out.clear();
                 for (;;) {
-                    const size_t nlpos = buf.find('\n', scanned);
-                    if (nlpos != std::string::npos) {
-                        out.assign(buf, 0, nlpos);
-                        buf.erase(0, nlpos + 1);
-                        scanned = 0;
-                        return true;
+                    if (cursor < end) {
+                        const auto* nl = static_cast<const char*>(std::memchr(chunk + cursor, '\n', end - cursor));
+                        const size_t stop = nl ? (size_t) (nl - chunk) : end;
+                        out.append(chunk + cursor, stop - cursor);
+                        cursor = stop;
+                        if (nl) { ++cursor; return true; }
                     }
-                    scanned = buf.size();
 #if defined(_WIN32)
                     const int n = _read(0, chunk, (unsigned) sizeof chunk);
 #else
                     const ssize_t n = ::read(0, chunk, sizeof chunk);
                     if (n < 0 && errno == EINTR) continue;
 #endif
-                    if (n <= 0) {
-                        if (buf.empty()) return false;
-                        out.swap(buf);
-                        buf.clear();
-                        scanned = 0;
-                        return true;
-                    }
-                    buf.append(chunk, (size_t) n);
+                    if (n <= 0) return !out.empty();
+                    cursor = 0;
+                    end = (size_t) n;
                 }
             };
             while (getline_fd(l)) {

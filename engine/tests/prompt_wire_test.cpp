@@ -47,6 +47,15 @@ int main() {
     CHECK(read("@7:0:1:7") == Result::ok);
     CHECK(read("@8:7:2:") == Result::bad && ids.empty());  // truncated
     CHECK(read("@9:7:2:5") == Result::miss && ids.empty());
+    PromptWire long_wire;
+    // Boundary growth, several append-only deltas, and an empty continuation.
+    std::string large = "@1:0:262144:1";
+    for (size_t i = 1; i < 262144; ++i) large += ",2";
+    CHECK(long_wire.parse(large.c_str(), ids, err) == Result::ok);
+    CHECK(long_wire.parse("@2:1:262145:7", ids, err) == Result::ok);
+    CHECK(long_wire.parse("@3:2:262146:9", ids, err) == Result::ok);
+    CHECK(long_wire.parse("@4:3:262146:", ids, err) == Result::ok);
+    CHECK(ids.size() == 262146 && ids[0] == 1 && ids[262143] == 2 && ids[262144] == 7 && ids.back() == 9);
     PromptWire fresh;
     CHECK(fresh.parse("@2:1:2:1", ids, err) == Result::miss && ids.empty());
     for (auto s : {"", "1", "@0:0:1:1", "@1:x:1:1", "@1:0:524289:3", "@1:0:0:", "@1:0:1:-1", "@1:0:1:4,5",

@@ -28,6 +28,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     expert_activation_test
     layer_lookup_test
     fused_gr_device_test
+    mix_prefill_workspace_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)

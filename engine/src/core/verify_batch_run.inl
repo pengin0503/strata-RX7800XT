@@ -296,58 +296,11 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     return true;
 }
 
-// One batch row's draw inputs: 0 = the row keeps the window's argmax token (a plain greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`), -1 = error.
-// Row t of the last window feeds last_tokens_[t] into slot last_rows_[t]; the penalty-history row is the slot's reply tail plus its tokens in this window up to t
-// (slot_penalty_rows), staged on the device like a solo window's.
-int Verifier::slot_row_draw(int S, int t, int stride_hlen, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows,
-                            std::string& err) {
-    constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
-    sp = slot_sp_[(size_t) last_rows_[t]];
-    const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-    const bool bias = sp.logit_bias != nullptr;
-    hist = nullptr;
-    hlen = 0;
-    if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
-    sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
-    if (!pen) { sp.penalty_last_n = 0; return 1; }
-    thread_local std::vector<const int32_t*> tails;
-    thread_local std::vector<int64_t> n_tails;
-    tails.assign(slots_.size(), nullptr);
-    n_tails.assign(slots_.size(), 0);
-    for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) { tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size(); }
-    hlen = std::min(sp.penalty_last_n, kSlotHistMax);
-    if (S <= 0 || hlen <= 0 || (size_t) S > (std::numeric_limits<size_t>::max)() / ((size_t) hlen * sizeof(int32_t))) {
-        err = "verify batch: invalid penalty-history size";
-        return -1;
-    }
-    const int row_stride = std::max(stride_hlen, hlen);
-    const size_t host_need = (size_t) S * (size_t) hlen;
-    const size_t dev_need = (size_t) S * (size_t) row_stride;
-    hrows.assign(host_need, -1);
-    strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
-    const OnDevice on_hist(device_);
-    if (slot_hist_cap_ < dev_need || slot_hist_d_ == nullptr) {
-        if (slot_hist_d_ != nullptr) {
-            if (cs_ != nullptr) (void) cudaStreamSynchronize(cs_);
-            (void) cudaFree(slot_hist_d_);
-        }
-        slot_hist_d_ = nullptr;
-        slot_hist_cap_ = 0;
-        if (cudaMalloc((void**) &slot_hist_d_, dev_need * sizeof(int32_t)) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "verify batch: the penalty-history allocation failed";
-            return -1;
-        }
-        slot_hist_cap_ = dev_need;
-    }
-    if (cudaMemcpyAsync(slot_hist_d_ + (size_t) t * (size_t) row_stride, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, cs_) != cudaSuccess)
-    { err = "verify batch: the penalty-history copy failed"; return -1; }
-    hist = slot_hist_d_ + (size_t) t * (size_t) row_stride;
-    return 1;
-}
-
 bool Verifier::sample_rows(int S, std::string& err) {
+    if (S < 0 || S > strata::kernels::kWindowMaxT) {
+        err = "verify batch: invalid sample window size";
+        return false;
+    }
     bool any = false;
     bool lora_applied = false;
     if (lm_head_lora_runtime().ready) {
@@ -357,22 +310,26 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                        g_->n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
-    constexpr int kSlotHistMax = 4096;
-    int max_hlen = 0;
-    for (int t = 0; t < S; ++t) {
-        const auto& sp0 = slot_sp_[(size_t) last_rows_[t]];
-        const bool pen0 = sp0.penalty_last_n > 0 &&
-                          (sp0.penalty_repeat != 1.0f || sp0.penalty_freq != 0.0f || sp0.penalty_present != 0.0f);
-        if (pen0) {
-            const int hl = std::min(sp0.penalty_last_n, kSlotHistMax);
-            if (hl > max_hlen) max_hlen = hl;
+    // Stage only the histories actually consumed. A window can mix penalties
+    // of different lengths, plain greedy rows and repeated slots (MTP drafts).
+    // kWindowMaxT <= 16, hence at most 16 * 4096 entries in either buffer.
+    size_t offsets[strata::kernels::kWindowMaxT + 1];
+    const int max_hlen = strata::kernels::slot_penalty_offsets(last_rows_, S, slot_sp_.data(), offsets);
+    const size_t total = offsets[S];
+    if (total != 0) {
+        if (slot_hist_h_.size() < total) slot_hist_h_.resize(total);
+        for (int t = 0; t < S; ++t) {
+            const int hlen = (int) (offsets[t + 1] - offsets[t]);
+            if (!hlen) continue;
+            const auto& tail = slot_tail_[(size_t) last_rows_[t]];
+            strata::kernels::slot_penalty_row(last_rows_, last_tokens_, t, tail.data(), (int64_t) tail.size(),
+                                               hlen, slot_hist_h_.data() + offsets[t]);
         }
-    }
-    if (S > 0 && max_hlen > 0 &&
-        (size_t) S <= (std::numeric_limits<size_t>::max)() / ((size_t) max_hlen * sizeof(int32_t))) {
-        const size_t max_need = (size_t) S * (size_t) max_hlen;
-        if (slot_hist_cap_ < max_need || slot_hist_d_ == nullptr) {
-            const OnDevice on_hist(device_);
+        const OnDevice on_hist(device_);
+        if (slot_hist_cap_ < total || slot_hist_d_ == nullptr) {
+            // Keep the former high-water allocation strategy to avoid regrowing
+            // device storage as more slots of the same window enable penalties.
+            const size_t max_need = (size_t) S * (size_t) max_hlen;
             if (slot_hist_d_ != nullptr) {
                 if (cs_ != nullptr) (void) cudaStreamSynchronize(cs_);
                 (void) cudaFree(slot_hist_d_);
@@ -386,15 +343,20 @@ bool Verifier::sample_rows(int S, std::string& err) {
             }
             slot_hist_cap_ = max_need;
         }
+        if (cudaMemcpyAsync(slot_hist_d_, slot_hist_h_.data(), total * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify batch: the penalty-history copy failed";
+            return false;
+        }
     }
-    std::vector<std::vector<int32_t>> row_hrows(S > 0 ? (size_t) S : 0);
     for (int t = 0; t < S; ++t) {
-        strata::kernels::SamplerParams sp;
-        const int32_t* hist = nullptr;
-        int hlen = 0;
-        const int r = slot_row_draw(S, t, max_hlen, sp, hist, hlen, row_hrows[(size_t) t], err);
-        if (r < 0) return false;
-        if (r == 0 && !lora_applied) continue;
+        auto sp = slot_sp_[(size_t) last_rows_[t]];
+        const int hlen = (int) (offsets[t + 1] - offsets[t]);
+        const int32_t* hist = hlen ? slot_hist_d_ + offsets[t] : nullptr;
+        const bool plain = (sp.greedy || sp.temperature <= 0.0f) && !hlen && !sp.logit_bias;
+        if (plain && !lora_applied) continue;
+        if (!plain) sp.counter = (uint64_t) last_pos_b_[t];   // same Philox draw as the solo window
+        if (!hlen) sp.penalty_last_n = 0;
         ensure_full_logits(S, false);
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
         any = true;

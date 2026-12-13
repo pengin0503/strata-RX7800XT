@@ -131,7 +131,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
   target_compile_definitions(q4lite_gpu PUBLIC ${Q4_MIXER_DEFS})
   if(Q4LITE_HIP)
     # clang has no --use_fast_math (left out: the HIP mixers run in plain float math); gdn_chunk.cu takes __half from the shim's cuda_fp16.h
-    set_source_files_properties(${engine_root}/src/prefill/gdn_chunk.cu PROPERTIES COMPILE_OPTIONS "SHELL:-include \"${_hc_force_fp16}\"")
+    set_source_files_properties(${engine_root}/src/prefill/gdn_chunk.cu PROPERTIES COMPILE_OPTIONS "-include;${_hc_force_fp16}")
   else()
     set_source_files_properties(${Q4_MIXER_FASTMATH} PROPERTIES COMPILE_OPTIONS "--use_fast_math")
     # a package with an sm_70 image (the cuda12 one): the prompt attention's Volta kernels (m8n8k4) go into that one file; without them a V100 launched the
@@ -162,6 +162,18 @@ if(NOT Q4LITE_HIP)
   set_target_properties(q4lite_gpu PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
 
+# Build the RX 7800 XT MIX1 executable from the same sources as the shared router.
+if(Q4LITE_HIP AND Q4LITE_HIP_ARCH STREQUAL "gfx1101")
+  find_package(hipblas CONFIG REQUIRED)
+  find_package(hipblaslt CONFIG REQUIRED)
+  set(_mix_kernel ${engine_root}/src/kernels/cuda/mix_mad1_gfx1101.cu)
+  set_source_files_properties(${_mix_kernel} PROPERTIES LANGUAGE HIP)
+  add_executable(strata-mix ${engine_root}/src/mix/mix_main.cpp ${_mix_kernel})
+  # Parse native BF16 shuffle declarations before the CUDA compatibility macros.
+  target_compile_options(strata-mix PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:-includehip/hip_bf16.h>")
+  target_link_libraries(strata-mix PRIVATE q4lite_gpu roc::hipblas roc::hipblaslt)
+endif()
+
 add_executable(strata-q4-lite q4_main.cpp)
 target_compile_definitions(strata-q4-lite PRIVATE Q4LITE_VERSION="${Q4LITE_VERSION}")
 target_link_libraries(strata-q4-lite PRIVATE q4lite_gpu)
@@ -171,6 +183,12 @@ endif()
 
 # the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
 enable_testing()
+if(TARGET strata-mix)
+  add_executable(q4_router_wave_test ${engine_root}/tests/q4lite/q4_router_wave_test.cpp)
+  target_link_libraries(q4_router_wave_test PRIVATE q4lite_gpu)
+  add_test(NAME q4_router_wave_test COMMAND q4_router_wave_test)
+  set_tests_properties(q4_router_wave_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
 target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
 add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)

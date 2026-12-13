@@ -167,7 +167,7 @@ check_repo_files() {
 }
 
 check_rocm() {
-  log_info "Checking ROCm 10.2 toolchain (RX 7800 XT / gfx1101)"
+  log_info "Checking ROCm 10.2 toolchain (RX 7800 XT / gfx1101). Use apt packages only. Never use amdgpu-install."
 
   if command -v hipcc >/dev/null 2>&1; then
     local hipcc_path

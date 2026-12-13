@@ -93,6 +93,47 @@ __device__ __forceinline__ void warp_argmax(float& mv, int& mi) {
     warp_argmax_step<1>(mv, mi);
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+// One Wave32 owns one token. Keep the existing strided softmax reduction order.
+// Each rank stays in its destination lane until the final coalesced stores.
+__device__ __forceinline__ void wave_topk(float (&p)[8], int E, int top_k, int norm_topk,
+                                          int lane, int* idx, float* weights) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        if (32 * i + lane >= E) p[i] = -1.0f;
+
+    float sum = 0.0f, weight = 0.0f;
+    int id = 0;
+    for (int k = 0; k < top_k; ++k) {
+        float local = p[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) local = fmaxf(local, p[i]);
+        float best = warp_max(local);
+        // Ties are ordered by expert ID, not lane. Reduce the first matching
+        // ID in each lane, including when every probability rounded to zero.
+        int winner = 0x7fffffff;
+#pragma unroll
+        for (int i = 7; i >= 0; --i)
+            if (p[i] == best) winner = 32 * i + lane;
+        winner = min(winner, router_shfl_xor_i32<16>(winner));
+        winner = min(winner, router_shfl_xor_i32<8>(winner));
+        winner = min(winner, router_shfl_xor_i32<4>(winner));
+        winner = min(winner, router_shfl_xor_i32<2>(winner));
+        winner = min(winner, router_shfl_xor_i32<1>(winner));
+        if (best < 0.0f || winner >= E) { winner = 0; best = 0.0f; }
+        if (lane == k) { id = winner; weight = best; }
+        sum += best;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (32 * i + lane == winner) p[i] = -1.0f;
+    }
+    if (lane < top_k) {
+        idx[lane] = id;
+        weights[lane] = norm_topk && sum > 0.0f && isfinite(sum) ? weight / sum : weight;
+    }
+}
+#endif
+
 // dot of an fp32 row (D % 128 == 0) with x: lane l reads float4 chunks l, l + 32, ...
 __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const float* __restrict__ x, int D, int lane, bool fast) {
     float acc = 0.0f;
@@ -130,9 +171,6 @@ __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const 
 __global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
                                                    float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
     __shared__ int is_last;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __shared__ float s_chosen[16];
-#endif
     const int tok = blockIdx.y;
     x += static_cast<size_t>(tok) * D;
     logits += static_cast<size_t>(tok) * E;
@@ -174,38 +212,8 @@ __global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gat
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
 #if defined(__HIP_DEVICE_COMPILE__)
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
-        if (lane == 0) {
-            out_idx[k] = mi;
-            s_chosen[k] = mv;
-        }
-        csum += mv;
-        if ((mi & 31) == lane) {
-            const int bucket = mi >> 5;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i == bucket) p[i] = -1.0f;
-            }
-        }
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            out_w[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (s_chosen[k] / csum) : s_chosen[k];
-        }
-        *ctr = 0;
-    }
+    wave_topk(p, E, top_k, norm_topk, lane, out_idx, out_w);
+    if (lane == 0) *ctr = 0;
 #else
     float chosen[16];
     int cidx[16];
@@ -317,9 +325,6 @@ __device__ __forceinline__ float row_dot_bf16(const uint16_t* __restrict__ w, co
 __global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restrict__ gate, const float* __restrict__ x, const uint16_t* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
                                                         float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
     __shared__ int is_last;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __shared__ float s_chosen[16];
-#endif
     const int tok = blockIdx.y;
     x += static_cast<size_t>(tok) * D;
     logits += static_cast<size_t>(tok) * E;
@@ -360,38 +365,8 @@ __global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restri
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
 #if defined(__HIP_DEVICE_COMPILE__)
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
-        if (lane == 0) {
-            out_idx[k] = mi;
-            s_chosen[k] = mv;
-        }
-        csum += mv;
-        if ((mi & 31) == lane) {
-            const int bucket = mi >> 5;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i == bucket) p[i] = -1.0f;
-            }
-        }
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            out_w[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (s_chosen[k] / csum) : s_chosen[k];
-        }
-        *ctr = 0;
-    }
+    wave_topk(p, E, top_k, norm_topk, lane, out_idx, out_w);
+    if (lane == 0) *ctr = 0;
 #else
     float chosen[16];
     int cidx[16];
@@ -513,9 +488,6 @@ template <int NT>
 __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
                                                      float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
     __shared__ int is_last;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __shared__ float s_chosen[NT][16];
-#endif
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (blockIdx.x < E / 8) {
         const int row = blockIdx.x * 8 + warp;
@@ -583,38 +555,8 @@ __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ g
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
 #if defined(__HIP_DEVICE_COMPILE__)
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
-        if (lane == 0) {
-            oidx[k] = mi;
-            s_chosen[tok][k] = mv;
-        }
-        csum += mv;
-        if ((mi & 31) == lane) {
-            const int bucket = mi >> 5;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i == bucket) p[i] = -1.0f;
-            }
-        }
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (s_chosen[tok][k] / csum) : s_chosen[tok][k];
-        }
-        if (tok == 0) *ctr = 0;
-    }
+    wave_topk(p, E, top_k, norm_topk, lane, oidx, ow);
+    if (tok == 0 && lane == 0) *ctr = 0;
 #else
     float chosen[16];
     int cidx[16];
@@ -650,9 +592,6 @@ template <int NT>
 __global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __restrict__ gate, const float* __restrict__ x, const uint16_t* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
                                                           float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
     __shared__ int is_last;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __shared__ float s_chosen[NT][16];
-#endif
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (blockIdx.x < E / 8) {
         const int row = blockIdx.x * 8 + warp;
@@ -728,38 +667,8 @@ __global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __rest
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
 #if defined(__HIP_DEVICE_COMPILE__)
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
-        if (lane == 0) {
-            oidx[k] = mi;
-            s_chosen[tok][k] = mv;
-        }
-        csum += mv;
-        if ((mi & 31) == lane) {
-            const int bucket = mi >> 5;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i == bucket) p[i] = -1.0f;
-            }
-        }
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (s_chosen[tok][k] / csum) : s_chosen[tok][k];
-        }
-        if (tok == 0) *ctr = 0;
-    }
+    wave_topk(p, E, top_k, norm_topk, lane, oidx, ow);
+    if (tok == 0 && lane == 0) *ctr = 0;
 #else
     float chosen[16];
     int cidx[16];

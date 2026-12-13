@@ -146,8 +146,9 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_kernel(const flo
 //     The skip is a select on the loaded m instead of a branch, so the loads cannot move back behind it.  The values
 //     selected are the very fmaf's attn_merge_kernel computes (same operands, same order), and a skipped chunk leaves
 //     L and acc as they were, as its `continue` does.
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-// RDNA3 (gfx1101): U=8 cuts live VGPRs by 24/thread (raising occupancy to 4+ WG/WGP) with bitwise-identical sequential chunk order.
+// The HIP host stub and device code must instantiate the same template.
+// __gfx1101__ is device-only, so use the shared HIP platform macro here.
+#if defined(__HIP_PLATFORM_AMD__)
 constexpr int kMergeU = 8;
 #else
 constexpr int kMergeU = 16;

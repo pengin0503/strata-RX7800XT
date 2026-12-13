@@ -4,10 +4,17 @@
 // output quotes its input (edits, refactors, repeated code) the continuation is usually exact, and a verify pass
 // accepts many tokens at once. It needs no model and costs microseconds.
 //
-// Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in a
+// Default index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in a
 // fixed-size open-addressing table, so memory is bounded (~20 bytes per history token) and appends are O(1).
 // A proposal checks those candidates, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
+//
+// Swift T2-3 (strata generate/serve): STRATA_MTP_AUTOSAM=1 selects a two-way four-token index
+// instead of the default index. STRATA_MTP_AUTOSAM_MIN_MATCH=4..64 (default/fallback 4) can only
+// raise the lookup minimum. The original strata-mix override hurt short Code at min_match=3
+// (docs/MIX1_OPT_LOG.md); here only the candidate index changes. No MTP override, extra source,
+// second token buffer or unverified output. Hash collisions can cost hits, so use --simulate to
+// compare the tradeoff before testing repetitive workloads on the target. Not a default.
 //
 // Two opt-in extensions (lane Q4-C1, 0.2.27; both off unless asked for, so the default proposals are unchanged):
 //   set_consensus(N)  structured output: with two or more earlier occurrences of the suffix only the continuation they
@@ -33,7 +40,13 @@ class SuffixDrafter {
 public:
     static constexpr int WAYS = 4;
 
-    explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
+    // Swift T2-3: an opt-in alternative to the trigram table, not a second
+    // draft source. A positive auto_sam_min selects a bounded 2-way index of
+    // 4-token contexts. Both indexes share the exact same verifier-facing API.
+    explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19,
+                           int auto_sam_min = 0);
+    static int auto_sam_min_from_env();
+    size_t index_bytes() const { return table_.capacity() * sizeof(Slot) + auto_sam_.capacity() * sizeof(AutoPair); }
 
     void reset();
     /// Add tokens to the history (the prompt, then every accepted token).
@@ -69,16 +82,20 @@ private:
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
     };
+    struct AutoPair {
+        uint32_t pos[2] = {};   // most recent completed ends, 0 = unused (first possible end is 3)
+    };
+    const Slot* candidates(int32_t a, int32_t b, int32_t c, int32_t d, Slot& scratch);
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
-    int propose_plain(int max_k, int32_t* out);
-    int propose_consensus(int max_k, int32_t* out);
+    int propose_lookup(int max_k, int32_t* out);
 
     int min_match_, max_match_;
     int cons_single_ = 0;
     int digit0_ = -1;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
+    std::vector<AutoPair> auto_sam_;
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;

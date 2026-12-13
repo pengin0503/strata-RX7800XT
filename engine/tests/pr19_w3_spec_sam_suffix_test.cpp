@@ -66,6 +66,89 @@ private:
     int match_len_;
 };
 
+void test_swift_autosam() {
+    using namespace strata::spec;
+    unset_env_var("STRATA_MTP_AUTOSAM");
+    set_env_var("STRATA_MTP_AUTOSAM_MIN_MATCH", "7");
+    CHECK(SuffixDrafter::auto_sam_min_from_env() == 0);
+    set_env_var("STRATA_MTP_AUTOSAM", "1");
+    CHECK(SuffixDrafter::auto_sam_min_from_env() == 7);
+    for (const char* bad : {"", "3", "-1", "7bad", "9999999999999999999999999"}) {
+        set_env_var("STRATA_MTP_AUTOSAM_MIN_MATCH", bad);
+        CHECK(SuffixDrafter::auto_sam_min_from_env() == 4);
+    }
+    set_env_var("STRATA_MTP_AUTOSAM", "10");
+    CHECK(SuffixDrafter::auto_sam_min_from_env() == 0);
+    unset_env_var("STRATA_MTP_AUTOSAM");
+    unset_env_var("STRATA_MTP_AUTOSAM_MIN_MATCH");
+
+    SuffixDrafter d(3, 64, 131072, 4), legacy(3, 64, 128);
+    CHECK(d.index_bytes() > 0 && d.index_bytes() <= 512 * 1024);
+    int32_t out[] = {-1, -1, -1, -1};
+    const int32_t trip[] = {9, 1, 2, 3, 81, 8, 1, 2, 3};
+    d.append(trip, 9);
+    legacy.append(trip, 9);
+    CHECK(d.propose(1, out) == 0 && d.last_match() == 0 && d.last_source() == 0);
+    CHECK(legacy.propose(1, out) == 1 && out[0] == 81 && legacy.last_match() == 3);
+
+    // Many records share the final trigram. A 4-token key retains the old
+    // matching context instead of letting unrelated records evict it.
+    const std::vector<int32_t> prefix = {9,1,2,3,81,82, 8,1,2,3,83, 7,1,2,3,84,
+                                         6,1,2,3,85, 5,1,2,3,86, 9,1};
+    d.reset();
+    legacy.reset();
+    d.append(prefix.data(), 3);
+    d.append(prefix.data() + 3, prefix.size() - 3);
+    legacy.append(prefix.data(), prefix.size());
+    const int32_t head[] = {2, 3};
+    CHECK(d.propose_after(head, 2, 2, out) == 2 && out[0] == 81 && out[1] == 82 && out[2] == -1);
+    CHECK(d.last_match() == 4 && d.last_source() == 1 && d.history() == prefix);
+    CHECK(legacy.propose_after(head, 2, 2, out) == 2 && out[0] == 86 && legacy.last_match() == 3);
+    CHECK(d.propose(2, out) == 0);   // no phantom token after a speculative lookup
+    SuffixDrafter continued(3, 64, 8, 4);
+    continued.append(d.history().data(), d.size());   // as on slot transfer / replay
+
+    // The target accepted only the first MTP token; the second and the
+    // proposed tail must never become part of the next request's index.
+    d.append(head[0]);
+    d.append(99);
+    CHECK(d.propose(2, out) == 0 && d.size() == prefix.size() + 2);
+    const int32_t retry[] = {9, 1, 2, 3};
+    d.append(retry, 4);
+    continued.append(head, 2);
+    CHECK(d.propose(2, out) == 2 && out[0] == 81 && out[1] == 82);
+    CHECK(continued.propose(2, out) == 2 && out[0] == 81 && out[1] == 82);
+    CHECK(d.propose(0, out) == 0 && d.last_match() == 0 && d.last_source() == 0);
+    CHECK(d.propose(2, nullptr) == 0);
+    d.reset();
+    d.append(retry, 4);
+    CHECK(d.propose(1, out) == 0);   // neither self nor stale match
+    CHECK(d.propose_after(head, 2, 1, out) == 0);
+    d.append(41);
+    d.append(retry, 4);
+    d.append(42);
+    d.append(retry, 4);
+    CHECK(d.propose(1, out) == 1 && out[0] == 42);   // most recent tie
+    d.set_consensus(8);
+    CHECK(d.propose(1, out) == 0);   // both earlier continuations disagree
+    SuffixDrafter strict(5, 64, 64, 4);
+    strict.append(d.history().data(), d.size());
+    CHECK(strict.propose(1, out) == 0);   // stricter --suffix-draft wins
+
+    // Repeatedly overflow a small direct-mapped table; collisions must not
+    // manufacture a match even for tokens whose low bits are identical.
+    SuffixDrafter small(3, 64, 0, 4);
+    const size_t bytes = small.index_bytes();
+    for (int32_t i = 0; i < 30000; ++i) {
+        small.append(i * 65536);
+        CHECK(small.propose(1, out) == 0);
+    }
+    CHECK(small.index_bytes() == bytes);
+    small.reset();
+    for (int i = 0; i < 10; ++i) small.append(0);
+    CHECK(small.propose(3, out) == 1 && out[0] == 0 && small.last_match() == 9);
+}
+
 void test_suffix_drafter_hardening() {
     using namespace strata::spec;
 
@@ -322,6 +405,7 @@ void test_mtp_cum_window_hardening() {
 
 int main() {
     test_suffix_drafter_hardening();
+    test_swift_autosam();
     test_draft_source_fast_path_and_edge_cases();
     test_sam_drafter_and_controllers();
     test_ubtree_and_block_verify();

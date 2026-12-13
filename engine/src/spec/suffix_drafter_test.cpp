@@ -2,6 +2,7 @@
 //
 //   suffix_drafter_test                      unit tests
 //   suffix_drafter_test --simulate [--k K] FILE.ids ...
+//   STRATA_MTP_AUTOSAM=1 suffix_drafter_test --simulate [--k K] FILE.ids ...   (Swift T2-3 arm)
 //
 // The simulation replays text as if a model had produced it: each step drafts up to K tokens, accepts the
 // prefix that matches the true next tokens, and commits that prefix plus one model token (the verify pass's
@@ -41,7 +42,7 @@ std::vector<int32_t> read_ids(const char* path) {
 struct Sim { long steps = 0, tokens = 0, proposals = 0, accepted = 0; };
 
 Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& target, int K) {
-    SuffixDrafter d(3, 32, history.size() + target.size() + 16);
+    SuffixDrafter d(3, 32, history.size() + target.size() + 16, SuffixDrafter::auto_sam_min_from_env());
     d.append(history.data(), history.size());
     Sim s;
     std::vector<int32_t> draft(K);
@@ -128,7 +129,7 @@ void unit_tests() {
         check(d.propose(3, out) == 0, "propose after propose_after");
         check(d.propose_after(nullptr, 0, 3, out) == d.propose(3, out), "propose_after with no drafts == propose");
     }
-    {   // randomized soundness (run under ASan/UBSan in CI-like builds): small vocabularies repeat a lot, tiny tables fill up,
+    for (const int auto_min : {0, 4}) {   // randomized soundness (run under ASan/UBSan in CI-like builds): small vocabularies repeat a lot, tiny tables fill up,
         // propose_after is interleaved; every proposal must be a real earlier continuation of the matched suffix
         uint64_t rng = 0x243F6A8885A308D3ull;
         auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
@@ -136,7 +137,7 @@ void unit_tests() {
         for (int round = 0; round < 300; ++round) {
             const int vocab = 2 + (int) (next() % 6), min_m = 3 + (int) (next() % 3);
             const size_t cap = 8 + (size_t) (next() % 200);   // often far below the history: the table fills
-            SuffixDrafter d(min_m, 4 + (int) (next() % 40), cap);
+            SuffixDrafter d(min_m, 4 + (int) (next() % 40), cap, auto_min);
             std::vector<int32_t> hist;
             for (int step = 0; step < 400; ++step) {
                 const int burst = 1 + (int) (next() % 3);
@@ -151,23 +152,27 @@ void unit_tests() {
                 int32_t extra[3] = {};
                 const int n_extra = (int) (next() % 4);
                 for (int e = 0; e < n_extra; ++e) extra[e] = (int32_t) (next() % (uint64_t) vocab);
-                const int k = n_extra > 0 && (next() % 2) ? d.propose_after(extra, n_extra, max_k, out) : d.propose(max_k, out);
+                const int used = n_extra > 0 && (next() % 2) ? n_extra : 0;
+                const int k = used ? d.propose_after(extra, used, max_k, out) : d.propose(max_k, out);
                 if (k < 0 || k > max_k) { ++bad; continue; }
                 if (d.size() != hist.size()) { ++bad; continue; }
                 if (k == 0) continue;
                 ++proposals;
                 const int m = d.last_match();
-                if (m < min_m) { ++bad; continue; }
-                // the same query through propose() on the history (no extra tokens) must agree with the invariant too
+                if (m < min_m || m < auto_min) { ++bad; continue; }
+                // Require BOTH the reported suffix and the proposed tokens at
+                // the same earlier position. Pending MTP tokens are visible only
+                // when propose_after was actually called, not ordinary propose.
+                const size_t total = hist.size() + (size_t) used;
+                auto tok = [&](size_t i) { return i < hist.size() ? hist[i] : extra[i - hist.size()]; };
                 bool found = false;
-                for (size_t p = 0; p + 1 < hist.size() + (size_t) n_extra && !found; ++p) {
-                    // candidate continuation hist[p+1 ..] after a suffix of length m that ends at p
+                for (size_t q = (size_t) m; q + (size_t) k <= total && !found; ++q) {
+                    if (auto_min && q >= hist.size()) break;  // first successor was already committed
                     bool match = true;
-                    for (int t = 0; t < k && match; ++t) {
-                        const size_t at = p + 1 + (size_t) t;
-                        const int32_t v = at < hist.size() ? hist[at] : (at - hist.size() < (size_t) n_extra ? extra[at - hist.size()] : -1);
-                        match = v == out[t];
+                    for (int t = 0; t < m && match; ++t) {
+                        match = tok(q - 1 - (size_t) t) == tok(total - 1 - (size_t) t);
                     }
+                    for (int t = 0; t < k && match; ++t) match = tok(q + (size_t) t) == out[t];
                     found = match;
                 }
                 if (!found) ++bad;

@@ -3,7 +3,9 @@
 #include "strata/spec/sam_drafter.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <climits>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -111,6 +113,14 @@ inline uint64_t trigram_key(int32_t a, int32_t b, int32_t c) noexcept {
     const uint64_t ub = static_cast<uint32_t>(b);
     const uint64_t uc = static_cast<uint32_t>(c);
     return mix(ua * 0x9E3779B97F4A7C15ull ^ mix(ub + 0x632BE59BD9B4E019ull) ^ (uc << 1)) | 1ull;   // never 0
+}
+
+// Auto-SAM is named after mix's two-way context cache, not a second
+// SamDrafter. Keep all hash bits (positions have their own empty sentinel).
+inline uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
+    const uint64_t ab = (uint64_t{static_cast<uint32_t>(a)} << 32) | static_cast<uint32_t>(b);
+    const uint64_t cd = (uint64_t{static_cast<uint32_t>(c)} << 32) | static_cast<uint32_t>(d);
+    return mix(ab * 0x9E3779B97F4A7C15ull + cd);
 }
 
 template <typename TokAt>
@@ -363,20 +373,37 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
     return numeric_progression_draft_span(h.data(), static_cast<int>(h.size()), d0, max_k, out);
 }
 
-SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)) {
+int SuffixDrafter::auto_sam_min_from_env() {
+    const char* on = std::getenv("STRATA_MTP_AUTOSAM");
+    if (!on || std::strcmp(on, "1") != 0) return 0;
+    const char* s = std::getenv("STRATA_MTP_AUTOSAM_MIN_MATCH");
+    if (!s) return 4;
+    int n = 0;
+    const char* end = s + std::strlen(s);
+    const auto result = std::from_chars(s, end, n);
+    return result.ec == std::errc{} && result.ptr == end && n >= 4 && n <= 64 ? n : 4;
+}
+
+SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int auto_sam_min)
+    : min_match_(std::max(min_match, auto_sam_min > 0 ? std::clamp(auto_sam_min, 4, 64) : 3)),
+      max_match_(std::max(min_match_, max_match)) {
     constexpr size_t kMaxCapTokens = static_cast<size_t>(1) << 24;   // 16M tokens upper bound to guard shift overflow
     const size_t clamped_cap = std::min(capacity_tokens, kMaxCapTokens);
     const size_t min_cap = std::max<size_t>(clamped_cap, 16);
     size_t cap = 1;
     while (cap < min_cap * 2) cap <<= 1;                  // load factor <= 0.5 at the nominal capacity
-    table_.assign(cap, Slot{});
+    if (auto_sam_min > 0) {
+        cap = std::clamp<size_t>(cap, 4096, 65536);   // 32..512 KiB; no probing, rehash or second token history
+        auto_sam_.resize(cap);
+    } else {
+        table_.assign(cap, Slot{});
+    }
     mask_ = cap - 1;
     hist_.reserve(clamped_cap);
 }
 
 void SuffixDrafter::set_shadow_sam(bool on) {
-    shadow_sam_on_ = on;
+    shadow_sam_on_ = on && auto_sam_.empty();
     if (!on) {
         sam_holder_.reset();
         sam_synced_ = 0;
@@ -392,6 +419,7 @@ void SuffixDrafter::configure_from_env() {
 void SuffixDrafter::reset() {
     hist_.clear();
     std::fill(table_.begin(), table_.end(), Slot{});
+    std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
     last_match_ = 0;
     last_source_ = 0;
     sam_synced_ = 0;
@@ -415,6 +443,18 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
     return nullptr;                                         // table full: the history outgrew its capacity
 }
 
+const SuffixDrafter::Slot* SuffixDrafter::candidates(int32_t a, int32_t b, int32_t c, int32_t d, Slot& scratch) {
+    if (auto_sam_.empty()) return find_slot(trigram_key(b, c, d), false);
+    const AutoPair& pair = auto_sam_[quad_key(a, b, c, d) & mask_];
+    if (!pair.pos[0]) return nullptr;
+    // A hash hit is never trusted. match_plain / match_consensus compare
+    // actual token IDs backwards (at least four), so collisions only evict.
+    scratch.pos[0] = pair.pos[0];
+    scratch.pos[1] = pair.pos[1];
+    scratch.n = pair.pos[1] ? 2 : 1;
+    return &scratch;
+}
+
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     if (tokens == nullptr || n == 0) return;
     if (n > 1 && n <= std::numeric_limits<size_t>::max() - hist_.size() && hist_.capacity() < hist_.size() + n) {
@@ -424,6 +464,17 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
         if (end < 2 || end > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) continue;
+        if (!auto_sam_.empty()) {
+            // Publish an occurrence only once its successor is committed.
+            // Both ways stay available for older hits; no speculative mutation
+            // (including propose_after), hence no rollback on rejection.
+            if (end >= 4) {
+                AutoPair& pair = auto_sam_[quad_key(hist_[end - 4], hist_[end - 3], hist_[end - 2], hist_[end - 1]) & mask_];
+                pair.pos[1] = pair.pos[0];
+                pair.pos[0] = static_cast<uint32_t>(end - 1);
+            }
+            continue;
+        }
         Slot* s = find_slot(key_at(end), true);
         if (s == nullptr) continue;
         for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
@@ -432,27 +483,18 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     }
 }
 
-int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
+int SuffixDrafter::propose_lookup(int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
-    if (out == nullptr || n < 4 || max_k <= 0) return 0;
+    if (n < 4) return 0;
     const size_t cur = n - 1;
-    const Slot* s = find_slot(key_at(cur), false);
+    Slot scratch;
+    const Slot* s = candidates(hist_[cur - 3], hist_[cur - 2], hist_[cur - 1], hist_[cur], scratch);
     if (s == nullptr) return 0;
     auto tok_at = [this](size_t idx) noexcept { return hist_[idx]; };
-    return match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
-}
-
-// the continuation the latest earlier occurrences of the current suffix agree on, or a single long match
-int SuffixDrafter::propose_consensus(int max_k, int32_t* out) {
-    last_match_ = 0;
-    const size_t n = hist_.size();
-    if (out == nullptr || n < 4 || max_k <= 0) return 0;
-    const size_t cur = n - 1;
-    const Slot* s = find_slot(key_at(cur), false);
-    if (s == nullptr) return 0;
-    auto tok_at = [this](size_t idx) noexcept { return hist_[idx]; };
-    return match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_);
+    return cons_single_ > 0
+               ? match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
+               : match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
@@ -465,7 +507,7 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
         nn = numeric_progression_draft_span(hist_.data() + (hist_.size() - w), static_cast<int>(w),
                                             digit0_, std::min(max_k, 16), nb);
     }
-    const int nl = cons_single_ > 0 ? propose_consensus(max_k, out) : propose_plain(max_k, out);
+    const int nl = propose_lookup(max_k, out);
     if (nn > 0 && nn >= nl) {
         std::copy(nb, nb + nn, out);
         last_match_ = max_match_;
@@ -522,7 +564,8 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     int nl = 0;
     if (total >= 4) {
         const size_t cur = total - 1;
-        const Slot* s = find_slot(trigram_key(tok_at(cur - 2), tok_at(cur - 1), tok_at(cur)), false);
+        Slot scratch;
+        const Slot* s = candidates(tok_at(cur - 3), tok_at(cur - 2), tok_at(cur - 1), tok_at(cur), scratch);
         if (s != nullptr) {
             nl = cons_single_ > 0
                      ? match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)

@@ -156,15 +156,16 @@ detect_gfx1101_hip_device() {
   if command -v rocminfo >/dev/null 2>&1; then
     local idx
     idx="$(rocminfo 2>/dev/null | awk '
-      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { in_agent=1; is_gpu=0; arch="" }
-      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
-      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ {
-        arch=$2
-        if (is_gpu) {
-          if (arch == "gfx1101") { print gpu_idx; exit 0 }
+      function flush_agent() {
+        if (in_agent && is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; found=1; exit 0 }
           gpu_idx++
         }
       }
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { flush_agent(); in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ { arch=$2 }
+      END { if (!found) flush_agent() }
     ' || true)"
     if [[ "${idx}" =~ ^[0-9]+$ ]]; then
       printf '%s' "${idx}"

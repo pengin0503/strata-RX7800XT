@@ -168,3 +168,26 @@ GROUP BY k.pid,k.grid_y;
 同じ窓の HIP API と `graph_launches` / `kernels` をプロセス・デバイス・キュー・`corr_id` 等で一意に対応付け、
 グラフの dispatch 数も照合して GPU 時刻で引く。途中の転送・別のカーネル・他キューの活動を除外できなければ
 GPU 空転とみなさない。対応が曖昧なら **UNMEASURED**。トレースの時間を速度向上の根拠にしない。
+
+## 別試験: 既に direct を選んだ PLE の隣接ページ（既定 OFF、実機未測定）
+
+`STRATA_PLE_PAIR_PAGES=1` は同一チケットで必要な隣接ページだけを、既存の 8 KiB 枠内で
+1 リクエストにまとめる。配置やキャッシュ容量は変更しない。読み直すページが減る場合もあるが、
+疎な入力では変化せず、結合する行の管理コストや I/O 並列度の低下で遅くなる可能性もある。
+`STRATA_STRICT_ZERO_SSD=1` や RAM 常駐を選んだ運用ではこの試験を行わない。
+
+実機で既に用意した `ple_reader_test` と、合成表を書き込める専用の空ディレクトリ
+`SCRATCH`（Direct I/O 対応、約 60 MB の空き）で、上記 swap 事前確認後に実行する。
+
+```bash
+(
+for pair in 0 1; do
+  STRATA_PLE_PAIR_PAGES=$pair "$BUILD/ple_reader_test" --selftest --dir "${SCRATCH:?}" || exit 1
+done
+)
+```
+
+両方で 90 / 110 バイト行のバイト照合と要求数の検査が成功してから、実際に使う同じ
+`--ple-io direct` 構成で上の環境変数だけを 0→1→1→0 と切り替え、cold と warm を分ける。
+SSD 読込回数・バイト数・collect 待ち時間と、採用速度・品質・RAM を比較する。
+`dedup_rows` は従来通り先頭ページの重複数で、隣接ページの統合回数ではない。未設定で元に戻る。

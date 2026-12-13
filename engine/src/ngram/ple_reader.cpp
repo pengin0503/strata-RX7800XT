@@ -411,7 +411,7 @@ struct Use {
 
 struct Job {
     uint64_t offset = 0;   // aligned file offset
-    uint32_t length = 0;   // PAGE or 2 * PAGE (a row that straddles a page boundary)
+    uint32_t length = 0;   // PAGE or 2 * PAGE (a straddling row or a requested pair)
     uint32_t ticket = 0;
     Use inline_use{};      // fast path for 1-row-per-page reads (zero heap alloc)
     std::vector<Use> extra_uses;
@@ -492,6 +492,7 @@ struct PleReader::Impl {
     double last_read_us = 0;              // the last read that went out, rows or keep-alive
     uint64_t rng = 0x9E3779B97F4A7C15ull;
 
+    bool pair_pages = false;  // direct reads only; existing slab already holds two pages per slot
     bool threaded = false;
     bool stop = false;
     bool worker_waiting_io = false;
@@ -975,6 +976,10 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         return false;
     }
 
+#if defined(__linux__)
+    const char* pair = std::getenv("STRATA_PLE_PAIR_PAGES");
+    impl_->pair_pages = pair && std::strcmp(pair, "1") == 0;
+#endif
     if (!impl_->file.open(path, err)) return false;
     const uint64_t fsz = impl_->file.size();
     if (table_offset > fsz || total_bytes > fsz - table_offset) {
@@ -1181,6 +1186,28 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     constexpr size_t kStackMisses = 64;
     uint32_t n_jobs = 0;
+    // Both planners emit one sorted job per distinct starting page. Only
+    // inspect the last job appended by THIS issue, never a previous ticket
+    // or keepalive. Page 1 may already be covered by a straddling row.
+    auto queue_page = [&](Job&& j) {
+        if (m.pair_pages && n_jobs && j.length == PAGE) {
+            Job& prev = m.queue.back();
+            if (j.offset - prev.offset == PAGE) {
+                prev.reserve_uses(2 + prev.extra_uses.size() + j.extra_uses.size());
+                auto append = [&](Use u) {
+                    u.in_page += PAGE;
+                    prev.add_use(u);
+                };
+                append(j.inline_use);
+                for (const Use& u : j.extra_uses) append(u);
+                prev.length = 2 * PAGE;
+                j = Job{};    // release the consumed scratch job's extra uses
+                return;
+            }
+        }
+        m.queue.push_back(std::move(j));
+        ++n_jobs;
+    };
     if (n <= kStackMisses) {
         Miss misses[kStackMisses];
         size_t n_miss = 0;
@@ -1223,8 +1250,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             j.ticket = id;
             j.reserve_uses(end - k);
             for (; k < end; ++k) j.add_use(Use{misses[k].row, misses[k].in_page, misses[k].dst});
-            m.queue.push_back(std::move(j));
-            ++n_jobs;
+            queue_page(std::move(j));
         }
     } else {
         auto& by_page = m.scratch_by_page;                // aligned offset -> index in `jobs`
@@ -1268,8 +1294,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
         std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
-        n_jobs = (uint32_t) jobs.size();
-        for (Job& j : jobs) m.queue.push_back(std::move(j));
+        for (Job& j : jobs) queue_page(std::move(j));
     }
     m.tickets.back().pending = n_jobs;
     const bool has_jobs = n_jobs > 0;

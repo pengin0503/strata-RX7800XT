@@ -11,14 +11,14 @@ Use this skill for all Ubuntu 24.04.5 LTS + ROCm 10.2 (`gfx1101`, Radeon RX 7800
 
 NEVER mix Linux results or caps with the Windows WDDM profile (`14848 MiB`). Select the active Linux VRAM cap based on display routing:
 
-- **Display on RX 7800 XT (current default):** `STRATA_HIP_SAFE_CAP_MIB=15360` (`15.00 GiB`)
+- **Display on RX 7800 XT (fallback):** `STRATA_HIP_SAFE_CAP_MIB=15360` (`15.00 GiB`)
 - **Headless (display moved to Ryzen 7 9700X iGPU):** `STRATA_HIP_SAFE_CAP_MIB=15872` (`15.50 GiB`)
 
 Always log which Linux profile (`display` vs `headless`) was active; never compare a `15360 MiB` run directly against a `15872 MiB` or Windows `14848 MiB` run.
 
 ## Pre-Flight Checklist (Mandatory Every Session)
 
-1. **Read-only NTFS model mount:** Models stay on Windows `K:\Models` (`nvme1n1`) and must NEVER be duplicated onto the Linux SSD. Verify `/mnt/win-k-models` is mounted `ro`; if missing, run `tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh`:
+1. **Read-only NTFS model mount:** Models stay on Windows `K:\Models` (`nvme1n1`) and may be deliberately placed on Linux SSD for a measured experiment; do not write to the read-only NTFS mount. Verify `/mnt/win-k-models` is mounted `ro`; if missing, run `tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh`:
    ```bash
    mount | grep -q '/mnt/win-k-models.*ro' || sudo bash tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh
    ```
@@ -80,7 +80,9 @@ export STRATA_GDN_FUSE_GFX11=1
 4. Take the **post-run swap snapshot** (`free -m` and `/proc/vmstat`) and reject the run immediately if any swap activity occurred.
 5. For cross-OS tracking, pass separate Linux and Windows outputs to `tools/rx7800xt_dual_os_ab.py`.
 
-## Acceptance Gates (All Mandatory)
+## Adoption Gates (All Mandatory)
+
+Linux VRAM caps are reference values; controlled retuning requires measured safe headroom. Precision baselines may vary in experiments. Explicit PLE SSD reads are not unintended spill.
 
 - **Same-day interleaved A/B:** Candidate beats or matches baseline across interleaved pairs on the same Linux profile (`15360` or `15872 MiB`).
 - **Peak VRAM:** Strictly below the active Linux cap (`<= 15360 MiB` display on RX 7800 XT; `<= 15872 MiB` headless on 9700X iGPU).

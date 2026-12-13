@@ -1,16 +1,16 @@
 ---
 name: session-resume
-description: Zero-history cold-start workflow for continuing RX 7800 XT (gfx1101) optimization in pengin0503/Strata across Ubuntu 24.04.5 LTS (ROCm 10.2) and Windows 11. Automatically activates on fresh chats or when the user says "resume", "continue optimization", "pick up where we left off", "cold start", "続きから", "最適化を再開", "チャット履歴なし", or "Linux移行".
+description: Zero-history cold-start workflow for continuing RX 7800 XT (gfx1101) optimization in pengin0503/strata-RX7800XT across Ubuntu 24.04.5 LTS (ROCm 10.2) and Windows 11. Automatically activates on fresh chats or when the user says "resume", "continue optimization", "pick up where we left off", "cold start", "続きから", "最適化を再開", "チャット履歴なし", or "Linux移行".
 compatibility: Requires Python 3 and git in the Strata repository root on Ubuntu 24.04.5 LTS (ROCm 10.2 KFD) or Windows 11 (WDDM).
 metadata:
-  repo: pengin0503/Strata
+  repo: pengin0503/strata-RX7800XT
   target: gfx1101
   updated: "2026-12-09"
 ---
 
 # Session Resume (Zero-History Cold Start)
 
-Reconstruct full RX 7800 XT (`gfx1101`) optimization state in under 60 seconds with **zero prior chat history**. Execute Steps 1–6 in order before editing code or running benchmarks.
+Reconstruct full RX 7800 XT (`gfx1101`) optimization state in under 60 seconds with **zero prior chat history**. Use relevant steps to recover state; skip hardware-only steps when working remotely and do not repeat completed checks without reason.
 
 ## Step 1: Capture Live Environment & Context Pack
 
@@ -34,7 +34,7 @@ Confirm all eight fields in the output before proceeding:
 
 Read both files before proposing any hypothesis or experiment:
 
-1. `docs/NEXT_ACTION.md` — single source of truth for mutable session state, active blockers, and the ordered priority queue.
+1. `docs/NEXT_ACTION.md` — single source of truth for mutable session state, active blockers, and the evidence-driven priorities.
 2. `docs/RX7800XT_MEASURED_LEDGER.md` — verified benchmark ledger and dead-end log. Never re-run a logged dead end unless a listed invalidation condition (e.g., new ROCm 10.2 kernel or KFD switch) has changed.
 
 ## Step 3: Verify Branch, Working Tree & CI Baseline
@@ -46,7 +46,7 @@ git status --short --branch
 python3 tools/ci_hardware_free_all.py --quick
 ```
 
-- Expected active branches: `rx7800xt-opt` or active PR branch `docs/reorganize-rx7800xt-blueprint`.
+- Expected active branches: `rx7800xt-opt` or the current experiment branch.
 - If the working tree has unexpected dirty files or you are on `main`, stop and reconcile before touching code.
 - Do not start new optimization edits if `ci_hardware_free_all.py --quick` fails; diagnose or log the baseline regression first.
 
@@ -75,7 +75,7 @@ Linux KFD and Windows 11 WDDM have different VRAM allocation limits and HIP Grap
 **Hard rules:**
 - Never copy Win11's `14848 MiB` / `STRATA_HIP_GRAPH=0` defaults blindly onto Linux KFD.
 - Never push Linux's `15360`/`15872 MiB` or `STRATA_HIP_GRAPH=1` settings onto Win11 WDDM.
-- Preserve 0-SSD invariants on both OSes (no SSD swap activation, no disk-backed KV spill).
+- Preserve 0-SSD invariants on both OSes (no SSD swap activation, no unintended disk-backed KV spill; explicit PLE SSD placement is allowed).
 
 ## Step 6: Close Every Optimization Wave Cleanly
 

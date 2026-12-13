@@ -9,12 +9,15 @@ Use this skill when bringing up a fresh Ubuntu 24.04.5 LTS + apt ROCm 10.2 sessi
 
 ## Prerequisites & Hard Invariants
 
-- **Default Repository Path**: `~/Strata` on branch `docs/reorganize-rx7800xt-blueprint` (PR #24).
+- **Default Repository Path**: `~/Strata` on the current task branch based on `rx7800xt-opt`.
 - **OS Profile**: `[Linux-ROCm10.2-headless]` (`STRATA_HIP_SAFE_CAP_MIB=15872`, `15.50 GiB`). Fallback `[Linux-ROCm10.2-display]` (`15360`) only if monitor is attached to the RX 7800 XT.
 - **0-SSD Host Memory**: `vm.swappiness=0`, `SwapTotal=0`, 2 MiB HugePages, `memlock unlimited`, `STRATA_DRIVE_TEMP` UNSET.
-- **Precision Locks**: `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`.
+- **Precision reference settings**: `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`.
 
-## Step-by-Step Execution
+## Optional bring-up workflow
+
+Run only missing steps; this is not the mandatory optimization order. Precision and Linux VRAM settings are reference baselines; controlled experiments may vary them under AGENTS.md.
+
 
 ### 1. Apply 0-SSD Host Memory & HugePages (`sysctl` + `limits.d`)
 

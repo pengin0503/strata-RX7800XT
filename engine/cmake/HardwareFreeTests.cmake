@@ -32,6 +32,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     mix_prefill_workspace_test
     weight_staging_test
     universal_h2d_test
+    mmvq_fused_plan_test
     sampler_penalty_count_test
     sampler_scratch_cache_test
     prompt_wire_test

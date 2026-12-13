@@ -351,8 +351,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     } else if (!(pair && nw.gate_type == nw.up_type &&
                  native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff,
                                   n_tok, stream))) {
-        native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-        native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+        // Keep the existing interleaved and S26 pair paths ahead of generic fusion.
+        const NativeMmvqProjection gu[] = {{nw.gate_type, (int) n_ff, nw.gate_data, gate},
+                                           {nw.up_type, (int) n_ff, nw.up_data, up}};
+        if (native_mmvq_fused(gu, 2, x_q8_1, (int) n_embd, n_tok, stream) != 3) {
+            native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+            native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+        }
     }
     const int n = (int) (n_ff * n_tok);
     if (fused_swiglu_q81_enabled()) {

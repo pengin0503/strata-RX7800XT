@@ -11,6 +11,7 @@
 //   - Preserves all public signatures and dynamic env toggles (STRATA_Q8_WAVE, STRATA_DENSE_I8_TC_MIN_T, etc.).
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "../mmvq_fused_plan.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -665,6 +666,8 @@ static int dense_i8_tc_min_t() {
     }();
     return v;
 }
+
+#include "native_mmvq_fused.cuh"
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {

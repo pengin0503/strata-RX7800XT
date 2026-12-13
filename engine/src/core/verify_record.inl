@@ -497,7 +497,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                // The serial path owns both outputs until the recurrence. Neither conv nor
+                // the alpha/beta projection touches z. Never move a side-stream producer.
+                bool qkv_z_fused = false;
+                if (!side_proj && !br && wqkv->native_type == wg->native_type) {
+                    const strata::kernels::NativeMmvqProjection p[] = {
+                        {wqkv->native_type, (int) C, wqkv->native_data, qkv + (size_t) tb * C},
+                        {wg->native_type, (int) ZV, wg->native_data, z_ + (size_t) tb * ZV}};
+                    qkv_z_fused = strata::kernels::native_mmvq_fused(p, 2, xq_, (int) N, n, cs) == 3;
+                }
+                if (!side_proj && !qkv_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
@@ -530,7 +539,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj && !qkv_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 stamp(l, 5, grp);
                 if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the gate projection's branch could not join";

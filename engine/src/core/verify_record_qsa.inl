@@ -284,8 +284,11 @@
                 // split with norm and RoPE, the rotation
                 const bool q_il = side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
+                unsigned fused_kvq = 0;
                 auto q_chain = [&](cudaStream_t ns) -> bool {
-                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    if (ns == cs) {
+                        if (!(fused_kvq & 4)) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    }
                     else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -339,8 +342,15 @@
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                // Only K and V are candidates when a branch already owns Q. Move
+                // the projection only: the original Q chain still does norm, RoPE and FWHT.
+                const strata::kernels::NativeMmvqProjection kvq[] = {
+                    {wk->native_type, (int) (NKV * HD), wk->native_data, kcur_ + tb * NKV * HD},
+                    {wv->native_type, (int) (NKV * HD), wv->native_data, vcur_ + tb * NKV * HD},
+                    {wq->native_type, (int) (NH * 2 * HD), wq->native_data, qfull_ + tb * NH * 2 * HD}};
+                fused_kvq = strata::kernels::native_mmvq_fused(kvq, (qbr || side_proj) ? 2 : 3, xq_, (int) N, n, cs);
+                if (!(fused_kvq & 1)) mm(wk, kvq[0].y, (int) N, kvq[0].rows);
+                if (!(fused_kvq & 2)) mm(wv, kvq[1].y, (int) N, kvq[1].rows);
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)

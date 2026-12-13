@@ -354,20 +354,15 @@ static bool s26_tsum_on() {
 #else
 #define STRATA_MULTI_HI_ROWS_MIN_BLOCKS 1
 #endif
-// S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2.
-template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
-__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : STRATA_MULTI_HI_ROWS_MIN_BLOCKS))
-__global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
-                                         int n_in, int n_out,
-                                         const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+// The normal, S26 pair and multi-projection grids differ only in which
+// matrix and *local* block number they supply. Keep a single reduction body.
+template<typename F, int NCOLS, int NW, int ROWS, bool TS>
+__device__ __forceinline__ void native_mmvq_multi_block(const typename F::Block* __restrict__ w,
+        const Q81Block* x_, float* y_, int n_in, int n_out, int bxi) {
     const Q81Block* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     float* STRATA_PDL_RESTRICT y = y_;
     constexpr int BPI = F::BPI * NW / WARPS;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    int bxi = int(blockIdx.x);
-    if constexpr (PAIR) {
-        if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = w2; y = y2; }
-    }
     const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
@@ -478,7 +473,20 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     }
 }
 
-int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; lock-free per-device cache
+// S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2.
+template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
+__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : STRATA_MULTI_HI_ROWS_MIN_BLOCKS))
+__global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
+                                         int n_in, int n_out,
+                                         const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+    int bxi = int(blockIdx.x);
+    if constexpr (PAIR) {
+        if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = w2; y_ = y2; }
+    }
+    native_mmvq_multi_block<F, NCOLS, NW, ROWS, TS>(w, x_, y_, n_in, n_out, bxi);
+}
+
+int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 4 = gfx1101, 0 = the rest; lock-free per-device cache
     static std::atomic<int> cls[64]{};   // 0 unknown, else class + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -490,7 +498,10 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; lock-free
     int c = 0;
 #if defined(__HIPCC__)
     cudaDeviceProp p;
-    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+        if (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
+        else if (strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") && p.warpSize == 32) c = 4;
+    }
 #else
     int major = 0, minor = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -792,6 +803,14 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
     }
 }
 #endif
+inline bool mmvq_force_rows1() {
+    static const bool rows1 = [] {
+        const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return rows1;
+}
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -810,11 +829,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const dim3 threads(WARP, WARPS);
     const typename F::Block* const no_w2 = nullptr;
     float* const no_y2 = nullptr;
-    static const bool rows1 = [] {
-        const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
-    if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
+    if ((mmvq_force_rows1() || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
         if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         return;

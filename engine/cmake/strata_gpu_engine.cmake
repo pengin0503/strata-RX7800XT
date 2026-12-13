@@ -814,6 +814,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                    "were probed) - the iq_parity fixtures and its test are not registered; the fixtures "
                    "need python3 with numpy and the repository's vendored gguf-py")
   endif()
+  if(STRATA_ENABLE_HIP)
+    add_executable(mmvq_fused_parity src/kernels/mmvq_fused_parity.cpp)
+    target_include_directories(mmvq_fused_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mmvq_fused_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME mmvq_fused_off COMMAND mmvq_fused_parity --expect-fallback)
+    set_tests_properties(mmvq_fused_off PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_FUSE_DENSE_PROJ=0")
+    foreach(ts IN ITEMS 0 1)
+      add_test(NAME mmvq_fused_parity_ts${ts} COMMAND mmvq_fused_parity)
+      set_tests_properties(mmvq_fused_parity_ts${ts} PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "STRATA_FUSE_DENSE_PROJ=1;STRATA_TSUM=${ts};STRATA_Q8_WAVE=0;STRATA_RDNA_Q6K=0;STRATA_NO_MMVQ_ROWS2=0;STRATA_B6_MMVQ_ROWS=0;STRATA_DENSE_I8_TC_MIN_T=9")
+    endforeach()
+  endif()
   if(STRATA_ENABLE_CUDA)
     # native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
     # bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps)

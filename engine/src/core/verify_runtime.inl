@@ -57,10 +57,8 @@ void Verifier::set_plan_slot(int grp) {
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
     // buffer over P2P (expert_pool_dispatch_multi); unset, they come back through the host as before.
-    static const bool p2p_scatter = [] {
-        const char* v = std::getenv("STRATA_P2P_DECODE_SCATTER");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
+    const char* p2p_scatter_env = std::getenv("STRATA_P2P_DECODE_SCATTER");
+    const bool p2p_scatter = (p2p_scatter_env != nullptr && p2p_scatter_env[0] != '\0' && p2p_scatter_env[0] != '0');
     sink_.hit_out_dev = (p2p_scatter && hit_out_ != nullptr && ss_ != nullptr && g_ != nullptr)
                             ? hit_out_ + (size_t) tb * ss_->k * g_->n_embd
                             : nullptr;
@@ -204,7 +202,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
                      without);
         // STRATA_LOGPOS_TOPK=K: the K most likely tokens and their log-probabilities too (`id:logprob`), for a
         // top-k comparison with another engine on the same tokens (docs/UNSLOTH_Q4.md)
-        static const int topk = [] {
+        const int topk = [] {
             const char* v = std::getenv("STRATA_LOGPOS_TOPK");
             return v != nullptr ? std::max(0, std::min(256, std::atoi(v))) : 0;
         }();

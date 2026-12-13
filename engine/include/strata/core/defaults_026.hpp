@@ -23,10 +23,9 @@ inline bool is_026_token(const char* v) {
     return v != nullptr && (std::strcmp(v, "026") == 0 || std::strcmp(v, "0.2.6") == 0 || std::strcmp(v, "v0.2.6") == 0);
 }
 
-/// STRATA_DEFAULTS=026 (read once).
+/// STRATA_DEFAULTS=026 (read dynamically; never cached).
 inline bool qwen_defaults_026() {
-    static const bool on = is_026_token(std::getenv("STRATA_DEFAULTS"));
-    return on;
+    return is_026_token(std::getenv("STRATA_DEFAULTS"));
 }
 
 /// The decode miss split's start value (the share of a native pack's missing experts the CPU pool takes) when --pcie-frac is not given:

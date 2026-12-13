@@ -140,16 +140,31 @@ mix_add_bcast_kernel(
     float* __restrict__ R,
     int hc,
     int D) {
-    const int d4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int D4 = D >> 2;
-    if (d4 >= D4) return;
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int t = static_cast<int>(blockIdx.y);
-    const float4 ev = reinterpret_cast<const float4*>(e2 + static_cast<size_t>(t) * D)[d4];
+    const float* e_row = e2 + static_cast<size_t>(t) * D;
     const size_t t_base = static_cast<size_t>(t) * hc * D;
+    const bool vec_ok =
+        ((D & 3) == 0) &&
+        (((reinterpret_cast<uintptr_t>(e_row) |
+           reinterpret_cast<uintptr_t>(h2 + t_base) |
+           reinterpret_cast<uintptr_t>(R + t_base)) & 15u) == 0u);
+    if (vec_ok) {
+        const int D4 = D >> 2;
+        if (idx >= D4) return;
+        const float4 ev = reinterpret_cast<const float4*>(e_row)[idx];
+        for (int c = 0; c < hc; ++c) {
+            const size_t off = t_base + static_cast<size_t>(c) * D;
+            const float4 hv = reinterpret_cast<const float4*>(h2 + off)[idx];
+            reinterpret_cast<float4*>(R + off)[idx] = make_float4(hv.x + ev.x, hv.y + ev.y, hv.z + ev.z, hv.w + ev.w);
+        }
+        return;
+    }
+    if (idx >= D) return;
+    const float ev = e_row[idx];
     for (int c = 0; c < hc; ++c) {
         const size_t off = t_base + static_cast<size_t>(c) * D;
-        const float4 hv = reinterpret_cast<const float4*>(h2 + off)[d4];
-        reinterpret_cast<float4*>(R + off)[d4] = make_float4(hv.x + ev.x, hv.y + ev.y, hv.z + ev.z, hv.w + ev.w);
+        R[off + idx] = h2[off + idx] + ev;
     }
 }
 }  // namespace
@@ -162,12 +177,17 @@ void mix_add_bcast_f32(
     int hc,
     int D,
     void* stream) {
-    if (T <= 0 || hc <= 0 || D <= 0) return;
+    if (T <= 0 || hc <= 0 || D <= 0 || !d_h2 || !d_e2 || !d_R) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    const int D4 = D >> 2;
+    const bool vec_ok =
+        ((D & 3) == 0) &&
+        (((reinterpret_cast<uintptr_t>(d_e2) |
+           reinterpret_cast<uintptr_t>(d_h2) |
+           reinterpret_cast<uintptr_t>(d_R)) & 15u) == 0u);
+    const int n_work = vec_ok ? (D >> 2) : D;
     hipLaunchKernelGGL(
         mix_add_bcast_kernel,
-        dim3(static_cast<unsigned>((D4 + 255) / 256), static_cast<unsigned>(T)),
+        dim3(static_cast<unsigned>((n_work + 255) / 256), static_cast<unsigned>(T)),
         dim3(256),
         0, s,
         d_h2, d_e2, d_R, hc, D);
@@ -256,7 +276,7 @@ mix_gather_f16_rows_kernel(
     const int r = static_cast<int>(idx / cols);
     const int c = static_cast<int>(idx % cols);
     const int src_r = ids[r];
-    dst[idx] = src[static_cast<size_t>(src_r) * cols + c];
+    dst[idx] = (src_r >= 0) ? src[static_cast<size_t>(src_r) * cols + c] : static_cast<uint16_t>(0);
 }
 
 }  // namespace
@@ -273,7 +293,8 @@ void mix_lm_head_lora_add_f16_f32(
     int D,
     float eff_scale,
     void* stream) {
-    if (T <= 0 || T > 5 || R <= 0 || R > 64 || eff_scale == 0.0f) return;
+    if (T <= 0 || T > 5 || V <= 0 || R <= 0 || R > 64 || D <= 0 || eff_scale == 0.0f ||
+        !d_A_f16 || !d_B_f16 || !d_x || !d_z || !d_logits) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_lm_head_lora_stage1_f16_kernel,
@@ -310,7 +331,7 @@ void mix_gather_f16_rows_f32(
     int n_rows,
     int cols,
     void* stream) {
-    if (n_rows <= 0 || cols <= 0) return;
+    if (n_rows <= 0 || cols <= 0 || !d_src || !d_ids || !d_dst) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const size_t total = static_cast<size_t>(n_rows) * cols;
     const dim3 grid(static_cast<unsigned>((total + 255) / 256));
@@ -467,13 +488,18 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
 #pragma unroll
     for (int m = kSpan - 1; m >= 1; --m) {
         const int r_in_run = (chunk_in_run - m + kRunRows) & (kRunRows - 1);
-        const uint8_t* rp = codes + static_cast<size_t>(run_base + r_in_run) * row_bytes + blk_byte_off;
-        w_warm[kSpan - 1 - m] = load_raw_word<B>(rp, lane);
+        const int r_abs = run_base + r_in_run;
+        w_warm[kSpan - 1 - m] = (r_abs < N_out)
+            ? load_raw_word<B>(codes + static_cast<size_t>(r_abs) * row_bytes + blk_byte_off, lane)
+            : 0u;
     }
     uint32_t w_pipe[4];
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
-        w_pipe[p] = load_raw_word<B>(codes + static_cast<size_t>(row_base + p) * row_bytes + blk_byte_off, lane);
+        const int r_abs = row_base + p;
+        w_pipe[p] = (r_abs < N_out)
+            ? load_raw_word<B>(codes + static_cast<size_t>(r_abs) * row_bytes + blk_byte_off, lane)
+            : 0u;
     }
 
     uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -490,7 +516,10 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
     for (int r = 0; r < 16; ++r) {
         const uint32_t c4 = unpack_4codes<B>(w_pipe[r & 3], lane);
         if (r + 4 < 16) {
-            w_pipe[r & 3] = load_raw_word<B>(codes + static_cast<size_t>(row_base + r + 4) * row_bytes + blk_byte_off, lane);
+            const int r_pf = row_base + r + 4;
+            w_pipe[r & 3] = (r_pf < N_out)
+                ? load_raw_word<B>(codes + static_cast<size_t>(r_pf) * row_bytes + blk_byte_off, lane)
+                : 0u;
         }
         s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
         s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
@@ -498,9 +527,13 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
         s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
 
         const int dst_col = SWIZZLE ? ((lane * 4) ^ ((r & 7) << 3)) : (lane * 4);
-        reinterpret_cast<uint2*>(&sW_wave[r][dst_col])[0] = make_uint2(
-            f32x2_to_f16x2(mad1_decode_q(s0, mad_a, mad_b), mad1_decode_q(s1, mad_a, mad_b)),
-            f32x2_to_f16x2(mad1_decode_q(s2, mad_a, mad_b), mad1_decode_q(s3, mad_a, mad_b)));
+        if (row_base + r < N_out) {
+            reinterpret_cast<uint2*>(&sW_wave[r][dst_col])[0] = make_uint2(
+                f32x2_to_f16x2(mad1_decode_q(s0, mad_a, mad_b), mad1_decode_q(s1, mad_a, mad_b)),
+                f32x2_to_f16x2(mad1_decode_q(s2, mad_a, mad_b), mad1_decode_q(s3, mad_a, mad_b)));
+        } else {
+            reinterpret_cast<uint2*>(&sW_wave[r][dst_col])[0] = make_uint2(0, 0);
+        }
     }
 }
 

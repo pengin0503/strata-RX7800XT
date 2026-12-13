@@ -315,8 +315,22 @@ pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {
 }
 
 pub fn macos_launchagent_plist(exe: &str) -> String {
+    let mut escaped = String::with_capacity(exe.len());
+    for ch in exe.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>io.strata.desktop</string>\n  <key>ProgramArguments</key><array><string>{exe}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>io.strata.desktop</string>\n  <key>ProgramArguments</key><array><string>{escaped}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
     )
 }
 
@@ -479,6 +493,9 @@ mod tests {
         assert_eq!(del[0], "delete");
         let plist = macos_launchagent_plist("/Applications/Strata.app/Contents/MacOS/Strata");
         assert!(plist.contains("io.strata.desktop") && plist.contains("<true/>"));
+        let escaped_plist = macos_launchagent_plist("/Users/a&b/<Strata>\n/app");
+        assert!(escaped_plist.contains("/Users/a&amp;b/&lt;Strata&gt;/app"));
+        assert!(!escaped_plist.contains("<Strata>"));
         let desktop = linux_desktop_entry("/usr/bin/strata");
         assert!(desktop.contains("Exec=\"/usr/bin/strata\"") && desktop.contains("X-GNOME-Autostart-enabled=true"));
     }

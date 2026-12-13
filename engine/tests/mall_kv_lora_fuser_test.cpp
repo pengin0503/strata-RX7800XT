@@ -192,10 +192,10 @@ void test_rx7800xt_mall_residency_rank16_and_rank32() {
     }
     CHECK(expected_off == p16.layer_slab_bytes);
 
-    // Case B: Rank-32 Attention LoRA (Q/K/V/O) on 32-layer 8B model
-    // (H=4096, Q=4096, KV=1024, FP16) -> 52 MiB slab fits cleanly inside 64 MiB MALL.
+    // Case B: Rank-32 Attention LoRA (Q/K/V/O) on 30-layer 8B model
+    // (H=4096, Q=4096, KV=1024, FP16) -> 48.75 MiB slab + scratch fits cleanly inside strict 52 MiB MALL cap.
     MallKvLoraConfig cfg32{};
-    cfg32.num_layers    = 32U;
+    cfg32.num_layers    = 30U;
     cfg32.hidden_dim    = 4096U;
     cfg32.q_dim         = 4096U;
     cfg32.kv_dim        = 1024U;
@@ -208,10 +208,18 @@ void test_rx7800xt_mall_residency_rank16_and_rank32() {
 
     const MallKvLoraPlan p32 = MallKvLoraFuser::plan(cfg32, rx7800xt);
     CHECK(p32.ok());
+    CHECK(p32.effective_cache_budget_bytes == 52ULL * 1024ULL * 1024ULL);
     CHECK(p32.fits_full_mall());
     CHECK(p32.residency_mode == MallResidencyMode::kFullMallPinned);
     CHECK(p32.total_working_set_bytes <= p32.effective_cache_budget_bytes);
     CHECK(p32.layer_slab_entries.size() == 8U);  // 4 targets * (A + B)
+
+    // Case B2: 32 layers (52 MiB slab + scratch > 52 MiB cap) must NOT over-pin full MALL.
+    cfg32.num_layers = 32U;
+    const MallKvLoraPlan p32_over = MallKvLoraFuser::plan(cfg32, rx7800xt);
+    CHECK(p32_over.ok());
+    CHECK(!p32_over.fits_full_mall());
+    CHECK(p32_over.residency_mode == MallResidencyMode::kPerLayerL2Pinned);
 }
 
 void test_launch_reduction_and_throughput_recovery() {

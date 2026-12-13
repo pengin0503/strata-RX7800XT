@@ -27,7 +27,7 @@ inline constexpr uint64_t kRx7800XtMallBytes          = sota_common::kRx7800XtMa
 inline constexpr uint64_t kRtx3060L2Bytes             = sota_common::kRtx3060L2Bytes;
 inline constexpr double   kDefaultBaseTokPerSec       = 161.53;
 inline constexpr double   kDefaultLoraUnfusedTokSec   = 129.06;
-inline constexpr double   kDefaultMallPinBudgetFrac   = 0.85;
+inline constexpr double   kDefaultMallPinBudgetFrac   = 0.8125;  // 52 MiB / 64 MiB RX 7800 XT MALL cap
 inline constexpr double   kMaxRecoverableOverheadFrac = 0.92;
 
 inline bool mall_kv_lora_env_truthy(const char* env_name) noexcept {

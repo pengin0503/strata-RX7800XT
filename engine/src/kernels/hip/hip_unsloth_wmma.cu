@@ -826,53 +826,33 @@ bool hip_wmma_device_available() {
 }
 
 bool hip_exp8_auto_enabled(int dev) {
-    struct Exp8EnvFlags {
-        bool global_off;
-        bool global_on;
-        bool off_1151;
-        bool off_11;
-        bool off_12;
-        bool off_defaults_11;
-        bool on_1030;
-    };
-    static const Exp8EnvFlags env = []() {
-        const char* v_all = std::getenv("STRATA_HIP_EXP8");
-        const char* v1151 = std::getenv("STRATA_GFX1151_EXP8");
-        const char* v11 = std::getenv("STRATA_GFX11_EXP8");
-        const char* v12 = std::getenv("STRATA_GFX12_EXP8");
-        const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
-        const char* v1030 = std::getenv("STRATA_GFX1030_EXP8");
-        return Exp8EnvFlags{
-            v_all != nullptr && v_all[0] == '0',
-            v_all != nullptr && v_all[0] == '1',
-            v1151 != nullptr && v1151[0] == '0',
-            v11 != nullptr && v11[0] == '0',
-            v12 != nullptr && v12[0] == '0',
-            off11 != nullptr && off11[0] == '0',
-            v1030 != nullptr && v1030[0] == '1',
-        };
-    }();
-    alignas(64) static std::atomic<int> cache[64]{};  // 0 unknown, 1 no, 2 yes
     if (dev < 0 || dev >= 64) return false;
-    int c = cache[dev].load(std::memory_order_acquire);
-    if (c == 0) {
-        const uint32_t af = hip_device_arch_flags(dev);
-        bool yes = false;
-        if (!env.global_off) {
-            if (af & kArchFlagGfx12) {
-                yes = !env.off_12;
-            } else if (af & kArchFlagGfx1151) {
-                yes = !env.off_1151 && !env.off_11;
-            } else if (af & kArchFlagGfx11) {
-                yes = !env.off_1151 && !env.off_11 && !env.off_defaults_11;
-            } else if (af & kArchFlagRdna2) {
-                yes = env.on_1030 || env.global_on;
-            }
-        }
-        c = yes ? 2 : 1;
-        cache[dev].store(c, std::memory_order_release);
+    const char* v_all = std::getenv("STRATA_HIP_EXP8");
+    const bool global_off = v_all != nullptr && v_all[0] == '0';
+    if (global_off) return false;
+    const bool global_on = v_all != nullptr && v_all[0] == '1';
+    const char* v1151 = std::getenv("STRATA_GFX1151_EXP8");
+    const char* v11 = std::getenv("STRATA_GFX11_EXP8");
+    const char* v12 = std::getenv("STRATA_GFX12_EXP8");
+    const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
+    const char* v1030 = std::getenv("STRATA_GFX1030_EXP8");
+    const bool off_1151 = v1151 != nullptr && v1151[0] == '0';
+    const bool off_11 = v11 != nullptr && v11[0] == '0';
+    const bool off_12 = v12 != nullptr && v12[0] == '0';
+    const bool off_defaults_11 = off11 != nullptr && off11[0] == '0';
+    const bool on_1030 = v1030 != nullptr && v1030[0] == '1';
+
+    const uint32_t af = hip_device_arch_flags(dev);
+    if (af & kArchFlagGfx12) {
+        return !off_12;
+    } else if (af & kArchFlagGfx1151) {
+        return !off_1151 && !off_11;
+    } else if (af & kArchFlagGfx11) {
+        return !off_1151 && !off_11 && !off_defaults_11;
+    } else if (af & kArchFlagRdna2) {
+        return on_1030 || global_on;
     }
-    return c == 2;
+    return false;
 }
 
 bool hip_unsloth_wmma_gemm_f16(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw,
@@ -912,6 +892,8 @@ bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const 
     if ((reinterpret_cast<uintptr_t>(X_f16) & 15u) != 0u) return false;
     const std::size_t rb = hip_quant_row_bytes(ggml_type, K);
     if (rb == 0u) return false;
+    const uintptr_t w_align = (ggml_type == 12 || ggml_type == 13 || ggml_type == 23 || ggml_type == 40) ? 4u : 2u;
+    if ((reinterpret_cast<uintptr_t>(W_quant) & (w_align - 1u)) != 0u) return false;
 
     dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((T + 63) / 64), 1);
     if (grid.y > 65535u) return false;

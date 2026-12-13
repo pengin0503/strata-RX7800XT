@@ -232,11 +232,24 @@
         }
         if (!exec) {
             check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), tag);
-            body_fn();
             hipGraph_t g = nullptr;
-            check_hip(hipStreamEndCapture(stream, &g), tag);
-            check_hip(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0), tag);
-            (void)hipGraphDestroy(g);
+            try {
+                body_fn();
+            } catch (...) {
+                (void)hipStreamEndCapture(stream, &g);
+                if (g) (void)hipGraphDestroy(g);
+                throw;
+            }
+            const hipError_t end_err = hipStreamEndCapture(stream, &g);
+            if (end_err != hipSuccess) {
+                if (g) (void)hipGraphDestroy(g);
+                check_hip(end_err, tag);
+            }
+            hipGraphExec_t inst = nullptr;
+            const hipError_t inst_err = hipGraphInstantiate(&inst, g, nullptr, nullptr, 0);
+            if (g) (void)hipGraphDestroy(g);
+            check_hip(inst_err, tag);
+            exec = inst;
         }
         check_hip(hipGraphLaunch(exec, stream), tag);
     }
@@ -277,7 +290,7 @@
         UniversalGraphBucketKey key{};
         key.mode_tag = mode_tag;
         key.kv_format = static_cast<uint8_t>(kv_fmt & 0xFF);
-        key.batch_n = static_cast<uint16_t>(std::max(1, batch_n));
+        key.batch_n = static_cast<uint16_t>(std::clamp(batch_n, 1, 65535));
         key.kv_bucket = UniversalGraphBucketCache::quantize_kv_bucket(kv_len, max_ctx);
         key.topology_sig = universal_graph_topology_sig(kv_fmt);
         universal_graph_buckets.run_or_capture(key, stream, std::forward<Fn>(body_fn), tag);

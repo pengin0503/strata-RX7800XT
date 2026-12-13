@@ -95,6 +95,7 @@ struct AutoSamMatcher {
     // 2-way associative bucket (2 slots/hash) lets us ALWAYS find the previous occurrence even after pushing.
     bool query_2way(int k, int32_t* out_draft, int& out_k, int& out_match_len) {
         ++queries;
+        if (k <= 0 || out_draft == nullptr) return false;
         const int n = static_cast<int>(hist_.size());
         if (n < min_match + 1 || table_.size() < kTableSize) return false;
         const int32_t* const hp = hist_.data();

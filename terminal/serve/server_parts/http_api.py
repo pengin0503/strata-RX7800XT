@@ -10,6 +10,7 @@ import re
 import socket
 import socketserver
 import sys
+import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -1198,45 +1199,57 @@ def format_sse_frame(payload, event: str | None = None) -> bytes:
 
 
 class _CoalescingSseWfile:
-    """Transparent wfile proxy that coalesces bursts of rapid SSE token frames when ``STRATA_SSE_FLUSH_MS > 0``."""
+    """Thread-safe wfile proxy that coalesces bursts of rapid SSE token frames when ``STRATA_SSE_FLUSH_MS > 0``."""
 
     def __init__(self, raw_wfile, interval_s: float, max_bytes: int = 8192):
         self._raw = raw_wfile
         self._interval_s = float(interval_s)
         self._max_bytes = int(max_bytes)
         self._buf = bytearray()
-        self._last_flush = time.monotonic()
+        self._last_flush = 0.0  # flush first SSE frame immediately (0ms TTFT overhead)
+        self._lock = threading.Lock()
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
-        chunk = bytes(data)
-        self._buf.extend(chunk)
-        now = time.monotonic()
-        if (
-            len(self._buf) >= self._max_bytes
-            or (now - self._last_flush) >= self._interval_s
-            or any(m in chunk for m in _SSE_TERMINAL_MARKERS)
-        ):
-            self._drain(now)
-        return len(chunk)
+        view = memoryview(data)
+        n = len(view)
+        if n == 0:
+            return 0
+        with self._lock:
+            self._buf.extend(view)
+            now = time.monotonic()
+            has_terminal = any(m in self._buf for m in _SSE_TERMINAL_MARKERS)
+            if (
+                len(self._buf) >= self._max_bytes
+                or (now - self._last_flush) >= self._interval_s
+                or has_terminal
+            ):
+                self._drain_locked(now)
+        return n
 
-    def _drain(self, now: float | None = None) -> None:
+    def _drain_locked(self, now: float | None = None) -> None:
         if self._buf:
-            self._raw.write(bytes(self._buf))
+            self._raw.write(self._buf)
             self._buf.clear()
         self._raw.flush()
         self._last_flush = time.monotonic() if now is None else now
 
+    def _drain(self, now: float | None = None) -> None:
+        with self._lock:
+            self._drain_locked(now)
+
     def flush(self, force: bool = False) -> None:
-        if force or not self._buf:
-            self._drain()
-            return
-        now = time.monotonic()
-        if (now - self._last_flush) >= self._interval_s or len(self._buf) >= self._max_bytes:
-            self._drain(now)
+        with self._lock:
+            if force or not self._buf:
+                self._drain_locked()
+                return
+            now = time.monotonic()
+            if (now - self._last_flush) >= self._interval_s or len(self._buf) >= self._max_bytes:
+                self._drain_locked(now)
 
     def close(self) -> None:
         try:
-            self._drain()
+            with self._lock:
+                self._drain_locked()
         finally:
             self._raw.close()
 
@@ -1293,7 +1306,7 @@ def _wrap_lora_routes(handler_cls):
                     if length > 16 * 1024 * 1024:
                         raise BadBody(413, "request body too large")
                     raw = self.rfile.read(length) if length > 0 else b""
-                self.rfile = io.BytesIO(raw)
+                    self.rfile = io.BytesIO(raw)
                 return raw
             except BadBody:
                 raise

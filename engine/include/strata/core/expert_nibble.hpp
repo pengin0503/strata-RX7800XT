@@ -235,37 +235,40 @@ inline bool parse_list(const char* s, std::vector<int64_t>& out) {
 }
 }  // namespace detail
 
-/// The switches, read once (generate.cpp reads them before anything is allocated).
-inline const Config& config() {
-    static const Config c = [] {
-        Config r;
-        const char* e = std::getenv("STRATA_EXPERT_NIBBLE");
-        if (e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0) {
-            if (std::strcmp(e, "1") == 0) r.on = true;
-            else r.error = std::string("STRATA_EXPERT_NIBBLE=") + e + ": expected 0 or 1";
-        }
-        const char* rc = std::getenv("STRATA_EXPERT_NIBBLE_RECHECK");
-        r.recheck = rc != nullptr && std::strcmp(rc, "1") == 0;
-        std::vector<int64_t> v;
-        if (const char* f = std::getenv("STRATA_EXPERT_NIBBLE_FMTS"); f != nullptr && f[0] != '\0') {
-            if (!detail::parse_list(f, v)) {
-                if (r.error.empty()) r.error = std::string("STRATA_EXPERT_NIBBLE_FMTS=") + f + ": expected ggml types, e.g. 22,18,21";
-            } else {
-                r.fmts.clear();
-                for (const int64_t t : v) {
-                    if (!fmt_built((int) t) && r.error.empty())
-                        r.error = "STRATA_EXPERT_NIBBLE_FMTS: type " + std::to_string(t) +
-                                  " is not converted (22 IQ2_S, 18 IQ3_XXS, 21 IQ3_S)";
-                    r.fmts.push_back((int) t);
-                }
+/// The switches, parsed dynamically on every call (never cached across env changes).
+inline Config parse_config() {
+    Config r;
+    const char* e = std::getenv("STRATA_EXPERT_NIBBLE");
+    if (e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0) {
+        if (std::strcmp(e, "1") == 0) r.on = true;
+        else r.error = std::string("STRATA_EXPERT_NIBBLE=") + e + ": expected 0 or 1";
+    }
+    const char* rc = std::getenv("STRATA_EXPERT_NIBBLE_RECHECK");
+    r.recheck = rc != nullptr && std::strcmp(rc, "1") == 0;
+    std::vector<int64_t> v;
+    if (const char* f = std::getenv("STRATA_EXPERT_NIBBLE_FMTS"); f != nullptr && f[0] != '\0') {
+        if (!detail::parse_list(f, v)) {
+            if (r.error.empty()) r.error = std::string("STRATA_EXPERT_NIBBLE_FMTS=") + f + ": expected ggml types, e.g. 22,18,21";
+        } else {
+            r.fmts.clear();
+            for (const int64_t t : v) {
+                if (!fmt_built((int) t) && r.error.empty())
+                    r.error = "STRATA_EXPERT_NIBBLE_FMTS: type " + std::to_string(t) +
+                              " is not converted (22 IQ2_S, 18 IQ3_XXS, 21 IQ3_S)";
+                r.fmts.push_back((int) t);
             }
         }
-        if (const char* k = std::getenv("STRATA_EXPERT_NIBBLE_SKIP"); k != nullptr && k[0] != '\0') {
-            if (!detail::parse_list(k, r.skip) && r.error.empty())
-                r.error = std::string("STRATA_EXPERT_NIBBLE_SKIP=") + k + ": expected layer numbers, e.g. 40,44";
-        }
-        return r;
-    }();
+    }
+    if (const char* k = std::getenv("STRATA_EXPERT_NIBBLE_SKIP"); k != nullptr && k[0] != '\0') {
+        if (!detail::parse_list(k, r.skip) && r.error.empty())
+            r.error = std::string("STRATA_EXPERT_NIBBLE_SKIP=") + k + ": expected layer numbers, e.g. 40,44";
+    }
+    return r;
+}
+
+inline const Config& config() {
+    thread_local Config c;
+    c = parse_config();
     return c;
 }
 

@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -23,10 +24,13 @@ namespace {
 
 #if defined(_WIN32)
 bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
+    if (off > static_cast<uint64_t>((std::numeric_limits<__int64>::max)())) return false;
     return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0;
 }
 #else
 bool pread_exact(int fd, void* dst, size_t bytes, uint64_t abs_offset) noexcept {
+    const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (abs_offset > max_off || static_cast<uint64_t>(bytes) > max_off - abs_offset) return false;
     uint8_t* ptr = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < bytes) {
@@ -77,7 +81,12 @@ bool StrataFileReader::manifest_top_string(const char* key, std::string& out) co
 bool StrataFileReader::manifest_top_uint(const char* key, uint64_t& out) const {
     std::string t;
     if (!strata_manifest_top_value(manifest_json_, key, false, t)) return false;
-    out = std::strtoull(t.c_str(), nullptr, 10);
+    if (t.empty() || t[0] == '-') return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(t.c_str(), &end, 10);
+    if (errno == ERANGE || end == t.c_str() || *end != '\0') return false;
+    out = static_cast<uint64_t>(v);
     return true;
 }
 
@@ -181,11 +190,13 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             }
             ZSTD_inBuffer in_b{s0.data(), s0.size(), 0};
             std::vector<char> chunk(1 << 20);
+            size_t last_ret = 1;
             while (in_b.pos < in_b.size) {
+                const size_t prev_pos = in_b.pos;
                 ZSTD_outBuffer out_b{chunk.data(), chunk.size(), 0};
-                size_t ret = ZSTD_decompressStream(dctx, &out_b, &in_b);
-                if (ZSTD_isError(ret)) {
-                    err = std::string("ZSTD stream decompress failed: ") + ZSTD_getErrorName(ret);
+                last_ret = ZSTD_decompressStream(dctx, &out_b, &in_b);
+                if (ZSTD_isError(last_ret)) {
+                    err = std::string("ZSTD stream decompress failed: ") + ZSTD_getErrorName(last_ret);
                     ZSTD_freeDCtx(dctx);
                     close();
                     return false;
@@ -197,8 +208,20 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
                     return false;
                 }
                 manifest_json_.append(chunk.data(), out_b.pos);
+                if (last_ret == 0) break;
+                if (in_b.pos == prev_pos && out_b.pos == 0) {
+                    err = "ZSTD stream decompress stalled without progress";
+                    ZSTD_freeDCtx(dctx);
+                    close();
+                    return false;
+                }
             }
             ZSTD_freeDCtx(dctx);
+            if (last_ret != 0) {
+                err = "Section 0 manifest ZSTD stream truncated";
+                close();
+                return false;
+            }
         }
     }
 
@@ -218,11 +241,19 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             return false;
         }
         if (has_vram_order) {
+            constexpr size_t kEntryPlusOrder = sizeof(StrataExpertEntry) + sizeof(uint16_t);
+            if (n > s3.size() / kEntryPlusOrder) {
+                err = "Section 3 vram_load_order entry count exceeds section size";
+                close();
+                return false;
+            }
             experts_.resize(n);
             vram_load_order_.resize(n);
-            const size_t dir_bytes = n * sizeof(StrataExpertEntry);
-            std::memcpy(experts_.data(), s3.data(), dir_bytes);
-            std::memcpy(vram_load_order_.data(), s3.data() + dir_bytes, n * sizeof(uint16_t));
+            if (n > 0) {
+                const size_t dir_bytes = n * sizeof(StrataExpertEntry);
+                std::memcpy(experts_.data(), s3.data(), dir_bytes);
+                std::memcpy(vram_load_order_.data(), s3.data() + dir_bytes, n * sizeof(uint16_t));
+            }
         } else {
             // padded 16 KiB Section 3 of a manifest without a count (Hy4): the zero entries at its tail are padding, a real
             // entry always has a body
@@ -275,7 +306,11 @@ bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& o
     }
     const auto& sec = hdr_.sections[section_id];
     // a header whose lengths run past the file would ask for an allocation of that size: say so instead
-    if (file_size_ != 0 && (sec.file_offset > file_size_ || sec.byte_length > file_size_ - sec.file_offset) && sec.byte_length != 0) {
+    if (sec.byte_length > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        err = "Section " + std::to_string(section_id) + " size exceeds addressable memory";
+        return false;
+    }
+    if (sec.byte_length != 0 && (sec.file_offset > file_size_ || sec.byte_length > file_size_ - sec.file_offset)) {
         err = "Section " + std::to_string(section_id) + " extends past the end of the file (truncated file?)";
         return false;
     }
@@ -298,8 +333,12 @@ bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& 
         err = "Expert body extends past Section 4 bounds";
         return false;
     }
+    if (e.body_offset > (std::numeric_limits<uint64_t>::max)() - s4.file_offset) {
+        err = "Expert body file offset overflow";
+        return false;
+    }
     const uint64_t abs_off = s4.file_offset + e.body_offset;
-    if (file_size_ != 0 && (abs_off > file_size_ || e.body_bytes > file_size_ - abs_off)) {
+    if (abs_off > file_size_ || static_cast<uint64_t>(e.body_bytes) > file_size_ - abs_off) {
         err = "Expert body extends past EOF";
         return false;
     }

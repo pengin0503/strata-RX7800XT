@@ -987,57 +987,62 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
         return st;
     }
     if (pinned_universal_async_prefetch_enabled()) {
-        // Double-buffered async H2D copy-stream overlap with event handoff, capped at <= 52 MiB total device window
+        // Double-buffered async H2D copy-stream overlap, capped at <= 52 MiB total device window
         // (2 x <= 26 MiB) and 64-byte Zen 5 cache-line aligned transfer chunks; format-agnostic byte accounting.
+        if (bytes == 0 || iters <= 0) {
+            st.seconds = 0.0;
+            return st;
+        }
         const uint64_t half_mall = kPinnedMallCapBytes / 2ULL;
         const uint64_t eff_chunk = std::max<uint64_t>(
             kPinnedZen5CacheLine,
             align_down_zen5_cl(std::min<uint64_t>(chunk, half_mall)));
         uint8_t* dst[2] = {nullptr, nullptr};
         cudaStream_t streams[2] = {nullptr, nullptr};
-        cudaEvent_t events[2] = {nullptr, nullptr};
         cudaError_t e = cudaSuccess;
         for (int i = 0; i < 2 && e == cudaSuccess; ++i) {
             e = cudaMalloc(&dst[i], (size_t) eff_chunk);
             if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking);
-            if (e == cudaSuccess) e = cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming);
         }
         if (e != cudaSuccess) {
             for (int i = 0; i < 2; ++i) {
-                if (events[i]) cudaEventDestroy(events[i]);
-                if (streams[i]) cudaStreamDestroy(streams[i]);
-                if (dst[i]) cudaFree(dst[i]);
+                if (streams[i]) (void) cudaStreamDestroy(streams[i]);
+                if (dst[i]) (void) cudaFree(dst[i]);
             }
             st.seconds = -1.0;
             return st;
         }
-        // Warmup pass
+        // Warmup pass: each stream exclusively targets dst[idx], so per-stream FIFO order serializes dst[idx] reuse.
         int idx = 0;
         for (uint64_t off = 0; off < bytes && e == cudaSuccess; off += eff_chunk) {
             const uint64_t step = std::min<uint64_t>(eff_chunk, bytes - off);
             e = cudaMemcpyAsync(dst[idx], src + off, (size_t) step, cudaMemcpyHostToDevice, streams[idx]);
-            if (e == cudaSuccess) e = cudaEventRecord(events[idx], streams[idx]);
             idx ^= 1;
         }
-        for (int i = 0; i < 2 && e == cudaSuccess; ++i) e = cudaStreamSynchronize(streams[i]);
+        for (int i = 0; i < 2; ++i) {
+            const cudaError_t se = cudaStreamSynchronize(streams[i]);
+            if (e == cudaSuccess && se != cudaSuccess) e = se;
+        }
 
         const auto t0 = std::chrono::steady_clock::now();
         for (int it = 0; it < iters && e == cudaSuccess; ++it) {
             for (uint64_t off = 0; off < bytes && e == cudaSuccess; off += eff_chunk) {
                 const uint64_t step = std::min<uint64_t>(eff_chunk, bytes - off);
                 e = cudaMemcpyAsync(dst[idx], src + off, (size_t) step, cudaMemcpyHostToDevice, streams[idx]);
-                if (e == cudaSuccess) e = cudaEventRecord(events[idx], streams[idx]);
                 idx ^= 1;
             }
         }
-        for (int i = 0; i < 2 && e == cudaSuccess; ++i) e = cudaStreamSynchronize(streams[i]);
+        // Always drain BOTH streams before freeing dst[i], even if an earlier async submit failed.
+        for (int i = 0; i < 2; ++i) {
+            const cudaError_t se = cudaStreamSynchronize(streams[i]);
+            if (e == cudaSuccess && se != cudaSuccess) e = se;
+        }
         st.seconds = (e == cudaSuccess)
             ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
             : -1.0;
         for (int i = 0; i < 2; ++i) {
-            cudaEventDestroy(events[i]);
-            cudaStreamDestroy(streams[i]);
-            cudaFree(dst[i]);
+            (void) cudaStreamDestroy(streams[i]);
+            (void) cudaFree(dst[i]);
         }
         return st;
     }

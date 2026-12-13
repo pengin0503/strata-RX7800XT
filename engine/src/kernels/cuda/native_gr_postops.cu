@@ -35,9 +35,24 @@
 namespace strata::kernels {
 namespace {
 constexpr int THREADS = 256;
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_GR_POSTOPS_LAUNCH_BOUNDS(BS, MIN_B) __launch_bounds__((BS), (MIN_B))
+#else
+#define STRATA_GR_POSTOPS_LAUNCH_BOUNDS(BS, MIN_B) __launch_bounds__((BS))
+#endif
 inline bool universal_fused_act_enabled() {
     const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    if (e == nullptr || e[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
 }
 inline bool is_aligned_16_host(const void* p) {
     return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
@@ -45,6 +60,7 @@ inline bool is_aligned_16_host(const void* p) {
 template<bool FastAct>
 __device__ __forceinline__ float sigmoid_op(float x) {
     if constexpr (FastAct) {
+        if (isnan(x)) return x;
         if (!isfinite(x)) return x > 0.0f ? 1.0f : 0.0f;
         if (x >= 88.0f) return 1.0f;
         if (x <= -88.0f) return 0.0f;
@@ -56,6 +72,7 @@ __device__ __forceinline__ float sigmoid_op(float x) {
 template<bool FastAct>
 __device__ __forceinline__ float silu_op(float x) {
     if constexpr (FastAct) {
+        if (isnan(x)) return x;
         if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
         if (x >= 88.0f) return x;
         if (x <= -88.0f) return 0.0f;
@@ -70,14 +87,14 @@ __device__ __forceinline__ float scale_zero_bias(float x, float scale) {
     return __fmaf_rn(scale, x, 0.0f);
 }
 template<bool FastAct>
-__global__ void __launch_bounds__(THREADS, 4) down_silu(float* lo, int count, float scale) {
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) down_silu(float* lo, int count, float scale) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(count)) return;
     const float x = scale_zero_bias(lo[i], scale);
     lo[i] = silu_op<FastAct>(x);
 }
 template<bool Fused, bool FastAct>
-__global__ void __launch_bounds__(THREADS, 4) pre_gated(const float* __restrict__ xn, float* __restrict__ gate,
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) pre_gated(const float* __restrict__ xn, float* __restrict__ gate,
                           float* __restrict__ mixed, int n_embd, int hc, float scale) {
     const std::size_t d = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (d >= std::size_t(n_embd)) return;
@@ -98,7 +115,7 @@ __global__ void __launch_bounds__(THREADS, 4) pre_gated(const float* __restrict_
     else mixed[d] = scale_zero_bias(sum, scale);
 }
 template<bool FastAct>
-__global__ void __launch_bounds__(THREADS, 4) post(const float* residual, const float* __restrict__ block_out,
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) post(const float* residual, const float* __restrict__ block_out,
                      const float* __restrict__ inject, float* output,
                      int n_embd, int hc, float scale) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -115,7 +132,7 @@ __global__ void __launch_bounds__(THREADS, 4) post(const float* residual, const 
 }
 // `post` for n tokens (blockIdx.y = token): the same expression per element
 template<bool FastAct>
-__global__ void __launch_bounds__(THREADS, 4) post_multi(const float* residual, const float* __restrict__ block_out,
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) post_multi(const float* residual, const float* __restrict__ block_out,
                            const float* __restrict__ inject, float* output, int n_embd, int hc, float scale,
                            long long r_stride, long long b_stride, long long i_stride) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -130,7 +147,7 @@ __global__ void __launch_bounds__(THREADS, 4) post_multi(const float* residual, 
 
 // Vectorized 128-bit float4 kernels enabled unconditionally on both HIP (gfx1101) and CUDA (sm_86).
 template<bool FastAct>
-__global__ void __launch_bounds__(THREADS, 4) down_silu_f4(float4* lo, int count4, float scale) {
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) down_silu_f4(float4* lo, int count4, float scale) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(count4)) return;
     float4 v = lo[i];
@@ -146,7 +163,7 @@ __global__ void __launch_bounds__(THREADS, 4) down_silu_f4(float4* lo, int count
 }
 
 template<bool Fused, bool FastAct>
-__global__ void __launch_bounds__(THREADS, 4) pre_gated_f4(const float4* __restrict__ xn, float4* __restrict__ gate,
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) pre_gated_f4(const float4* __restrict__ xn, float4* __restrict__ gate,
                              float4* __restrict__ mixed, int n_embd4, int hc, float scale) {
     const std::size_t d = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (d >= std::size_t(n_embd4)) return;
@@ -189,7 +206,7 @@ __global__ void __launch_bounds__(THREADS, 4) pre_gated_f4(const float4* __restr
 // Vectorized 128-bit float4 post/post_multi: loops over c in 0..hc-1 so block_out[d] is read once
 // and zero integer div/mod is executed per thread. Exact residual/output aliasing is preserved.
 template<bool FastAct>
-__global__ void __launch_bounds__(THREADS, 4) post_multi_f4(const float4* residual, const float4* __restrict__ block_out,
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) post_multi_f4(const float4* residual, const float4* __restrict__ block_out,
                               const float* __restrict__ inject, float4* output, int n_embd4, int hc, float scale,
                               long long r_stride4, long long b_stride4, long long i_stride) {
     const std::size_t d = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -259,44 +276,50 @@ void native_gr_pre_gated_multi(const float* xn, float* gate, float* mixed,
     check_pointer(xn); check_pointer(gate); check_pointer(mixed);
     const bool fast_act = universal_fused_act_enabled();
     auto st = static_cast<cudaStream_t>(stream);
-    if ((n_embd & 3) == 0 && is_aligned_16_host(xn) && is_aligned_16_host(gate) && is_aligned_16_host(mixed)) {
-        const int n_embd4 = n_embd >> 2;
-        const dim3 grid4{blocks(n_embd4), unsigned(n_tok), 1u};
-        if (fused_layer) {
-            if (fast_act)
-                pre_gated_f4<true, true><<<grid4, THREADS, 0, st>>>(
-                    reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
-                    reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
-            else
-                pre_gated_f4<true, false><<<grid4, THREADS, 0, st>>>(
-                    reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
-                    reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
+    constexpr int kMaxGridY = 65535;
+    const bool vec4 = (n_embd & 3) == 0 && is_aligned_16_host(xn) && is_aligned_16_host(gate) && is_aligned_16_host(mixed);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+        const std::size_t xg_off = std::size_t(t0) * std::size_t(n_embd) * std::size_t(hc);
+        const std::size_t m_off = std::size_t(t0) * std::size_t(n_embd);
+        if (vec4) {
+            const int n_embd4 = n_embd >> 2;
+            const dim3 grid4{blocks(n_embd4), unsigned(chunk), 1u};
+            if (fused_layer) {
+                if (fast_act)
+                    pre_gated_f4<true, true><<<grid4, THREADS, 0, st>>>(
+                        reinterpret_cast<const float4*>(xn + xg_off), reinterpret_cast<float4*>(gate + xg_off),
+                        reinterpret_cast<float4*>(mixed + m_off), n_embd4, hc, 1.0f / float(hc));
+                else
+                    pre_gated_f4<true, false><<<grid4, THREADS, 0, st>>>(
+                        reinterpret_cast<const float4*>(xn + xg_off), reinterpret_cast<float4*>(gate + xg_off),
+                        reinterpret_cast<float4*>(mixed + m_off), n_embd4, hc, 1.0f / float(hc));
+            } else {
+                if (fast_act)
+                    pre_gated_f4<false, true><<<grid4, THREADS, 0, st>>>(
+                        reinterpret_cast<const float4*>(xn + xg_off), reinterpret_cast<float4*>(gate + xg_off),
+                        reinterpret_cast<float4*>(mixed + m_off), n_embd4, hc, 1.0f / float(hc));
+                else
+                    pre_gated_f4<false, false><<<grid4, THREADS, 0, st>>>(
+                        reinterpret_cast<const float4*>(xn + xg_off), reinterpret_cast<float4*>(gate + xg_off),
+                        reinterpret_cast<float4*>(mixed + m_off), n_embd4, hc, 1.0f / float(hc));
+            }
         } else {
-            if (fast_act)
-                pre_gated_f4<false, true><<<grid4, THREADS, 0, st>>>(
-                    reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
-                    reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
-            else
-                pre_gated_f4<false, false><<<grid4, THREADS, 0, st>>>(
-                    reinterpret_cast<const float4*>(xn), reinterpret_cast<float4*>(gate),
-                    reinterpret_cast<float4*>(mixed), n_embd4, hc, 1.0f / float(hc));
+            const dim3 grid{blocks(n_embd), unsigned(chunk), 1u};
+            if (fused_layer) {
+                if (fast_act)
+                    pre_gated<true, true><<<grid, THREADS, 0, st>>>(xn + xg_off, gate + xg_off, mixed + m_off, n_embd, hc, 1.0f / float(hc));
+                else
+                    pre_gated<true, false><<<grid, THREADS, 0, st>>>(xn + xg_off, gate + xg_off, mixed + m_off, n_embd, hc, 1.0f / float(hc));
+            } else {
+                if (fast_act)
+                    pre_gated<false, true><<<grid, THREADS, 0, st>>>(xn + xg_off, gate + xg_off, mixed + m_off, n_embd, hc, 1.0f / float(hc));
+                else
+                    pre_gated<false, false><<<grid, THREADS, 0, st>>>(xn + xg_off, gate + xg_off, mixed + m_off, n_embd, hc, 1.0f / float(hc));
+            }
         }
         check_launch();
-        return;
     }
-    const dim3 grid{blocks(n_embd), unsigned(n_tok), 1u};
-    if (fused_layer) {
-        if (fast_act)
-            pre_gated<true, true><<<grid, THREADS, 0, st>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
-        else
-            pre_gated<true, false><<<grid, THREADS, 0, st>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
-    } else {
-        if (fast_act)
-            pre_gated<false, true><<<grid, THREADS, 0, st>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
-        else
-            pre_gated<false, false><<<grid, THREADS, 0, st>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
-    }
-    check_launch();
 }
 void native_gr_post(const float* residual, const float* block_out, const float* inject,
                     float* output, int n_embd, int hc, void* stream) {
@@ -310,28 +333,35 @@ void native_gr_post_multi(const float* residual, const float* block_out, const f
     check_pointer(residual); check_pointer(block_out); check_pointer(inject); check_pointer(output);
     const bool fast_act = universal_fused_act_enabled();
     auto st = static_cast<cudaStream_t>(stream);
-    if ((n_embd & 3) == 0 && is_aligned_16_host(residual) && is_aligned_16_host(block_out) && is_aligned_16_host(output)) {
-        const int n_embd4 = n_embd >> 2;
-        const dim3 grid4{blocks(n_embd4), unsigned(n_tok), 1u};
-        if (fast_act)
-            post_multi_f4<true><<<grid4, THREADS, 0, st>>>(
-                reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
-                inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
-                static_cast<long long>(n_embd4) * hc, static_cast<long long>(n_embd4), static_cast<long long>(hc));
-        else
-            post_multi_f4<false><<<grid4, THREADS, 0, st>>>(
-                reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
-                inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
-                static_cast<long long>(n_embd4) * hc, static_cast<long long>(n_embd4), static_cast<long long>(hc));
+    constexpr int kMaxGridY = 65535;
+    const bool vec4 = (n_embd & 3) == 0 && is_aligned_16_host(residual) && is_aligned_16_host(block_out) && is_aligned_16_host(output);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+        const std::size_t r_off = std::size_t(t0) * std::size_t(n_embd) * std::size_t(hc);
+        const std::size_t b_off = std::size_t(t0) * std::size_t(n_embd);
+        const std::size_t i_off = std::size_t(t0) * std::size_t(hc);
+        if (vec4) {
+            const int n_embd4 = n_embd >> 2;
+            const dim3 grid4{blocks(n_embd4), unsigned(chunk), 1u};
+            if (fast_act)
+                post_multi_f4<true><<<grid4, THREADS, 0, st>>>(
+                    reinterpret_cast<const float4*>(residual + r_off), reinterpret_cast<const float4*>(block_out + b_off),
+                    inject + i_off, reinterpret_cast<float4*>(output + r_off), n_embd4, hc, 1.0f / float(hc),
+                    static_cast<long long>(n_embd4) * hc, static_cast<long long>(n_embd4), static_cast<long long>(hc));
+            else
+                post_multi_f4<false><<<grid4, THREADS, 0, st>>>(
+                    reinterpret_cast<const float4*>(residual + r_off), reinterpret_cast<const float4*>(block_out + b_off),
+                    inject + i_off, reinterpret_cast<float4*>(output + r_off), n_embd4, hc, 1.0f / float(hc),
+                    static_cast<long long>(n_embd4) * hc, static_cast<long long>(n_embd4), static_cast<long long>(hc));
+        } else {
+            const dim3 grid{blocks(std::size_t(n_embd) * hc), unsigned(chunk), 1u};
+            if (fast_act)
+                post<true><<<grid, THREADS, 0, st>>>(residual + r_off, block_out + b_off, inject + i_off, output + r_off, n_embd, hc, 1.0f / float(hc));
+            else
+                post<false><<<grid, THREADS, 0, st>>>(residual + r_off, block_out + b_off, inject + i_off, output + r_off, n_embd, hc, 1.0f / float(hc));
+        }
         check_launch();
-        return;
     }
-    const dim3 grid{blocks(std::size_t(n_embd) * hc), unsigned(n_tok), 1u};
-    if (fast_act)
-        post<true><<<grid, THREADS, 0, st>>>(residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc));
-    else
-        post<false><<<grid, THREADS, 0, st>>>(residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc));
-    check_launch();
 }
 void native_gr_post_multi(const float* residual, const float* block_out, const float* inject, float* output,
                           int n_embd, int hc, int n_tok, long long r_stride, long long b_stride, long long i_stride,
@@ -341,28 +371,35 @@ void native_gr_post_multi(const float* residual, const float* block_out, const f
     if (n_tok < 1) return;
     const bool fast_act = universal_fused_act_enabled();
     auto st = static_cast<cudaStream_t>(stream);
-    if ((n_embd & 3) == 0 && (r_stride & 3) == 0 && (b_stride & 3) == 0 &&
-        is_aligned_16_host(residual) && is_aligned_16_host(block_out) && is_aligned_16_host(output)) {
-        const int n_embd4 = n_embd >> 2;
-        if (fast_act)
-            post_multi_f4<true><<<dim3(blocks(n_embd4), unsigned(n_tok)), THREADS, 0, st>>>(
-                reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
-                inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
-                r_stride >> 2, b_stride >> 2, i_stride);
-        else
-            post_multi_f4<false><<<dim3(blocks(n_embd4), unsigned(n_tok)), THREADS, 0, st>>>(
-                reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
-                inject, reinterpret_cast<float4*>(output), n_embd4, hc, 1.0f / float(hc),
-                r_stride >> 2, b_stride >> 2, i_stride);
+    constexpr int kMaxGridY = 65535;
+    const bool vec4 = (n_embd & 3) == 0 && (r_stride % 4 == 0) && (b_stride % 4 == 0) &&
+        is_aligned_16_host(residual) && is_aligned_16_host(block_out) && is_aligned_16_host(output);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+        const long long r_off = static_cast<long long>(t0) * r_stride;
+        const long long b_off = static_cast<long long>(t0) * b_stride;
+        const long long i_off = static_cast<long long>(t0) * i_stride;
+        if (vec4) {
+            const int n_embd4 = n_embd >> 2;
+            if (fast_act)
+                post_multi_f4<true><<<dim3(blocks(n_embd4), unsigned(chunk)), THREADS, 0, st>>>(
+                    reinterpret_cast<const float4*>(residual + r_off), reinterpret_cast<const float4*>(block_out + b_off),
+                    inject + i_off, reinterpret_cast<float4*>(output + r_off), n_embd4, hc, 1.0f / float(hc),
+                    r_stride / 4, b_stride / 4, i_stride);
+            else
+                post_multi_f4<false><<<dim3(blocks(n_embd4), unsigned(chunk)), THREADS, 0, st>>>(
+                    reinterpret_cast<const float4*>(residual + r_off), reinterpret_cast<const float4*>(block_out + b_off),
+                    inject + i_off, reinterpret_cast<float4*>(output + r_off), n_embd4, hc, 1.0f / float(hc),
+                    r_stride / 4, b_stride / 4, i_stride);
+        } else {
+            if (fast_act)
+                post_multi<true><<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(chunk)), THREADS, 0, st>>>(
+                    residual + r_off, block_out + b_off, inject + i_off, output + r_off, n_embd, hc, 1.0f / float(hc), r_stride, b_stride, i_stride);
+            else
+                post_multi<false><<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(chunk)), THREADS, 0, st>>>(
+                    residual + r_off, block_out + b_off, inject + i_off, output + r_off, n_embd, hc, 1.0f / float(hc), r_stride, b_stride, i_stride);
+        }
         check_launch();
-        return;
     }
-    if (fast_act)
-        post_multi<true><<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(n_tok)), THREADS, 0, st>>>(
-            residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc), r_stride, b_stride, i_stride);
-    else
-        post_multi<false><<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(n_tok)), THREADS, 0, st>>>(
-            residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc), r_stride, b_stride, i_stride);
-    check_launch();
 }
 } // namespace strata::kernels

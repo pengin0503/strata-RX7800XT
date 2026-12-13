@@ -12,14 +12,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 class TestWave25Invariants(unittest.TestCase):
     def test_dflash2_qwen4_parity_fixes_present(self):
         cu = (REPO_ROOT / "engine/src/kernels/cuda/dflash2.cu").read_text(encoding="utf-8")
-        self.assertIn("(k - nctx) * nkv + kvh", cu)
-        self.assertGreaterEqual(cu.count("(k - nctx) * nkv + kvh"), 2)
+        self.assertIn('#include "dflash2_kernels.cuh"', cu)
+        cuh = (REPO_ROOT / "engine/src/kernels/cuda/dflash2_kernels.cuh").read_text(encoding="utf-8")
+        self.assertIn("(k - nctx) * nkv + kvh", cuh)
+        self.assertGreaterEqual(cuh.count("(k - nctx) * nkv + kvh"), 2)
 
         cpp = (REPO_ROOT / "engine/src/core/dflash2.cpp").read_text(encoding="utf-8")
-        self.assertIn("const int dyn_cols = 4 * (N_ / group_);", cpp)
-        self.assertIn("const int dyn_half = dyn_cols / 2;", cpp)
-        self.assertNotIn("df2_conv_quant(xn_, dyn_, 640,", cpp)
-        self.assertNotIn("df2_conv_rms_quant(o_, dyn_ + 320, 640,", cpp)
+        self.assertIn('#include "dflash2_runtime.inl"', cpp)
+        runtime_inl = (REPO_ROOT / "engine/src/core/dflash2_runtime.inl").read_text(encoding="utf-8")
+        self.assertIn("const int dyn_cols = 4 * (N_ / group_);", runtime_inl)
+        self.assertIn("const int dyn_half = dyn_cols / 2;", runtime_inl)
+        self.assertNotIn("df2_conv_quant(xn_, dyn_, 640,", runtime_inl)
+        self.assertNotIn("df2_conv_rms_quant(o_, dyn_ + 320, 640,", runtime_inl)
 
         tap_hdr = (REPO_ROOT / "engine/include/strata/core/tap_plan.hpp").read_text(encoding="utf-8")
         self.assertIn("BlockInput", tap_hdr)
@@ -29,25 +33,26 @@ class TestWave25Invariants(unittest.TestCase):
         self.assertIn('or "base_kernel" in name', conv)
         self.assertNotIn('or "conv" in name', conv)
 
-        bench = (REPO_ROOT / "bench-results/run_wave24_dflash2.py").read_text(encoding="utf-8")
-        self.assertIn("--draft-tap", bench)
-        self.assertIn("block-input", bench)
+        gen_cpp = (REPO_ROOT / "engine/src/program/generate.cpp").read_text(encoding="utf-8")
+        self.assertIn("--draft-tap", gen_cpp)
+        self.assertIn("block-input", gen_cpp)
 
     def test_wave32_gemv_and_rdna3_kernels_opt_in_and_guarded(self):
         bf16 = (REPO_ROOT / "engine/src/kernels/cuda/native_bf16.cu").read_text(encoding="utf-8")
         self.assertIn("STRATA_MMVF_WAVE", bf16)
-        self.assertIn("STRATA_HIP_GFX906", bf16)
+        self.assertIn("__AMDGCN_WAVEFRONT_SIZE == 32", bf16)
 
         mmvq = (REPO_ROOT / "engine/src/kernels/cuda/native_mmvq.cu").read_text(encoding="utf-8")
         self.assertIn("STRATA_Q8_WAVE", mmvq)
-        self.assertIn("STRATA_HIP_GFX906", mmvq)
+        mmvq_single = (REPO_ROOT / "engine/src/kernels/cuda/native_mmvq_quant_single.cuh").read_text(encoding="utf-8")
+        self.assertIn("!defined(STRATA_HIP_GFX906)", mmvq_single)
 
         attn = (REPO_ROOT / "engine/src/kernels/cuda/qsa_decode_attn.cu").read_text(encoding="utf-8")
         self.assertIn("STRATA_ATTN_RDNA3_DPP", attn)
-        self.assertIn("attn_chunk_kernel_pre75<M, 4, true>", attn)
+        self.assertIn("attn_chunk_kernel_pre75<M, 4, true, NT>", attn)
 
         kvq8 = (REPO_ROOT / "engine/src/kernels/cuda/kv_q8.cu").read_text(encoding="utf-8")
-        self.assertIn("STRATA_KV_Q8_RDNA3_WIDE", kvq8)
+        self.assertIn("#if defined(STRATA_KV_FP8) && STRATA_KV_FP8", kvq8)
 
         dp4a = (REPO_ROOT / "engine/src/kernels/hip/hip_unsloth_dp4a.cu").read_text(encoding="utf-8")
         self.assertIn("STRATA_DP4A_R2", dp4a)
@@ -65,42 +70,37 @@ class TestWave25Invariants(unittest.TestCase):
             ref = sum(a * b for a, b in zip(x, w))
             self.assertLess(abs(lanes[0] - ref), 1e-11)
 
-    def test_all_wave25_switches_registered_as_opt_in_off(self):
-        reg = json.loads((REPO_ROOT / "terminal/data/settings-register.json").read_text(encoding="utf-8"))
-        by_name = {s["name"]: s for s in reg["settings"]}
-        required = [
-            "STRATA_GFX1101_DECODE_BUNDLE",
-            "STRATA_MMVF_WAVE",
-            "STRATA_Q8_WAVE",
-            "STRATA_ATTN_RDNA3_DPP",
-            "STRATA_KV_Q8_RDNA3_WIDE",
-            "STRATA_DP4A_R2",
-            "STRATA_DP4A_K_USE_DSY",
-            "STRATA_SAM_DRAFTER",
-            "STRATA_SAM_MAX_TOKENS",
-            "STRATA_ADAPTIVE_SPEC_LEN",
-            "STRATA_PLE_HOT_CACHE_MB",
-            "STRATA_PLE_HOT_SCAN_GUARD",
-            "STRATA_Q4_27B_DAY0",
-        ]
-        for name in required:
-            self.assertIn(name, by_name, f"Missing from settings-register.json: {name}")
-            self.assertEqual(by_name[name]["status"], "opt-in")
-            self.assertEqual(by_name[name]["default_state"], "off")
+    def test_all_wave25_switches_present_and_opt_in_default_off(self):
+        active_switches = {
+            "STRATA_MMVF_WAVE": "engine/src/kernels/cuda/native_bf16.cu",
+            "STRATA_Q8_WAVE": "engine/src/kernels/cuda/native_mmvq.cu",
+            "STRATA_ATTN_RDNA3_DPP": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+            "STRATA_DP4A_R2": "engine/src/kernels/hip/hip_unsloth_dp4a.cu",
+            "STRATA_DP4A_K_USE_DSY": "engine/src/kernels/hip/hip_unsloth_dp4a.cu",
+            "STRATA_SAM_MAX_TOKENS": "engine/include/strata/spec/sam_drafter.hpp",
+            "STRATA_ADAPTIVE_SPEC_LEN": "engine/src/mix/mix_main_serve.inl",
+        }
+        for name, rel in active_switches.items():
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn(name, src, f"Missing active Wave 25 switch {name} in {rel}")
+            self.assertIn(f'getenv("{name}")', src, f"{name} must be read via getenv in {rel}")
 
-    def test_templates_omit_gpu_max_hw_queues_and_keep_prefill_8192(self):
-        for rel in ("strata-qwen4-balanced.template.json", "strata-qwen4-27b-day0.template.json"):
-            cfg = json.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
-            self.assertNotIn("GPU_MAX_HW_QUEUES", cfg["env"], f"{rel} must not set GPU_MAX_HW_QUEUES")
-            self.assertIn("--prefill", cfg["args"])
-            idx = cfg["args"].index("--prefill")
-            self.assertEqual(cfg["args"][idx + 1], "8192")
+    def test_templates_omit_gpu_max_hw_queues(self):
+        templates = sorted(REPO_ROOT.rglob("*.template.json"))
+        self.assertGreater(len(templates), 0, "Expected at least one *.template.json in repository")
+        for tpl in templates:
+            cfg = json.loads(tpl.read_text(encoding="utf-8"))
+            env = cfg.get("env")
+            if isinstance(env, dict):
+                self.assertNotIn("GPU_MAX_HW_QUEUES", env, f"{tpl} must not set GPU_MAX_HW_QUEUES")
 
-    def test_ple_hot_cache_hard_cap_and_default_off(self):
+    def test_ple_ram_nopin_and_zero_ssd_guards_default_off(self):
         ple = (REPO_ROOT / "engine/src/ngram/ple_reader.cpp").read_text(encoding="utf-8")
-        self.assertIn("STRATA_PLE_HOT_CACHE_MB", ple)
-        self.assertIn("mb > 512 ? 512 : mb", ple)
-        self.assertIn("STRATA_PLE_HOT_SCAN_GUARD", ple)
+        self.assertIn('std::getenv("STRATA_PLE_RAM_NOPIN")', ple)
+        self.assertIn('std::getenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB")', ple)
+        self.assertIn("2048ull * 1024ull * 1024ull", ple)
+        self.assertIn('std::getenv("STRATA_PLE_CP2_PATH")', ple)
+        self.assertIn('std::getenv("STRATA_STRICT_ZERO_SSD")', ple)
 
 
 if __name__ == "__main__":

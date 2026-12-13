@@ -169,9 +169,9 @@ private:
         cudaEvent_t ev = nullptr;
         bool pending = false;
     };
-    static bool pageable_forced() {
-        static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
-        return v;
+    static bool pageable_forced() noexcept {
+        const char* e = std::getenv("STRATA_TEST_PAGEABLE");
+        return e != nullptr && e[0] == '1';
     }
     Slot slots_[kSlots];
     Slot* acquired_ = nullptr;

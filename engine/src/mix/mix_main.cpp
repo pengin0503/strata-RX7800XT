@@ -269,10 +269,12 @@ struct MixRuntime {
     bool spec_enabled = false;
     hipGraphExec_t verify_graph_exec[kMaxN + 1] = {};
     bool verify_warmed[kMaxN + 1] = {};
+    uint64_t verify_graph_sig[kMaxN + 1] = {};
 
     bool use_graph = false;
     hipGraphExec_t decode_graph_exec = nullptr;
     bool decode_warmed = false;
+    uint64_t decode_graph_sig = 0;
 
     // Quantization- & model-agnostic sequence-length bucketed HIP/CUDA graph cache
     // (opt-in via dynamic STRATA_UNIVERSAL_GRAPH_BUCKETS=1, default OFF).
@@ -350,7 +352,13 @@ struct MixRuntime {
                 }
             }
             if (chosen == 0u) {
-                chosen = (clamped <= 262144u) ? 262144u : (((clamped + 65535u) / 65536u) * 65536u);
+                if (clamped <= 262144u) {
+                    chosen = 262144u;
+                } else if (clamped >= 0xFFFF0000u) {
+                    chosen = 0xFFFF0000u;
+                } else {
+                    chosen = ((clamped + 65535u) / 65536u) * 65536u;
+                }
             }
             if (max_ctx_limit > 0 && clamped <= static_cast<uint32_t>(max_ctx_limit)) {
                 chosen = std::min(chosen, static_cast<uint32_t>(max_ctx_limit));
@@ -400,11 +408,24 @@ struct MixRuntime {
                     }
                     if (!e.exec) {
                         check_hip(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal), tag);
-                        body_fn();
                         hipGraph_t g = nullptr;
-                        check_hip(hipStreamEndCapture(st, &g), tag);
-                        check_hip(hipGraphInstantiate(&e.exec, g, nullptr, nullptr, 0), tag);
-                        (void)hipGraphDestroy(g);
+                        try {
+                            body_fn();
+                        } catch (...) {
+                            (void)hipStreamEndCapture(st, &g);
+                            if (g) (void)hipGraphDestroy(g);
+                            throw;
+                        }
+                        const hipError_t end_err = hipStreamEndCapture(st, &g);
+                        if (end_err != hipSuccess) {
+                            if (g) (void)hipGraphDestroy(g);
+                            check_hip(end_err, tag);
+                        }
+                        hipGraphExec_t inst = nullptr;
+                        const hipError_t inst_err = hipGraphInstantiate(&inst, g, nullptr, nullptr, 0);
+                        if (g) (void)hipGraphDestroy(g);
+                        check_hip(inst_err, tag);
+                        e.exec = inst;
                         ++captures;
                     }
                     check_hip(hipGraphLaunch(e.exec, st), tag);
@@ -434,13 +455,13 @@ struct MixRuntime {
                 entries.pop_back();
                 ++evictions;
             }
+            body_fn();
             Entry ne{};
             ne.key = key;
             ne.warmed = true;
             ne.exec = nullptr;
             ne.last_used_tick = ++tick;
             entries.push_back(ne);
-            body_fn();
         }
 
         ~UniversalGraphBucketCache() {
@@ -598,7 +619,8 @@ struct MixRuntime {
 
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib, bool enable_spec = false) {
         spec_enabled = enable_spec;
-        max_ctx = ((ctx_len + 3) / 4) * 4;
+        const int clamped_ctx = std::max(ctx_len, 4);
+        max_ctx = ((clamped_ctx + 3) / 4) * 4;
         const int alloc_n = enable_spec ? kMaxN : 1;
         check_hip(hipStreamCreate(&stream), "hipStreamCreate");
         check_hip(hipStreamCreateWithFlags(&stream2, hipStreamNonBlocking), "hipStreamCreate2");
@@ -1362,12 +1384,14 @@ struct MixRuntime {
             decode_graph_exec = nullptr;
         }
         decode_warmed = false;
+        decode_graph_sig = 0;
         for (int i = 0; i <= kMaxN; ++i) {
             if (verify_graph_exec[i]) {
                 (void)hipGraphExecDestroy(verify_graph_exec[i]);
                 verify_graph_exec[i] = nullptr;
             }
             verify_warmed[i] = false;
+            verify_graph_sig[i] = 0;
         }
         universal_graph_buckets.invalidate(nullptr);
     }
@@ -1380,9 +1404,11 @@ struct MixRuntime {
             (use_fuse_dense_proj ? 2ULL : 0ULL) |
             (use_micro_fuse ? 4ULL : 0ULL) |
             (use_dedup_moe ? 8ULL : 0ULL) |
-            (has_layer_lora ? 16ULL : 0ULL);
+            (has_layer_lora ? 16ULL : 0ULL) |
+            (!lm_head_loras.empty() ? 32ULL : 0ULL);
         h = UniversalGraphBucketCache::hash_mix(h, flags);
         h = UniversalGraphBucketCache::hash_mix(h, static_cast<uint64_t>(loaded_lora_count));
+        h = UniversalGraphBucketCache::hash_mix(h, static_cast<uint64_t>(max_lora_rank));
         h = UniversalGraphBucketCache::hash_mix(h, static_cast<uint64_t>(kv_fmt));
         h = UniversalGraphBucketCache::hash_mix(h, env_snap.signature());
         return h;
@@ -1392,32 +1418,53 @@ struct MixRuntime {
     void run_or_capture_bucketed_graph(uint8_t mode_tag, int batch_n, int kv_len,
                                        const DecodeStepEnvSnapshot& env_snap,
                                        bool& fallback_warmed, hipGraphExec_t& fallback_exec,
+                                       uint64_t& fallback_sig,
                                        Fn&& body_fn, const char* tag) {
-        if (UniversalGraphBucketCache::enabled()) {
-            const int kv_fmt = strata::q4lite::attn_kv_format();
-            if (kv_fmt != strata::q4lite::kKvFp8) {
-                UniversalGraphBucketKey key{};
-                key.mode_tag = mode_tag;
-                key.kv_format = static_cast<uint8_t>(kv_fmt & 0xFF);
-                key.batch_n = static_cast<uint16_t>(std::max(1, batch_n));
-                key.kv_bucket = UniversalGraphBucketCache::quantize_kv_bucket(kv_len, max_ctx);
-                key.topology_sig = universal_graph_topology_sig(kv_fmt, env_snap);
-                universal_graph_buckets.run_or_capture(key, stream, std::forward<Fn>(body_fn), tag);
-                return;
-            }
+        const int kv_fmt = strata::q4lite::attn_kv_format();
+        const uint64_t topo_sig = universal_graph_topology_sig(kv_fmt, env_snap);
+        if (UniversalGraphBucketCache::enabled() && kv_fmt != strata::q4lite::kKvFp8) {
+            UniversalGraphBucketKey key{};
+            key.mode_tag = mode_tag;
+            key.kv_format = static_cast<uint8_t>(kv_fmt & 0xFF);
+            key.batch_n = static_cast<uint16_t>(std::clamp(batch_n, 1, 65535));
+            key.kv_bucket = UniversalGraphBucketCache::quantize_kv_bucket(kv_len, max_ctx);
+            key.topology_sig = topo_sig;
+            universal_graph_buckets.run_or_capture(key, stream, std::forward<Fn>(body_fn), tag);
+            return;
+        }
+        if (fallback_exec && fallback_sig != topo_sig) {
+            if (stream) (void)hipStreamSynchronize(stream);
+            (void)hipGraphExecDestroy(fallback_exec);
+            fallback_exec = nullptr;
+            fallback_warmed = false;
         }
         if (!fallback_warmed) {
             body_fn();
             fallback_warmed = true;
+            fallback_sig = topo_sig;
             return;
         }
         if (!fallback_exec) {
             check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), tag);
-            body_fn();
             hipGraph_t g = nullptr;
-            check_hip(hipStreamEndCapture(stream, &g), tag);
-            check_hip(hipGraphInstantiate(&fallback_exec, g, nullptr, nullptr, 0), tag);
-            (void)hipGraphDestroy(g);
+            try {
+                body_fn();
+            } catch (...) {
+                (void)hipStreamEndCapture(stream, &g);
+                if (g) (void)hipGraphDestroy(g);
+                throw;
+            }
+            const hipError_t end_err = hipStreamEndCapture(stream, &g);
+            if (end_err != hipSuccess) {
+                if (g) (void)hipGraphDestroy(g);
+                check_hip(end_err, tag);
+            }
+            hipGraphExec_t inst = nullptr;
+            const hipError_t inst_err = hipGraphInstantiate(&inst, g, nullptr, nullptr, 0);
+            if (g) (void)hipGraphDestroy(g);
+            check_hip(inst_err, tag);
+            fallback_exec = inst;
+            fallback_sig = topo_sig;
         }
         check_hip(hipGraphLaunch(fallback_exec, stream), tag);
     }
@@ -1803,7 +1850,7 @@ struct MixRuntime {
         strata::q4lite::attn_win_set_pos(attn_shape, attn_win_dev, pos, N, stream);
         if (use_graph) {
             run_or_capture_bucketed_graph(/*mode_tag=*/1, N, pos + N, step_env,
-                                          verify_warmed[N], verify_graph_exec[N],
+                                          verify_warmed[N], verify_graph_exec[N], verify_graph_sig[N],
                                           [&]() { enqueue_40l_verify_commit(N, &step_env); }, "vgraph");
         } else {
             enqueue_40l_verify_commit(N, &step_env);
@@ -2031,7 +2078,7 @@ struct MixRuntime {
         if (use_graph && want_next && !debug) {
             strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
             run_or_capture_bucketed_graph(/*mode_tag=*/0, /*batch_n=*/1, pos + 1, step_env,
-                                          decode_warmed, decode_graph_exec,
+                                          decode_warmed, decode_graph_exec, decode_graph_sig,
                                           [&]() { enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true, &step_env); }, "graph");
             ++pos;
             check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
@@ -2716,7 +2763,9 @@ struct MixRuntime {
     }
 
     ~MixRuntime() {
-        universal_graph_buckets.invalidate(stream);
+        if (stream) (void)hipStreamSynchronize(stream);
+        if (stream2) (void)hipStreamSynchronize(stream2);
+        universal_graph_buckets.invalidate(nullptr);
         for (int i = 0; i <= kMaxN; ++i) {
             if (verify_graph_exec[i]) (void)hipGraphExecDestroy(verify_graph_exec[i]);
         }

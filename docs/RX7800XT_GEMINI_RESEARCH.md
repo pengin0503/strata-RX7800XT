@@ -186,9 +186,9 @@ KVデコードカーネルを実装して --kv auto の標準挙動を書き換�
 4. COMPACT / COMPACT_HYBRID 経路とFast Mode（--fast-kernels）の
 gfx1101 展開
 NVIDIA側（特にRTX 50系 / sm_120）には、COMPACT および全常駐KV保持を行う
-COMPACT[span_7](start_span)[span_7](end_span)_HYBRID（#7499）、Fast Mode（
+COMPACT_HYBRID（#7499）、Fast Mode（
 STRATA_INK_SM120、ビット互換維持の
-[span_8](start_span)[span_8](end_span)STRATA_INK_SM120_EXACT=1、グローバル注意出力
+STRATA_INK_SM120_EXACT=1、グローバル注意出力
 のFP32加算 #7368）が実装されており、16 GB RTX 50カードでのSQ-15コンテキスト確保（S_K エ
 キスパートとの組み合わせ課題を含む）も活発に改善されています。
 AMD側にも 0.2.24 でオプトインの --fast-kernels（STRATA_INK_FAST_KERNELS=1、テスト5プロ
@@ -222,7 +222,7 @@ Megakernel によってグラフAPIそのものに依存せず起動回数を抜
 御
 0.2.24 の #7100 でCUDA向けにオプトインのピン留め（Pinned）エキスパートキャッシュが追加され
 ました。またホスト側KVコピーのピン留め手順についても、CUDA側では
-STRATA_KV_HOST_RE[span_32](start_span)[span_32](end_span)GISTER=1/0 で
+STRATA_KV_HOST_REGISTER=1/0 で
 cudaHostRegister と cudaHostAlloc の優先順を明示制御できます。HIP側ではブロッキング転送用
 に再利用可能な単一のピン留めステージングバッファこそ整備されていますが、#7100 相当のピン
 留めエキスパートキャッシュと、Windows WDDMのページロック上限を考慮した動的ピン留め制御
@@ -292,7 +292,7 @@ STRATA_FILE_RELEASE=1 のみです。
 XT限定で新規実装できるInkling 2 Mini特化技術
 ここからは、NVIDIAからの移植にとどまらず、「Inkling 2 Mini（3パス・ループ型MoE）× Windows
 11 × Ryzen 7 9700X × DDR5-32GB × RX 7800 XT（
-gfx11[span_99](start_span)[span_99](end_span)01）」という固定ターゲットだからこそ成立する
+gfx1101）」という固定ターゲットだからこそ成立する
 新規・独自最適化技術を体系的に提示します。まず、モデル構造とハードウェア記憶階層をどう対応
 させるかの全体設計を示します。
 以下、5つの領域に分けて計17の新規実装技術を提示します。いずれもLinux専用ツールやLinux固
@@ -321,7 +321,7 @@ Residualゲート → Router Top-8 → 8エキスパートMoE」をホストへ�
 2. Inkling 2 Mini固有演算（Attention Residuals・Softcap・SwiGLU）の極限カーネル融
 合
 
-RDNA 3/4の最適化ガイド（zolotukhin[span_33](start_span)[span_33](end_span).ai）では、要素演
+RDNA 3/4の最適化ガイド（zolotukhin.ai）では、要素演
 算やリダクション（RMSNorm＋MULやSoftmax等）を単体カーネルで発行せず直前の行列積・
 WMMAエピローグへ融合することで、グローバルメモリ往復を省き大規模モデルで1トークンあたり
 約500 µs規模のレイテンシ削減が可能とされています 。Inkling 2 Mini特有の Attention Residuals
@@ -498,7 +498,7 @@ IDXGIAdapter3::QueryVideoMemoryInfo で実測の Budget - CurrentUsage を監視
 ンの手前で確実に頭打ちまたはKVオフロードへ切り替えるガードを実装します。第二に、32 GB
 DDR5上のピン留めKVスナップショットや転送ステージング領域を
 VirtualAlloc(MEM_LARGE_PAGES)（2 MBラージページ、要
-SeLockMemoryPrivileg[span_100](start_span)[span_100](end_span)e 付与）＋ hipHostRegister
+SeLockMemoryPrivilege 付与）＋ hipHostRegister
 で確保し、DMA・CPU双方のTLBミスを削減します。第三に、Win32のオーバーラップ非同期Direct
 I/O（FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED）と既存の
 STRATA_FILE_RELEASE=1 を組み合わせることで、ファイルシステムキャッシュによる32 GB
@@ -549,7 +549,7 @@ TTFT短縮 | 中 | 低。SQ-20 v2 運用やマルチターンTTFT短縮に有効
 Windows 11環境での開発・ビルド・計測ワークフロー（Linux
 ツール完全非依存）
 Windows 11上でStrataのHIPエンジンを自力改変・計測する際は、Linux限定ツール（rocprof、
-roctracer、ROCprofiler-SD[span_46](start_span)[span_46](end_span)K、memfd、sysfs 等）を一
+roctracer、ROCprofiler-SDK、memfd、sysfs 等）を一
 切使わない完全Windowsネイティブな開発ループを組みます。
   1.​ ビルドパイプライン（管理者権限不要）：Visual Studio 2022 Build Tools（C++ワークロード）、
       Python、Gitを準備し、リポジトリ内の terminal\tools\hip\build_windows.bat を使用します。こ
@@ -570,7 +570,7 @@ roctracer、ROCprofiler-SD[span_46](start_span)[span_46](end_span)K、memfd、sy
       マイクロカーネル単体の高速化だけでは実推論の高速化を保証しません（特にWMMA単体
       導入で4Kプロンプトが低下したIssue #4925 や、Linuxの+36〜50%報告とは逆に別環境でデ
       コード-18%となったIssue #1141 の実例があります）。またInkling 2 Miniは
-      reasoning_effor[span_95](start_span)[span_95](end_span)t="none" 指定時でも内部的に
+      reasoning_effort="none" 指定時でも内部的に
       100〜200トークンの <|content_thinking|> を出力してサーバ側で破棄する挙動があるため、
       短い max_tokens 設定のベンチマークでは空出力となり失敗します。変更ごとに必ず800トー
       クン以上の上限を設けたエンドツーエンド計測（TTFT、4K/16K/32Kプリフィル、コード／文章

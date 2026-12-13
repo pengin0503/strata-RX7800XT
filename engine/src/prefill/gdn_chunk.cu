@@ -28,7 +28,7 @@
 #include "strata/kernels/kv_mall_hint.hpp"
 
 #ifndef STRATA_HIP_LDS_BARRIER
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
 // WGP-safe LDS-only barrier for RDNA3 (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
 #define STRATA_HIP_LDS_BARRIER()                                            do {                                                                        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");         __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                         __builtin_amdgcn_s_barrier();                                           __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");     } while (0)
 #else
@@ -105,10 +105,17 @@ __device__ __forceinline__ float gdn_wave32_inclusive_scan(float val, int lane) 
     const float half_carry = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(val), 15));
     if (lane >= 16) val += half_carry;
     return val;
+#elif defined(__HIP_PLATFORM_AMD__)
+#pragma unroll
+    for (int off = 1; off < kWarpSize; off <<= 1) {
+        const float u = __shfl_up(val, off, kWarpSize);
+        if (lane >= off) val += u;
+    }
+    return val;
 #else
 #pragma unroll
     for (int off = 1; off < kWarpSize; off <<= 1) {
-        const float u = __shfl_up_sync(kWarpFullMask, val, off);
+        const float u = __shfl_up_sync(kWarpFullMask, val, off, kWarpSize);
         if (lane >= off) val += u;
     }
     return val;
@@ -141,7 +148,9 @@ __global__ void __launch_bounds__(CH, 4) gdn_chunk_cumsum_kernel(float* __restri
 // RDNA 3 (gfx1101) has a 64 KiB (65,536 B) LDS ceiling: SP = S (128) keeps 2 * 64 * 128 * 4 == 65,536 B exact,
 // and XOR bank swizzle (col ^ (row & 31)) eliminates 32-bank conflicts on both staging and row-strided reads.
 constexpr int kKktSp = S;
-__device__ __forceinline__ int kkt_swizzle(int row, int col) { return col ^ (row & 31); }
+constexpr int kKktSwizzleMask = ((S & -S) >= 32) ? 31 : ((S & -S) - 1);
+static_assert(S % 4 == 0 && C % 4 == 0 && NS % 4 == 0, "gdn_chunk float4 staging requires S, C, NS divisible by 4");
+__device__ __forceinline__ int kkt_swizzle(int row, int col) { return col ^ (row & kKktSwizzleMask); }
 #else
 constexpr int kKktSp = S + 1;
 __device__ __forceinline__ int kkt_swizzle(int /*row*/, int col) { return col; }
@@ -686,14 +695,20 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     };
     // One dynamic hint per invocation, not one getenv per 2048-token
     // segment. A short final segment still uses its own byte threshold.
-    constexpr uint64_t chunk_h_bytes = static_cast<uint64_t>(CH) * C * sizeof(float);
+    auto segment_bytes = [](uint64_t nch) {
+        const uint64_t seg_h_bytes = nch * CH * C * sizeof(float);
+        const uint64_t seg_ap_bytes = 2ULL * nch * HV * CH * CH * sizeof(float);
+        const uint64_t state_bytes = static_cast<uint64_t>(HV) * S * S * sizeof(float);
+        return strata::kernels::saturating_add_u64(
+            strata::kernels::saturating_add_u64(seg_h_bytes, seg_ap_bytes), state_bytes);
+    };
     const bool stream_cold = !use_wmma && strata::kernels::kv_mall_stream_nt(
-        (chunks_total < SEG ? chunks_total : SEG) * chunk_h_bytes);
+        segment_bytes(chunks_total < SEG ? chunks_total : SEG));
     for (int64_t t0 = 0; t0 < T64; t0 += (int64_t) SEG * CH) {
         const int64_t left = (T64 - t0) / CH;
         const int nch = (int) (left < SEG ? left : SEG);
         const int ntok = nch * CH;
-        const bool nt_stream = stream_cold && nch * chunk_h_bytes > strata::kernels::kUniversalKvMallSafeCapBytes;
+        const bool nt_stream = stream_cold && segment_bytes(nch) > strata::kernels::kUniversalKvMallSafeCapBytes;
         if (prof) cudaEventRecord(pe0, cs);
         gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), CH, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
         check("cumsum");

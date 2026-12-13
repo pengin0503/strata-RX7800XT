@@ -236,8 +236,13 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
     // Helper: full-vocab exact FP64 softmax partition sum Z in sh_sum[0]
     auto reduce_full_softmax_z = [&](const float* row, double mx) {
         double s = 0.0;
-        for (int i = tid; i < V; i += 512) {
-            s += exp((static_cast<double>(row[i]) - mx) * inv_t);
+        if (isfinite(mx)) {
+            for (int i = tid; i < V; i += 512) {
+                const float x = row[i];
+                if (!isnan(x)) {
+                    s += exp((static_cast<double>(x) - mx) * inv_t);
+                }
+            }
         }
         s = w32_sum_f64(s);
         if (lane == 0) sh_sum[warp] = s;
@@ -255,20 +260,25 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
     auto draw_full_vocab_exact = [&](const float* row, double mx, double Z,
                                      const float* q_row, int32_t skip_id,
                                      double u_draw) -> int32_t {
+        if (!(Z > 0.0) || !isfinite(Z) || !isfinite(mx)) return 0;
         double res_z = 0.0;
         for (int i = 0; i < V; ++i) {
             if (i == skip_id && q_row == nullptr) continue;
-            const double pv = exp((static_cast<double>(row[i]) - mx) * inv_t) / Z;
+            const float x = row[i];
+            if (isnan(x)) continue;
+            const double pv = exp((static_cast<double>(x) - mx) * inv_t) / Z;
             const double qv = (q_row != nullptr) ? static_cast<double>(q_row[i]) : 0.0;
             const double diff = pv - qv;
             if (diff > 0.0) res_z += diff;
         }
-        if (res_z <= 0.0) return (skip_id >= 0 && skip_id < V) ? skip_id : 0;
+        if (!(res_z > 0.0) || !isfinite(res_z)) return (skip_id >= 0 && skip_id < V) ? skip_id : 0;
         double r = u_draw * res_z;
         int32_t last = 0;
         for (int i = 0; i < V; ++i) {
             if (i == skip_id && q_row == nullptr) continue;
-            const double pv = exp((static_cast<double>(row[i]) - mx) * inv_t) / Z;
+            const float x = row[i];
+            if (isnan(x)) continue;
+            const double pv = exp((static_cast<double>(x) - mx) * inv_t) / Z;
             const double qv = (q_row != nullptr) ? static_cast<double>(q_row[i]) : 0.0;
             const double diff = pv - qv;
             if (diff <= 0.0) continue;
@@ -299,7 +309,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                 const double alpha = (d_ok && isfinite(p_d) && p_d > 0.0 && isfinite(q_d) && q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
                 const double u_acc = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j));
                 if (u_acc < alpha) {
-                    sh_mask |= (1 << j);
+                    sh_mask |= static_cast<int32_t>(1u << j);
                     sh_keep += 1;
                 } else {
                     const double u_res = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j + 1));
@@ -342,7 +352,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                 const double alpha = (d_ok && isfinite(p_d) && p_d > 0.0 && isfinite(q_d) && q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
                 const double u_acc = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j));
                 if (u_acc < alpha) {
-                    sh_mask |= (1 << j);
+                    sh_mask |= static_cast<int32_t>(1u << j);
                     sh_keep += 1;
                 } else {
                     const double u_res = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j + 1));

@@ -387,47 +387,54 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_kernel(const floa
 }
 
 int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 auto
-    static const int mode = [] {
-        const char* e = std::getenv("STRATA_HIP_WMMA");
-        if (e == nullptr || e[0] == '\0') return -1;
-        if (e[0] == '1') return 1;
-        if (!std::strcmp(e, "auto")) return 2;
-        return 0;
-    }();
-    return mode;
+    const char* e = std::getenv("STRATA_HIP_WMMA");
+    if (e == nullptr || e[0] == '\0') return -1;
+    if (e[0] == '1') return 1;
+    if (!std::strcmp(e, "auto")) return 2;
+    return 0;
 }
 std::atomic<bool> g_wmma_failed{false};
 
-// Check runtime device architecture starts with "gfx11" before enabling RDNA3 Wave32 WMMA.
+// Check runtime device architecture starts with "gfx11" before enabling RDNA3 Wave32 WMMA (cached per device).
 int hip_wmma_arch(int dev) {
     if (dev < 0 || dev >= 64) return 3;
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return 3;
-    if (std::strncmp(prop.gcnArchName, "gfx11", 5) != 0) return 3;
+    static std::atomic<int> cached_arch[64]{};   // 0 unknown, 1 gfx11, 3 unsupported
+    int arch = cached_arch[dev].load(std::memory_order_acquire);
+    if (arch == 0) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+            (void) hipGetLastError();
+            return 3;
+        }
+        arch = (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0) ? 1 : 3;
+        cached_arch[dev].store(arch, std::memory_order_release);
+    }
+    if (arch != 1) return 3;
     static std::atomic<bool> told{false};
     const int mode = hip_wmma_mode_env();
     if (mode >= 1 && !told.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "strata: STRATA_HIP_WMMA: the prompt attention on matrix cores %s (%s)\n",
-                     mode == 2 ? "chosen per call" : "on", prop.gcnArchName);
+        std::fprintf(stderr, "strata: STRATA_HIP_WMMA: the prompt attention on matrix cores %s (gfx11)\n",
+                     mode == 2 ? "chosen per call" : "on");
     }
     return 1;
 }
 
 bool qsa_prefill_fuse_gfx11_on() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_QSA_PREFILL_FUSE_GFX11"); return e != nullptr && e[0] == '1'; }();
-    return on;
+    const char* e = std::getenv("STRATA_QSA_PREFILL_FUSE_GFX11");
+    return e != nullptr && e[0] == '1';
 }
 
 // Phase B2 (opt-in STRATA_RDNA3_BF16_FA=1, default OFF): native RDNA3 BF16 Wave32 16x16x16 WMMA QSA Flash Attention.
 bool rdna3_bf16_fa_on() {
-    static const bool on = strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled();
-    return on;
+    return strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled();
 }
 
 bool hip_wmma_auto_pick(int arch, int64_t n_q, int64_t cap) {
     if (arch != 1 || !qsa_prefill_fuse_gfx11_on()) return false;
-    static const int64_t min_q = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_Q"); return e ? (int64_t) std::atoll(e) : (int64_t) 64; }();
-    static const int64_t min_cap = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_CAP"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
+    const char* eq = std::getenv("STRATA_HIP_WMMA_MIN_Q");
+    const char* ec = std::getenv("STRATA_HIP_WMMA_MIN_CAP");
+    const int64_t min_q = eq ? (int64_t) std::atoll(eq) : (int64_t) 64;
+    const int64_t min_cap = ec ? (int64_t) std::atoll(ec) : (int64_t) 0;
     return n_q >= min_q && cap >= min_cap;
 }
 
@@ -450,8 +457,10 @@ constexpr int PA_TRIM_DEFAULT = 2;
 template <bool SPLIT, bool GATE>
 void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                int n_kv_heads, int page_size, float scale_log2, float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
-    static const int trim = [] { const char* e = std::getenv("STRATA_PA_TRIM"); return e != nullptr && e[0] != '\0' ? std::atoi(e) : PA_TRIM_DEFAULT; }();
-    static const bool rpf = [] { const char* e = std::getenv("STRATA_PA_RPF"); return !(e != nullptr && e[0] == '0'); }();
+    const char* e_trim = std::getenv("STRATA_PA_TRIM");
+    const int trim = (e_trim != nullptr && e_trim[0] != '\0') ? std::atoi(e_trim) : PA_TRIM_DEFAULT;
+    const char* e_rpf = std::getenv("STRATA_PA_RPF");
+    const bool rpf = !(e_rpf != nullptr && e_rpf[0] == '0');
     if (rdna3_bf16_fa_on()) {
 #define STRATA_PA_BF16(R, T) prompt_attn_wmma_kernel<false, GATE, R, T, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
         if (trim >= 2) { if (rpf) STRATA_PA_BF16(true, 2); else STRATA_PA_BF16(false, 2); }
@@ -471,7 +480,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
                  uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
     {   // STRATA_QSA_STAT=1 (diagnostic): how much consecutive queries' selections overlap
-        static const bool stat_on = std::getenv("STRATA_QSA_STAT") != nullptr;
+        const bool stat_on = std::getenv("STRATA_QSA_STAT") != nullptr;
         static std::atomic<int> stat_calls{0};
         const int call_no = stat_on && n_q >= 2048 ? stat_calls.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
         if (call_no >= 1 && call_no <= 4) {
@@ -501,8 +510,10 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        static const bool fast = [] { const char* e = std::getenv("STRATA_PA_FAST"); return e != nullptr && e[0] == '1'; }();
-        static const int64_t min_t = [] { const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
+        const char* e_fast = std::getenv("STRATA_PA_FAST");
+        const bool fast = e_fast != nullptr && e_fast[0] == '1';
+        const char* e_min_t = std::getenv("STRATA_PF_SWITCH_MIN_T");
+        const int64_t min_t = e_min_t ? (int64_t) std::atoll(e_min_t) : (int64_t) 0;
         const dim3 grid((unsigned) nb, (unsigned) s.n_head_kv);
         const float* qq = q + q0 * s.n_head * HD;
         const int32_t* idq = ids + q0 * cap;

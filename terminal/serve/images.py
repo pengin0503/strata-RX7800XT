@@ -558,6 +558,7 @@ class ImageGen:
                                     proc.kill()
                                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                                     proc.wait(timeout=5.0)
+                        lifeline.release(proc)
                         if proc.stdout is not None:
                             with contextlib.suppress(OSError):
                                 proc.stdout.close()

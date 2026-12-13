@@ -48,8 +48,7 @@ inline bool env_is_1(const char* name) {
 }
 #if defined(STRATA_HIP_GFX906)
 inline bool query_swizzle_env() {
-    static const bool on = env_eq1("STRATA_GFX906_ATTN_QUERY_SWIZZLE");
-    return on;
+    return env_eq1("STRATA_GFX906_ATTN_QUERY_SWIZZLE");
 }
 #endif
 
@@ -63,7 +62,11 @@ constexpr int WARPS = THREADS / 32;
 
 // ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+constexpr unsigned long long kWarpFullMask = 0xffffffffffffffffull;
+#else
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#endif
 #else
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
@@ -86,7 +89,8 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_decode_attn RDNA3/RDNA4 path r
 #if !defined(__HIPCC__)
 bool attn_v3_on() {
     static std::atomic<int> per_dev[64]{};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    static const int env = [] { const char* v = std::getenv("STRATA_ATTN_V3"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    const char* v_env = std::getenv("STRATA_ATTN_V3");
+    const int env = v_env ? (v_env[0] == '0' ? 0 : 1) : -1;
     if (env >= 0) return env == 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -252,11 +256,8 @@ bool query_swizzle_gfx906_device() {
 #if defined(__HIPCC__)
     return false;
 #else
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_ATTN_DAILY");
-        if (v == nullptr) return -1;
-        return v[0] == '1' && v[1] == '\0' ? 1 : 0;
-    }();
+    const char* v_daily = std::getenv("STRATA_ATTN_DAILY");
+    const int env = (v_daily == nullptr) ? -1 : ((v_daily[0] == '1' && v_daily[1] == '\0') ? 1 : 0);
     if (env >= 0) return env != 0;
     static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -321,10 +322,8 @@ static inline uint32_t qsa_hip_dev_caps() {
 // (per device: a layer split can mix cards).
 // STRATA_ATTN_PRE75=0 turns PR #540's kernel off (A/B); on HIP =1 also runs it on another wave32 card.
 bool pre75_attn() {
-    static const int env = [] {
-        const char* e = std::getenv("STRATA_ATTN_PRE75");
-        return e == nullptr ? -1 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : -1;
-    }();
+    const char* e_pre75 = std::getenv("STRATA_ATTN_PRE75");
+    const int env = (e_pre75 == nullptr) ? -1 : (e_pre75[0] == '0' ? 0 : (e_pre75[0] == '1' ? 1 : -1));
     if (env == 0) return false;
 #if defined(__HIPCC__)
     if (env == 1) return true;
@@ -353,7 +352,7 @@ bool pre75_attn() {
 // Opt-in (default OFF, ΔKLD=0.0 when unset): RDNA3/4 Wave32 v_permlanex16 cross-half reduction on gfx11/gfx12.
 static inline bool decode_permlane_on() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    static const bool env_on = env_is_1("STRATA_QSA_DECODE_PERMLANE");
+    const bool env_on = env_is_1("STRATA_QSA_DECODE_PERMLANE");
     if (!env_on) return false;
     return (qsa_hip_dev_caps() & 4u) != 0u;
 #else
@@ -364,13 +363,13 @@ static inline bool decode_permlane_on() {
 // `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.
 #if defined(__HIPCC__)
 static inline bool rdna3_dpp_attn() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_ATTN_RDNA3_DPP");
-        const bool yes = e != nullptr && e[0] == '1';
-        if (yes) std::fprintf(stderr, "strata qsa attn: RDNA3 Wave32 DPP NC=4 kernel active (STRATA_ATTN_RDNA3_DPP=1, bitwise)\n");
-        return yes;
-    }();
-    return on;
+    const char* e = std::getenv("STRATA_ATTN_RDNA3_DPP");
+    const bool yes = e != nullptr && e[0] == '1';
+    static std::atomic<bool> logged{false};
+    if (yes && !logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "strata qsa attn: RDNA3 Wave32 DPP NC=4 kernel active (STRATA_ATTN_RDNA3_DPP=1, bitwise)\n");
+    }
+    return yes;
 }
 #define STRATA_ATTN_CHUNK_SEL_NT(M, PRE, PL, NT) (rdna3_dpp_attn() ? attn_chunk_kernel_pre75<M, 4, true, NT> : ((PRE) ? attn_chunk_kernel_pre75<M, 8, true, NT> : ((PL) ? attn_chunk_kernel<M, false, false, false, true, NT> : attn_chunk_kernel<M, false, false, false, false, NT>)))
 #else
@@ -390,26 +389,21 @@ static inline bool rdna3_dpp_attn() { return false; }
 // Opt-in (default OFF): unlock batched multi-slot / multi-row pre75 attention when STRATA_ATTN_DAILY=1 / pre75_attn()
 // is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT.
 bool pre75_slots_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_ATTN_PRE75_SLOTS");
-        if (v != nullptr) return std::atoi(v) != 0;
-        const char* b = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
-        return b != nullptr && std::atoi(b) != 0;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_ATTN_PRE75_SLOTS");
+    if (v != nullptr) return std::atoi(v) != 0;
+    const char* b = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
+    return b != nullptr && std::atoi(b) != 0;
 }
 #endif
 
 // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
 bool lane_cell_attn() {
-    static const bool on = env_eq1("STRATA_ATTN_LANECELL");
-    return on;
+    return env_eq1("STRATA_ATTN_LANECELL");
 }
 
 // Opt-in (default OFF, ΔKLD=0.0 when off): 4-bit Gaussian Lloyd-Max V for K8+TQ4(V) (KV_MODE == 4).
 bool kv_v_tq4_enabled() {
-    static const bool on = env_is_1("STRATA_KV_V_TQ4");
-    return on;
+    return env_is_1("STRATA_KV_V_TQ4");
 }
 
 // 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 int8 K with TQ4 (4-bit Gaussian Lloyd-Max) V
@@ -440,10 +434,8 @@ inline bool attn_nt_kv_stream(int kv_mode, int64_t n_q, int64_t cap, const QsaSh
 // STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
 // STRATA_ATTN_DAILY (the Daily had it on by default on NVIDIA), so upstream's merger stays the default.
 int attn_merge_v2() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
-        return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
+    const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
+    const int env = (v != nullptr && *v != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
 }
 
@@ -555,7 +547,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #if defined(STRATA_HIP_GFX906)
     const bool use_query_swizzle = kernel < 0 && query_swizzle_env() && !lane_cell && kv_mode == 1 &&
                                    query_swizzle_gfx906_device();
-    static const bool query_swizzle_trace = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE_TRACE") != nullptr;
+    const bool query_swizzle_trace = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE_TRACE") != nullptr;
     static thread_local bool query_swizzle_said = false;
     if (query_swizzle_trace && !query_swizzle_said) {
         query_swizzle_said = true;
@@ -698,24 +690,27 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    const bool nt_kv = attn_nt_kv_stream(kv_mode, n_q, cap, s);
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
 #if defined(__HIPCC__)
-#define STRATA_ATTN_SLOTS_PRE75(M) (use_rdna3_dpp ? attn_chunk_slots_pre75_kernel<M, 4, true> : attn_chunk_slots_pre75_kernel<M, 8, true>)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_SLOTS_PRE75_NT(M, NT) (use_rdna3_dpp ? attn_chunk_slots_pre75_kernel<M, 4, true, NT> : attn_chunk_slots_pre75_kernel<M, 8, true, NT>)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #else
-#define STRATA_ATTN_SLOTS_PRE75(M) attn_chunk_slots_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_SLOTS_PRE75_NT(M, NT) attn_chunk_slots_pre75_kernel<M, 2, false, NT><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #endif
+#define STRATA_ATTN_SLOTS_PRE75(M) do { if (nt_kv) { STRATA_ATTN_SLOTS_PRE75_NT(M, true); } else { STRATA_ATTN_SLOTS_PRE75_NT(M, false); } } while (0)
         if (kv_mode == 4) STRATA_ATTN_SLOTS_PRE75(4);
         else if (kv_mode == 3) STRATA_ATTN_SLOTS_PRE75(3);
         else if (kv_mode == 2) STRATA_ATTN_SLOTS_PRE75(2);
         else if (kv_mode == 1) STRATA_ATTN_SLOTS_PRE75(1);
         else STRATA_ATTN_SLOTS_PRE75(0);
 #undef STRATA_ATTN_SLOTS_PRE75
+#undef STRATA_ATTN_SLOTS_PRE75_NT
     } else
 #endif
     {
-#define STRATA_ATTN_SLOTS(M, LC, PL) attn_chunk_slots_kernel<M, LC, PL><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_SLOTS(M, LC, PL) do {     if (nt_kv) attn_chunk_slots_kernel<M, LC, PL, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);     else attn_chunk_slots_kernel<M, LC, PL, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
         if (lane_cell) {
             if (kv_mode == 4) STRATA_ATTN_SLOTS(4, true, false);
             else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true, false);
@@ -794,24 +789,31 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                                   attn + (size_t) r * s.n_head * HD, 1, stream);
         return;
     }
+    const bool nt_kv = attn_nt_kv_stream(kv_mode, n_q, cap, s);
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
 #if defined(__HIPCC__)
-#define STRATA_ATTN_ROWS_PRE75(M) (use_rdna3_dpp ? attn_chunk_rows_pre75_kernel<M, 4, true> : attn_chunk_rows_pre75_kernel<M, 8, true>)<<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_ROWS_PRE75_NT(M, NT) (use_rdna3_dpp ? attn_chunk_rows_pre75_kernel<M, 4, true, NT> : attn_chunk_rows_pre75_kernel<M, 8, true, NT>)<<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #else
-#define STRATA_ATTN_ROWS_PRE75(M) attn_chunk_rows_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_ROWS_PRE75_NT(M, NT) attn_chunk_rows_pre75_kernel<M, 2, false, NT><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #endif
+#define STRATA_ATTN_ROWS_PRE75(M) do { if (nt_kv) { STRATA_ATTN_ROWS_PRE75_NT(M, true); } else { STRATA_ATTN_ROWS_PRE75_NT(M, false); } } while (0)
         if (kv_mode == 4) STRATA_ATTN_ROWS_PRE75(4);
         else if (kv_mode == 3) STRATA_ATTN_ROWS_PRE75(3);
         else if (kv_mode == 2) STRATA_ATTN_ROWS_PRE75(2);
         else if (kv_mode == 1) STRATA_ATTN_ROWS_PRE75(1);
         else STRATA_ATTN_ROWS_PRE75(0);
 #undef STRATA_ATTN_ROWS_PRE75
+#undef STRATA_ATTN_ROWS_PRE75_NT
     } else
 #endif
     {
-#define STRATA_ATTN_ROWS(M, PL) attn_chunk_rows_kernel<M, PL><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
-        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_ROWS(M, PL) do { \
+    if (nt_kv) attn_chunk_rows_kernel<M, PL, true><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
+        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
+    else attn_chunk_rows_kernel<M, PL, false><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
+        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
+} while (0)
         if (decode_permlane_on()) {
             if (kv_mode == 4) STRATA_ATTN_ROWS(4, true);
             else if (kv_mode == 3) STRATA_ATTN_ROWS(3, true);

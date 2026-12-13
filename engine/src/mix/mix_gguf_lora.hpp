@@ -141,10 +141,14 @@ struct GgufLoraInspectReport {
     int max_rank = 0;
     int active_layers = 0;
     uint64_t active_layer_mask = 0;
+    static constexpr uint64_t kMallBudgetBytes = 52ULL << 20;
     uint64_t estimated_vram_bytes = 0;
     uint64_t estimated_q8_vram_bytes = 0;
 
     uint64_t total_bytes() const { return estimated_vram_bytes; }
+    bool fits_mall_budget(bool q8_0 = false) const noexcept {
+        return (q8_0 ? estimated_q8_vram_bytes : estimated_vram_bytes) <= kMallBudgetBytes;
+    }
     double estimated_vram_mib() const { return static_cast<double>(estimated_vram_bytes) / 1048576.0; }
     double q8_compression_ratio() const {
         return (estimated_q8_vram_bytes > 0)
@@ -264,8 +268,10 @@ struct GgufLoraHost {
         return (alpha > 0.0f) ? (u_scale * alpha / static_cast<float>(rank)) : u_scale;
     }
 
+    static constexpr int kMaxLayerScaleIndex = 4096;
+
     void set_layer_scale(int il, float s) {
-        if (il < 0 || !std::isfinite(s)) return;
+        if (il < 0 || il >= kMaxLayerScaleIndex || !std::isfinite(s)) return;
         const size_t idx = static_cast<size_t>(il);
         if (idx >= layer_scales.size()) {
             const size_t new_size = std::max(idx + 1, layers.size());
@@ -277,9 +283,10 @@ struct GgufLoraHost {
     void set_layer_range_scale(int start_layer, int end_layer, float s) {
         if (!std::isfinite(s) || start_layer > end_layer || end_layer < 0) return;
         const int lo = std::max(0, start_layer);
-        const int hi = layers.empty()
-                           ? end_layer
-                           : std::min(end_layer, static_cast<int>(layers.size()) - 1);
+        const int max_hi = layers.empty()
+                               ? (kMaxLayerScaleIndex - 1)
+                               : std::min(kMaxLayerScaleIndex - 1, static_cast<int>(layers.size()) - 1);
+        const int hi = std::min(end_layer, max_hi);
         for (int il = lo; il <= hi; ++il) {
             set_layer_scale(il, s);
         }
@@ -701,6 +708,12 @@ public:
                 continue;
             }
 
+            const uint64_t kMaxIntDim = static_cast<uint64_t>(std::numeric_limits<int>::max());
+            if (ti.dims[0] == 0 || ti.dims[1] == 0 || ti.dims[0] > kMaxIntDim || ti.dims[1] > kMaxIntDim ||
+                (c.is_3d && (ti.dims[2] == 0 || ti.dims[2] > kMaxIntDim))) {
+                err = "invalid GGUF LoRA tensor dimensions for " + ti.name;
+                return false;
+            }
             if (c.is_a) {
                 slot->k_in = static_cast<int>(ti.dims[0]);
                 int r_a = static_cast<int>(ti.dims[1]);
@@ -991,6 +1004,12 @@ public:
                                         c.canonical_target, resolved_alpha);
             slot->alpha = resolved_alpha;
 
+            const uint64_t kMaxIntDim = static_cast<uint64_t>(std::numeric_limits<int>::max());
+            if (ti.dims[0] == 0 || ti.dims[1] == 0 || ti.dims[0] > kMaxIntDim || ti.dims[1] > kMaxIntDim ||
+                (c.is_3d && (ti.dims[2] == 0 || ti.dims[2] > kMaxIntDim))) {
+                err = "invalid GGUF LoRA tensor dimensions for " + ti.name;
+                return false;
+            }
             if (c.is_a) {
                 if (preserve_q8_0 && ti.ttype == 8) {
                     if (!load_tensor_q8(ti, slot->a_q8)) return false;

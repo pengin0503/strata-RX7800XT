@@ -214,7 +214,7 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
         const uint64_t budget = io_budget_now();
         // PR #11 Wave 3 (opt-in, default OFF): STRATA_IO_PF_SORT_CONF=1 sorts candidates by
         // descending router confidence so highest-value experts always win the NVMe I/O budget first.
-        static const bool sort_conf = []() { const char* v = std::getenv("STRATA_IO_PF_SORT_CONF"); return v && v[0] == '1'; }();
+        const bool sort_conf = []() { const char* v = std::getenv("STRATA_IO_PF_SORT_CONF"); return v && v[0] == '1'; }();
         int ord[64];
         const bool use_ord = sort_conf && conf != nullptr && n > 1 && n <= 64;
         if (use_ord) {

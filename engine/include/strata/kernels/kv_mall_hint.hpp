@@ -34,11 +34,19 @@ enum class KvMallPolicy : uint8_t {
     ColdStreamNT = 2   ///< Toggle ON & working set >  52 MiB MALL safe cap: stream via NT load to avoid MALL thrash
 };
 
+/// Overflow-safe addition for combining multi-buffer MALL working-set estimates.
+inline constexpr uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = ~uint64_t{0};
+    return (a > kMax - b) ? kMax : (a + b);
+}
+
 /// Selects the cache-residency policy for a KV/activation working set of `active_bytes`.
+/// Enforces the <= 52 MiB RX 7800 XT (gfx1101) MALL safe cap even if a caller passes a larger value.
 inline KvMallPolicy select_kv_mall_policy(uint64_t active_bytes,
                                           uint64_t mall_cap_bytes = kUniversalKvMallSafeCapBytes) noexcept {
     if (!universal_kv_mall_hint_enabled()) return KvMallPolicy::Default;
-    return (active_bytes <= mall_cap_bytes) ? KvMallPolicy::HotResident : KvMallPolicy::ColdStreamNT;
+    const uint64_t safe_cap = (mall_cap_bytes > kUniversalKvMallSafeCapBytes) ? kUniversalKvMallSafeCapBytes : mall_cap_bytes;
+    return (active_bytes <= safe_cap) ? KvMallPolicy::HotResident : KvMallPolicy::ColdStreamNT;
 }
 
 /// Dispatchers with only cached vs NT loads need not distinguish Default
@@ -135,7 +143,8 @@ __device__ __forceinline__ uint2 kv_load_u2(const uint2* ptr) {
         // Load as 64-bit integer for Clang __builtin_nontemporal_load compatibility (struct types are rejected).
         const uint64_t bits = detail::kv_load_scalar_nt(reinterpret_cast<const uint64_t*>(ptr));
         uint2 out;
-        memcpy(&out, &bits, sizeof(out));
+        out.x = static_cast<uint32_t>(bits & 0xFFFFFFFFull);
+        out.y = static_cast<uint32_t>(bits >> 32);
         return out;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
         return __ldcs(ptr);
@@ -155,8 +164,10 @@ __device__ __forceinline__ uint4 kv_load_u4(const uint4* ptr) {
         const uint64_t lo = detail::kv_load_scalar_nt(p64 + 0);
         const uint64_t hi = detail::kv_load_scalar_nt(p64 + 1);
         uint4 out;
-        uint64_t raw[2] = {lo, hi};
-        memcpy(&out, raw, sizeof(out));
+        out.x = static_cast<uint32_t>(lo & 0xFFFFFFFFull);
+        out.y = static_cast<uint32_t>(lo >> 32);
+        out.z = static_cast<uint32_t>(hi & 0xFFFFFFFFull);
+        out.w = static_cast<uint32_t>(hi >> 32);
         return out;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
         return __ldcs(ptr);
@@ -176,8 +187,10 @@ __device__ __forceinline__ float4 kv_load_f4(const float4* ptr) {
         const uint64_t lo = detail::kv_load_scalar_nt(p64 + 0);
         const uint64_t hi = detail::kv_load_scalar_nt(p64 + 1);
         float4 out;
-        uint64_t raw[2] = {lo, hi};
-        memcpy(&out, raw, sizeof(out));
+        out.x = __uint_as_float(static_cast<uint32_t>(lo & 0xFFFFFFFFull));
+        out.y = __uint_as_float(static_cast<uint32_t>(lo >> 32));
+        out.z = __uint_as_float(static_cast<uint32_t>(hi & 0xFFFFFFFFull));
+        out.w = __uint_as_float(static_cast<uint32_t>(hi >> 32));
         return out;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
         return __ldcs(ptr);

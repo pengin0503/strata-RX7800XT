@@ -153,6 +153,7 @@ export async function streamPost(
     const message = extractErrorMessage(text, data, parseErr, `Stream failed (${res.status})`);
     throw new ApiError(message, res.status, parseErr ? text : data);
   }
+  const MAX_STREAM_LINE_CHARS = 16 * 1024 * 1024;
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -174,16 +175,21 @@ export async function streamPost(
       }
       if (signal?.aborted) break;
       buffer += decoder.decode(value, { stream: true });
+      let start = 0;
       let idx: number;
-      while ((idx = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, idx).trim();
-        buffer = buffer.slice(idx + 1);
+      while ((idx = buffer.indexOf('\n', start)) >= 0) {
+        const line = buffer.slice(start, idx).trim();
+        start = idx + 1;
         if (!line) continue;
         try {
           onFrame(JSON.parse(line) as Record<string, unknown>);
         } catch {
           /* ignore partial frame */
         }
+      }
+      if (start > 0) buffer = buffer.slice(start);
+      if (buffer.length > MAX_STREAM_LINE_CHARS) {
+        throw new ApiError('Stream frame exceeded maximum size', 413);
       }
     }
     if (!signal?.aborted) {

@@ -186,11 +186,8 @@ void kv_append_fmt(const AttnShape& s, const AttnState& st, AttnScratch& sc, con
 }
 
 inline bool attn_tail_legacy_copy_enabled() {
-    static const bool legacy = [] {
-        const char* e = std::getenv("STRATA_Q4_ATTN_TAIL_LEGACY_COPY");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
-    }();
-    return legacy;
+    const char* e = std::getenv("STRATA_Q4_ATTN_TAIL_LEGACY_COPY");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
 // the indexer append of N raw keys at p0 (steps already uploaded for these positions when !native)
@@ -450,10 +447,8 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             fill_pos_kernel<<<(N * s.nkv + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nkv, s.nkv, pos0);
         }
         norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, N * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
-        static const bool raw_legacy_copy = [] {
-            const char* e = std::getenv("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
-            return e != nullptr && e[0] == '1' && e[1] == '\0';
-        }();
+        const char* raw_legacy_env = std::getenv("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
+        const bool raw_legacy_copy = raw_legacy_env != nullptr && raw_legacy_env[0] == '1' && raw_legacy_env[1] == '\0';
         const bool direct_raw = (vb != nullptr) && !raw_legacy_copy;
         float* const raw_dst = direct_raw ? vb->raw : sc.raw;
         split_idx_kernel<<<(unsigned) (((size_t) N * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, raw_dst, N, qw, s.ixd);
@@ -668,10 +663,8 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
     try {
         K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, n * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_q, stream);
         K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
-        static const bool raw_legacy_copy = [] {
-            const char* e = std::getenv("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
-            return e != nullptr && e[0] == '1' && e[1] == '\0';
-        }();
+        const char* raw_legacy_env = std::getenv("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
+        const bool raw_legacy_copy = raw_legacy_env != nullptr && raw_legacy_env[0] == '1' && raw_legacy_env[1] == '\0';
         const bool direct_raw = !raw_legacy_copy;
         float* const raw_dst = direct_raw ? vb.raw : sc.raw;
         split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, raw_dst, n, qw, s.ixd);

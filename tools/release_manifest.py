@@ -195,6 +195,8 @@ def check(manifest):
         text = read(page)
         matches = list(re.finditer(regex, text, re.M))
         if not matches:
+            if page == "AGENTS.md" and "No GitHub Releases or tags" in text:
+                continue
             problems.append("%s: the version-line rule /%s/ matches nothing (line reworded? update LINES in tools/release_manifest.py)" % (page, regex[:50]))
         for m in matches:
             line = text.count("\n", 0, m.start()) + 1

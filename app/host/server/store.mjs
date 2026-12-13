@@ -166,9 +166,15 @@ export function save() {
   }
 }
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function update(patch) {
   if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
-    state = { ...state, ...patch };
+    const clean = {};
+    for (const key of Object.keys(patch)) {
+      if (!UNSAFE_KEYS.has(key)) clean[key] = patch[key];
+    }
+    state = { ...state, ...clean };
     save();
   }
   return state;

@@ -9,6 +9,10 @@
 #include <deque>
 #include <limits>
 #include <mutex>
+#ifdef __linux__
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "check failed at %d: %s\n", __LINE__, #c); std::abort(); } } while (0)
 namespace {
@@ -25,6 +29,8 @@ std::deque<Transfer> dma;
 int legacy_wait = -1, legacy_sync = 0;
 int current = 0, submitted = 0, completed = 0, waits = 0, drains = 0, allocations = 0;
 int fail_copy = -1;
+bool fail_publish = false, shutdown_runtime = false;
+int reverse_waits = 0;
 bool fail_record = false, fail_sync = false, fail_wait = false, fail_tail = false;
 size_t pinned = 0;
 struct OnDevice {
@@ -33,7 +39,7 @@ struct OnDevice {
     ~OnDevice() { current = prev; }
 };
 const char* cudaGetErrorString(int) { return "injected"; }
-int cudaGetDevice(int* d) { *d = current; return 0; }
+int cudaGetDevice(int* d) { *d = current; return shutdown_runtime ? 1 : 0; }
 int cudaStreamCreateWithFlags(Stream** s, int) { *s = new Stream{current}; return 0; }
 int cudaStreamDestroy(Stream* s) { CHECK(s->owner == current && dma.empty()); delete s; return 0; }
 int cudaEventCreateWithFlags(Event** e, int) { *e = new Event; return 0; }
@@ -99,10 +105,21 @@ int cudaStreamSynchronize(Stream* s) {
 }
 int cudaStreamWaitEvent(Stream* s, Event* e, int) {
     CHECK(e->seq >= 0 && (!s || s->owner == current));
-    if (fail_wait) return 1;
+    if (fail_wait || (!s && fail_publish)) return 1;
+    if (s) ++reverse_waits;
     if (!s) legacy_wait = e->seq;
     return 0;
 }
+#define STRATA_USE_HIP 1
+constexpr int hipErrorInvalidValue = 1, hipSuccess = 0, hipMemoryTypeHost = 1;
+struct hipPointerAttribute_t { int type; };
+alignas(64) uint8_t pinned_src[128];
+int hipPointerGetAttributes(hipPointerAttribute_t* a, const void* p) {
+    if (p != pinned_src && p != pinned_src + 64) return hipErrorInvalidValue;
+    a->type = hipMemoryTypeHost;
+    return hipSuccess;
+}
+int hipGetLastError() { return 0; }
 #include "../src/core/universal_h2d.inl"
 
 void exercise() {
@@ -168,9 +185,67 @@ void exercise() {
     CHECK(submit(src.size()) && ring.sync_and_handoff(err) && allocations == 3);
     current = 1;  // pool destruction must restore the caller's device
 }
+void pinned_cases() {
+    UniversalDoubleBufH2D ring;
+    bool handled = false;
+    std::string err;
+    uint8_t dst[256]{}, pageable[64]{};
+    const BlobPart parts[] = {{pinned_src, 64, 0}, {pinned_src + 64, 64, 64}};
+    auto send = [&] { return ring.try_submit(dst, parts, 2, 128, 256, handled, err, true); };
+    const int before = allocations;
+    std::memset(pinned_src, 41, sizeof pinned_src);
+    CHECK(send() && handled && allocations == before && legacy_wait == submitted && dma.size() == 3);
+    // A legacy event recorded by note_async_read now covers both parts
+    // and tail. Recycling after that event may not change the destination.
+    complete(legacy_wait);
+    std::memset(pinned_src, 42, sizeof pinned_src);
+    CHECK(dst[0] == 41 && dst[127] == 41 && dst[128] == 0);
+    const BlobPart mixed[] = {{pageable, 64, 0}, {pinned_src, 64, 64}};
+    const int starts = reverse_waits;
+    CHECK(ring.try_submit(dst, mixed, 2, 128, 256, handled, err, true) && handled);
+    CHECK(reverse_waits == starts + 1 && allocations == before + 1);
+    CHECK(send() && legacy_wait == submitted);
+    const int owner = current;
+    current = 1 - owner;
+    CHECK(ring.try_submit(dst, parts, 2, 128, 256, handled, err, false) && !handled);
+    CHECK(dma.empty() && current != owner && dst[0] == 42);
+    current = owner;
+    fail_record = true;
+    CHECK(!send() && dma.empty());
+    fail_record = false;
+    fail_publish = true;
+    CHECK(!send() && dma.empty());
+    fail_publish = false;
+    fail_copy = submitted + 1;
+    CHECK(!send() && dma.empty());
+    fail_copy = -1;
+    fail_tail = true;
+    CHECK(!send() && dma.empty());
+    fail_tail = false;
+#ifdef __linux__
+    for (int failure = 0; failure < 4; ++failure) {
+        const auto child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            fail_sync = true;
+            if (failure == 0) fail_record = true;
+            if (failure == 1) fail_publish = true;
+            if (failure == 2) fail_tail = true;
+            if (failure == 3) fail_copy = submitted + 1;
+            (void) send();
+            std::_Exit(9);  // returning to a caller would expose the borrowed pointer
+        }
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE);
+    }
+#endif
+}
 } // namespace
 int main() {
     exercise();
+    CHECK(current == 1 && !pinned && dma.empty());
+    pinned_cases();
     CHECK(current == 1 && !pinned && dma.empty());
     std::puts("universal H2D: mixed parts, reuse, split devices, failures and 52 MiB cap passed");
 }

@@ -44,11 +44,27 @@ RopeScaling g_rope_scaling;
 
 __device__ __forceinline__ bool dev_aligned_f4(const void* p) { return ((uintptr_t) p & 15u) == 0u; }
 
+__device__ __forceinline__ void copy_tail_f32(const float* xr, float* orow,
+                                              int n_rot, int head_dim, int lane) {
+    if (xr == orow || n_rot >= head_dim) return;
+    const int tail = head_dim - n_rot;
+    if (dev_aligned_f4(xr + n_rot) && dev_aligned_f4(orow + n_rot)) {
+        const float4* xr4 = reinterpret_cast<const float4*>(xr + n_rot);
+        float4* orow4 = reinterpret_cast<float4*>(orow + n_rot);
+        const int tail4 = tail >> 2;
+        for (int d4 = lane; d4 < tail4; d4 += kRopeWarpSize) orow4[d4] = xr4[d4];
+        const int rem_start = n_rot + (tail4 << 2);
+        if (rem_start + lane < head_dim) orow[rem_start + lane] = xr[rem_start + lane];
+    } else {
+        for (int d = n_rot + lane; d < head_dim; d += kRopeWarpSize) orow[d] = xr[d];
+    }
+}
+
 // One Wave32 warp (32 lanes) per row: coalesced 128-byte loads/stores across pairs and tail.
 // Rotation writes strictly inside [0, n_rot) and tail copy writes strictly inside [n_rot, head_dim),
 // so the two ranges are disjoint and race-free even in-place (x == out).
 __global__ void STRATA_ROPE_LAUNCH_BOUNDS(kRopeThreads, 4)
-rope_neox_kernel(const float* __restrict__ x, float* __restrict__ out, long long rows,
+rope_neox_kernel(const float* x, float* out, long long rows,
                  int head_dim, int n_rot, const float* __restrict__ cos_tab,
                  const float* __restrict__ sin_tab, const int* __restrict__ pos,
                  const int32_t* __restrict__ mtab) {
@@ -59,17 +75,7 @@ rope_neox_kernel(const float* __restrict__ x, float* __restrict__ out, long long
     const float* xr = x + r * head_dim;
     float* orow = out + r * head_dim;
 
-    if (xr != orow && n_rot < head_dim) {
-        const int tail = head_dim - n_rot;
-        if ((tail & 3) == 0 && dev_aligned_f4(xr + n_rot) && dev_aligned_f4(orow + n_rot)) {
-            const float4* xr4 = reinterpret_cast<const float4*>(xr + n_rot);
-            float4* orow4 = reinterpret_cast<float4*>(orow + n_rot);
-            const int tail4 = tail >> 2;
-            for (int d4 = lane; d4 < tail4; d4 += kRopeWarpSize) orow4[d4] = xr4[d4];
-        } else {
-            for (int d = n_rot + lane; d < head_dim; d += kRopeWarpSize) orow[d] = xr[d];
-        }
-    }
+    copy_tail_f32(xr, orow, n_rot, head_dim, lane);
 
     const int pr = pos[r] < 0 ? 0 : pos[r];
     if (mtab == nullptr) {

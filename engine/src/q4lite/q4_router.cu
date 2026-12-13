@@ -169,7 +169,7 @@ __global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gat
     m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
+    for (int i = 0; i < 8; ++i) { const float lv = p[i]; p[i] = (i * 32 + lane < E && isfinite(lv) && isfinite(m)) ? expf(lv - m) : 0.0f; ssum += p[i]; }
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
@@ -355,7 +355,7 @@ __global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restri
     m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
+    for (int i = 0; i < 8; ++i) { const float lv = p[i]; p[i] = (i * 32 + lane < E && isfinite(lv) && isfinite(m)) ? expf(lv - m) : 0.0f; ssum += p[i]; }
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
@@ -578,7 +578,7 @@ __global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ g
     m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
+    for (int i = 0; i < 8; ++i) { const float lv = p[i]; p[i] = (i * 32 + lane < E && isfinite(lv) && isfinite(m)) ? expf(lv - m) : 0.0f; ssum += p[i]; }
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }
@@ -723,7 +723,7 @@ __global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __rest
     m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
+    for (int i = 0; i < 8; ++i) { const float lv = p[i]; p[i] = (i * 32 + lane < E && isfinite(lv) && isfinite(m)) ? expf(lv - m) : 0.0f; ssum += p[i]; }
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f; p[i] = isfinite(pv) ? pv : 0.0f; }

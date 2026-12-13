@@ -110,6 +110,18 @@ void test_dynamic_capacity_clamping() {
     put_env("STRATA_HIPBLASLT_ALGO_CACHE_CAP", "64abc");
     CHECK(hipblaslt_algo_cache_capacity() == kHipblasLtAlgoCacheDefaultCap);
 
+    put_env("STRATA_HIPBLASLT_ALGO_CACHE_CAP", "  128  ");
+    CHECK(hipblaslt_algo_cache_capacity() == 128u);
+
+    put_env("STRATA_HIPBLASLT_ALGO_CACHE_CAP", "0");
+    CHECK(hipblaslt_algo_cache_capacity() == kHipblasLtAlgoCacheMinCap);
+
+    put_env("STRATA_HIPBLASLT_ALGO_CACHE_CAP", "99999999999999999999999999999");
+    CHECK(hipblaslt_algo_cache_capacity() == kHipblasLtAlgoCacheMaxCap);
+
+    put_env("STRATA_HIPBLASLT_ALGO_CACHE_CAP", "99999999999999999999999999999abc");
+    CHECK(hipblaslt_algo_cache_capacity() == kHipblasLtAlgoCacheDefaultCap);
+
     unset_env("STRATA_HIPBLASLT_ALGO_CACHE_CAP");
 }
 
@@ -202,10 +214,42 @@ void test_lru_eviction_and_callbacks() {
     CHECK(evicted_algos[1] == 100);
     CHECK(!cache.get_copy(key0).has_value());
 
+    // Replacing an existing key invokes eviction callback on old payload without incrementing evictions
+    const auto key2 = make_hipblaslt_shape_key(128, 1024 + 2 * 64, 2048, HipblasLtDtype::FP16);
+    const auto before_rep = cache.stats();
+    cache.put(key2, MockPlan{202, 128, true}, on_evict);
+    const auto after_rep = cache.stats();
+    CHECK(after_rep.entries == before_rep.entries);
+    CHECK(after_rep.evictions == before_rep.evictions);
+    CHECK(evicted_algos.size() == 3u);
+    CHECK(evicted_algos[2] == 102);
+    const auto rep_copy = cache.get_copy(key2);
+    CHECK(rep_copy.has_value() && rep_copy->algo_id == 202);
+
     // Clear destroys all remaining entries cleanly
     cache.clear(on_evict);
     CHECK(cache.size() == 0u);
-    CHECK(evicted_algos.size() == 17u);
+    CHECK(evicted_algos.size() == 18u);
+
+    // set_capacity shrink evicts LRU victims in order and updates stats
+    HipblasLtAlgoCache<MockPlan> shrink_cache(32u);
+    std::vector<int> shrink_evicted;
+    auto on_shrink_evict = [&](const HipblasLtShapeKey&, MockPlan& p) {
+        shrink_evicted.push_back(p.algo_id);
+    };
+    for (int i = 0; i < 20; ++i) {
+        const auto k = make_hipblaslt_shape_key(64, 512 + i * 64, 1024, HipblasLtDtype::FP16);
+        shrink_cache.put(k, MockPlan{300 + i, 64, true}, on_shrink_evict);
+    }
+    shrink_cache.set_capacity(16u, on_shrink_evict);
+    const auto st = shrink_cache.stats();
+    CHECK(st.capacity == 16u);
+    CHECK(st.entries == 16u);
+    CHECK(st.evictions == 4u);
+    CHECK(shrink_evicted.size() == 4u);
+    CHECK(shrink_evicted[0] == 300 && shrink_evicted[1] == 301 &&
+          shrink_evicted[2] == 302 && shrink_evicted[3] == 303);
+    shrink_cache.clear(on_shrink_evict);
 }
 
 void test_multithreaded_stress() {

@@ -49,7 +49,7 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 #elif defined(__HIP_PLATFORM_AMD__)
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffffffffffffull, x, offset);
+    for (int offset = 16; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffffull, x, offset, 32);
     return x;
 #else
 #pragma unroll
@@ -71,11 +71,22 @@ __device__ __forceinline__ void ple_lds_barrier() {
 }
 inline bool universal_fused_act_enabled() {
     const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    if (e == nullptr || e[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
 }
 template<bool FastAct>
 __device__ __forceinline__ float silu_ple_op(float x) {
     if constexpr (FastAct) {
+        if (isnan(x)) return x;
         if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
         if (x >= 88.0f) return x;
         if (x <= -88.0f) return 0.0f;
@@ -86,18 +97,19 @@ __device__ __forceinline__ float silu_ple_op(float x) {
 }
 __global__ void __launch_bounds__(512, 2) gate_kernel(const float* key, const float* query, float* gate, float scale) {
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
-    // its eight partial lanes and materialized MUL rounding (never a dot FMA).
-    float sums[8] = {};
+    // its eight partial lanes (or more when N > 4096) and materialized MUL rounding (never a dot FMA).
+    constexpr int kLanes = (N > 4096) ? ((N + 511) / 512) : 8;
+    float sums[kLanes] = {};
     const size_t row_off = size_t(blockIdx.x) * N;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < kLanes; ++j) {
         const int d = threadIdx.x + j * 512;
         const float p = d < N ? __fmul_rn(key[row_off + d], query[row_off + d]) : 0.0f;
         sums[j] += p;
     }
     float sum = 0;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) sum += sums[j];
+    for (int j = 0; j < kLanes; ++j) sum += sums[j];
     __shared__ float partials[32];
     sum = warp_sum(sum);
     const int lane = threadIdx.x & 31;
@@ -119,7 +131,7 @@ __global__ void __launch_bounds__(256, 4) broadcast_kernel(const float* __restri
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
 }
 __global__ void __launch_bounds__(256, 4) broadcast_vec4_kernel(const float4* __restrict__ value4, const float* __restrict__ gate, float4* __restrict__ gated4) {
-    constexpr int N4 = N / 4, D4 = D / 4;
+    constexpr int N4 = (N >= 4) ? (N / 4) : 1, D4 = (D >= 4) ? (D / 4) : 1;
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     if (i4 < D4) {
         const float4 v = value4[i4 % N4];
@@ -143,11 +155,11 @@ __global__ void __launch_bounds__(256, 4) conv_residual_kernel(const float* __re
         w_taps[3] = (uint16_t) (w2.y >> 16);
     } else {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) w_taps[k] = weights[c * 4 + k];
+        for (int k = 0; k < 4; ++k) w_taps[k] = weights[size_t(c) * 4 + k];
     }
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const float x = k == 3 ? normalized[c] : history[c * HISTORY + 3 * k];
+        const float x = k == 3 ? normalized[c] : history[size_t(c) * HISTORY + 3 * k];
         const float w = __half2float(__ushort_as_half(w_taps[k]));
         const float term = __fmul_rn(x, w);
         sum = k == 0 ? term : __fadd_rn(sum, term);
@@ -159,8 +171,8 @@ __global__ void __launch_bounds__(256, 4) conv_residual_kernel(const float* __re
 }
 // ---- the batch: T tokens, the same arithmetic per element as the kernels above
 // weighted_rms_norm (native_gr_norm.cu) with the gamma row repeating every H rows (one token's H groups)
-__global__ void __launch_bounds__(1024, 1) rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
-                               float* __restrict__ output) {
+__global__ void __launch_bounds__(1024, 1) rms_rep_kernel(const float* input, const float* __restrict__ gamma,
+                               float* output) {
     constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
     constexpr int kRegs = (N + BlockSize - 1) / BlockSize;
     const int tid = threadIdx.x;
@@ -196,8 +208,8 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_kernel(const float* __restric
 // rms_rep_kernel with the column count as a RUN-TIME divisor, as weighted_rms_norm<1024> (native_gr_rms_norm_weighted,
 // the per-token path) divides: under --use_fast_math a division by the constant N may become a multiplication by its
 // rounded reciprocal, which is not bitwise the run-time division.
-__global__ void __launch_bounds__(1024, 1) rms_rep_rt_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
-                                  float* __restrict__ output, int n_cols, float epsilon) {
+__global__ void __launch_bounds__(1024, 1) rms_rep_rt_kernel(const float* input, const float* __restrict__ gamma,
+                                  float* output, int n_cols, float epsilon) {
     constexpr int BlockSize = 1024;
     constexpr int kRegCap = 4;
     const int tid = threadIdx.x;
@@ -211,6 +223,7 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_rt_kernel(const float* __rest
     if (cached) {
 #pragma unroll
         for (int r = 0; r < kRegCap; ++r) {
+            if (r * BlockSize >= n_cols) break;
             const int col = tid + r * BlockSize;
             const float value = (col < n_cols) ? input[col] : 0.0f;
             vals[r] = value;
@@ -235,6 +248,7 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_rt_kernel(const float* __rest
     if (cached) {
 #pragma unroll
         for (int r = 0; r < kRegCap; ++r) {
+            if (r * BlockSize >= n_cols) break;
             const int col = tid + r * BlockSize;
             if (col < n_cols) output[col] = scale * vals[r] * __ldg(gamma + col);
         }
@@ -249,7 +263,7 @@ __global__ void __launch_bounds__(256, 4) broadcast_batch_kernel(const float* __
     gated[i] = __fmul_rn(value[t * N + d % N], gate[t * H + d / N]);
 }
 __global__ void __launch_bounds__(256, 4) broadcast_batch_vec4_kernel(const float4* __restrict__ value4, const float* __restrict__ gate, float4* __restrict__ gated4, int T) {
-    constexpr int N4 = N / 4, D4 = D / 4;
+    constexpr int N4 = (N >= 4) ? (N / 4) : 1, D4 = (D >= 4) ? (D / 4) : 1;
     const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i4 >= size_t(T) * D4) return;
     const size_t t = i4 / D4, d4 = i4 % D4;

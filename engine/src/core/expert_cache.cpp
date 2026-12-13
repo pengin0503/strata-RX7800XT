@@ -22,7 +22,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <mutex>
 #include "strata/core/on_device.hpp"
 #include <cctype>
 #include <cmath>
@@ -30,6 +29,7 @@
 #include <filesystem>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <utility>
 #include <cstring>
 
@@ -207,14 +207,17 @@ size_t device_free_bytes() {
             while (std::fgets(line, sizeof line, m))
                 if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
             std::fclose(m);
-            // STRATA_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (said once)
-            static const long gib = [] {
+            // STRATA_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (evaluated dynamically)
+            const long gib = [] {
                 const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB");
                 if (h == nullptr) return 6L;
                 char* end = nullptr;
                 const long v = std::strtol(h, &end, 10);
                 if (end != h && *end == '\0' && v >= 0 && v <= 1024) return v;
-                std::fprintf(stderr, "strata: STRATA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "strata: STRATA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
+                }
                 return 6L;
             }();
             const unsigned long long head = (unsigned long long) gib << 30;
@@ -224,10 +227,8 @@ size_t device_free_bytes() {
     }
 #endif
 #if defined(STRATA_EC_NVML_FREE)
-    static const bool device_wide = [] {
-        const char* v = std::getenv("STRATA_VRAM_FREE");
-        return v != nullptr && std::strcmp(v, "device") == 0;
-    }();
+    const char* vram_free_env = std::getenv("STRATA_VRAM_FREE");
+    const bool device_wide = (vram_free_env != nullptr && std::strcmp(vram_free_env, "device") == 0);
     if (device_wide) {
         size_t nvml_b = 0;
         const bool got = nvml_device_free(nvml_b);
@@ -540,7 +541,22 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     return true;
 }
 
+namespace {
+bool drain_universal_h2d_if_active(std::string& err);
+}  // namespace
+
 void ExpertCache::close() {
+    {
+        std::string drain_err;
+        // The first failed handoff already attempts a copy-stream drain.
+        // Retry before unmapping an arena. If even that fence fails, close()
+        // has no error return; stop without destructors rather than free a
+        // possible DMA target or proceed to reuse it in open().
+        if (!drain_universal_h2d_if_active(drain_err) && !drain_universal_h2d_if_active(drain_err)) {
+            std::fprintf(stderr, "ExpertCache::close: unsafe to unmap pending DMA: %s\n", drain_err.c_str());
+            std::_Exit(EXIT_FAILURE);
+        }
+    }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     const uint64_t freed_b = (segs_.empty() && !vmm_ && base_ != nullptr) ? (uint64_t) full_bytes() : 0ULL;
 #endif
@@ -725,7 +741,12 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
 
 namespace {
 
+// Lane 5 / Round-4 hardened: Quantization-agnostic & model-agnostic Zen 5 64-byte aligned double-buffered
 #include "universal_h2d.inl"
+
+bool drain_universal_h2d_if_active(std::string& err) {
+    return universal_h2d_pool().sync_and_handoff(err, nullptr, true);
+}
 
 }  // namespace
 
@@ -743,6 +764,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+    const size_t tail_len = (n < cap) ? std::min<size_t>(512, cap - n) : 0;
     const BlobPart part{host_blob, n, 0};
     bool staged = false;
     if (!universal_h2d_pool().try_submit(dst, &part, 1, n, cap, staged, err)) return false;
@@ -751,8 +773,8 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         return true;
     }
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
-    if (e == cudaSuccess && n < cap) {
-        e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) 0);
+    if (e == cudaSuccess && tail_len > 0) {
+        e = cudaMemsetAsync(dst + n, 0, tail_len, (cudaStream_t) 0);
     }
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
@@ -788,6 +810,7 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
     }
+    const size_t tail_len = (max_end < (uint64_t) cap) ? std::min<size_t>(512, cap - (size_t) max_end) : 0;
     bool staged = false;
     if (!universal_h2d_pool().try_submit(dst, parts, n, (size_t) max_end, cap, staged, err)) return false;
     if (!staged) {
@@ -800,9 +823,8 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
                 return false;
             }
         }
-        if (max_end < (uint64_t) cap) {
-            const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end),
-                                                  (cudaStream_t) 0);
+        if (tail_len > 0) {
+            const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, tail_len, (cudaStream_t) 0);
             if (e != cudaSuccess) {
                 err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
                 return false;
@@ -845,6 +867,7 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
+    if (!drain_universal_h2d_if_active(err)) return false;
     std::vector<uint8_t> got((size_t) nb);
     const cudaError_t e = cudaMemcpy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {

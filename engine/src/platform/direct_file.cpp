@@ -276,6 +276,7 @@ void DirectFile::close() {
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
+    impl_->in_flight.store(0, std::memory_order_release);
     impl_->size = 0;
     impl_->sector_align = alignment();
     impl_->immediate.clear();
@@ -453,6 +454,11 @@ struct DirectFile::Impl {
     }
 
     void destroy_aio() noexcept {
+        use_aio = false;
+        if (aio_ctx != 0) {
+            sys_io_destroy(aio_ctx);
+            aio_ctx = 0;
+        }
         {
             std::lock_guard<std::mutex> lk(wake_mu);
             if (wake_efd >= 0) {
@@ -461,11 +467,6 @@ struct DirectFile::Impl {
             }
             wake_pending = false;
         }
-        if (aio_ctx != 0) {
-            sys_io_destroy(aio_ctx);
-            aio_ctx = 0;
-        }
-        use_aio = false;
     }
 #endif
 

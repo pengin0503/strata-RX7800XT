@@ -166,10 +166,19 @@ def connect(address: str, *, timeout: float = 5.0) -> socket.socket:
     sock.settimeout(timeout)
     try:
         if WINDOWS:
-            proto, host, port = address.split(":", 2)
+            parts = address.split(":", 2)
+            if len(parts) != 3:
+                raise TransportError(f"malformed owner address: {address!r}")
+            proto, host, port_s = parts
             if proto != "tcp" or host != "127.0.0.1":
                 raise TransportError(f"refusing non-loopback owner address: {address!r}")
-            sock.connect((host, int(port)))
+            try:
+                port_num = int(port_s)
+            except ValueError:
+                raise TransportError(f"invalid owner port in address: {address!r}") from None
+            if not (1 <= port_num <= 65535):
+                raise TransportError(f"out-of-range owner port in address: {address!r}")
+            sock.connect((host, port_num))
         else:
             sock.connect(address)
     except BaseException:

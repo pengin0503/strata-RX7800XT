@@ -19,7 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -149,17 +149,22 @@ inline std::size_t hipblaslt_algo_cache_capacity() noexcept {
     const std::string_view sv =
         detail_hipblaslt_algo_cache::trim_ascii(std::getenv("STRATA_HIPBLASLT_ALGO_CACHE_CAP"));
     if (sv.empty() || sv.front() == '-') return kHipblasLtAlgoCacheDefaultCap;
-    errno = 0;
-    char* endp = nullptr;
-    const unsigned long long parsed = std::strtoull(sv.data(), &endp, 10);
-    if (endp == sv.data() || errno == ERANGE) return kHipblasLtAlgoCacheDefaultCap;
-    const std::size_t consumed = static_cast<std::size_t>(endp - sv.data());
-    if (consumed != sv.size()) return kHipblasLtAlgoCacheDefaultCap;
-    const std::size_t clamped = std::clamp<std::size_t>(
+    std::uint64_t parsed = 0;
+    const char* const begin = sv.data();
+    const char* const end = begin + sv.size();
+    const auto res = std::from_chars(begin, end, parsed, 10);
+    if (res.ec == std::errc::result_out_of_range) {
+        if (res.ptr != end) return kHipblasLtAlgoCacheDefaultCap;
+        return kHipblasLtAlgoCacheMaxCap;
+    }
+    if (res.ec != std::errc{} || res.ptr != end) return kHipblasLtAlgoCacheDefaultCap;
+    if (parsed > static_cast<std::uint64_t>(kHipblasLtAlgoCacheMaxCap)) {
+        return kHipblasLtAlgoCacheMaxCap;
+    }
+    return std::clamp<std::size_t>(
         static_cast<std::size_t>(parsed),
         kHipblasLtAlgoCacheMinCap,
         kHipblasLtAlgoCacheMaxCap);
-    return clamped;
 }
 
 /// Quantization-agnostic, model-agnostic M-dimension bucketing for GEMM prefill / batch shapes.
@@ -273,7 +278,12 @@ public:
                 index_.erase(it);
             }
             lru_.emplace_front(key, std::move(value));
-            index_.emplace(key, lru_.begin());
+            try {
+                index_.emplace(key, lru_.begin());
+            } catch (...) {
+                lru_.pop_front();
+                throw;
+            }
             evict_overflow_locked(evicted);
         }
         for (auto& e : evicted) {

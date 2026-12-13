@@ -35,7 +35,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "elementwise.cu requires Wave32 (gf
 #define STRATA_EW_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
 #define STRATA_EW_DPP_WAVE32 1
 #else
 #define STRATA_EW_DPP_WAVE32 0
@@ -117,7 +117,17 @@ inline void finish_launch(const char* what, void* stream) {
 
 inline bool universal_fused_act_enabled() {
     const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    if (e == nullptr || e[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
 }
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
@@ -136,6 +146,7 @@ embedding_gather_kernel(const uint8_t* __restrict__ codes, const float* __restri
 
 /// `ggml_compute_softplus_f32`: `log1p(exp(x))`, with large-x branch to avoid f32 overflow.
 __device__ __forceinline__ float softplus_dev(float x) {
+    if (isnan(x)) return x;
     if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
     return x > 20.0f ? x : log1pf(expf(x));
 }
@@ -147,6 +158,21 @@ gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
     if (i >= n) return;
     const int64_t h = (n == h_v) ? i : (i % h_v);
     gate[i] = softplus_dev(alpha[i] + __ldg(dt + h)) * __ldg(ssm_a + h);
+}
+
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+gdn_gate_f4_kernel(const float4* __restrict__ alpha, const float4* __restrict__ dt,
+                   const float4* __restrict__ ssm_a, float4* __restrict__ gate, int64_t n4, int64_t hv4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const int64_t h = (n4 == hv4) ? i : (i % hv4);
+    const float4 a = alpha[i];
+    const float4 d = __ldg(dt + h);
+    const float4 s = __ldg(ssm_a + h);
+    gate[i] = make_float4(softplus_dev(a.x + d.x) * s.x,
+                          softplus_dev(a.y + d.y) * s.y,
+                          softplus_dev(a.z + d.z) * s.z,
+                          softplus_dev(a.w + d.w) * s.w);
 }
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
@@ -240,6 +266,7 @@ silu_f4_kernel(float4* __restrict__ x, int64_t n4) {
 /// Finite-safe FP32 fast SiLU (opt-in via STRATA_UNIVERSAL_FUSED_ACT=1): avoids 1/32-rate FP64 exp on
 /// gfx1101 and sm_86 while clamping |v| >= 88 to prevent expf overflow/NaN.
 __device__ __forceinline__ float silu_fast_safe(float v) {
+    if (isnan(v)) return v;
     if (!isfinite(v)) return v > 0.0f ? v : 0.0f;
     if (v >= 88.0f) return v;
     if (v <= -88.0f) return 0.0f;
@@ -277,6 +304,7 @@ rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int
     if (cached) {
 #pragma unroll
         for (int k = 0; k < kRegCap; ++k) {
+            if ((int64_t) k * kWarpSize >= cols) break;
             const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
             const float v = (c < cols) ? r[c] : 0.0f;
             reg[k] = v;
@@ -303,6 +331,7 @@ rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int
     if (cached) {
 #pragma unroll
         for (int k = 0; k < kRegCap; ++k) {
+            if ((int64_t) k * kWarpSize >= cols) break;
             const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
             if (c < cols) r[c] = (w ? reg[k] * __ldg(w + c) : reg[k]) * inv;
         }
@@ -312,7 +341,8 @@ rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int
 }
 
 /// Opt-in 128-bit float4 vectorized RMSNorm for wide rows (cols > 256, 16-byte aligned) under
-/// STRATA_UNIVERSAL_FUSED_ACT=1: 4x fewer global load/store instructions on gfx1101 and sm_86.
+/// STRATA_UNIVERSAL_FUSED_ACT=1: 4x fewer global load/store instructions on gfx1101 and sm_86,
+/// plus 4-float4/lane register cache for cols <= 512 to halve global reads.
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
 rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w, int64_t rows,
                             int64_t cols4, float eps) {
@@ -320,10 +350,24 @@ rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w
     const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     if (row >= rows) return;
     float4* r = x + row * cols4;
+    constexpr int kRegF4 = 4;  // 4 * 32 * 4 = 512 floats/row
+    float4 reg[kRegF4];
     float acc = 0.0f;
-    for (int64_t c = lane; c < cols4; c += kWarpSize) {
-        const float4 v = r[c];
-        acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    const bool cached = (cols4 <= (int64_t) (kRegF4 * kWarpSize));
+    if (cached) {
+#pragma unroll
+        for (int k = 0; k < kRegF4; ++k) {
+            if ((int64_t) k * kWarpSize >= cols4) break;
+            const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
+            const float4 v = (c < cols4) ? r[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            reg[k] = v;
+            acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (int64_t c = lane; c < cols4; c += kWarpSize) {
+            const float4 v = r[c];
+            acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
     }
     acc = wave32_sum(acc);
     const float cols_f = (float) (cols4 << 2);
@@ -338,7 +382,30 @@ rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w
     }
     inv = __shfl_sync(kWarpFullMask, inv, 0);
 #endif
-    if (w != nullptr) {
+    if (cached) {
+        if (w != nullptr) {
+#pragma unroll
+            for (int k = 0; k < kRegF4; ++k) {
+                if ((int64_t) k * kWarpSize >= cols4) break;
+                const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
+                if (c < cols4) {
+                    const float4 v = reg[k];
+                    const float4 wc = __ldg(w + c);
+                    r[c] = make_float4((v.x * wc.x) * inv, (v.y * wc.y) * inv, (v.z * wc.z) * inv, (v.w * wc.w) * inv);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < kRegF4; ++k) {
+                if ((int64_t) k * kWarpSize >= cols4) break;
+                const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
+                if (c < cols4) {
+                    const float4 v = reg[k];
+                    r[c] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+                }
+            }
+        }
+    } else if (w != nullptr) {
         for (int64_t c = lane; c < cols4; c += kWarpSize) {
             const float4 v = r[c];
             const float4 wc = __ldg(w + c);
@@ -365,7 +432,7 @@ scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* 
 void embedding_gather(const uint8_t* codes, const float* scales, const float* offsets,
                       int64_t n, int code_bits, int code_bias, int group_elems,
                       float* out, void* stream) {
-    if (n <= 0 || code_bits <= 0 || group_elems <= 0) return;
+    if (n <= 0 || code_bits <= 0 || code_bits > 8 || (8 % code_bits) != 0 || group_elems <= 0) return;
     embedding_gather_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(
         codes, scales, offsets, n, code_bits, code_bias, group_elems, out);
     check_launch("embedding_gather");
@@ -375,7 +442,13 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
               int64_t h_v, void* stream) {
     if (n_tokens <= 0 || h_v <= 0) return;
     const int64_t n = n_tokens * h_v;
-    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, n, h_v);
+    if ((h_v & 3) == 0 && is_aligned_f4(alpha, gate, n) && is_aligned_f4(dt, ssm_a, h_v)) {
+        const int64_t n4 = n >> 2;
+        gdn_gate_f4_kernel<<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>(
+            (const float4*) alpha, (const float4*) dt, (const float4*) ssm_a, (float4*) gate, n4, h_v >> 2);
+    } else {
+        gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, n, h_v);
+    }
     finish_launch("gdn_gate", stream);
 }
 
@@ -492,7 +565,7 @@ copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* sr
         for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
         hit = h;
     }
-    ew_lds_barrier();
+    __syncthreads();
     float4* d = dst + (int64_t) row * row4;
     if (hit) {
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -506,6 +579,7 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     if (n <= 0) return;
     require_aligned_f4("scatter_rows_f32", dst, src, width);
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width >> 2);
+    check_launch("scatter_rows_f32");
 }
 
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
@@ -514,6 +588,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
     require_aligned_f4("copy_rows_from_mapped", dst, src, width);
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count);
+    check_launch("copy_rows_from_mapped");
 }
 
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
@@ -522,6 +597,7 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
     require_aligned_f4("copy_rows_from_mapped_after", dst, src, width);
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count, (const volatile uint32_t*) flag, value);
+    check_launch("copy_rows_from_mapped_after");
 }
 
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
@@ -547,7 +623,7 @@ doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__
     }
     if ((int) threadIdx.x < k) {
         ids_out[threadIdx.x] = ids[threadIdx.x];
-        if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
+        if (w_out != nullptr && w != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
     }
     __threadfence_system();
     __syncthreads();
@@ -595,7 +671,7 @@ doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __rest
     }
     if ((int) threadIdx.x < k) {
         ids_out[threadIdx.x] = ids[threadIdx.x];
-        w_out[threadIdx.x] = w[threadIdx.x];
+        if (w_out != nullptr && w != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
     }
     __threadfence_system();
     __syncthreads();
@@ -609,14 +685,15 @@ doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __rest
 void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k,
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
                             void* stream) {
-    if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
+    if (k < 0 || k > 1024) { std::fprintf(stderr, "doorbell_publish: k out of range\n"); std::exit(1); }
     doorbell_publish_value_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, weights, (int) n, (int) k, x_out, ids_out, weights_out, d_seq, value);
+    check_launch("doorbell_publish_value");
 }
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
-    if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
+    if (k < 0 || k > 1024) { std::fprintf(stderr, "doorbell_publish: k out of range\n"); std::exit(1); }
     doorbell_publish_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, weights, (int) n, (int) k, x_out, ids_out, weights_out, d_seq);
     check_launch("doorbell_publish");
@@ -624,7 +701,7 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
-    if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res: k too large\n"); std::exit(1); }
+    if (k < 0 || k > 1024) { std::fprintf(stderr, "doorbell_publish_res: k out of range\n"); std::exit(1); }
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, d_res, n_expert, (int) n, (int) k, x_out, ids_out, d_seq);
     check_launch("doorbell_publish_res");

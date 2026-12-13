@@ -36,6 +36,7 @@ import signal
 import subprocess
 import threading
 import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -169,11 +170,25 @@ class StdioTransport:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None and not getattr(self, "ended", False)
 
+    MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024
+    MAX_STDERR_LINE_BYTES = 64 * 1024
+
     @staticmethod
-    def _lines(f):
-        """A pipe's lines until it closes (or close() closed it under us)."""
+    def _lines(f, max_line_bytes: int = MAX_STDOUT_LINE_BYTES):
+        """A pipe's lines (bounded per line to prevent OOM) until it closes."""
         try:
-            yield from f
+            while True:
+                raw = f.readline(max_line_bytes + 1)
+                if not raw:
+                    return
+                if len(raw) > max_line_bytes and not raw.endswith(b"\n"):
+                    # Drain oversized line remainder to the next newline or EOF.
+                    while True:
+                        chunk = f.readline(65536)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
+                    continue
+                yield raw
         except (OSError, ValueError):
             return
 
@@ -181,7 +196,7 @@ class StdioTransport:
         p = self.proc
         if p is None or p.stderr is None:
             return
-        for raw in self._lines(p.stderr):
+        for raw in self._lines(p.stderr, self.MAX_STDERR_LINE_BYTES):
             line = raw.decode("utf-8", "replace").rstrip()
             if line:
                 self.stderr.append(line)
@@ -292,6 +307,7 @@ class StdioTransport:
             p.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self._kill_tree(p)
+        lifeline.release(p)
         for f in (p.stdout, p.stderr):
             if f is not None:
                 try:
@@ -336,7 +352,12 @@ class HttpTransport:
         if scheme not in ("http", "https"):
             raise McpError(f"unsupported MCP HTTP URL scheme: {scheme!r}")
         self.name, self.url = name, url
-        self.headers = {str(k): str(v) for k, v in (cfg.get("headers") or {}).items()}
+        self.headers = {}
+        for k, v in (cfg.get("headers") or {}).items():
+            ks, vs = str(k), str(v)
+            if any(c in ks or c in vs for c in ("\r", "\n", "\0")):
+                raise McpError(f"invalid control character in MCP HTTP header {ks!r}")
+            self.headers[ks] = vs
         self.session = None
         self.protocol = None                             # sent as MCP-Protocol-Version once negotiated
         self.next_id = 0
@@ -374,7 +395,9 @@ class HttpTransport:
                                          headers=self._headers(), method="POST")
             with self._http_opener().open(req, timeout=timeout) as r:
                 if r.headers.get("Mcp-Session-Id"):
-                    self.session = r.headers["Mcp-Session-Id"]
+                    sid = str(r.headers["Mcp-Session-Id"])
+                    if not any(c in sid for c in ("\r", "\n", "\0")):
+                        self.session = sid
                 if slot is None:                         # a notification: 202, nothing to read
                     return
                 ctype = r.headers.get("Content-Type", "")
@@ -416,7 +439,7 @@ class HttpTransport:
             if slot is None:
                 raise err from None
             slot.error = err
-        except (OSError, ValueError, McpError) as e:
+        except (OSError, http.client.HTTPException, ValueError, McpError) as e:
             err = e if isinstance(e, McpError) else McpError(f"could not reach {self.url}: {e}")
             if slot is None:
                 raise err from None
@@ -430,7 +453,11 @@ class HttpTransport:
         """Read the event stream until the event that answers `rid` (it may carry notifications first)."""
         data = []
         total_bytes = 0
-        for raw in r:
+        while True:
+            remaining = cls.MAX_RESPONSE_BYTES - total_bytes
+            raw = r.readline(remaining + 1) if hasattr(r, "readline") else next(iter(r), b"")
+            if not raw:
+                break
             total_bytes += len(raw)
             if total_bytes > cls.MAX_RESPONSE_BYTES:
                 raise McpError("the server's event stream exceeded the size limit")
@@ -495,7 +522,7 @@ class HttpTransport:
                 e.close()
             except Exception:  # noqa: BLE001
                 pass
-        except (OSError, ValueError):
+        except (OSError, http.client.HTTPException, ValueError):
             pass
 
 

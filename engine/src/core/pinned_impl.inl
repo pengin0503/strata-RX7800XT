@@ -44,8 +44,7 @@ struct CachedEnvStr {
 }
 
 [[maybe_unused]] const char* env_no_arena_thp() {
-    static const CachedEnvStr v = read_env_str("STRATA_NO_ARENA_THP");
-    return v.c_str();
+    return std::getenv("STRATA_NO_ARENA_THP");
 }
 
 [[maybe_unused]] bool env_arena_thp() {
@@ -54,21 +53,16 @@ struct CachedEnvStr {
 }
 
 [[maybe_unused]] const char* env_arena_pin_gib() {
-    static const CachedEnvStr v = read_env_str("STRATA_ARENA_PIN_GIB");
-    return v.c_str();
+    return std::getenv("STRATA_ARENA_PIN_GIB");
 }
 
 [[maybe_unused]] const char* env_arena_lock() {
-    static const CachedEnvStr v = read_env_str("STRATA_ARENA_LOCK");
-    return v.c_str();
+    return std::getenv("STRATA_ARENA_LOCK");
 }
 
 [[maybe_unused]] bool env_arena_lock_disabled() {
-    static const bool disabled = [] {
-        const char* e = env_arena_lock();
-        return e != nullptr && std::strcmp(e, "0") == 0;
-    }();
-    return disabled;
+    const char* e = env_arena_lock();
+    return e != nullptr && std::strcmp(e, "0") == 0;
 }
 
 // Lock-free atomic per-device cache for cudaGetDeviceProperties (avoids repeated driver/ROCm ioctls).

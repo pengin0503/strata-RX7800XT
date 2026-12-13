@@ -38,6 +38,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     slot_sample_runs_test
     verify_mapped_test
     batch_layout_fast_test
+    guarded_head_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
@@ -82,6 +83,15 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
         WORKING_DIRECTORY "${_strata_hf_repo_root}"
       )
       set_tests_properties(${_strata_hf_test} PROPERTIES LABELS "hardware_free")
+    endif()
+  endforeach()
+
+  set(_head_tests guarded_head_test sampler_penalty_count_test sampler_scratch_cache_test slot_sample_runs_test)
+  add_custom_target(strata_head_host_checks)
+  foreach(_head_test IN LISTS _head_tests)
+    if(TEST ${_head_test})
+      add_dependencies(strata_head_host_checks ${_head_test})
+      set_property(TEST ${_head_test} APPEND PROPERTY LABELS head_host)
     endif()
   endforeach()
 endif()

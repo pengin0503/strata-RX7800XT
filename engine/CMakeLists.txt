@@ -9,6 +9,20 @@
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.70 LANGUAGES CXX)
+# Standalone checks: stop before resolving unrelated model, vendor and engine targets.
+set(STRATA_CHECKS_ONLY "" CACHE STRING "Build only a test tier: HOST or GFX1101 (empty: normal engine)")
+set_property(CACHE STRATA_CHECKS_ONLY PROPERTY STRINGS "" HOST GFX1101)
+if(STRATA_CHECKS_ONLY STREQUAL "HOST")
+  set(STRATA_BUILD_HARDWARE_FREE_TESTS ON)
+  include(cmake/HardwareFreeTests.cmake)
+  return()
+elseif(STRATA_CHECKS_ONLY STREQUAL "GFX1101")
+  include(cmake/HeadChecks.cmake)
+  return()
+elseif(NOT STRATA_CHECKS_ONLY STREQUAL "")
+  message(FATAL_ERROR "STRATA_CHECKS_ONLY must be HOST, GFX1101 or empty")
+endif()
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.

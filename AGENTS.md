@@ -26,7 +26,7 @@
 2. Read `docs/NEXT_ACTION.md` and `docs/RX7800XT_MEASURED_LEDGER.md`.
 3. Run `bash tools/ROCM-ENV-DOCTOR-LINUX.sh`, `bash tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, and `bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh`.
 4. Hunt bottlenecks via `tools/agy_bottleneck_hunter.py` (`/linux-bottleneck-hunt`) and screen ideas via `tools/agy_dead_end_checker.py` — avoid identical retries; reassess when conditions change.
-5. Select experiments from current profiling evidence; the priority pipeline is optional, not mandatory. validate KLD/Needle/zero unintended SSD spill with `tools/agy_kld_regression_guard.py`, and log via `tools/agy_session_logger.py`.
+5. Select experiments from current profiling evidence; the priority pipeline is optional, not mandatory. Validate KLD/Needle/zero unintended SSD spill with `tools/agy_kld_regression_guard.py`, and log via `tools/agy_session_logger.py`.
 
 ## Dual-OS Operating Summary (Strictly Separated)
 
@@ -47,10 +47,10 @@ Never merge or cross-apply numeric caps between OSes. See `.agents/rules/dual-os
 - **Adoption gates**: Experimental branches may enable or replace implementations directly. Adopt only after reproducible target-hardware gains, KLD (`<= 0.006`), Needle `3/3`, stability and no unintended spill. Remove superseded implementations when validated; retain Git rollback.
 - **Protected evidence**: Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.
 
-## Rules, Skills (14) & Helper Tools
+## Rules, Skills (15) & Helper Tools
 
 - **Rules**: `.agents/rules/dual-os-invariants.md` (`always_on`), `.agents/rules/gfx1101-kernels.md` (`glob: engine/**`)
-- **Skills (14)**: `/session-resume`, `/linux-igpu-headless`, `/linux-day1-pipeline`, `/linux-build`, `/linux-bench`, `/linux-profile`, `/linux-bottleneck-hunt`, `/linux-power-cost`, `/linux-longctx`, `/zero-config-autotune`, `/dead-end-audit`, `/log-result`, `/win11-build`, `/win11-bench`
+- **Skills (14)**: `/session-resume`, `/linux-igpu-headless`, `/linux-day1-pipeline`, `/linux-build`, `/linux-bench`, `/linux-profile`, `/linux-bottleneck-hunt`, `/linux-power-cost`, `/linux-longctx`, `/zero-config-autotune`, `/dead-end-audit`, `/log-result`, `/win11-build`, `/win11-bench`, `/rx7800xt-real-hw-autofix`
 - **Build & Env**: `tools/BUILD-STRATA-LINUX-ROCM102.sh`, `tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, `tools/ROCM-ENV-DOCTOR-LINUX.sh`, `tools/DETECT-GFX1101-HEADLESS-LINUX.sh`, `tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh`, `tools/LINUX-QUICKSTART-CLONE-AND-RUN.sh`
 - **Pipelines & Auto-Tuner**: `tools/agy_priority_pipeline_runner.py`, `tools/strata_zero_config_autotuner.py`, `tools/LINUX-DAY1-FULL-SUITE.sh`, `tools/LINUX-LONGCTX-NEEDLE-BENCH.sh`
 - **Wave 4 Ports & Gates**: `tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh`, `tools/BENCH-MULTITURN-20T-LINUX.sh`, `tools/ZERO-SPILL-AUDIT-LINUX.sh`, `tools/TUNE-HIPBLASLT-SAFE-LINUX.sh`, `tools/agy_bottleneck_hunter.py`, `tools/rocm_power_thermal_cost.py`, `tools/linux_vs_win11_ab_reporter.py`, `tools/agy_kld_regression_guard.py`, `tools/agy_dead_end_checker.py`, `tools/agy_pr24_readiness_report.py`, `tools/agy_context_pack.py`, `tools/agy_session_logger.py`

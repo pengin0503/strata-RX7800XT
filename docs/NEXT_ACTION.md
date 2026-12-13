@@ -86,6 +86,7 @@ sudo bash tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh --apply
 
 # 2. Build the Swift native GGUF executable from source
 cmake -S engine -B build-swift-gfx1101 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_GEOMETRY=q4_lite \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1101 -DGPU_TARGETS=gfx1101 \
   -DCMAKE_PREFIX_PATH=/opt/rocm/core-10.2 -DSTRATA_ENABLE_KV_FP8=OFF \
   -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.2/lib/llvm/bin/clang++

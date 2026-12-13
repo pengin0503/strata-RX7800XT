@@ -17,12 +17,15 @@ The PLE is the existing separate `Qwen4-35B-A3B-PLE-Q8_0.gguf`. The MTP is the
 Q4_0/Q4_0 **directory**. Use the actual 95,324-ID JA+Code draft subset for the main test;
 check `draft_tokens` in the plan. If testing a different subset, label it separately.
 Use a compatible 40-layer/256-expert profile. No path is inferred from an older suite.
+Build the native `strata` executable with `-DSTRATA_GEOMETRY=q4_lite` as shown in
+[the runbook](NEXT_ACTION.md#pre-flight-verification-commands-linux-strata);
+the engine's default build geometry is not the Swift configuration.
 
 From the repository root, replace the sample paths with your own (Bash, Python 3.10+):
 
 ```bash
 swift=/data/Swift-Heretic
-common=(--binary "$PWD/build/strata"
+common=(--binary "$PWD/build-swift-gfx1101/strata"
   --native "$swift/trunk40.gguf" --pack "$swift/pack-trunk40"
   --ple /data/Qwen4-35B-A3B-PLE-Q8_0.gguf
   --mtp "$swift/mtp-rt-q4" --vocab "$swift/draft_vocab_ja_code_95k.bin"
@@ -96,7 +99,7 @@ input; never point the save option at an existing profile. From a clean shell:
 capture=$(mktemp -d) || exit 1
 unset GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION STRATA_DRIVE_TEMP
 STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_NATIVE_ROUTER_256=1 \
-  "$PWD/build/strata" --serve --pack "$swift/pack-trunk40" --native "$swift/trunk40.gguf" \
+  "$PWD/build-swift-gfx1101/strata" --serve --pack "$swift/pack-trunk40" --native "$swift/trunk40.gguf" \
   --ple-gguf /data/Qwen4-35B-A3B-PLE-Q8_0.gguf --ple-io direct --kv int8 \
   --mtp "$swift/mtp-rt-q4" --mtp-draft-vocab "$swift/draft_vocab_ja_code_95k.bin" \
   --spec 3 --prefill 16384 --max-context 32768 --resident-experts \

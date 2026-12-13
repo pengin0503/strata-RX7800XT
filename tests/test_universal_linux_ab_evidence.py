@@ -25,10 +25,10 @@ class UniversalEvidence(unittest.TestCase):
         self.records = pathlib.Path(tmp.name) / "records.jsonl"
 
     def parse(self, text, arm="BaselineOff", rc="0", peak="14200", spill="PASS",
-              before="0 0 0", after="0 0 0", vm="0", pss="0", check_pss="0"):
+              before="0 0 0", after="0 0 0", vm="0", pss="0", check_pss="0", rss="null"):
         path = self.records.with_suffix(".log")
         path.write_text(text, encoding="utf-8")
-        status = run_block("PYPARSE", self.records, arm, "baseline", rc, "2", peak, spill, "0", path, before, after, vm, pss, check_pss)
+        status = run_block("PYPARSE", self.records, arm, "baseline", rc, "2", peak, spill, "0", path, before, after, vm, pss, check_pss, rss)
         rec = json.loads(self.records.read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(status, rec["screen_status"])
         return rec
@@ -48,6 +48,16 @@ class UniversalEvidence(unittest.TestCase):
         row = self.parse(log, vm="null")
         self.assertIsNone(row["peak_vmswap_kib"])
         self.assertEqual(row["screen_status"], "UNMEASURED")
+
+    def test_rss_is_diagnostic(self):
+        log = TIMING + "TTFT: 165.3 ms"
+        for val, expected in [("17800001", 17800001), ("null", None), ("bad", None)]:
+            row = self.parse(log, rss=val)
+            self.assertEqual(row["peak_process_rss_kib"], expected)
+            self.assertEqual(row["screen_status"], "SCREENED")
+        report = run_block("PYREPORT", self.records, "model", "binary", "stamp", "1", "single")
+        self.assertIn("RSS KiB", report)
+        self.assertIn("17800001", report)
 
     def test_proc_readers(self):
         root = self.records.parent
@@ -73,11 +83,13 @@ class UniversalEvidence(unittest.TestCase):
             (folder / "exe").write_text("fixture")
             (folder / "status").write_text(f"PPid: 11\nVmSwap: {int(pid == 12)} kB\n")
             (folder / "smaps_rollup").write_text(f"SwapPss: {3 if pid == 12 else 0} kB\n")
-        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/12/exe"'), "1 3")
-        self.assertEqual(run('read_workload_swap 11 "$1" 0 "$1/12/exe"'), "1 null")
+        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/12/exe"'), "1 3 null")
+        (root / "12" / "status").write_text("PPid: 11\nVmSwap: 1 kB\nVmHWM: 28303 kB\nVmRSS: 20100 kB\n")
+        self.assertEqual(run('read_workload_swap 11 "$1" 0 "$1/12/exe"'), "1 null 28303")
+        (root / "12" / "status").write_text("PPid: 11\nVmSwap: 1 kB\nVmRSS: 28303 kB\n")
         (root / "12" / "smaps_rollup").write_text("")
-        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/12/exe"'), "1 null")
-        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/11/exe"'), "null null")
+        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/12/exe"'), "1 null 28303")
+        self.assertEqual(run('read_workload_swap 11 "$1" 1 "$1/11/exe"'), "null null null")
 
     def test_prefill_is_not_ttft(self):
         row = self.parse(TIMING)

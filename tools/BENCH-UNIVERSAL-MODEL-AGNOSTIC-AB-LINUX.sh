@@ -493,7 +493,7 @@ check_static_zero_ssd_env() {
 read_workload_swap() {
   # $1 is timeout, NOT the engine. Require one direct workload (an
   # adapter must exec the binary). Ignore ambiguous startup/wrapper PIDs.
-  local parent=$1 proc=${2:-/proc} check_pss=${3:-0} pid="" other="" child vm=null pss=null
+  local parent=$1 proc=${2:-/proc} check_pss=${3:-0} pid="" other="" child vm=null pss=null rss=null
   local expected="$4" key value unit rest owner=""
   if [[ -r "$proc/$parent/task/$parent/children" ]]; then
     read -r pid other 2>/dev/null < "$proc/$parent/task/$parent/children" || true  # no trailing newline
@@ -501,21 +501,25 @@ read_workload_swap() {
     # Some Linux kernels omit /proc/.../children. Still verify PPid and the executable below.
     pid="$(pgrep -P "$parent" 2>/dev/null || true)"
   fi
-  if [[ ! "$pid" =~ ^[0-9]+$ || -n "$other" ]]; then printf 'null null\n'; return; fi
+  if [[ ! "$pid" =~ ^[0-9]+$ || -n "$other" ]]; then printf 'null null null\n'; return; fi
   child="$proc/$pid"
-  if [[ ! "$child/exe" -ef "$expected" ]]; then printf 'null null\n'; return; fi
+  if [[ ! "$child/exe" -ef "$expected" ]]; then printf 'null null null\n'; return; fi
   while read -r key value unit rest; do
     case "$key" in
       PPid:) owner=$value ;;
+      VmHWM:|VmRSS:)
+        if [[ "$unit" == kB && "$value" =~ ^[0-9]+$ ]] && (( 10#$value > ${rss/null/0} )); then
+          rss=$((10#$value))
+        fi ;;
       VmSwap:) [[ "$unit" == kB && "$value" =~ ^[0-9]+$ ]] && vm=$value ;;
     esac
   done 2>/dev/null < "$child/status" || true
-  if [[ "$owner" != "$parent" || ! "$child/exe" -ef "$expected" ]]; then printf 'null null\n'; return; fi
+  if [[ "$owner" != "$parent" || ! "$child/exe" -ef "$expected" ]]; then printf 'null null null\n'; return; fi
   if [[ "$check_pss" == 1 ]]; then
     pss="$(awk '$1=="SwapPss:" && $2 ~ /^[0-9]+$/ && $3=="kB" {print $2}' "$child/smaps_rollup" 2>/dev/null || true)"
     [[ "$pss" =~ ^[0-9]+$ ]] || pss=null
   fi
-  printf '%s %s\n' "$vm" "$pss"
+  printf '%s %s %s\n' "$vm" "$pss" "$rss"
 }
 
 # --- Build Arm List ---
@@ -889,6 +893,7 @@ for idx in "${!ARM_IDS[@]}"; do
   fi
   peak_vm=null
   peak_pss=null
+  peak_rss=null
   sample_tick=0
   nvme_before="$(read_nvme_write_sectors)"
   t_start="$(date +%s.%N)"
@@ -910,9 +915,10 @@ for idx in "${!ARM_IDS[@]}"; do
     # Read cheap VmSwap on every poll; only walk page tables when requested.
     sample_pss=0
     if [[ "$CHECK_SWAP_PSS" == 1 ]] && (( sample_tick == 1 || sample_tick % 10 == 0 )); then sample_pss=1; fi
-    read -r vm pss <<< "$(read_workload_swap "$ACTIVE_CHILD_PID" /proc "$sample_pss" "${REAL_BIN:-$STRATA_BIN}")"
+    read -r vm pss rss <<< "$(read_workload_swap "$ACTIVE_CHILD_PID" /proc "$sample_pss" "${REAL_BIN:-$STRATA_BIN}")"
     if [[ "$vm" != null && ( "$peak_vm" == null || "$vm" -gt "$peak_vm" ) ]]; then peak_vm=$vm; fi
     if [[ "$pss" != null && ( "$peak_pss" == null || "$pss" -gt "$peak_pss" ) ]]; then peak_pss=$pss; fi
+    if [[ "$rss" != null && ( "$peak_rss" == null || "$rss" -gt "$peak_rss" ) ]]; then peak_rss=$rss; fi
     sample_tick=$((sample_tick + 1))
     sleep "${SAMPLE_INTERVAL_S}"
   done
@@ -943,12 +949,12 @@ for idx in "${!ARM_IDS[@]}"; do
 
   screen_status="$(python3 - "${RESULTS_JSONL}" "${arm_id}" "${arm_kind}" "${rc}" "${wall_s}" "${peak_vram_mib}" \
     "${zero_ssd_status}" "${nvme_write_kib}" "${log_file}" \
-    "$vm_before" "$vm_after" "$peak_vm" "$peak_pss" "$CHECK_SWAP_PSS" <<'PYPARSE'
+    "$vm_before" "$vm_after" "$peak_vm" "$peak_pss" "$CHECK_SWAP_PSS" "$peak_rss" <<'PYPARSE'
 import json, math, re, sys
 from pathlib import Path
 
 out_jsonl, arm_id, arm_kind, rc_s, wall_s, pv_s, zssd, nvme_kib_s, log_path = sys.argv[1:10]
-vm_before, vm_after, vm_peak, pss_peak, check_pss = sys.argv[10:15]
+vm_before, vm_after, vm_peak, pss_peak, check_pss, rss_peak = sys.argv[10:16]
 
 def counters(raw):
     parts = raw.split()
@@ -1035,6 +1041,7 @@ rec = {
     "pswpin_delta": d_in,
     "pswpout_delta": d_out,
     "pgmajfault_delta": d_maj,
+    "peak_process_rss_kib": int(rss_peak) if rss_peak.isdigit() else None,
     "peak_vmswap_kib": vm,
     "peak_swappss_kib": pss,
     "swappss_requested": check_pss == "1",
@@ -1118,11 +1125,12 @@ for r in rows:
     )
 
 lines.extend(["", "Host swap deltas cover all processes. Workload KiB are sampled peaks, not continuous monitoring.",
+              "RSS includes shared/file-backed pages; sampled VmHWM with VmRSS fallback may miss the final peak.",
               "Major faults and NVMe writes are diagnostics, not proof of swap or of deliberate PLE placement.", "",
-              "| Arm | pswpin Δ | pswpout Δ | Major faults Δ | VmSwap KiB | SwapPss KiB | NVMe writes KiB |",
-              "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"])
+              "| Arm | pswpin Δ | pswpout Δ | Major faults Δ | VmSwap KiB | SwapPss KiB | RSS KiB | NVMe writes KiB |",
+              "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
 for r in rows:
-    vals = [r[k] for k in ("pswpin_delta", "pswpout_delta", "pgmajfault_delta", "peak_vmswap_kib", "peak_swappss_kib", "nvme_write_kib")]
+    vals = [r[k] for k in ("pswpin_delta", "pswpout_delta", "pgmajfault_delta", "peak_vmswap_kib", "peak_swappss_kib", "peak_process_rss_kib", "nvme_write_kib")]
     lines.append("| " + r["arm"] + " | " + " | ".join("UNMEASURED" if v is None else str(v) for v in vals) + " |")
 
 print("\n".join(lines))

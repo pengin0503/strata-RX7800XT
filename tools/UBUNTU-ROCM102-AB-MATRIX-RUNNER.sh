@@ -16,7 +16,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
-BIN="${STRATA_MIX_BIN:-${REPO_ROOT}/build-rocm102-gfx1101/bin/strata-mix}"
+BIN="${STRATA_MIX_BIN:-${REPO_ROOT}/build-rocm102-gfx1101/strata-mix}"
 MODEL="${STRATA_MODEL_PATH:-}"
 OVERLAY_LIB="${STRATA_ROCM_OVERLAY_LIB:-${HOME}/strata-rocm-overlay/lib}"
 OUT_DIR="${REPO_ROOT}/artifacts/ubuntu_rocm102_ab"
@@ -53,15 +53,22 @@ Options:
 EOF
 }
 
+require_arg() {
+  if [[ $# -lt 2 || -z "$2" ]]; then
+    printf '[ERROR] Option %s requires a value\n' "$1" >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --bin) BIN="$2"; shift 2 ;;
+    --bin) require_arg "$1" "${2:-}"; BIN="$2"; shift 2 ;;
     --bin=*) BIN="${1#*=}"; shift ;;
-    --model) MODEL="$2"; shift 2 ;;
+    --model) require_arg "$1" "${2:-}"; MODEL="$2"; shift 2 ;;
     --model=*) MODEL="${1#*=}"; shift ;;
-    --cases) SELECTED_CASES="$2"; shift 2 ;;
+    --cases) require_arg "$1" "${2:-}"; SELECTED_CASES="$2"; shift 2 ;;
     --cases=*) SELECTED_CASES="${1#*=}"; shift ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --out-dir) require_arg "$1" "${2:-}"; OUT_DIR="$2"; shift 2 ;;
     --out-dir=*) OUT_DIR="${1#*=}"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --execute) DRY_RUN=0; shift ;;
@@ -80,7 +87,6 @@ ALL_CASES=(
   "rocm_overlay"
   "wave1_conv_tile"
   "wave2_bm64_split"
-  "wave3_moe_vgpr128"
   "wave4_gpu_route_plan"
   "wave5_router_bf16_n"
   "wave7_eager_verify"
@@ -129,8 +135,7 @@ run_case() {
       ;;
     zen5_pcores_ple_ram)
       cmd_prefix=(taskset -c 0-7)
-      extra_args=(--ple-io ram)
-      note="Ryzen 7 9700X 8 physical cores + anonymous RAM THP (CONFIG_READ_ONLY_THP_FOR_FS=n)"
+      note="Ryzen 7 9700X 8 physical cores affinity (taskset -c 0-7)"
       ;;
     rocm_overlay)
       env_prefix=("LD_LIBRARY_PATH=${OVERLAY_LIB}:${LD_LIBRARY_PATH:-}")
@@ -167,7 +172,7 @@ run_case() {
   esac
 
   local model_arg="${MODEL:-/path/to/Qwen4-35B-A3B-mix-s.gguf}"
-  local -a full_cmd=("${cmd_prefix[@]}" "${BIN}" -m "${model_arg}" "${extra_args[@]}")
+  local -a full_cmd=("${cmd_prefix[@]}" "${BIN}" --mix "${model_arg}" "${extra_args[@]}")
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '[DRY-RUN] case=%-20s | note=%s\n' "${name}" "${note}"

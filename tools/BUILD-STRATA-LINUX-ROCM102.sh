@@ -43,11 +43,18 @@ Options:
 EOF
 }
 
+require_arg() {
+  if [[ $# -lt 2 || -z "$2" ]]; then
+    printf '[ERROR] Option %s requires a value\n' "$1" >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --build-dir) BUILD_DIR="$2"; shift 2 ;;
+    --build-dir) require_arg "$1" "${2:-}"; BUILD_DIR="$2"; shift 2 ;;
     --build-dir=*) BUILD_DIR="${1#*=}"; shift ;;
-    --jobs) JOBS="$2"; shift 2 ;;
+    --jobs) require_arg "$1" "${2:-}"; JOBS="$2"; shift 2 ;;
     --jobs=*) JOBS="${1#*=}"; shift ;;
     --clean) CLEAN=1; shift ;;
     --no-ccache) USE_CCACHE=0; shift ;;
@@ -65,12 +72,11 @@ CMAKE_ARGS=(
   -B "${BUILD_DIR}"
   -G Ninja
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
-  -DGGML_HIP=ON
+  -DSTRATA_ENABLE_HIP=ON
+  -DSTRATA_ENABLE_CUDA=OFF
+  -DCMAKE_HIP_ARCHITECTURES=gfx1101
   -DAMDGPU_TARGETS=gfx1101
   -DGPU_TARGETS=gfx1101
-  -DGGML_CUDA=OFF
-  -DGGML_SYCL=OFF
-  -DGGML_METAL=OFF
   -DCMAKE_PREFIX_PATH="${ROCM_PATH}"
 )
 

@@ -213,7 +213,7 @@ apply_base_env() {
   export STRATA_PF_KQ_OCC="1"
   export STRATA_DP4A_K_USE_DSY="1"
   export STRATA_Q8_WAVE="1"
-  export STRATA_ATTN_RDNA3_DPP="1"
+  export STRATA_ATTN_RDNA3_DPP="0"
   export STRATA_AVG_BLOB_SIZING="1"
   export STRATA_KV_GROW_COLD_VICTIM="1"
   export STRATA_SHADOW_SAM="1"

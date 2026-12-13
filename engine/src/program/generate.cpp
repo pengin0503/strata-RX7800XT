@@ -12810,9 +12810,23 @@ int main(int argc, char** argv) {
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
                       : o.batch > strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
         int32_t* d_hist = nullptr;
-        std::vector<int32_t> hist_stage(kHistSlots, -1);
+        std::vector<int32_t> hist_stage;
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-        if (const strata::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+        // Default: reserve before planning like before. Opt-in: defer the same
+        // stable buffers until the first penalised request (never mid-window).
+        // No resizing/freeing while either verifier can retain the pointer.
+        auto ensure_penalty_history = [&]() {
+            if (d_hist != nullptr) return true;
+            try {
+                hist_stage.resize(kHistSlots, -1);
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+            const strata::core::OnDevice on_h(hist_dev);
+            return cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) == cudaSuccess;
+        };
+        const char* lazy_history = std::getenv("STRATA_LAZY_PENALTY_HISTORY");
+        if (!(lazy_history && std::strcmp(lazy_history, "1") == 0) && !ensure_penalty_history()) {
             std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
             return 1;
         }
@@ -21092,6 +21106,10 @@ int main(int argc, char** argv) {
             // The history is rebuilt from the request's prompt ids every time, so a conversation restored from the cache or a
             // saved slot seeds it exactly as a cold read does.
             static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+            if (hist_n > 0 && !ensure_penalty_history()) {
+                std::printf("ERR the penalty-history allocation failed\n");
+                return 1;   // do not drop penalties or fall back to another memory tier
+            }
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
@@ -22617,8 +22635,11 @@ int main(int argc, char** argv) {
                     strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
                                                   hist_n, hist_stage.data());
                     const strata::core::OnDevice on_h(hist_dev);
-                    cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                               cudaMemcpyHostToDevice);
+                    if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        std::printf("ERR the penalty-history upload failed\n");
+                        return 1;
+                    }
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&

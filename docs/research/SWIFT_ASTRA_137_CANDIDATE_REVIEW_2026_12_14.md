@@ -1,6 +1,6 @@
-# Swift / RX 7800 XT：137案の採否レビュー
+# Swift / RX 7800 XT：134案の採否レビュー
 
-対象は [第1集54案](SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)・[第2集44案](SWIFT_ASTRA_OPTIMIZATION_WAVE2_2026_12_14.md)・[第3集39案](SWIFT_ASTRA_EXTERNAL_METHODS_WAVE3_2026_12_14.md)。冒頭の数字は集番号（例：`3-K01`）。コード基準は [`ff9e87f`](https://github.com/pengin0503/strata-RX7800XT/tree/ff9e87f3d18f84a8a41a18ba99042470ff506189)。Linux displayのRX 7800 XT、9700X、RAM 32 GB、native `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / 95,324 ID。実装・実機計測・既定値変更なし。
+対象は [第1集54案](SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)・[第2集44案](SWIFT_ASTRA_OPTIMIZATION_WAVE2_2026_12_14.md)・[第3集36案](SWIFT_ASTRA_EXTERNAL_METHODS_WAVE3_2026_12_14.md)。冒頭の数字は集番号（例：`3-K01`）。コード基準は [`ff9e87f`](https://github.com/pengin0503/strata-RX7800XT/tree/ff9e87f3d18f84a8a41a18ba99042470ff506189)。Linux displayのRX 7800 XT、9700X、RAM 32 GB、native `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / 95,324 ID。実装・実機計測・既定値変更なし。
 
 - **先行検証**: 到達と差分を見込め、最小の反証が具体化している。先に試すが、採用済みではない。
 - **条件待ち**: 特定構成・データ・真の律速・同等性の証明を待つ。現時点では実装しない。
@@ -27,8 +27,8 @@ Q6_K反例の再現入力：先頭256値のQ8_1を `q=127,d=1/128`、残りを0�
 |---|---:|---:|---:|---:|
 | 第1集 | 20 | 28 | 6 | 54 |
 | 第2集 | 16 | 22 | 6 | 44 |
-| 第3集 | 10 | 19 | 10 | 39 |
-| 合計 | 46 | 69 | 22 | 137 |
+| 第3集 | 9 | 17 | 10 | 36 |
+| 合計 | 45 | 67 | 22 | 134 |
 
 ## 着手順（通過したものだけ次へ）
 
@@ -241,14 +241,6 @@ Q6_K反例の再現入力：先頭256値のQ8_1を `q=127,d=1/128`、残りを0�
 | **3-D07** 長文draftで「直近＋重要な遠方」を読む。 | 見送り | 既定mtp_window=32768と32K contextでは恒等IDで、追加できる遠方がそもそもない | 未読ID数0なら終了。別の有限窓で同数置換を試す場合だけ未構築/上書き禁止と長文採択 |
 | **3-D08** 冗長なdraft expert対を一つの物理expertに。 | 見送り | loaderはgeometryとexperts.bin長を厳密照合、実行は論理ID直参照。単なる複製でVRAM減なし | 元重み由来とmappingがあるときだけ1対、同時routing・誤差・実blob減と回収枠 |
 | **3-D09** 候補源の起動前に確定token数を予測。 | 先行検証 | generateの提案前省略はDFlash2のみ、MTPを作ってからpolicyがsuffix採否。choose_hybrid変更のみではゼロ | suffixが勝つ頻度×回避費からKV追付き・PLE先読み損・予測費を引く。正の上限が出てから学習 |
-
-#### 量子化・資産・LoRA
-
-| ID・元の案 | 判定 | 現行経路での根拠・制約 | 最小の反証／次に測るもの |
-|---|---|---|---|
-| **3-Q01** SwiGLUのup側とdown列に相殺するスケールを焼き込む。 | 条件待ち | SiLU後の32値量子化は群一様の2冪伸縮をほぼ相殺。既製Q4再圧縮では由来が混ざる | 高精度draft原本、gate固定、係数1/群一様/軸別。down誤差と採択/確定ms |
-| **3-Q02** HC downの一部に疎な高精度残差を残す。 | 条件待ち | fused_grはQ8上下が揃うとlaunch_q8でreturn、rdna_grを通らない。HC Q8の品質低下をdownだけに帰せない | BF16/downのみ/upのみ/両Q8の局所再生、疎残差後の索引込み容量/時間/品質 |
-| **3-Q03** HC downの量子化残差を少数基底で補う。 | 先行検証 | 補正入力は生Rでなく注入・norm後。SVD重み誤差の低下だけではmixed後を保証しない | 1層rank0/2/4/8、3-Q02と同byte、未見会話のdown/mixed誤差と追加launch後の時間 |
 
 ## 採否を更新する実機手順
 

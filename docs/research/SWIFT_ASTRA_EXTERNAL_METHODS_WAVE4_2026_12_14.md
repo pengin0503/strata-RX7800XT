@@ -1,15 +1,15 @@
 # Swift / RX 7800 XT：外部手法からの追加設計 第4集
 
-**追加38案の設計。未実装・実機未計測。** ソース基準 [`5d30fe1`](https://github.com/pengin0503/strata-RX7800XT/tree/5d30fe1fb2ee19730c509fdf5beb94495a54deaa)。Linux / Ryzen 7 9700X / 32 GB / RX 7800 XT (gfx1101)、単一GPUのnative `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / MTP語彙95,324 IDを優先。現行記録のheadやsample設定を勝手に切り替えない。Linux displayのVRAM capは15360 MiB、swapと意図しないSSD spillは不可。
+**追加34案の設計。未実装・実機未計測。** ソース基準 [`5d30fe1`](https://github.com/pengin0503/strata-RX7800XT/tree/5d30fe1fb2ee19730c509fdf5beb94495a54deaa)。Linux / Ryzen 7 9700X / 32 GB / RX 7800 XT (gfx1101)、単一GPUのnative `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / MTP語彙95,324 IDを優先。現行記録のheadやsample設定を勝手に切り替えない。Linux displayのVRAM capは15360 MiB、swapと意図しないSSD spillは不可。
 
-[Swift移植21項目](STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md)、[次期21項目](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)、[第1集54案](SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)、[第2集44案](SWIFT_ASTRA_OPTIMIZATION_WAVE2_2026_12_14.md)、[第3集39案](SWIFT_ASTRA_EXTERNAL_METHODS_WAVE3_2026_12_14.md)、[137案の採否](SWIFT_ASTRA_137_CANDIDATE_REVIEW_2026_12_14.md)、[次工程の参照検証](SWIFT_ASTRA_137_REFERENCE_GATES_2026_12_14.md) と照合。論文の実績とSwiftへの翻案は区別し、外部GPUの倍率は移さない。
+[Swift移植21項目](STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md)、[次期21項目](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)、[第1集54案](SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)、[第2集44案](SWIFT_ASTRA_OPTIMIZATION_WAVE2_2026_12_14.md)、[第3集36案](SWIFT_ASTRA_EXTERNAL_METHODS_WAVE3_2026_12_14.md)、[第1〜3集の採否](SWIFT_ASTRA_137_CANDIDATE_REVIEW_2026_12_14.md)、[次工程の参照検証](SWIFT_ASTRA_137_REFERENCE_GATES_2026_12_14.md) と照合。論文の実績とSwiftへの翻案は区別し、外部GPUの倍率は移さない。
 
 ## 先に試す順番
 
 1. **D02：長文MTPのQスケール。** 学習やフォーマット変更が要らず、長さ・窓の記録だけで適用条件を確認できる。段別の受理と総時間が改善しないなら即終了。
 2. **D01：低ランクhead。** 95,324語を削ると語彙外に逃す失敗が混ざるため、語彙は維持。先に既存Swift draftのhiddenをオフラインで再生し、Q6/Q4両基準に勝てそうなrankだけ実機候補へ。
 3. **K08／M01：意図した長文メモリ境界の候補。** K08はstreamedのprefill→decodeだけ、M01はCPU miss＋Q8_Kだけ。対象経路が出ない通常短文の記録には効果を計上しない。
-4. **H02／Q01：CPUで早期棄却できる案。** H02はFP32の丸め差が既にあるため実モデルの再帰状態トレースから。Q01は実 `qh` の頻度を数え、圧縮余地のない形式にはkernelを作らない。
+4. **H02：CPUで先に反証できる案。** FP32の丸め差が既にあるため、実モデルの再帰状態トレースから評価する。
 
 
 ## H. GDN・Hyper-Connection・再帰計算
@@ -66,22 +66,12 @@
 | M08 | **CPU担当の先頭連続expertだけ、部分出力を1行に合成して返す。** [DeepEPの局所reduce参照](https://github.com/deepseek-ai/DeepEP/blob/main/deep_ep/utils/refs.py#L179-L250) → `expert_pool_dispatch_multi` / `native_moe.cu::combine_k10_vec4`。重み既知の窓で先頭から連続2枠以上がCPUなら元の初項乗算→rank順FMAでprefix合成しGPUで続行する。途中や末尾では使わない。 | 2048×4×(m−1) B/該当tokenの理論削減。先頭連続頻度、初項の丸め、±0/FTZ/非有限と全bitを比較。CUDAとCPUのFMA/加算まとまりが異なる経路には適用不可。 |
 | M09 | **H11PのGPUタイル端数だけCPUへ。** [Alcor](https://arxiv.org/abs/2612.16088) のhot expert内token分担を `prefill_run_moe_prep.inl` / `native_h11p_kernel` に翻案。例えば129行の同じexpertでは128 GPU、最後の1行だけCPU。既存expert丸ごとのCPU化、第3集G10のGPU内相乗り、M04の中間次元分割とは別。 | fused内のroutingは現状CPU-shareとそのまま併用不可。RAMの安定複本、端数通知、元slot復元が前提。同期・Dm FP16解除・算術差込みでTTFT/品質が勝たなければ棄却。 |
 
-## Q. 量子化・LoRA・重み表現
-
-| ID | 外部手法とSwiftで変える処理 | 早い反証と棄却条件 |
-|---|---|---|
-| Q01 | **Q6_K packed headの上位ビット面だけを可逆辞書化。** [ZipServ](https://arxiv.org/abs/2603.17435) のlane並列復号の考え方を `engine/src/kernels/cuda/native_mmvq_packed.cuh::native_q6_k_packed_kernel` の `qh` へ。32個の32 bit wordごとに頻出4個＋bitmap＋生例外。offset付きの独立tile、計算時にレジスタで復元。第2集のBF16指数差とは対象・符号化とも別。 | 128 Bの元tileに対し最小モデルは辞書16＋mask4＋offset4＋ceil(hit/4)＋4×miss B。hitが6以下では利得なし。実 `qh` を先にCPU集計し、低い圧縮率・indexと展開で失う帯域・VGPR増なら終了。look-upは各bit一致、Q6_K全体の圧縮率とは別。 |
-| Q02 | **同形状LoRAの凍結射影を共通化し、層ごとはベクトルのみ学習。** [VeRA](https://arxiv.org/abs/2310.11454) を参考に、`scripts/mix_lora_merge.py` の通常に独立した因子と別形式で、初期は同形状の少数GDN dense（同一input幅・行マッピング）だけ。入力の二段射影は消えないが、同じA/Bを層ごとにVRAMへ持たない。既存Super-LoRAは能力の統合、第2集Q04は異なるAの入力共有であり別。 | 学習可能パラメータではなく終端VRAM、追加の乗算と起動、JA/Codeの品質を同rank/同コストで比較。native Swift loader/dispatchがその形式を使えない場合はCPU設計止まり。巨大rankが必要なら棄却。 |
-| Q03 | **量子化コードと小さい補正を交互に合わせるhead変換。** [LoftQ](https://arxiv.org/abs/2310.08659) から、対応する高精度原本のあるターゲットheadだけで、ベースQ5_K/Q6_Kの丸めと小rank残差を交互に解く。 `engine/src/core/native_head.cpp` / `engine/include/strata/kernels/lm_head_lora.hpp`。事後SVDのHC案や通常のタスクLoRAとは異なる。 | 現行Q6_K、Q5_Kのみ、事後rank補正、交互更新の4対照。同一GGUF来歴、実装で異なるhead形式や補正が到達するか、全語彙のKLD/Needleとmsを確認。補正でvhead/packedの高速経路を失う場合は総時間で棄却。 |
-| Q04 | **小さい射影だけでtrellis符号の有効性を先に試算。** [QTIP](https://arxiv.org/abs/2406.11235) の隣接コード間でbitを共有する形式を `terminal/tools/mtp_rt.py::quant_q4_0` の別対照で研究。変えるのは一律scaleや精度配分ではなく符号列。元BF16が追えるドラフトdenseの1枚・activation再生から、同容量のQ4_0誤差より意味のある差がある場合のみgfx1101 decode設計へ。 | 実装なしで合成／保留activationsの誤差と符号のrow独立性を確認。CPU基準で差なし、タイルの接頭依存でランダムrow検証が重い、またはCUDA命令が前提なら見送り。 |
-
 ### 既存案からの派生（新規件数外）
 
 - [KVSeal](https://arxiv.org/abs/2611.40469) の可逆圧縮を、完成済みQSA索引 `layer_qsa_kv.inl::st.idx_pooled` のFP32指数に応用する案は、第2集Q10の指数差圧縮に近い。索引の追記・巻き戻しと有界escapeは新たな制約だが、今回は別件として加算しない。32K×10層で索引約40 MiB、指数8→4 bitの削減上限約5 MiB。まず既存Q10の実分布評価が通ってから派生を検討する。
 
 ## 数字の読み方・A/B
 
-- **Dotで行った補助計算のみ:** Q01の辞書/bitmap/例外は合成512タイルで元の32-bit word列と一致。擬似ランダム例は辞書付き137 Bで、元の128 Bへfallbackする。4値だけの対照は32 B。実Swiftの `qh` もGPUの復号費も未確認。Q02の例は30層・2048→4096・rank 16・FP16の因子/スケール本体だけで、独立5,898,240 B、共通443,328 B。これは形式の容量であり、同じ品質が得られるという意味ではない。
 - **H02の参照計算:** 合成16×16の単位下三角行列を各振幅128例、計384例で直列対8+8分割と比較。FP32相当で最大要素差は振幅0.125で 2.98e-8、0.5で 2.38e-7、ストレス1.5で 1.53e-5。**数学的に等価でも丸めは一致しない**ことを確認。実gate分布、HIPのFMA、長期状態は未検証。
 - [Swift A/B](../SWIFT_Q4LITE_AB.md) の資産/条件を一致させる。16K/32Kと64K以降、cold/温、steady token/sとTTFTを区別。実dispatchと露出待ち、p95、VRAM/RSS/pinned、PCIe、read/write、swapを記録。最初は候補1つ。
 - 厳密な案は同点・非有限・末尾・rollback・再開を含む状態比較。数値/モデル変更はKLD ≤ 0.006、Needle 3/3、別のJA/Code/長文、安定性を要求。合成データの結果を実機採用根拠にしない。外部実装のCUDA/PTX、TMA、複数GPU、WSLやクラウドGPUを必須とする版は無条件には採らない。

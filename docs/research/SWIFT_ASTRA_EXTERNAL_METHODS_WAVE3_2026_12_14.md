@@ -1,6 +1,6 @@
 # Swift / RX 7800 XT：外部手法からの追加設計 第3集
 
-**外部研究を参考にした追加39案。設計のみで、未実装・未計測。** 基準は [`6bd69ce`](https://github.com/pengin0503/strata-RX7800XT/tree/6bd69ceb958c8e8f9f3887cb3b45bddcea1af22e)。Linux / 9700X / 32 GB / gfx1101単体、native `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / 95,324 ID語彙。Linux displayのVRAM capは15360 MiB。swap・意図しないSSD spillは禁止。CPU/Dotの分析は実機性能の証明ではない。
+**外部研究を参考にした追加36案。設計のみで、未実装・未計測。** 基準は [`6bd69ce`](https://github.com/pengin0503/strata-RX7800XT/tree/6bd69ceb958c8e8f9f3887cb3b45bddcea1af22e)。Linux / 9700X / 32 GB / gfx1101単体、native `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / 95,324 ID語彙。Linux displayのVRAM capは15360 MiB。swap・意図しないSSD spillは禁止。CPU/Dotの分析は実機性能の証明ではない。
 
 [移植21項目](STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md)、[次期21項目](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)、[第1集54案](SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)、[第2集44案](SWIFT_ASTRA_OPTIMIZATION_WAVE2_2026_12_14.md)、[Swift Super-LoRA](SWIFT_SUPER_LORA_LIGHTWEIGHT.md) を対照。外部の手法名だけでは候補に数えず、実際に変わる処理・Swift上の場所・棄却条件を記す。原典の速度値はSwiftの予測値に転用しない。
 
@@ -70,14 +70,6 @@ SwiftのQSAでは完成4セルのpooled key、4頭×128次元から得る `Σ Re
 | D07 | **長文draftで「直近＋重要な遠方」を読む。** [RIFT](https://arxiv.org/abs/2610.31098) / [SparseSpec-L](https://arxiv.org/abs/2607.27735) を参考に `verify_record_qsa.inl` の確定行選択を位置IDに要約し、`mtp_bind_record.inl::record_rest` の `window_ids` に限定数を足す。target KV/GDNは流用せずdraft自身のKVを読む。 | 先は全draft KV保持から、VRAM節約は主張しない。不確定・上書き済み・未来セルは禁止。重要箇所を再訪する長文や選択費込みで負けるなら棄却。 |
 | D08 | **冗長なdraft expert対を一つの物理expertに。** [M-SMoE](https://arxiv.org/abs/2310.01334) → `mtp_load_bind.inl::MtpDrafter::load` / `mtp_bind_record.inl::record_rest`。ルータ傾向と出力類似性で選んだ少数対をgate/up/downの中間ニューロン対応を揃えて統合し、論理IDは維持。物理的に同じ場合だけ重みを合算。 | 十分な原本とloader拡張が前提。targetは不変。回収したVRAMをexpert常駐に使っても受理長低下で負けるなら棄却。 |
 | D09 | **候補源の起動前に確定token数を予測。** [SpecRouter/ReFit](https://arxiv.org/abs/2612.00644) → `spec/draft_policy.cpp::choose_hybrid` / `CostLearner`。target最終hiddenの小予測器でMTP・suffix・直接の確定数を見積もり、既存のコスト表と合わせ1経路だけ起動。depthのEMA変更ではない。 | 学習時は同じprefixから各経路を真に再生。MTP省略後のKV追い付き費を含め、再開できない形状は除外。D2H同期や別タスクの退行が勝てば棄却。 |
-
-## Q. 量子化・資産変換
-
-| ID | 外部手法とSwiftへの翻案 | 先に確認すること・棄却条件 |
-|---|---|---|
-| Q01 | **SwiGLUのup側とdown列に相殺するスケールを焼き込む。** [SmoothQuant](https://proceedings.mlr.press/v202/xiao23c.html) のactivation/weight間のスケール移動を `engine/src/kernels/cuda/iq_kernels_expdec_quant.cuh` の `silu(gate) * up → Q8_1 → down` に適用。gateは不変、up出力を軸別に割り、downの入力列に同じ係数を掛ける。第2集Q06は**置換**、こちらは**再スケール**で同一グループ内の突出値だけをならす。 | 元重みの来歴を確認できるドラフトexpertだけから、係数1・2のべき・自由実数を比較。非線形gateの手前には適用しない。再量子化で生じる総誤差と受理長を分離し、別ソースのcode/JAでms/確定tokenが勝たなければ棄却。 |
-| Q02 | **HC downの一部に疎な高精度残差を残す。** [SqueezeLLM](https://proceedings.mlr.press/v235/kim24f.html) / [SpQR](https://arxiv.org/abs/2306.03078) のdense+sparseを、`engine/src/core/native_dense.cpp` / `kernels/cuda/rdna_gr.cu` の帯域律速行列の小集団に限定。既存Q8の主成分に対し、感度の高い数要素のBF16差分をgroupメタデータに持ち、最終加算に寄せる。単にテンソルをQ8/Q6に振り分ける案でも、第2集Q10の可逆整数符号化でもない。 | 永続BF16副本を残さず、差分のidx・境界タイル・復号・loadを含めた容量で比較。既存HC Q8の品質・性能制約を再試験。dotのCPU誤差評価→実機一層→長文へ進み、残差が密になるかroundが遅くなったら棄却。 |
-| Q03 | **HC downの量子化残差を少数基底で補う。** [SVDQuant](https://arxiv.org/abs/2411.05007) の低ランク成分への外れ値分離を小さなHC downだけで検証。学習LoRAを足すのでなく、元BF16と圧縮候補との差をSVDし、FP16低ランクの基底射影を1入力について一度だけ計算、元のrow群で共有する。Q02の要素残差とは別方式で、互いの効果は足さない。 | 原典は拡散モデルで、Swiftへの効果は未検証。rank 2/4/8のCPU holdout→1層、追加FMA/起動・全体帯域差・再帰後のKLDを比較。短い局所誤差だけ改善、別launcherが支配、あるいはBF16レベルの品質に届かなければ棄却。 |
 
 ## 実機に持ち込む前の判定
 

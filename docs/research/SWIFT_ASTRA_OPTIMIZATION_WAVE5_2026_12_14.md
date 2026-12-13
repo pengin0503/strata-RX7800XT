@@ -1,14 +1,14 @@
 # Swift / RX 7800 XT：新規最適化の調査 第5集
 
-**追加47案。設計と参照計算のみ、実装・実機測定なし。** 基準ソース [`bc537d0`](https://github.com/pengin0503/strata-RX7800XT/tree/bc537d047d77b74a62885e2ad7d23ec0ddf5ece5)。主対象は Linux / Ryzen 7 9700X / RAM 32 GB / RX 7800 XT単機・native `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / 95,324 ID。Linux displayの目安は15360 MiB、swap・意図しないSSD spillは禁止。既定のgreedy/spec3/32Kと、streamed・確率生成・複数slot・別packは別実験。
+**追加45案。設計と参照計算のみ、実装・実機測定なし。** 基準ソース [`bc537d0`](https://github.com/pengin0503/strata-RX7800XT/tree/bc537d047d77b74a62885e2ad7d23ec0ddf5ece5)。主対象は Linux / Ryzen 7 9700X / RAM 32 GB / RX 7800 XT単機・native `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / 95,324 ID。Linux displayの目安は15360 MiB、swap・意図しないSSD spillは禁止。既定のgreedy/spec3/32Kと、streamed・確率生成・複数slot・別packは別実験。
 
-既存 [第1集](SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)・[第2集](SWIFT_ASTRA_OPTIMIZATION_WAVE2_2026_12_14.md)・[第3集](SWIFT_ASTRA_EXTERNAL_METHODS_WAVE3_2026_12_14.md)・[第4集](SWIFT_ASTRA_EXTERNAL_METHODS_WAVE4_2026_12_14.md) の175案、[Swift移植21項目](STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md) と[次期21項目](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)に照合。同じ操作の名前や適用場所を変えただけの案は数えない。既存の[採否レビュー](SWIFT_ASTRA_137_CANDIDATE_REVIEW_2026_12_14.md)と[再現済み反証](SWIFT_ASTRA_137_REFERENCE_GATES_2026_12_14.md)の停止条件も維持する。外部GPUの倍率はSwiftの予測値にしない。
+既存 [第1集](SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)・[第2集](SWIFT_ASTRA_OPTIMIZATION_WAVE2_2026_12_14.md)・[第3集](SWIFT_ASTRA_EXTERNAL_METHODS_WAVE3_2026_12_14.md)・[第4集](SWIFT_ASTRA_EXTERNAL_METHODS_WAVE4_2026_12_14.md) の168案、[Swift移植21項目](STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md) と[次期21項目](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)に照合。同じ操作の名前や適用場所を変えただけの案は数えない。既存の[採否レビュー](SWIFT_ASTRA_137_CANDIDATE_REVIEW_2026_12_14.md)と[再現済み反証](SWIFT_ASTRA_137_REFERENCE_GATES_2026_12_14.md)の停止条件も維持する。外部GPUの倍率はSwiftの予測値にしない。
 
 ## 先に試す順
 
 1. **M01（PLEの投機履歴差分）。** 参照では全分割・全採択位置に対して一致し、T=3で理論のsnapshot書き込みが1/9。次はcopyとrestoreを合わせた露出時間。最初は単一slot・非pipeline限定。
 2. **H01/H07（prefill scratch）。** H01の消費済み活性とH07の行列展開上限は別。実arenaの最大値を計算し、一つずつメモリ減が確認できる場合のみ。既存バッファの別名参照やdispatch差があれば中止。
-3. **Q01（整数補正の再利用）とD01（MTP hidden射影先行）。** 前者の数学上の和は同じ。後者はIDの予測を新たに足さない。どちらも本命は短文の**露出した**GPU時間で、帯域競合や起動分を差し引く。
+3. **D01（MTP hidden射影先行）。** IDの予測を足さず、短文の露出したGPU時間から帯域競合や起動分を差し引く。
 4. **M02（PLE AIO補充）。** 本当に8件以上まとまって返るかをトレースで先に見る。VFS以下の実read件数とsubmit呼出数を混同しない。
 
 
@@ -68,13 +68,6 @@
 | D09 | **タスクの例をtargetではなくdraftだけに表示。** [AsymSpec](https://arxiv.org/abs/2611.34010) → `mtp_prefill_draft.inl::prefill` / `mtp_bind_record.inl::record_rest` の別小KV領域。MTPは独立LMでないので対応するtarget由来Rも要る。実prompt・位置・PLEは不変。 | 例の生成・保存、ターゲットとの互換性、短文冒頭の受理を計測。eval例を学習・校正へ混ぜず、保持費が利得より大なら棄却。 |
 | D10 | **確率サンプラーの各区間Top-Kを反復選出からradix境界へ。** [RadiK](https://arxiv.org/abs/2501.14336) → `sampler.cu::split_part_body` の4096語CTA。固定桁histogramとk位境界、選んだk件だけ現行順へ。従来案1-D10の区間上限で一部を再処理する方式ではなく各区間常にk件。 | sample k=32/64、±0・同点小ID・非有限・Philox、LDS/atomicと出力列・時間。greedy対象外。 |
 
-## Q. 量子化表現・整数内積
-
-| ID | 原典とSwiftに加える操作 | 効く条件・最小反証 |
-|---|---|---|
-| Q01 | **Q4_K/Q5_Kのゼロ点補正で使う活性の部分和を出力行ごとに作り直さない。** [QServe](https://arxiv.org/abs/2405.04532) のW4A8整数演算分離をヒントに、`native_mmvq_quant_single.cuh::q4_q8_dot_impl` と `native_mmvq_il_kernels.cuh` の `dot2` を調査。32値のQ8_1につき、現lane対応の非隣接4値×2の整数和を4本、同じCTAの複数出力で再利用する。丸め済みFP16 `ds` の1本のsumには置換しない。 | まず保守的に4×int16＝8 B/ブロック追加。LOAD/LDSがDP4Aを上回れば棄却。scale・m・FMA順と同じ整数（最悪±1024）を保ち、実Swiftで到達する単一列・P2を個別確認。単純な融合や第4集の符号表ではない。 |
-| Q02 | **ドラフトQ4_0の別グループ間にまたがる共分散でscaleと符号を一緒に選び直す。** [JointQ](https://arxiv.org/abs/2611.20384) → `terminal/tools/mtp_rt.py::quant_q4_0` の別オフライン候補。隣接する2×32値など限定し、同じ活性標本上の `X·ΔW` をFP16のscale丸め後に評価、影響する複数グループを同時再評価。第2集Q09の同一IQ3_XXS block内符号調整や第1集の固定コードscale蒸留とは別。 | 同一高精度原本が必要。形式・重みバイト・カーネル変更なし。同じ校正サイズで現Q4_0、独立group最適化、結合更新を比較。実holdoutの採択長に差がない、学習データへ過適合なら終了。 |
-
 ## S. トークン化・サーバー・端末
 
 | ID | 原典とSwiftに加える操作 | 効く条件・最小反証 |
@@ -98,8 +91,6 @@
 
 - **M01：9行PLE履歴。** [現行snapshotの参照点](https://github.com/pengin0503/strata-RX7800XT/blob/bc537d047d77b74a62885e2ad7d23ec0ddf5ece5/engine/src/core/verify_record.inl#L349-L366) と [commitの参照点](https://github.com/pengin0503/strata-RX7800XT/blob/bc537d047d77b74a62885e2ad7d23ec0ddf5ece5/engine/src/core/verify_capture.inl#L318-L327) を確認。初期ID −9…−1、提案T=1…16、可能な群分割を全列挙し、採択0…Tで計**1,048,576通り**（採択1以上983,041通り）を独立再生したところ、追出しログ＋最終9行で正しい窓を復元。HISTORY=9・2048×4 FP32のT=3で退避書込み864→96 KiBは理論（768 KiB差/窓）。GPUの実memcpy件数・read/write・既存arenaの減少量は未確認。合成モデルではcommit値を採択数と置いたので、到達実装のオフセットを置き換える前に確認。
 
-- **Q01：整数部分和。** 4,096語群＋全値−128／127の両極端から、レーン対応の4和ずつ計**16,392件**を `DP4A(0x01010101,…)` の符号付き整数モデルと直接和で比較し全一致。範囲−1024〜1016、int16に収まる。Q8_1のFP16 `ds` はグループ全体向けで4和を表現しない。GPUやFMA処理全体の一致、実速度は未確認。
-- **Q02：独立量子化の反例。** 元2値(0.49,0.49)、同時入力(1,1)、候補各{0,1}では、独立の重み誤差最小(0,0)は出力の二乗誤差0.9604。結合候補(0,1)なら0.0004。簡単な反例で、Swiftの実分布に効果があるとは言えない。
 
 - **K05：予測閾値の反例。** 完成8192ブロック・末尾0〜3の合成で、安定4件は短経路、score半減4件は候補不足、全同点4件は候補溢れ。**全12件のID一致のうち8件は従来経路へのfallback**。前回閾値を無検証で信頼しない。
 - **M02：補充呼出の参照モデル。** 65,536 read・深さ256・部分発行なしで、到着束1/8/32に対し65,288 / 8,168 / 2,048回。従来はすべて65,288回。実SSDの完了束・IRQ・read bytesと速度は未確認。

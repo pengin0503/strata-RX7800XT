@@ -36,6 +36,25 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(reasoning_repeat_coverage(' '.join(str(i) for i in range(4000))), 0)
         self.assertGreater(reasoning_repeat_coverage(self.loop), .9)
 
+    def test_cross_boundary_gram_and_overlapping_coverage(self):
+        # Two older copies plus one recent occurrence qualify. The middle
+        # gram starts before the 2000-word boundary but still contributes.
+        phrase = ["w" + str(i) for i in range(13)]
+        words = phrase + ["before"] + phrase + [str(i) for i in range(1980)] + phrase
+        self.assertEqual(reasoning_repeat_coverage(" ".join(words)), 13 / 2000)
+        words[1] = "changed"
+        self.assertEqual(reasoning_repeat_coverage(" ".join(words)), 0.0)
+
+    def test_recovery_splice_owns_one_exact_result(self):
+        prefix = self.tok.encode("<|im_start|>system\n" + HIGH_EFFORT + HIGH_EFFORT +
+                                 "<|im_end|>", parse_special=True)
+        ids = prefix + list(range(20000))
+        original = ids.copy()
+        got = focused_recovery_prompt(self.tok, ids, iter([45, 67]))
+        self.assertEqual(ids, original)
+        self.assertEqual(got[-20002:], list(range(20000)) + [45, 67])
+        self.assertEqual(self.tok.decode(got[:-20002]).count(HIGH_EFFORT), 1)
+
     def test_a_loop_written_as_one_long_word(self):
         """#1753: a 24k-digit string cycling an 11-digit pattern is one word to the split and never one token twice."""
         self.assertEqual(reasoning_repeat_coverage('Counting the digits of 9^104. ' + '58747693387' * 3000), 1)

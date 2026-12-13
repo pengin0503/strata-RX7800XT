@@ -179,14 +179,23 @@ def reasoning_repeat_coverage(text):
     width, window = 12, 2000
     if len(words) < window:
         return 0.0
-    grams = [tuple(words[i:i + width]) for i in range(len(words) - width + 1)]
-    counts = collections.Counter(grams)
-    start = max(0, len(words) - window)
-    covered = set()
-    for i in range(start, len(grams)):
-        if counts[grams[i]] >= 3:
-            covered.update(range(i, i + width))
-    return len(covered) / (len(words) - start)
+    # Only grams beginning inside the recent window can cover it. Count
+    # older matches (including grams crossing start), not unrelated history.
+    start = len(words) - window
+    recent = [tuple(words[i:i + width]) for i in range(start, len(words) - width + 1)]
+    counts = collections.Counter(recent)
+    if start and any(n < 3 for n in counts.values()):
+        for i in range(start):
+            gram = tuple(words[i:i + width])
+            n = counts.get(gram)
+            if n is not None and n < 3:
+                counts[gram] = n + 1
+    covered = end = 0
+    for i, gram in enumerate(recent):
+        if counts[gram] >= 3:
+            covered += i + width - max(i, end)
+            end = i + width
+    return covered / window
 
 
 def focused_recovery_prompt(tok, ids, generated):
@@ -195,15 +204,29 @@ def focused_recovery_prompt(tok, ids, generated):
     `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
     tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
     end = tok.encode(IM_END, parse_special=True)
-    if len(end) != 1 or end[0] not in ids:
+    if len(end) != 1:
         return None
-    head = ids[:ids.index(end[0])]
+    try:
+        head = ids[:ids.index(end[0])]
+    except ValueError:
+        return None
     if not tok.decode(head).startswith("<|im_start|>system\n"):
         return None
     old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
-    for i in range(len(head) - len(old) + 1):
+    limit = len(head) - len(old) + 1
+    i = 0
+    while i < limit:
+        if old:
+            try:
+                i = head.index(old[0], i, limit)
+            except ValueError:
+                return None
         if head[i:i + len(old)] == old:
-            return ids[:i] + new + ids[i + len(old):] + list(generated)
+            result = list(ids)
+            result[i:i + len(old)] = new
+            result.extend(generated)
+            return result
+        i += 1
     return None
 
 

@@ -29,6 +29,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     layer_lookup_test
     fused_gr_device_test
     mix_prefill_workspace_test
+    weight_staging_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
@@ -38,7 +39,11 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     endif()
     if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
       add_executable(${_strata_hf_test} "${_strata_hf_src}")
-      if(_strata_hf_test STREQUAL "layer_lookup_test")
+      if(_strata_hf_test STREQUAL "weight_staging_test")
+        target_include_directories(weight_staging_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
+        target_sources(weight_staging_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
+      elseif(_strata_hf_test STREQUAL "layer_lookup_test")
         target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
       endif()
       target_include_directories(${_strata_hf_test} PRIVATE

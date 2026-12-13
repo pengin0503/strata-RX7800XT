@@ -1,0 +1,87 @@
+// Exercise the production loader with deferred host copies instead of a GPU.
+#include "strata/core/weights.hpp"
+#include "strata/platform/memory.hpp"
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
+namespace strata::platform {
+uint64_t total_physical_memory() { return 0; }
+void advise_willneed(int, uint64_t, uint64_t) {}
+}  // namespace strata::platform
+
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s (%s)\n", __LINE__, #x, err.c_str()); return 1; } } while (0)
+
+int main() {
+    namespace fs = std::filesystem;
+    using namespace staging_mock;
+    std::string err;
+    const auto dir = fs::temp_directory_path() / ("strata-staging-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    CHECK(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { fs::remove(path / "index.txt"); fs::remove(path / "dense.bin"); fs::remove(path); }
+    } cleanup{dir};
+
+    using Bytes = std::vector<unsigned char>;
+    strata::core::WeightTable table;
+    Bytes arena;
+    auto load = [&](const std::string& index, const Bytes& src, size_t size, const std::set<std::string>* skip = nullptr) {
+        std::ofstream(dir / "index.txt") << "# align 256 pool " << size << " tensors 1\n" << index;
+        std::ofstream(dir / "dense.bin", std::ios::binary).write(reinterpret_cast<const char*>(src.data()), src.size());
+        pinned = copies = done = 0;
+        arena.assign(size, 0xcd);
+        return table.load(dir.string(), arena.data(), size, err, skip);
+    };
+    // Three contiguous verbatim planes cross two chunk boundaries.
+    constexpr size_t chunk = 4U << 20;
+    Bytes raw(2 * chunk + 32);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<unsigned char>(i * 31 + i / chunk);
+    const std::string multi = "raw 0 0 0 8388640 0 8388640 2048 4096 0 0 0 0 0 8388600 32 8 0 0\n";
+    CHECK(load(multi, raw, raw.size()));
+    CHECK(arena == raw && queue.empty());
+    std::printf("verbatim: %zu pinned bytes, %zu uploads\n", pinned, copies);
+    CHECK(pinned == 2 * chunk && copies == 3);
+
+    // A scale plane larger than CHUNK exercises the full two-slot bound.
+    Bytes wide(chunk + 8, 0);
+    wide.front() = 42;
+    wide[5] = wide[chunk + 5] = 60;
+    CHECK(load("w 0 0 0 4194312 0 8388620 1 1 0 0 0 0 0 4 8388616 0 1 0\n", wide, 2 * chunk + 12));
+    CHECK(copies == 3 && pinned == 5 * chunk);
+    CHECK(arena[0] == 42 && arena[6] == 128 && arena[7] == 63);
+    CHECK(arena[2 * chunk + 6] == 128 && arena[2 * chunk + 7] == 63);
+    std::printf("widened: %zu pinned bytes, %zu uploads\n", pinned, copies);
+
+    // Mixed FP32 -> BF16, FP32 -> FP16, raw16, widened FP16 scales, offsets.
+    const std::string mixed =
+        "bf 0 1 0 4 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "fp 0 3 4 4 2 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "raw16 0 4 8 2 4 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "wide 0 0 10 6 6 8 1 1 0 0 0 0 0 2 4 2 1 0\n";
+    const Bytes src{0,0,128,63, 0,0,0,64, 1,2, 3,4, 0,60, 5,6};
+    const Bytes expected{128,63, 0,64, 1,2, 3,4, 0,0,128,63, 5,6};
+    CHECK(load(mixed, src, expected.size()));
+    CHECK(arena == expected && copies == 6 && pinned <= 4096);
+    CHECK(table.report().re_rounded == 2 && table.report().tensors == 4);
+    const std::set<std::string> skip{"bf", "fp", "wide"};
+    CHECK(load(mixed, src, 256, &skip));
+    CHECK(copies == 1 && arena[0] == 1 && arena[1] == 2 && !table.find("wide")->resident);
+    const std::set<std::string> all{"bf", "fp", "wide", "raw16"};
+    CHECK(load(mixed, src, 256, &all));
+    CHECK(copies == 0 && pinned == 0);
+    CHECK(!load("bad 0 0 0 6 0 9 1 1 0 0 0 0 0 2 4 2 1 0\n", src, 9));
+    CHECK(copies == 0 && err.find("segments cover") != std::string::npos);
+    CHECK(!load(multi, src, raw.size()));
+    CHECK(queue.empty());
+    // A failed second file open must drain the first file's pending DMA.
+    CHECK(!load("first 0 0 0 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
+                "second 1 0 0 4 4 4 1 1 0 0 0 0 0 0 0 0 0 0\n", src, 8));
+    CHECK(copies == 1 && queue.empty() && err.find("cannot open") != std::string::npos);
+    std::puts("weight_staging_test: PASS");
+}

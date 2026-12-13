@@ -921,7 +921,7 @@ for idx in "${!ARM_IDS[@]}"; do
     peak_vram_mib="$(awk -v b="${peak_vram_bytes}" 'BEGIN { printf "%.1f", b / 1048576.0 }')"
   fi
 
-  python3 - "${RESULTS_JSONL}" "${arm_id}" "${arm_kind}" "${rc}" "${wall_s}" "${peak_vram_mib}" \
+  screen_status="$(python3 - "${RESULTS_JSONL}" "${arm_id}" "${arm_kind}" "${rc}" "${wall_s}" "${peak_vram_mib}" \
     "${zero_ssd_status}" "${nvme_write_kib}" "${log_file}" <<'PYPARSE'
 import json, math, re, sys
 from pathlib import Path
@@ -953,9 +953,9 @@ m_ttft_alt = re.search(rf"(?:ttft|time to first token)\s*[:=]\s*{NUM}\s*ms", txt
 m_vram_alt = re.search(rf"peak\s+vram\s*[:=]\s*{NUM}\s*MiB", txt, re.I)
 
 prefill_tps = safe_float(m_pf.group(3)) if m_pf else (safe_float(m_pf_alt.group(1)) if m_pf_alt else None)
-prefill_ms = safe_float(m_pf.group(2)) if m_pf else None
+# Prompt processing is not first-token latency. Require a direct observation.
 ttft_ms = safe_float(m_pf.group(4)) if (m_pf and m_pf.group(4)) else (
-    safe_float(m_ttft_alt.group(1)) if m_ttft_alt else prefill_ms
+    safe_float(m_ttft_alt.group(1)) if m_ttft_alt else None
 )
 decode_tps = safe_float(m_dec.group(3)) if m_dec else (safe_float(m_dec_alt.group(1)) if m_dec_alt else None)
 
@@ -965,7 +965,17 @@ if pv_s != "null":
 elif m_vram_alt:
     peak_vram = safe_float(m_vram_alt.group(1))
 
+if int(rc_s):
+    status = f"ERR({int(rc_s)})"
+elif zssd != "PASS":
+    status = "FAIL"
+elif any(v is None or v <= 0 for v in (prefill_tps, decode_tps, ttft_ms, peak_vram)):
+    status = "UNMEASURED"
+else:
+    status = "SCREENED"
+
 rec = {
+    "screen_status": status,
     "arm": arm_id,
     "kind": arm_kind,
     "rc": int(rc_s),
@@ -980,7 +990,13 @@ rec = {
 }
 with open(out_jsonl, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+print(status)
 PYPARSE
+)"
+  if [[ "${screen_status}" == "UNMEASURED" ]]; then
+    printf '[ERROR] Missing or nonpositive decode, prefill, TTFT or peak VRAM for %s.\n' "${arm_id}" >&2
+    ANY_ARM_FAILED=1
+  fi
 
   printf "  rc=%d | wall=%ss | peak_vram=%s MiB | 0-SSD=%s | nvme_wr=%d KiB\n" \
     "${rc}" "${wall_s}" "${peak_vram_mib}" "${zero_ssd_status}" "${nvme_write_kib}"
@@ -1015,6 +1031,8 @@ def fmt_delta(val, bval):
 lines = [
     "# Strata 100% Model-Agnostic Universal Profiles A/B Benchmark Report",
     "",
+    "SCREENED is not adoption: verify path activation, accepted tokens, RAM, KLD, Needle, stability and spill separately.",
+    "",
     f"- **Timestamp (UTC)**: `{stamp}`",
     f"- **GPU Topology**: `{topo_label}`",
     f"- **Detected dGPUs**: `{gpu_count}`",
@@ -1028,9 +1046,11 @@ lines = [
 ]
 
 for r in rows:
-    status = "OK" if r["rc"] == 0 else f"ERR({r['rc']})"
-    if r["arm"] == "BaselineOff" or base is None:
-        d_dec = d_pf = d_ttft = d_vram = "baseline" if r["arm"] == "BaselineOff" else "N/A"
+    status = r["screen_status"]
+    if status != "SCREENED" or base is None or base["screen_status"] != "SCREENED":
+        d_dec = d_pf = d_ttft = d_vram = "N/A"
+    elif r["arm"] == "BaselineOff":
+        d_dec = d_pf = d_ttft = d_vram = "baseline"
     else:
         d_dec = fmt_delta(r["decode_tps"], base["decode_tps"])
         d_pf = fmt_delta(r["prefill_tps"], base["prefill_tps"])

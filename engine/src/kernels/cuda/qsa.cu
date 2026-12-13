@@ -864,7 +864,7 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
                       (((reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool) |
                          reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
     const uint64_t kv_bytes = estimate_kv_working_set_bytes(1, max_ids, s.n_head_kv, (uint64_t) s.head_dim * 4ULL);
-    const bool nt_stream = (select_kv_mall_policy(kv_bytes) == KvMallPolicy::ColdStreamNT);
+    const bool nt_stream = kv_mall_stream_nt(kv_bytes);
     if (vec4) {
         const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
         if (nt_stream) {

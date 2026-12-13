@@ -41,6 +41,13 @@ inline KvMallPolicy select_kv_mall_policy(uint64_t active_bytes,
     return (active_bytes <= mall_cap_bytes) ? KvMallPolicy::HotResident : KvMallPolicy::ColdStreamNT;
 }
 
+/// Dispatchers with only cached vs NT loads need not distinguish Default
+/// from HotResident. For a hot set both arms use exactly the same kernel;
+/// for a cold set sample the runtime flag once, never cache it across calls.
+inline bool kv_mall_stream_nt(uint64_t active_bytes) noexcept {
+    return active_bytes > kUniversalKvMallSafeCapBytes && universal_kv_mall_hint_enabled();
+}
+
 /// Overflow-safe byte-size estimate for K+V working sets across arbitrary GQA/MQA/MHA ratios and head_dim.
 inline uint64_t estimate_kv_working_set_bytes(int64_t n_queries, int64_t n_cells, int64_t n_head_kv,
                                               uint64_t bytes_per_cell_per_kvh) noexcept {

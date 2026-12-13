@@ -684,13 +684,16 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         ms[idx] += dt;
         if (restart) cudaEventRecord(pe0, cs);
     };
+    // One dynamic hint per invocation, not one getenv per 2048-token
+    // segment. A short final segment still uses its own byte threshold.
+    constexpr uint64_t chunk_h_bytes = static_cast<uint64_t>(CH) * C * sizeof(float);
+    const bool stream_cold = !use_wmma && strata::kernels::kv_mall_stream_nt(
+        (chunks_total < SEG ? chunks_total : SEG) * chunk_h_bytes);
     for (int64_t t0 = 0; t0 < T64; t0 += (int64_t) SEG * CH) {
         const int64_t left = (T64 - t0) / CH;
         const int nch = (int) (left < SEG ? left : SEG);
         const int ntok = nch * CH;
-        const uint64_t seg_h_bytes = static_cast<uint64_t>(ntok) * static_cast<uint64_t>(C) * sizeof(float);
-        const bool nt_stream =
-            (strata::kernels::select_kv_mall_policy(seg_h_bytes) == strata::kernels::KvMallPolicy::ColdStreamNT);
+        const bool nt_stream = stream_cold && nch * chunk_h_bytes > strata::kernels::kUniversalKvMallSafeCapBytes;
         if (prof) cudaEventRecord(pe0, cs);
         gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), CH, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
         check("cumsum");

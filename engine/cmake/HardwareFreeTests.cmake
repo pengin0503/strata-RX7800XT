@@ -24,6 +24,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     test_adversarial_mix_numerical_safety
     hipblaslt_algo_cache_test
     hipblaslt_secondary_layout_test
+    kv_mall_dispatch_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)

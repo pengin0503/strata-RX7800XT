@@ -422,7 +422,6 @@ int attn_kv_mode(const QsaAttnPools& p) {
 // Dynamic STRATA_UNIVERSAL_KV_MALL_HINT (default OFF): returns true to stream cold KV pools via
 // non-temporal loads only when the active KV working set exceeds the 52 MiB MALL safe cap.
 inline bool attn_nt_kv_stream(int kv_mode, int64_t n_q, int64_t cap, const QsaShapes& s) noexcept {
-    if (!universal_kv_mall_hint_enabled()) return false;
     uint64_t bytes_per_cell = 0u;
     if (kv_mode == 0) {
         bytes_per_cell = static_cast<uint64_t>(HD) * 4ULL;  // FP16 K + FP16 V
@@ -435,7 +434,7 @@ inline bool attn_nt_kv_stream(int kv_mode, int64_t n_q, int64_t cap, const QsaSh
                          static_cast<uint64_t>(HD / QK4_0) * sizeof(block_q4_0);
     }
     const uint64_t active_bytes = estimate_kv_working_set_bytes(n_q, cap, s.n_head_kv, bytes_per_cell);
-    return select_kv_mall_policy(active_bytes) == KvMallPolicy::ColdStreamNT;
+    return kv_mall_stream_nt(active_bytes);
 }
 
 // STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows

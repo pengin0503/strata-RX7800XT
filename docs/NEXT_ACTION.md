@@ -119,7 +119,7 @@ Use [the Swift-only A/B runner](SWIFT_Q4LITE_AB.md) on the same GGUF and MTP ass
 | T2-2 | [Same-input dense MMVQ](research/SWIFT_DENSE_MMVQ_T2_2.md), `STRATA_FUSE_DENSE_PROJ=1` | Confirm the fused dispatch on Swift; flags that select other kernels can bypass it. |
 | T2-3 | Native Swift bounded suffix lookup, `STRATA_MTP_AUTOSAM=1` | Compare memory, JA/code acceptance and end-to-end speed. Smaller host working set does not imply higher throughput. |
 | T2-4 | [Adaptive middle-layer Top-K](research/SWIFT_MID_TOPK.md) on the partial-residency device-hit path | Run a separate quality A/B. Fully resident and batched paths are unchanged. |
-| T2-5 | [INT8 QSA hot-window residency](research/SWIFT_KV_HOT_WINDOW.md) | A/B the residency policy first; mixed-format Q4 cold storage is **not** implemented. |
+| T2-5 | [INT8 QSA hot-window residency](research/SWIFT_KV_HOT_WINDOW.md) | A/B residency separately. Single-request fixed cold prompt pages can use Q4_64; rolling demotion, GGML Q4_0 and serving snapshots are not implemented. |
 
 T1-6 is not enabled: the shipped nibble path is a CUDA/GP100 experiment, requires every expert to be cached and lacks a Swift HIP prefill/fallback path. Do not substitute the original 2560×640 geometry for Swift's 2048×512. T4-4 already reaches Swift's generic FP32 upload path with `STRATA_PLE_COPY_STREAM_GENERIC=1` when the prompt uses chunk-major prefill and the copy buffers are pinned. The compact path is for memory-backed IQ4_NL, not Swift's direct Q8_0 PLE. T4-6 stays off; the earlier MALL-prefetch experiment exceeded the current KLD cap. A new Swift expert profile (T4-7) and distilled MTP asset (T4-8) must be produced separately on a suitable machine.
 

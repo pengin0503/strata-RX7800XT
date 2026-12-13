@@ -16669,6 +16669,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        // Single-owner scratch like bs: batch_step runs synchronously on the serving
+        // thread, including between prefill chunks. Slot IDs can exceed the row cap.
+        std::vector<int> batch_keep(bs.size());
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -16820,12 +16823,12 @@ int main(int argc, char** argv) {
                 adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
             }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
-            std::vector<int> keep(bs.size(), 0);
+            // Every active slot occurs once in active[], with one contiguous group in
+            // rows[]. Only those slots are read through commit and draft processing.
+            auto& keep = batch_keep;
             for (int a = 0; a < A; ++a) {
                 const int b = active[a], i = first[a];
                 const BSlot& sl = bs[(size_t) b];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                (void) eos;
                 int kp = 1;   // the proposals the target picked, in order: row j + 1 stands when the target's pick after row j is its token and nothing ended
                 while (batch_mtp && kp < nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + kp - 1]) == o.eos_ids.end() &&
@@ -16833,7 +16836,9 @@ int main(int argc, char** argv) {
                     ++kp;
                 keep[b] = kp;
             }
-            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
+            // Plain batches have one row per slot, hence exactly the same keep=1
+            // as commit_slots() would compute by clearing and recounting all slots.
+            if (!ver.commit_slot_prefixes(keep.data(), err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }

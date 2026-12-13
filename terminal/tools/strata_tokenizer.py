@@ -21,6 +21,8 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import bisect
+from codecs import charmap_decode
+from itertools import zip_longest
 import json
 import os
 import pathlib
@@ -48,6 +50,8 @@ def bytes_to_unicode() -> dict[int, str]:
 
 
 BYTE_TO_UNICODE = bytes_to_unicode()
+# A complete 256-character map: the same UTF-8 byte alphabet in a single C pass.
+_BYTE_ALPHABET = "".join(BYTE_TO_UNICODE[b] for b in range(256))
 UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
 
 # The `qwen35` pre-tokenizer, transcribed from the ORACLE rather than from the family resemblance:
@@ -394,15 +398,17 @@ class Tokenizer:
         """Drop cached piece encodings when a model unloads."""
         self._piece_ids.clear()
 
-    def _encode_plain(self, text: str) -> list[int]:
-        out: list[int] = []
+    def _encode_plain(self, text: str, out: list[int] | None = None) -> list[int]:
+        # Special-delimited runs append directly; never make a full temporary ID list.
+        if out is None:
+            out = []
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
         for piece in self._split(text):
             got = cache.get(piece)
             if got is None:
-                mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
+                mapped = charmap_decode(piece.encode("utf-8"), "strict", _BYTE_ALPHABET)[0]
                 if self.ignore_merges and mapped in self.ids:
                     got = [self.ids[mapped]]
                 else:
@@ -452,13 +458,13 @@ class Tokenizer:
             elif plain and any(a <= start < b for a, b in plain):
                 continue
             if start > pos:
-                out.extend(self._encode_plain(text[pos:start]))
+                self._encode_plain(text[pos:start], out)
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            self._encode_plain(text[pos:], out)
         return out
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
@@ -498,7 +504,16 @@ class Tokenizer:
         return b
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
-        return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
+        # A bytes join materializes one buffer descriptor per token. Keep
+        # short decodes cheap but bound overhead on long contexts. Decode
+        # once at the end so split UTF-8 and strict error offsets are exact.
+        if isinstance(ids, (list, tuple)) and len(ids) < 1024:
+            return b"".join(map(self.token_bytes, ids)).decode("utf-8", errors=errors)
+        raw = bytearray()
+        token_bytes = self.token_bytes
+        for i in ids:
+            raw.extend(token_bytes(i))
+        return raw.decode("utf-8", errors=errors)
 
 
 # ------------------------------------------------------------------ incremental prompts (#567)
@@ -525,14 +540,19 @@ def common_prefix_len(a: str, b: str) -> int:
 def plain_agree_until(a, b, limit: int) -> int:
     """The first position below `limit` where the `plain` spans (#537) of two texts differ - a position inside a
     span in one and not in the other - or `limit`.  Spans are (start, end), sorted and disjoint."""
+    if a is b or a == b:
+        return limit
     def clip(spans):
-        return [(x, min(y, limit)) for x, y in spans if x < limit and y > x]
-    ca, cb = clip(a), clip(b)
-    for (xa, ya), (xb, yb) in zip(ca, cb):
-        if (xa, ya) != (xb, yb):
-            return min(xa, xb) if xa != xb else min(ya, yb)
-    if len(ca) != len(cb):
-        return (ca if len(ca) > len(cb) else cb)[min(len(ca), len(cb))][0]
+        for x, y in spans:
+            if x >= limit:
+                break
+            if y > x:
+                yield x, min(y, limit)
+    for ca, cb in zip_longest(clip(a), clip(b)):
+        if ca is None or cb is None:
+            return (ca or cb)[0]
+        if ca != cb:
+            return min(ca[0], cb[0]) if ca[0] != cb[0] else min(ca[1], cb[1])
     return limit
 
 
@@ -575,24 +595,46 @@ class PromptEncoder:
         margin = max(0, self.tok.max_special_len - 1)
         src, cut_k = None, -1
         for e in entries:
+            if e[0] == text and e[1] == plain:
+                # Complete input equality needs no special boundary or
+                # look-ahead. Never resurrect a concurrently forgotten item.
+                if store and e is not entries[0]:
+                    with self.lock:
+                        if any(item is e for item in self.entries):
+                            self.entries = [e] + [item for item in self.entries if item is not e]
+                self.last_reused = len(text)
+                return list(e[2])
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
         if src is None:
-            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
-            ends, counts = [m[0] for m in marks], [m[1] for m in marks]
-            self.last_reused = 0
+            c = n = 0
+            rest = plain
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
+        # A count-only request consumes no new marks. Keep support for
+        # external tokenizers whose only promised API is encode_marked.
+        if not store and type(self.tok) is Tokenizer:
+            tail = self.tok.encode(text[c:], parse_special=True, plain=rest)
+        else:
             tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
-            ids = src[2][:n] + tail
-            ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
-            counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
-            self.last_reused = c
+        if src is None:
+            ids = tail
+        else:
+            ids = src[2][:n]
+            ids.extend(tail)
+        self.last_reused = c
         if not store:
             return ids
+        if src is None:
+            ends, counts = [m[0] for m in marks], [m[1] for m in marks]
+        else:
+            ends = src[3][:cut_k + 1]
+            ends.extend(c + m[0] for m in marks)
+            counts = src[4][:cut_k + 1]
+            counts.extend(n + m[1] for m in marks)
         # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None

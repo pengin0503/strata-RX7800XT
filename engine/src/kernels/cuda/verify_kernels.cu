@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/kernels/swift_mall_cold.hpp"
 #include "strata/kernels/gdn_rolling_layout.hpp"
 #include "strata/kernels/gdn_conv_fusion.hpp"
 #include "strata/kernels/guarded_head.hpp"
@@ -966,8 +967,51 @@ __global__ void __launch_bounds__(128, 4) l2_prefetch_coalesced_kernel(const L2P
         asm volatile("" : "+v"(sink));
     }
 }
+
+// The plan has completed before the fork event. The CPU may post completion
+// at any point; sampling the existing coherent flag is a hint, not permission
+// to consume mapped rows. The original wait and its system fence stay intact.
+__global__ void __launch_bounds__(128, 4) swift_mall_cold_kernel(
+        const L2PrefetchSet s, const int32_t* hit_entries, int capacity,
+        const volatile uint32_t* done, uint32_t ring, unsigned long long* stats) {
+    __shared__ unsigned action;
+    const unsigned first = blockIdx.x * blockDim.x;
+    if (!threadIdx.x) {
+        bool work = false;
+        for (int r = 0; r < s.n; ++r) work |= swift_mall::has_word(first, s.bytes[r]);
+        // All VRAM hits: avoid even the PCIe read of the completion word.
+        const int hits = *hit_entries;
+        action = work ? swift_mall::decide(hits, capacity, hits < capacity ? *done : 0u, ring)
+                      : swift_mall::count;
+    }
+    __syncthreads();
+    if (action == swift_mall::touched) {
+        const unsigned stride = gridDim.x * blockDim.x;
+        for (int r = 0; r < s.n; ++r) {
+            for (unsigned long long line = first + threadIdx.x;
+                 swift_mall::has_word(line, s.bytes[r]); line += stride) {
+                const auto* word = reinterpret_cast<const volatile uint32_t*>(s.ptr[r] + (line << 7));
+                (void) *word;
+            }
+        }
+    }
+    if (stats && !threadIdx.x && action < swift_mall::count) atomicAdd(stats + action, 1ull);
+}
 #endif
 }  // namespace
+
+#if defined(__HIPCC__)
+void swift_mall_prefetch(const L2PrefetchSet& set, const int32_t* hit_entries, int capacity,
+                         const volatile uint32_t* done, uint32_t ring, unsigned long long* stats, void* stream) {
+    if (set.n <= 0 || set.n > L2PrefetchSet::kMax || !hit_entries || !done || !ring || capacity <= 0) return;
+    static const int blocks = [] {
+        const char* v = std::getenv("STRATA_L2_PF_BLOCKS");
+        return v ? std::max(1, std::min(std::atoi(v), 64)) : 8;
+    }();
+    swift_mall_cold_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(set, hit_entries, capacity, done, ring, stats);
+    check("swift_mall_prefetch");
+}
+#endif
 
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     if (set.n <= 0) return;

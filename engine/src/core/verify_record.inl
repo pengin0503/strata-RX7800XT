@@ -103,7 +103,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // reads them), STRATA_L2_PF_BLOCKS the grid size.  One-token and all-resident windows are left alone.
     const int l2pf_env = [] { const char* e = std::getenv("STRATA_L2_PF"); return e != nullptr ? std::atoi(e) : 0; }();
     std::vector<strata::kernels::L2PrefetchSet> l2pf;
-    constexpr bool l2pf_supported = true;
+    const char* cold = std::getenv("STRATA_SWIFT_MALL_COLD");
+    const bool l2pf_supported = swift_mall_
+        ? swift_mall::window(T, G, batch_rec_, prof_on_, ar_on(), dev_hits, swift_topk_.enabled())
+        : (!cold || !*cold || std::strcmp(cold, "0") == 0);
     if (l2pf_supported && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
         const long l2pf_mib = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : 0L; }();
         l2pf.resize((size_t) g.n_layers);
@@ -143,7 +146,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             max_layer = std::max<uint64_t>(max_layer, (uint64_t) l2pf[(size_t) li].total_bytes);
         }
         static bool l2pf_said = false;
-        if (!l2pf_said) {
+        if (!swift_mall_ && !l2pf_said) {
             l2pf_said = true;
             std::fprintf(stderr, "strata: STRATA_L2_PF=%d: next-layer dense-weight L2 prefetch while the window waits for CPU experts (largest layer %.1f MiB%s)\n",
                          l2pf_env, (double) max_layer / 1048576.0, l2pf_mib > 0 ? ", capped" : "");

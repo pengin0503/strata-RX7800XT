@@ -81,7 +81,7 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
 /// BW-5 (STRATA_L2_PF=1): device ranges to pull into the L2 cache.  `l2_prefetch_ranges` issues a prefetch hint for every
 /// byte of them (`cp.async.bulk.prefetch.L2` on sm_90+, `prefetch.global.L2` below); it reads and writes nothing, so every
-/// value the window computes is unchanged.  A no-op on HIP.
+/// value the window computes is unchanged. HIP mode 2 issues volatile reads at a 128-byte stride.
 struct L2PrefetchSet {
     static constexpr int kMax = 32;
     unsigned long long ptr[kMax];
@@ -100,6 +100,10 @@ struct L2PrefetchSet {
     }
 };
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
+/// HIP only: single-group resident_hits_plan. Both the hit count and the mapped
+/// completion word must remain live until the side stream rejoins the verifier.
+void swift_mall_prefetch(const L2PrefetchSet& set, const int32_t* hit_entries, int capacity,
+                         const volatile uint32_t* done, uint32_t ring, unsigned long long* stats, void* stream);
 /// wait_flag_ge and copy_i32_from_mapped in ONE launch (143-amdk): thread 0 spins on *flag >= value, the block then
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).

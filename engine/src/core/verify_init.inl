@@ -107,8 +107,16 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
-    if (cs_) cudaStreamSynchronize(cs_);
-    if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    const bool main_ok = !cs_ || cudaStreamSynchronize(cs_) == cudaSuccess;
+    const bool side_ok = !sh_cs_ || cudaStreamSynchronize(sh_cs_) == cudaSuccess;
+    if (mall_stats_) {
+        namespace mall = strata::kernels::swift_mall;
+        unsigned long long counts[mall::count]{};
+        if (main_ok && side_ok && cudaMemcpy(counts, mall_stats_, sizeof counts, cudaMemcpyDeviceToHost) == cudaSuccess)
+            std::fprintf(stderr, "strata verify: Swift MALL 128B CTAs: touched=%llu all_hits=%llu ready=%llu invalid=%llu\n",
+                         counts[mall::touched], counts[mall::resident], counts[mall::ready], counts[mall::invalid]);
+        else std::fprintf(stderr, "strata verify: Swift MALL counters unavailable\n");
+    }
     if (alesha_a_prelude_) { cudaFree(alesha_a_prelude_); alesha_a_prelude_ = nullptr; }
     if (alesha_s_prev_) { cudaFree(alesha_s_prev_); alesha_s_prev_ = nullptr; }
     for (auto& row : exec_)
@@ -670,6 +678,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                         strata::core::is_zero_copy_moe_mailbox_enabled());
         if (device_hits_) device_plan_ = false;
     }
+    bool mall_trace = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // A cold-only request must not silently fall back to the old unconditional arm.
+    swift_mall_ = false;
+    if (strata::kernels::swift_mall::enabled(std::getenv("STRATA_L2_PF"), std::getenv("STRATA_SWIFT_MALL_COLD")) &&
+        device_hits_ && device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) &&
+        lb_ == 0 && le_ == g.n_layers &&
+        SwiftMidTopK::geometry(g.n_layers, g.n_expert, ss.k, g.n_embd, g.n_ff) &&
+        !ColdDynamicTopKConfig::from_env().enabled && tail_skip_rank() == 0 &&
+        !std::getenv("STRATA_MOE_DECOUPLED_K1") && !std::getenv("STRATA_MOE_DECOUPLED_K2")) {
+        cudaDeviceProp props{};
+        swift_mall_ = cudaGetDeviceProperties(&props, device_) == cudaSuccess &&
+                      strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101");
+        const char* trace = std::getenv("STRATA_SWIFT_MALL_TRACE");
+        mall_trace = swift_mall_ && trace && std::strcmp(trace, "1") == 0;
+    }
+#endif
     const bool need_hcount   = (hflag_out_d_ != nullptr && hcount_d_ == nullptr);
     const bool need_qcnt     = (g_qfuse() || g_qfuse_hc());
     const bool need_skip     = (all_resident_ || device_plan_ || device_hits_) && device_plan_;
@@ -724,6 +749,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (prof_on_)      prof_       = b.take<unsigned long long>(np);
         if (need_qcnt)     qcnt_       = b.take<unsigned>((uint64_t) (g.n_embd / 32));
         if (need_skip)     skip_       = b.take<uint32_t>(16);
+        if (mall_trace) mall_stats_ = b.take<unsigned long long>(strata::kernels::swift_mall::count);
         if (need_slot_off) slot_off_d_ = b.take<unsigned long long>((uint64_t) hits.n_slots);
     };
     Bump count;

@@ -603,6 +603,8 @@ private:
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     float swift_resident_margin_ = 0.f;  ///< mutually exclusive with Swift middle top-k
     SwiftMidTopK swift_topk_{};         ///< fixed before capture; only partial-residency device-hit plans
+    bool swift_mall_ = false;            ///< frozen at init, applies only to eligible partial-resident graphs
+    unsigned long long* mall_stats_ = nullptr;   ///< trace-only device counters carved in arena_
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_

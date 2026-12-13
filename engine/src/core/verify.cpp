@@ -3,6 +3,7 @@
 // STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs launch timing.
 #define STRATA_VERIFY_HGL 1
 #include "strata/core/batch_rows.hpp"
+#include "strata/kernels/swift_mall_cold.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"

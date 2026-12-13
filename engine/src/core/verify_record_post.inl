@@ -76,7 +76,15 @@
                     err = "verify: L2 prefetch fork failed";
                     return false;
                 }
-                strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
+#if defined(STRATA_USE_HIP)
+                // The GPU's hit count (entries, not groups) remains live until ev_join_.
+                // stage_inputs() resets m_flag_ before each graph launch; sample it on replay.
+                if (swift_mall_)
+                    strata::kernels::swift_mall_prefetch(l2pf[(size_t) (l + 1)], p_counts + 1, (int) cap,
+                                                         m_flag_, ring, mall_stats_, sh_cs_);
+                else
+#endif
+                    strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
                 note_prio_tail(sh_cs_, -1);
                 if (cudaEventRecord(ev_join_, sh_cs_) != cudaSuccess) {
                     err = "verify: L2 prefetch join record failed";

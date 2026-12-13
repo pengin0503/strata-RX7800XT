@@ -31,4 +31,27 @@ int main() {
     line = "   ";
     p = line.data();
     CHECK(!read_prompt_key(p, tok, eq) && *p == '\0');
+
+    PromptWire wire;
+    using Result = PromptWire::Result;
+    auto read = [&](const char* s) { return wire.parse(s, ids, err); };
+    CHECK(read("@1:0:3:1,2,3") == Result::ok);
+    CHECK(read("@2:1:5:0,2147483647") == Result::ok);
+    CHECK(ids == std::vector<int64_t>({1, 2, 3, 0, 2147483647}));
+    CHECK(read("@3:2:5:") == Result::ok && ids.size() == 5 && ids[4] == 2147483647);
+    CHECK(read("@4:2:6:9") == Result::miss && ids.empty() && wire.serial() == 4);
+    CHECK(read("@5:0:2:9,0") == Result::ok);
+    wire.clear();
+    CHECK(read("@6:5:3:9") == Result::miss && ids.empty());
+    CHECK(read("@6:0:1:7") == Result::bad && ids.empty());  // replay
+    CHECK(read("@7:0:1:7") == Result::ok);
+    CHECK(read("@8:7:2:") == Result::bad && ids.empty());  // truncated
+    CHECK(read("@9:7:2:5") == Result::miss && ids.empty());
+    PromptWire fresh;
+    CHECK(fresh.parse("@2:1:2:1", ids, err) == Result::miss && ids.empty());
+    for (auto s : {"", "1", "@0:0:1:1", "@1:x:1:1", "@1:0:524289:3", "@1:0:0:", "@1:0:1:-1", "@1:0:1:4,5",
+                   "@1:0:2:1", "@1:0:1:", "@1:1:2:9", "@18446744073709551616:0:2:1,2"}) {
+        PromptWire malformed;
+        CHECK(malformed.parse(s, ids, err) == Result::bad && ids.empty());
+    }
 }

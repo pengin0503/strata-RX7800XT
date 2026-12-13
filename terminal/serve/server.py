@@ -37,6 +37,7 @@ import collections
 import base64
 import hashlib
 import itertools
+from array import array
 import json
 import math
 import os
@@ -779,6 +780,38 @@ def _prompt_csv(ids):
             return ",".join(chunks)
 
 
+class _PromptWire:
+    """One exact, process-local text mirror. No reference to engine KV state.
+
+    idsuffix1: @serial:base:total:csv, base 0 sends every ID. A delta
+    appends to the complete previous prompt (not the generated answer).
+    Only the FIFO owner prepares/commits; the pipe object bounds lifetime.
+    """
+    def __init__(self, proc):
+        self.proc = proc
+        self.serial = 0
+        self.previous = b""
+
+    def prepare(self, ids):
+        prior, self.previous = self.previous, b""
+        # Keep nonstandard conversions, short requests, and >2 MiB on the
+        # legacy path. Freeze exactly the IDs serialized (also on retry).
+        if (type(ids) not in (list, tuple) or not 4096 <= len(ids) <= 524288 or
+                not all(type(t) is int for t in ids)):
+            return _prompt_csv(ids), None, None
+        try:
+            snapshot = array("i", ids).tobytes()
+        except OverflowError:
+            return _prompt_csv(ids), None, None
+        view = memoryview(snapshot).cast("i")
+        base = self.serial if prior and snapshot.startswith(prior) else 0
+        self.serial += 1
+        start = len(prior) // view.itemsize if base else 0
+        csv = _prompt_csv(view[start:])
+        miss = f"ERR idsuffix1 miss {self.serial}" if base else None
+        return f"@{self.serial}:{base}:{len(view)}:{csv}", snapshot, miss
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -849,6 +882,7 @@ class StrataEngine:
         from strata_control import run_context
         self.max_context = run_context.context_tokens({"args": args}) or 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
+        self._prompt_wire = None
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
@@ -940,6 +974,8 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                if "idsuffix1" in f[2:] and not self.batch and array("i").itemsize == 4:
+                    self._prompt_wire = _PromptWire(proc)
                 break
         loading.set()
         if self.max_context <= 0:
@@ -2840,14 +2876,26 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {_prompt_csv(ids)}\n"   # (a bad id stays the request's own ValueError)
-        try:
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
-        except (OSError, ValueError, AttributeError, EngineDied):   # the pipe is gone: the engine died (not the client)
-            if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
-                raise EngineClosing("this instance is draining; retry against the next instance") from None
-            raise self._engine_died(proc0) from None
+        wire = getattr(self, "_prompt_wire", None)
+        snapshot = miss = None
+        if wire is not None and wire.proc is proc0 and not embeddings and not prefill_only:
+            payload, snapshot, miss = wire.prepare(ids)
+        else:
+            if wire is not None and wire.proc is proc0:
+                wire.previous = b""
+            payload = _prompt_csv(ids)   # a bad id stays the request's own ValueError
+
+        def write_prompt(csv):
+            try:
+                proc0.stdin.write(f"{head} {csv}\n")
+                proc0.stdin.flush()
+            except (OSError, ValueError, AttributeError, EngineDied):
+                if getattr(self, "closing", False):
+                    raise EngineClosing("this instance is draining; retry against the next instance") from None
+                raise self._engine_died(proc0) from None
+
+        write_prompt(payload)
+        del payload
         done = False
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
@@ -2892,6 +2940,20 @@ class StrataEngine:
                 if line is None:
                     done = True
                     raise self._engine_died(proc0)
+                # Only an exact first-line, pre-generation rejection may
+                # replay, once, to the same pipe. Never replay after output.
+                if miss is not None and line.rstrip("\r\n") == miss:
+                    done = True
+                    if cancel.is_set():
+                        return
+                    if self.proc is not proc0:
+                        raise self._engine_died(proc0)
+                    write_prompt(_prompt_csv(memoryview(snapshot).cast("i")))
+                    snapshot = miss = None
+                    done = False
+                    heard = beat = time.monotonic()
+                    continue
+                miss = None
                 heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
                 if stall_state:
@@ -2944,6 +3006,9 @@ class StrataEngine:
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
+                    if (snapshot is not None and self.proc is proc0 and self._prompt_wire is wire and
+                            not cancel.is_set() and self.last["finish"] != "cancel"):
+                        wire.previous = snapshot
                     return
                 elif line.startswith("ERR"):
                     done = True
@@ -3086,6 +3151,8 @@ class StrataEngine:
         that never ends is still ended."""
         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
+        if action == "restore" and getattr(self, "_prompt_wire", None) is not None:
+            self._prompt_wire.previous = b""
         try:
             self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
             self.proc.stdin.flush()
@@ -3175,6 +3242,7 @@ class StrataEngine:
         """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
         a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
         EngineStuck when it still runs after all three."""
+        self._prompt_wire = None
         if self.proc is None:
             return
         try:

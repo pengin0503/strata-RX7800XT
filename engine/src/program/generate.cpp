@@ -15945,7 +15945,11 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        strata::program::PromptWire prompt_wire;
+        const char* wire_env = std::getenv("STRATA_PROMPT_SUFFIX");
+        const bool suffix_enabled = o.batch <= 0 && wire_env && std::strcmp(wire_env, "1") == 0;
+        if (suffix_enabled) std::printf("READY %lld stop hold holdb idsuffix1\n", (long long) o.max_context);
+        else std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -18123,6 +18127,7 @@ int main(int argc, char** argv) {
             // (fingerprint file, state capture, file flush, rename + folder flush, validation, device transfer):
             // that step is allowed <seconds> (session_phase_limit_s) by the watchdog and by the server, no more.
             // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
+            if (line.rfind("RESTORE ", 0) == 0) prompt_wire.clear();
             if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
                 const bool save = line[0] == 'S';
                 const std::string path = line.substr(save ? 5 : 8);
@@ -18541,9 +18546,29 @@ int main(int argc, char** argv) {
             std::vector<int64_t> ids;
             std::string pe;
             if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
-                (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
-                std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
+                (geni && emb_path.empty())) {
+                prompt_wire.clear();
+                std::printf("ERR bad request: max_new\n");
                 continue;
+            }
+            if (suffix_enabled && !geni && !bgen_rewritten && !req_prefill_only && *endp == '@') {
+                using Result = strata::program::PromptWire::Result;
+                const auto result = prompt_wire.parse(endp, ids, pe);
+                if (result == Result::miss) {
+                    std::printf("ERR idsuffix1 miss %llu\n", (unsigned long long) prompt_wire.serial());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (result == Result::bad) {
+                    std::printf("ERR bad request: %s\n", pe.c_str());
+                    continue;
+                }
+            } else {
+                prompt_wire.clear();
+                if (!parse_i64_list(endp, ids, pe)) {
+                    std::printf("ERR bad request: %s\n", pe.c_str());
+                    continue;
+                }
             }
             const int64_t n = (int64_t) ids.size();
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.

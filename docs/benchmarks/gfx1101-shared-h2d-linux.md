@@ -332,3 +332,63 @@ split の k=1/20/64 の全候補 ID と logit ビットを比較する。デバ�
 監査ツールの第 1 引数に通常の単一構成ビルド先を渡せば製品側も確認できる。
 実効速度と実機同値性は未測定。未発火は未測定とし、同条件の出力 ID、accepted decode、prefill、
 TTFT、メモリ、無 swap・意図しない退避なし、KLD ≤ 0.006、Needle 3/3、安定性を確認するまで既定にしない。
+
+## GDN コミットの Wave32 化・畳み込み履歴の融合（比較元 `37e1129`、両方とも既定 OFF）
+
+GDN の採用済みトークンを状態へ反映する処理だけが対象。出力を生成する verify、GDN を持たない
+モデル、複数スロットをまとめた `gdn_step_norm_groups` には適用しない。上記 `HOST` と `GFX1101`
+のディレクトリを構成済みとして、Linux / RX 7800 XT / RAM 32 GB で次を実施する。
+
+```bash
+set -euo pipefail
+awk '$1=="SwapTotal:" && $2=="0" && $3=="kB" {ok=1} END {exit !ok}' /proc/meminfo
+export STRATA_ZERO_SSD_PASS=1 STRATA_ALLOW_SSD_KV_SPILL=0
+export ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
+cmake --build build-head-host --target strata_gdn_host_checks -j4
+ctest --test-dir build-head-host -L gdn_host --output-on-failure
+cmake --build build-head-hip --target gdn_rolling_parity -j4
+python3 tools/gfx1101_head_resources.py build-head-hip --llvm-bin "$ROCM_PATH/lib/llvm/bin" --gdn
+for route in layers step split fused; do
+  build-head-hip/gdn_rolling_parity "$route"
+done
+# 任意。上記 4 件がすべて終了 0 の場合のみ。
+build-head-hip/gdn_rolling_parity fused --bench
+```
+
+- ホスト検査は剰余・グループ順の 2 配列で各 11,136 列×接頭長の組をビット比較。
+  履歴 3 語、余剰スレッド、異常な stride、重なり、整数上限も検査する。全 HOST は今回 27 件。
+- `gdn_device` の 4 件は実際の HIP グラフを旧版と新版で別々にキャプチャし、ノードの種類・個数と
+  カーネルの切り替えを検査。T=1/8/9/16 の各 0～T 行と最後の 0 行で再生し、全状態・履歴・
+  パディングをビット比較。融合時は 1 ノード、スレッド数を 1 超えた場合は 2 ノードに戻ることを確認。
+  デバイスなしは終了 2 / SKIP で未測定。上のコマンドは失敗時に中断する。
+- `--bench` はモデル不要の合成試験。K 16 ヘッド、V 48 ヘッド、16 層、T=16、keep=1/2/4/8/16。
+  同じバッファと初期状態から各グラフを 16 回連続再生し、ウォームアップ後に順序を入れ替えて
+  9 組の HIP イベント時間（µs/再生）と中央値を出す。リセット・転送・照合は計時外。
+  各組の最終状態が有限かつ旧版と一致しなければ時間は報告しない。ホスト投入待ちも含み得る
+  グラフの指標であり、実際の推論速度ではない。
+
+### 通常のエンジンでの比較
+
+同一の Release バイナリ・モデル・プロンプト・採用行数でプロセスを再起動して比較する。
+`STRATA_COMMIT_BATCH=1 STRATA_GDN_COMMIT_SPLIT=1 STRATA_GDN_SPLIT=0 STRATA_DBG_GDN=0`
+を固定し、次の 2 変数だけを変える。履歴融合には全層まとめ処理と、状態・履歴・入力の範囲が
+独立で、畳み込みチャネル数が V ヘッド数×512 以内という条件が必要。満たさなければ従来どおり分離する。
+
+|条件|STRATA_GDN_ROLLING_COMMIT|STRATA_GDN_FUSE_HISTORY|全層コミットのトレース|
+|---|---|---|---|
+|A|0|0|履歴 + `gdn_step_commit_layers_kernel`|
+|B|1|0|履歴 + `gdn_rolling_commit_kernel<true>`|
+|C|1|1|`gdn_fused_commit_kernel` のみ|
+
+A→B→B→A、B→C→C→B の順で比較し、計時とは別のトレースで発火を確認する。戻すには両方未設定で再起動。
+層別なら `STRATA_COMMIT_BATCH=0`、旧 split replay の検証ならさらに `STRATA_GDN_SPLIT=1` を固定し、
+それぞれ A と B だけを比較。実際の性能と実機同値性は未測定。上記の品質・無 swap・安定性の条件は変えない。
+
+### ROCm 10.2 gfx1101 Release の静的資源（VGPR / SGPR / LDS バイト）
+
+- 全層の状態カーネル 142/29/1024 → 78/55/512。C でも 78/55/512。層別 143/19/1024 → 78/54/512。
+  旧 split の 8 行上限 164/46/1024、16 行上限 201/54/1024 → ともに 78/54/512。
+  すべて Wave32、上限 128 スレッド、private と spill は 0。
+- 次の 1 行だけを先読みし、波内の K を lane から直接読む。状態の行アドレス 32 個を毎反復に
+  持ち越さないよう、書き戻し列に同じ値を入出力する空の `+v` asm を使う。asm 自体は命令を発行しないが、
+  アドレス再計算や SGPR 増加のコストがある。占有率や速度向上をこの数値だけから推定しない。

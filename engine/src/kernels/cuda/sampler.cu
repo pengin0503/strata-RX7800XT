@@ -206,19 +206,7 @@ __device__ __forceinline__ double gumbel_exp(uint64_t seed, uint64_t counter, ui
     return -log(u);
 }
 
-__device__ __forceinline__ int history_count(const int* __restrict__ h, int n, int v) {
-    int c = 0;
-    for (int i = 0; i < n; ++i) if (h[i] == v) ++c;
-    return c;
-}
-
-__device__ __forceinline__ float apply_penalties(float logit, int count, const SamplerParams& p) {
-    if (count <= 0) return logit;
-    if (logit <= 0.0f) logit *= p.penalty_repeat;
-    else if (p.penalty_repeat > 0.0f) logit /= p.penalty_repeat;
-    logit -= (float) count * p.penalty_freq + p.penalty_present;
-    return logit;
-}
+#include "sampler_penalty_count.inl"
 
 __device__ __forceinline__ const int* penalty_window_row(const int* history, int history_len, int t, int plen,
                                                          int& hlen) {
@@ -249,12 +237,6 @@ __device__ __forceinline__ bool init_vocab_penalty_bitmap(unsigned int* penal_bi
     return use_bits;
 }
 
-__device__ __forceinline__ int bitmap_hit_count(bool use_bits, const unsigned int* penal_bits,
-                                                const int* hrow, int hlen, int v) {
-    if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-    return history_count(hrow, hlen, v);
-}
-
 // One block per token greedy argmax; uses vectorized float4 loads when no penalties or bias.
 __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(1024, 1)
 sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
@@ -282,7 +264,7 @@ sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* 
     } else {
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
             const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
-            const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v), p);
+            const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq), p);
             if (s > bv) { bv = s; best = v; }
         }
     }
@@ -488,7 +470,7 @@ sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
             for (int j = 0; j < i; ++j) if (sel_ids[j] == v) { taken = true; break; }
             if (taken) continue;
             const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
-            const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v), p);
+            const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq), p);
             if (s > bv) { bv = s; best = v; }
         }
         if (block_reduce_first(bv, best, n_vocab, sv, si)) {
@@ -526,7 +508,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
             const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
-            const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v), p);
+            const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq), p);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
         if (block_reduce_first(bv, best, n_vocab, sv, si)) {
@@ -638,7 +620,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
         for (int j = 0; j < kSplitPerLane; ++j) {
             const int v = lo + kWarpSize * j + lane, b = v - blo;
             if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31)))) {
-                s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
+                s[j] = apply_penalties(s[j], known_hit_count(hrow, hlen, v, p.penalty_freq), p);
             }
         }
     }

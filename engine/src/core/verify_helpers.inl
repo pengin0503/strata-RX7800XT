@@ -12,6 +12,10 @@ RouteResidentCfg& route_resident_cfg();
 struct RouteResidentCfg {
     float margin = 0.0f;
     int lo = 6, hi = 9;
+    RouteResidentCfg() {
+        if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT")) margin = (float) std::atof(v);
+        if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
+    }
     // #1578: one counter block per GPU.  A layer split inits a verifier per stage; a block allocated on whichever device
     // was current at the first init is unreachable from the other stage's kernels without P2P (illegal memory access).
     // The Verifier asks for its device's block in init (outside graph capture) and keeps the pointer: a launch never
@@ -61,12 +65,31 @@ struct RouteResidentCfg {
     }
 };
 RouteResidentCfg& route_resident_cfg() {
-    static thread_local RouteResidentCfg c;
-    c = RouteResidentCfg{};
-    if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT")) c.margin = (float) std::atof(v);
-    if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &c.lo, &c.hi);
+    // Shared by all stage threads and still alive when stats_on's atexit handler runs.
+    static RouteResidentCfg c;
     return c;
 }
+
+// A local class cannot have a member template. Keep allocation and layout in init.
+struct MappedBump {
+    uint8_t* h = nullptr;
+    uint8_t* m = nullptr;
+    size_t used = 0;
+    template <typename U> void take(size_t bytes, U*& hp, U*& mp) {
+        if (h != nullptr) {
+            hp = reinterpret_cast<U*>(h + used);
+            mp = reinterpret_cast<U*>(m + used);
+        }
+        used += (bytes + 63u) & ~size_t(63u);
+    }
+};
+
+// session_init allocates the full ordinal array but initializes only this stage's range.
+bool owns_qsa(const SessionState& s, int64_t qi, int64_t count) {
+    return s.qsa_states != nullptr && s.qsa_ord0 >= 0 && qi >= s.qsa_ord0 && qi < count &&
+           qi - s.qsa_ord0 < s.qsa_alloc;
+}
+
 inline bool g_lfuse_gate() { const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_lfuse_pair() { const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_qdedup() { const bool on = strata::core::resolve_fusion_flag("STRATA_VERIFY_QDEDUP", /*fallback_mega_fuse=*/true); return on; }

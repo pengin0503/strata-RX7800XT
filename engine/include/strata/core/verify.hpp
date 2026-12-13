@@ -23,6 +23,7 @@
 
 #include <cstdio>
 
+#include "strata/core/batch_graph_key.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/session.hpp"
@@ -470,22 +471,13 @@ private:
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
-    std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
-    std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    std::map<BatchGraphKey, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
+    std::map<BatchGraphKey, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
-    std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
-        std::vector<int> k = batch_key(rows, S, hbase);
-        k.push_back(ar_off_ ? 1 : 0);
-        return k;
-    }
-    static std::vector<int> batch_key(const int* rows, int S, int hbase) {
-        std::vector<int> k;
-        k.reserve((size_t) S + 1);
-        k.push_back(hbase);
-        for (int t = 0; t < S; ++t) k.push_back(rows[t]);
-        return k;
+    BatchGraphKey bkey(const int* rows, int S, int hbase) const {
+        return BatchGraphKey(rows, S, hbase, ar_off_);
     }
     // batch_launch / batch_poll (with external serving, batch_serve runs on another thread: running and the served
     // layer count are atomics, set by batch_launch before running)
@@ -525,15 +517,15 @@ private:
     float* dc_hist_ = nullptr;
     void* dc_arena_ = nullptr;
     int32_t *h_commitd_ = nullptr, *m_commitd_ = nullptr, *commitd_ = nullptr;
-    std::map<std::vector<int>, cudaGraphExec_t> save_bm_, dcommit_bm_;
+    std::map<BatchGraphKey, cudaGraphExec_t> save_bm_, dcommit_bm_;
     bool capture_deferred(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
-    bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
+    bool evict_batch_graph(const BatchGraphKey& keep, bool& evicted, std::string& err);
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits, and then (a
     /// single-request window, `keep_t` > 0) the graphs of the other window sizes, largest first (#3702): a window size
     /// whose graph does not fit used to end the engine ("verify: instantiate: out of memory"); a freed size is captured
     /// again when it is next used.
-    bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
+    bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const BatchGraphKey& key, const char* what,
                               std::string& err, int keep_t = -1, unsigned long long flags = 0);
     static std::atomic<uint64_t>& graphs_made_counter() {   // graphs_made(): one count for the process
         static std::atomic<uint64_t> n{0};

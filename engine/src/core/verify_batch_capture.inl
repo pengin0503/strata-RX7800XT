@@ -459,7 +459,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     return true;
 }
 
-bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err) {
+bool Verifier::evict_batch_graph(const BatchGraphKey& keep, bool& evicted, std::string& err) {
     evicted = false;
     auto old = exec_bm_.end();
     uint64_t oldest = UINT64_MAX;
@@ -624,7 +624,7 @@ void Verifier::apply_node_priorities(cudaGraph_t graph, int T) {
 #endif
 }
 
-bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key,
+bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const BatchGraphKey& key,
                                    const char* what, std::string& err, int keep_t, unsigned long long flags) {
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
     // sized to the reserve the next window graph - a batch layout or a one-request window captured on first use - can

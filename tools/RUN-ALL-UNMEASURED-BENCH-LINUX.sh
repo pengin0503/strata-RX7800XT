@@ -648,7 +648,7 @@ run_direct_mix_arm "M3" "Track1_RDNA3_DPP (DPP=1, graph=1)"            1 4096  1
 run_direct_mix_arm "M4" "UniversalFast (Pack26-28, graph=1)"           1 4096  128 0 STRATA_SOTA_UNIVERSAL_PROFILE=universal_fast
 run_direct_mix_arm "M5" "UniversalLongCtx (Pack26-28, graph=1)"        1 4096  128 0 STRATA_SOTA_UNIVERSAL_PROFILE=universal_long_ctx
 run_direct_mix_arm "M6" "SotaProfile_Rx7800XtLowLatency (graph=1)"     1 4096  128 0 STRATA_SOTA_PROFILE=Rx7800XtLowLatency
-run_direct_mix_arm "M7" "MTP_SpecAuto (graph=1, --spec auto)"          1 4096  128 1 STRATA_ATTN_RDNA3_DPP=1
+run_direct_mix_arm "M7" "MTP_SpecAuto (graph=1, --spec auto)"          1 4096  128 1 STRATA_ATTN_RDNA3_DPP=0
 if [[ "$QUICK_MODE" -eq 0 ]]; then
   run_direct_mix_arm "M8" "LongCtx_32K_UniversalLongCtx (ctx=32768)"   1 32768 128 1 STRATA_SOTA_UNIVERSAL_PROFILE=universal_long_ctx
 fi

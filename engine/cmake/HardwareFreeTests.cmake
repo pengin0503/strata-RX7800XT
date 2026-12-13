@@ -39,6 +39,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     verify_mapped_test
     batch_layout_fast_test
     guarded_head_test
+    gdn_rolling_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
@@ -85,6 +86,17 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
       set_tests_properties(${_strata_hf_test} PROPERTIES LABELS "hardware_free")
     endif()
   endforeach()
+
+  if(TEST gdn_rolling_test)
+    add_executable(gdn_rolling_grouped_test "${_strata_hf_repo_root}/engine/tests/gdn_rolling_test.cpp")
+    target_compile_features(gdn_rolling_grouped_test PRIVATE cxx_std_17)
+    target_include_directories(gdn_rolling_grouped_test PRIVATE "${_strata_hf_repo_root}/engine/include")
+    target_compile_definitions(gdn_rolling_grouped_test PRIVATE STRATA_GDN_PAIR_GROUPED=1)
+    add_test(NAME gdn_rolling_grouped_test COMMAND gdn_rolling_grouped_test)
+    set_tests_properties(gdn_rolling_grouped_test PROPERTIES LABELS hardware_free)
+    set_property(TEST gdn_rolling_test gdn_rolling_grouped_test APPEND PROPERTY LABELS gdn_host)
+    add_custom_target(strata_gdn_host_checks DEPENDS gdn_rolling_test gdn_rolling_grouped_test)
+  endif()
 
   set(_head_tests guarded_head_test sampler_penalty_count_test sampler_scratch_cache_test slot_sample_runs_test)
   add_custom_target(strata_head_host_checks)

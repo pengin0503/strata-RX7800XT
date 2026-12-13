@@ -273,6 +273,93 @@ __global__ void __launch_bounds__(32 * RG, 2) gdn_step_commit_layers_kernel(floa
                          h_v, n);
 }
 
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// State only: a (32 columns, 4 row groups) CTA is exactly four Wave32s.
+// Each lane already loads one K element of its own group's 32-row dot.
+// Broadcast within that wave, keeping only the cross-group sums in LDS.
+// Keep one input row ahead regardless of the replay window length.
+__device__ __forceinline__ float gdn_key_lane(float key, int r) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(key), r));
+#else
+    return __shfl_sync(0xffffffffu, key, r, 32);
+#endif
+}
+
+template<bool Layers>
+__global__ void __launch_bounds__(32 * RG, 2)
+gdn_rolling_commit_kernel(float* __restrict__ state, long long state_stride,
+                          const float* __restrict__ hbuf, long long h_stride, int C,
+                          const float* __restrict__ gate, const float* __restrict__ beta,
+                          long long gb_stride, int h_k, int h_v, const int32_t* __restrict__ n_keep, int n_max) {
+    static_assert(RG == 4 && RPG == 32);
+    const int n = *n_keep;
+    if (n <= 0 || n > n_max) return;
+    if constexpr (Layers) {
+        const long long z = blockIdx.z;
+        state += z * state_stride;
+        hbuf += z * h_stride;
+        gate += z * gb_stride;
+        beta += z * gb_stride;
+    }
+    __shared__ float red[RG][32];
+    const int head = blockIdx.x, lane = threadIdx.x, rg = threadIdx.y;
+    const auto layout = gdn_rolling::locate(head, blockIdx.y, rg, lane, h_k, h_v);
+    const int col = layout.col, k_index = layout.k, v_index = layout.v;
+    float kn = hbuf[k_index], vn = hbuf[v_index], gn = gate[head], bn = beta[head];
+    const size_t stride = layout.stride;
+    float* const base = state + layout.base;
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * stride + col];
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+        const float key = kn, value = vn, g = __expf(gn), b = bn;
+        if (t + 1 < n) {
+            const size_t row = (size_t) (t + 1) * C;
+            const size_t gb = (size_t) (t + 1) * h_v + head;
+            kn = hbuf[row + k_index];
+            vn = hbuf[row + v_index];
+            gn = gate[gb];
+            bn = beta[gb];
+        }
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r)
+            kv = fmaf(s[r], gdn_key_lane(key, r), kv);
+        gdn_lds_barrier();  // All groups finished reading the previous red[].
+        red[rg][lane] = kv;
+        gdn_lds_barrier();  // All four partials are visible.
+        const float kv_col = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+        const float delta = (value - g * kv_col) * b;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r)
+            s[r] = fmaf(g, s[r], gdn_key_lane(key, r) * delta);
+    }
+    // The 32 row pointers otherwise survive every replay iteration, taking
+    // 64 VGPRs. Force address rematerialization on writeback. The empty
+    // tied asm preserves the column; address arithmetic can be repeated.
+    int write_col = col;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    asm volatile("" : "+v"(write_col));
+#endif
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * stride + write_col] = s[r];
+}
+
+inline bool gdn_rolling_env() {
+    // Device parity captures both graph variants in one process.
+#if !defined(STRATA_HEAD_CHECKS)
+    static
+#endif
+    const bool on = [] {
+        const char* e = std::getenv("STRATA_GDN_ROLLING_COMMIT");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+#endif
+
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
 __global__ void __launch_bounds__(256) gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
                                               long long qkv_stride, int C, const int32_t* __restrict__ n_keep) {
@@ -719,9 +806,17 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
-    gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
-        state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
-        n_keep);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (gdn_rolling_env()) {
+        gdn_rolling_commit_kernel<true><<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+            state, state_stride, h, h_stride, conv_channels, gate, beta, gb_stride, h_k, h_v, n_keep, n_max);
+    } else
+#endif
+    {
+        gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+            state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
+            n_keep);
+    }
     check("gdn_commit_layers");
     return true;
 }
@@ -792,6 +887,17 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // Only supersede state-only split and commit-split kernels. A null
+    // keep, debug mode, output windows and group batches retain their path.
+    if (n_keep && t_out_begin >= n_tok && gdn_rolling_env() &&
+        (split || gdn_commit_split_env()) && !gdn_dbg_env()) {
+        gdn_rolling_commit_kernel<false><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+            state, 0, h, 0, conv_channels, gate, beta, 0, h_k, h_v, n_keep, n_tok);
+        check("gdn_rolling_commit");
+        return;
+    }
+#endif
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
     if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {

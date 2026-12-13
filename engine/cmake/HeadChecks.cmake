@@ -29,3 +29,13 @@ foreach(_plain 0 1)
   set_tests_properties(slot_run_plain_${_plain} PROPERTIES LABELS head_device SKIP_RETURN_CODE 2
     ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0;STRATA_SAMPLER_PLAIN=${_plain}")
 endforeach()
+
+# GDN commit shares verify_kernels.cu; no new HIP translation unit.
+add_executable(gdn_rolling_parity tests/hip/gdn_rolling_parity.cpp)
+target_link_libraries(gdn_rolling_parity PRIVATE strata_head_kernels)
+target_compile_features(gdn_rolling_parity PRIVATE cxx_std_17)
+set_target_properties(gdn_rolling_parity PROPERTIES LINKER_LANGUAGE HIP)
+foreach(_route layers step split)
+  add_test(NAME gdn_rolling_${_route} COMMAND gdn_rolling_parity ${_route})
+  set_tests_properties(gdn_rolling_${_route} PROPERTIES LABELS gdn_device SKIP_RETURN_CODE 2)
+endforeach()

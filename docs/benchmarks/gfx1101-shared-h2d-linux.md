@@ -273,3 +273,62 @@ env "$flag=$arm" "$BUILD/strata" "${args[@]}"
   キャッシュ容量・ストレージ配置は変えない。使わないモデルのために SSD 配置を追加する必要はない。
 
 速度の採否はプロファイラーなしの測定と上記品質条件で決める。新スイッチは未設定で元に戻る。
+
+## Verify ヘッドの融合と split top-k の分離（比較元 `d7376b1`、既定 OFF）
+
+### モデルなしで先に検証
+
+通常のエンジンと別のビルドディレクトリを使う。`HOST` は C++17 と Threads のみ。
+`GFX1101` は通常の ROCm 10.2 開発環境（hipBLAS を含む）を使うが、HIP でコンパイルするのは
+`verify_kernels.cu` と `sampler.cu` のみ。リポジトリのルートで実行する。
+
+```bash
+set -euo pipefail
+awk '$1=="SwapTotal:" && $2=="0" && $3=="kB" {ok=1} END {exit !ok}' /proc/meminfo
+export STRATA_ZERO_SSD_PASS=1 STRATA_ALLOW_SSD_KV_SPILL=0
+cmake -S engine -B build-head-host -DSTRATA_CHECKS_ONLY=HOST -DCMAKE_BUILD_TYPE=Release
+cmake --build build-head-host --target strata_head_host_checks -j4
+ctest --test-dir build-head-host -L head_host --output-on-failure
+
+export ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
+cmake -S engine -B build-head-hip -DSTRATA_CHECKS_ONLY=GFX1101 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1101 -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
+  -DCMAKE_HIP_COMPILER="$ROCM_PATH/lib/llvm/bin/clang++" -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_PATH"
+cmake --build build-head-hip -j4
+python3 tools/gfx1101_head_resources.py build-head-hip --llvm-bin "$ROCM_PATH/lib/llvm/bin"
+export STRATA_OLD_SAMPLER=0 STRATA_SAMPLER_ONE_BLOCK=0
+unset STRATA_SPEC_GUMBEL
+# 直接実行して SKIP を成功と取り違えない。終了 2 は未測定。
+STRATA_VERIFY_FUSED_GUARD=1 build-head-hip/guarded_head_parity
+for plain in 0 1; do
+  STRATA_SAMPLER_PLAIN=$plain build-head-hip/sampler_parity --slot-runs
+done
+```
+
+`ctest --test-dir build-head-hip -L head_device -V` でも同じ 3 件を確認できる。
+HOST 全体は `cmake --build build-head-host -j4 && ctest --test-dir build-head-host -L hardware_free`（検証時 25/25 合格）。
+ホスト検査は全対応語彙幅の分割と合成 880 行の照合。実機検査は 1/16 行でグラフ 1 ノードの反復、
+旧 2 カーネルと CPU 正解の ID・全 16 フラグ（同値、NaN、±Inf、全無効、正常復帰）、
+split の k=1/20/64 の全候補 ID と logit ビットを比較する。デバイスなしの SKIP は合格ではない。
+
+### それぞれ単独で A/B
+
+通常の Release `strata` と動作確認済みの起動引数を用い、A は両変数 0、B は一方だけ 1。
+毎回プロセスを再起動し、A→B→B→A。未設定に戻せば両方解除。プロファイラは計時と別に使う。
+
+- `STRATA_VERIFY_FUSED_GUARD=1`: NaN ガード有効で実体のある logits に多ブロック argmax が走る場合。
+  語彙 4096～524288。直接 ID を出す bitplane や分割ヘッド専用処理は対象外。
+  `guarded_argmax_rows_kernel` 発火を確認。語彙 248320 では 64 CTA/行、起動 2→1、
+  別の全走査 993280 B/行を省く（論理読出しであり、VRAM の実測転送量ではない）。
+  融合版は VGPR/SGPR/LDS(B) が 11/25/260、旧 argmax は 7/22/260、旧検査は 7/18/256。
+- `STRATA_SAMPLER_PLAIN=1`: 通常の非 greedy split、履歴ペナルティなし、logit bias なし。
+  例は上記 BGEN の temperature=0.7、top_k=20、seed=53。連続行にも適用可。
+  キャプチャ中・旧方式・単一ブロック・分割上限超過・scratch 不足の代替経路と、
+  spec 専用サンプラ・coupled draft は対象外。`sampler_split_part_kernel_plain` 発火を確認。
+  既存の汎用版 100/27/2592 → 今回の汎用版 100/28/2592、専用版 78/18/2080。
+  宣言引数領域は汎用 384 B、専用 32 B。候補選択後のマージと乱数処理は共通。
+
+上の数値は ROCm 10.2 gfx1101 Release コードオブジェクトの静的値で、全 5 種 Wave32、spill・private は 0。
+監査ツールの第 1 引数に通常の単一構成ビルド先を渡せば製品側も確認できる。
+実効速度と実機同値性は未測定。未発火は未測定とし、同条件の出力 ID、accepted decode、prefill、
+TTFT、メモリ、無 swap・意図しない退避なし、KLD ≤ 0.006、Needle 3/3、安定性を確認するまで既定にしない。

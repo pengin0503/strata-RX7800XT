@@ -309,6 +309,7 @@ struct HipLtDescriptors {
 
 struct HipLtCachedAlgo {
     bool supported = false;
+    strata::prefill::hipblaslt::FallbackRecord fallback;
     hipblasLtMatmulAlgo_t algo{};
     size_t workspace_bytes = 0;
     HipLtDescriptors desc;
@@ -619,16 +620,17 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
         return false;
     }
     HipLtCachedAlgo& resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta, (int) ldx);
+    auto note_fallback = [&] {
+        resolved.fallback.note(state->fallbacks, state->fallback_shapes, type, (int) t, (int) n, (int) k, (int) ldy);
+    };
     if (!resolved.supported || !resolved.desc.valid()) {
-        ++state->fallbacks;
-        state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
+        note_fallback();
         return false;
     }
     void* active_ws = nullptr;
     size_t active_ws_bytes = 0;
     if (!state->select_workspace(resolved.workspace_bytes, (hipStream_t) stream, active_ws, active_ws_bytes)) {
-        ++state->fallbacks;
-        state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
+        note_fallback();
         if (hipblaslt_verbose()) {
             std::fprintf(stderr, "prefill gemm: Lt fallback; solution needs %zu workspace bytes, have %zu\n",
                          resolved.workspace_bytes, state->workspace_bytes);
@@ -655,8 +657,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     }
     resolved.supported = false;
     resolved.desc.reset();
-    ++state->fallbacks;
-    state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
+    note_fallback();
     return false;
 }
 #endif

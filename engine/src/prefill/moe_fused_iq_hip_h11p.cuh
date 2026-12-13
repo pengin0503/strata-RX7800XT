@@ -16,7 +16,10 @@
 #ifndef STRATA_NH_WPE
 #define STRATA_NH_WPE 1
 #endif
+// The HIP host pass has no __gfx*__ target macros. Check every device pass.
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
 static_assert(STRATA_NAT_W11 != 0, "RX 7800 XT (gfx1101) requires STRATA_NAT_W11=1");
+#endif
 static_assert(NW_THREADS % 32 == 0, "gfx1101 Wave32 requires NW_THREADS multiple of 32");
 
 typedef _Float16 nh_h16 __attribute__((ext_vector_type(16)));

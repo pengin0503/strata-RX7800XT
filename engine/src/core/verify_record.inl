@@ -167,7 +167,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
-    copy_i32_from_mapped(tok_, m_tok_, T, cs);
+    const bool multi_inputs = verify_multi_copy("STRATA_VERIFY_INPUT_MULTI");
+    if (!multi_inputs || br) copy_i32_from_mapped(tok_, m_tok_, T, cs);
     bool inputs_pending = false;
     cudaStream_t in_s = cs;
     if (br) {
@@ -175,8 +176,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         in_s = df_side_[1];
         inputs_pending = true;
     }
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
+    if (multi_inputs) {
+        copy_window_inputs(T, MT, NH, NKV, IQ, kStepCount, br ? nullptr : tok_, m_tok_,
+                           step_, m_step_, pos_, m_pos_, in_s);
+    } else {
+        copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
+        copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
+    }
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);

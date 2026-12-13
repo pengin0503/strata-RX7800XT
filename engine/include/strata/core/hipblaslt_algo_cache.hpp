@@ -192,6 +192,43 @@ inline HipblasLtShapeKey make_hipblaslt_shape_key(
     return HipblasLtShapeKey{hipblaslt_bucket_m(m), n, k, dtype, trans_a, trans_b};
 }
 
+/// One additional exact-M layout pair per bucket, owned by the enclosing LRU
+/// plan. Never replace a live pair: it may still be in use by the stream.
+/// Call clear() from the plan's synchronized eviction path.
+template <class Layout>
+class HipblasLtSecondaryLayouts {
+public:
+    template <class Create, class Launch, class Destroy>
+    bool run(int m, bool capturing, Create create, Launch launch, Destroy destroy) {
+        if (b_ && m == m_) return launch(b_, c_);
+
+        Layout b = nullptr, c = nullptr;
+        const bool ok = create(b, c) && launch(b, c);
+        if (ok && !capturing && !b_) {
+            m_ = m;
+            b_ = b;
+            c_ = c;
+        } else {
+            // Keep the original transient path for capture and other M values.
+            if (b) destroy(b);
+            if (c) destroy(c);
+        }
+        return ok;
+    }
+
+    template <class Destroy>
+    void clear(Destroy destroy) {
+        if (b_) destroy(b_);
+        if (c_) destroy(c_);
+        b_ = c_ = nullptr;
+    }
+
+private:
+    int m_ = 0;
+    Layout b_ = nullptr;
+    Layout c_ = nullptr;
+};
+
 /// Thread-safe, bounded LRU cache mapping HipblasLtShapeKey -> Payload.
 /// Stream safety: callers supply an eviction callback (invoked after releasing or while
 /// holding caller stream sync discipline) so GPU descriptors are never destroyed while

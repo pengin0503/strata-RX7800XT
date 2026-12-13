@@ -272,14 +272,16 @@ bool cur_dev_volta() {
 #endif
 }
 
+#include "fused_gr_device.cuh"
+
 // Per-device dynamic smem opt-in and token-chunk capacity for down kernels.
-int down_chunk(bool staged, int* tile_out) {
+int down_chunk(bool staged, int* tile_out, GrReadDevice device) {
     static std::atomic<int8_t> attr[64]{};
     static std::atomic<int> chunk[64]{};
     static std::atomic<int> chunk_staged[64]{};
     static std::atomic<int> tile[64]{};
     int dev = 0;
-    cudaGetDevice(&dev);
+    (void) device.get(dev);
     if (dev < 0 || dev >= 64) {
         if (tile_out != nullptr) *tile_out = N;
         return kFusedGrMaxT;
@@ -374,13 +376,13 @@ bool gr_down_max4() {
 
 // the split norm with registers (gr_norm_split_fast_kernel): on by default on gfx11/gfx12; CUDA opt-in (measured on sm_70 only);
 // STRATA_GR_NORM_FAST=0 / 1 forces it off / on
-bool norm_fast_on() {
+bool norm_fast_on(GrReadDevice device) {
 #if defined(__HIPCC__)
     static const int env = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!device.get(dev) || dev < 0 || dev >= 64) return false;
     int8_t v = per_dev[dev].load(std::memory_order_acquire);
     if (!v) {
         cudaDeviceProp p;
@@ -390,6 +392,7 @@ bool norm_fast_on() {
     }
     return v == 2;
 #else
+    (void) device;
     // CUDA: opt-in with STRATA_GR_NORM_FAST=1 (measured on sm_70 only)
     static const bool on = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr && std::atoi(e) != 0; }();
     return on;
@@ -624,7 +627,7 @@ bool launch_v70(const GrMulti& m, cudaStream_t st, unsigned long long* stamp_buf
 #endif
 // v70 = false: never the STRATA_GR_V70 read (fused_gr_selftest's default-read sets)
 void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0,
-                  bool v70 = true) {
+                  bool v70 = true, GrReadDevice device = {}) {
     const int n_tok = m.T;
     const bool q8w = m.a[0].s_down != nullptr;   // STRATA_HC_REQ8: w_down / w_up hold int8 codes
 #if STRATA_GR_FAST_BUILD
@@ -632,13 +635,13 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     // they replace (gr_parity checks the multi-token read against single-token calls bitwise)
     const bool fast = gr_fast();
     if (variant >= kHcSplit) {
-        if (norm_fast_on()) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+        if (norm_fast_on(device)) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
         else gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
     } else if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);
     else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
 #else
     if (variant >= kHcSplit) {
-        if (norm_fast_on()) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+        if (norm_fast_on(device)) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
         else gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
     } else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
 #endif
@@ -656,7 +659,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     // STRATA_HC_Q8: the staged down kernel reads bf16 only, so Q8 weights take split's down kernel (the plain one)
     const bool staged = variant >= kHcStaged && m.a[0].s_down == nullptr;
     int tv = N;
-    const int chunk_tok = down_chunk(staged, &tv);
+    const int chunk_tok = down_chunk(staged, &tv, device);
     // BW-MEASURE: the hyper-connection read's form: var = layout variant (0 plain, 1 split, 2 staged), type = 1 for Q8 weights, n_in = down tile,
     // n_out = tokens a down launch, ncols = tokens
     strata::dispatch::kernel(strata::dispatch::kHc, variant, m.a[0].s_down != nullptr ? 1 : 0, tv, chunk_tok, n_tok);

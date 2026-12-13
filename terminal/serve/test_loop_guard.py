@@ -61,6 +61,19 @@ LEGIT = {
 
 
 class Detection(unittest.TestCase):
+    def test_positions_expire_after_the_longest_possible_period(self):
+        det = LG.LoopDetector(p_min=1, p_max=32)
+        for t in range(10000):
+            det.push(t)
+        self.assertLessEqual(sum(map(len, det.seen.values())), 32)
+        det.push(9968)  # exactly 32 tokens back still qualifies
+        self.assertEqual(det.hold, 1)
+        det.reset(iter(range(10000)))
+        self.assertEqual(det.hold, 0)
+        det.push(9967)  # 33 tokens back does not
+        self.assertEqual(det.hold, 0)
+        self.assertLessEqual(len(det.seen), 32)
+
     def test_real_loops_fire(self):
         w = Words()
         for name, head, block, n in (("number sequence", "The values are: ", "1017, 245, 26, 100, 47, 187, ", 40),

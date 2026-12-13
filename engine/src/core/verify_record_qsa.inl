@@ -1,9 +1,18 @@
 // Split from verify.cpp: QSA attention/indexer branch inside Verifier::record_window::pre.
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
-                if (qi < 0 || (size_t) qi >= ss.qsa_states.size()) {
+                if (!owns_qsa(ss, qi, g.n_qsa_layers())) {
                     err = "verify: invalid QSA layer index";
                     return false;
+                }
+                // Check every slot before the first per-row read (also the ungrouped fallback).
+                if (batch_rec_) {
+                    for (int t = tb; t < te; ++t) {
+                        if (!owns_qsa(slot_ss(t), qi, g.n_qsa_layers())) {
+                            err = "verify: invalid slot QSA layer index";
+                            return false;
+                        }
+                    }
                 }
                 const QsaState& st = ss.qsa_states[qi];
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
@@ -143,9 +152,7 @@
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         const int ntok = t - first;
-                        const auto& slot_qsa = slot_ss(first).qsa_states;
-                        if ((size_t) qi >= slot_qsa.size()) { stream_opt_ok = false; break; }
-                        const QsaState& sx = slot_qsa[qi];
+                        const QsaState& sx = slot_ss(first).qsa_states[qi];
                         if (sg.ng >= strata::kernels::kScoreMaxGroups || ntok > 8 || !sx.idx_pooled || !sx.idx_dead) {
                             stream_opt_ok = false;
                             break;

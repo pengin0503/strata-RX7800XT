@@ -136,17 +136,23 @@ __device__ __forceinline__ void arg_warp_reduce(float& bv, int& bi) {
 }
 
 // a block's (value, index) pick, in thread 0; `none` is the index of no candidate
-__device__ __forceinline__ void arg_block(float& bv, int& bi, int none) {
-    __shared__ float sv[32];
-    __shared__ int si[32];
+template<bool Guard>
+__device__ __forceinline__ void arg_block(float& bv, int& bi, int none, int& bad, float* sv, int* si) {
     arg_warp_reduce(bv, bi);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    // Carry a Wave32 any-vote in the sign bit of the local winner.
+    // Use the existing LDS exchange/barrier, not a second block reduction.
+    if constexpr (Guard) bi = guarded_head::pack(bi, __any_sync(0xffffffffu, bad) != 0);
     if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
     __syncthreads();
     if (warp == 0) {
         const int nw = (int) (blockDim.x >> 5);
         bv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
         bi = lane < nw ? si[lane] : none;
+        if constexpr (Guard) {
+            bad = __any_sync(0xffffffffu, bi < 0);
+            bi = guarded_head::unpack(bi);
+        }
         arg_warp_reduce(bv, bi);
     }
 }
@@ -161,25 +167,40 @@ struct ArgRow {
 };
 
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row
-__global__ void __launch_bounds__(kArgThreads) argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
-                                   ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
+template<bool Guard>
+__device__ __forceinline__ void argmax_body(const float* __restrict__ logits, int n, int per_block, int idx_offset,
+                                           ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out,
+                                           uint32_t* flags) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
     unsigned* counter = &rows[row].counter;
     float* pv = rows[row].v;
     int* pi = rows[row].i;
     const float* l = logits + (size_t) row * n;
-    const int lo = b * per_block, hi = min(n, lo + per_block);
+    int lo, hi;
+    if constexpr (Guard) {
+        const guarded_head::Plan layout{per_block, nb / guarded_head::stripes};
+        const auto range = layout.range(b, n);
+        lo = range.first; hi = range.end;
+    } else {
+        lo = b * per_block; hi = min(n, lo + per_block);
+    }
+    int bad = 0;
     float bv = __int_as_float(0xff800000);   // -inf
     int bi = n;
     for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
         const float s = l[v];
+        if constexpr (Guard) bad |= guarded_head::nonfinite(__float_as_uint(s));
         if (s > bv) { bv = s; bi = v; }
     }
-    arg_block(bv, bi, n);
+    // The publication barrier below also ends the first use of these
+    // arrays. Reuse the same exchange in the last CTA's final reduction.
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    arg_block<Guard>(bv, bi, n, bad, sv, si);
     __shared__ bool last;
     if (threadIdx.x == 0) {
         pv[b] = bv;
-        pi[b] = bi;
+        pi[b] = Guard ? guarded_head::pack(bi, bad != 0) : bi;
         __threadfence();
         last = atomicAdd(counter, 1u) == (unsigned) (nb - 1);
     }
@@ -191,14 +212,38 @@ __global__ void __launch_bounds__(kArgThreads) argmax_rows_kernel(const float* _
     if ((int) threadIdx.x < nb) {
         bv = ((volatile const float*) pv)[threadIdx.x];
         bi = ((volatile const int*) pi)[threadIdx.x];
+        if constexpr (Guard) bi = guarded_head::unpack(bi);
     }
-    arg_block(bv, bi, n);
+    if constexpr (Guard) {
+        // The same last-CTA fence that publishes the partial argmax also
+        // publishes the sign bits. Overwrite ALL flags, even on clean replay.
+        if ((int) threadIdx.x < kNonfiniteBlocks) {
+            int any_bad = 0;
+            for (int i = (int) threadIdx.x; i < nb; i += kNonfiniteBlocks)
+                any_bad |= ((volatile const int*) pi)[i] < 0;
+            flags[(size_t) row * kNonfiniteBlocks + threadIdx.x] = (uint32_t) any_bad;
+        }
+    }
+    arg_block<false>(bv, bi, n, bad, sv, si);
     if (threadIdx.x == 0) {
         if (out_val != nullptr) out_val[row] = bv;
         out[row] = bi < n ? (bi + idx_offset) : idx_offset;   // no value above -inf: first index in slice
         *counter = 0;
     }
 }
+
+__global__ void __launch_bounds__(kArgThreads) argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
+                                   ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
+    argmax_body<false>(logits, n, per_block, idx_offset, rows, out_val, out, nullptr);
+}
+
+#if defined(STRATA_USE_HIP)
+__global__ void __launch_bounds__(kArgThreads)
+guarded_argmax_rows_kernel(const float* __restrict__ logits, int n, int span, ArgRow* __restrict__ rows,
+                           int32_t* out, uint32_t* flags) {
+    argmax_body<true>(logits, n, span, 0, rows, nullptr, out, flags);
+}
+#endif
 
 __global__ void __launch_bounds__(256) argmax_merge_halves_kernel(const float* __restrict__ v0, const int32_t* __restrict__ i0,
                                            const float* __restrict__ v1, const int32_t* __restrict__ i1,
@@ -402,6 +447,23 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
     check("argmax_rows");
 }
 
+#if defined(STRATA_USE_HIP)
+bool try_guarded_argmax_rows(const float* logits, int n_rows, int n, void* scratch,
+                             int32_t* out, uint32_t* flags, void* stream) {
+    static_assert(kNonfiniteBlocks == guarded_head::stripes);
+    static_assert(kArgMaxBlocks >= guarded_head::stripes * guarded_head::max_parts);
+    static_assert(kArgThreads >= kArgMaxBlocks);
+    const auto layout = guarded_head::plan(n);
+    const char* opt = std::getenv("STRATA_VERIFY_FUSED_GUARD");
+    if (!opt || opt[0] != '1' || opt[1] || !layout.parts || !flags || !out || !scratch || !logits || n_rows <= 0)
+        return false;
+    guarded_argmax_rows_kernel<<<dim3((unsigned) layout.blocks(), (unsigned) n_rows), kArgThreads, 0,
+                                 (cudaStream_t) stream>>>(logits, n, layout.span, (ArgRow*) scratch, out, flags);
+    check("guarded_argmax_rows");
+    return true;
+}
+#endif
+
 void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset, void* scratch, float* out_val,
                          int32_t* out_idx, void* stream) {
     if (n_rows <= 0 || n <= 0) return;
@@ -447,6 +509,9 @@ void draft_head2_argmax_prob(const float* logits, int n_rows, int n_vocab, const
     check("draft_head2_pass2");
 }
 #else
+#if defined(STRATA_USE_HIP)
+bool try_guarded_argmax_rows(const float*, int, int, void*, int32_t*, uint32_t*, void*) { return false; }
+#endif
 uint64_t argmax_rows_scratch_bytes(int) { return 0; }
 void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
     std::fprintf(stderr, "argmax_rows: not built for this backend\n");

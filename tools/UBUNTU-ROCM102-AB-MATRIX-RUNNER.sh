@@ -22,13 +22,16 @@ OVERLAY_LIB="${STRATA_ROCM_OVERLAY_LIB:-${HOME}/strata-rocm-overlay/lib}"
 OUT_DIR="${REPO_ROOT}/artifacts/ubuntu_rocm102_ab"
 DRY_RUN=1
 SELECTED_CASES="all"
+BASELINE_BIN=""
+IDS_FILE=""
+CANDIDATE_FIRST=0
 
 usage() {
   cat <<'EOF'
 Usage: tools/UBUNTU-ROCM102-AB-MATRIX-RUNNER.sh [OPTIONS]
 
 Runs 1-variable Ubuntu 24.04.5 LTS / ROCm 10.2 A/B matrix for RX 7800 XT (gfx1101):
-  1. baseline            : Exact baseline (all opt-in OFF)
+  1. baseline            : Reference (inherits caller environment)
   2. kernarg_scratch     : HIP_FORCE_DEV_KERNARG=1 HSA_NO_SCRATCH_RECLAIM=1
   3. sdma_off            : HSA_ENABLE_SDMA=0
   4. sdma_on             : HSA_ENABLE_SDMA=1
@@ -44,12 +47,25 @@ Runs 1-variable Ubuntu 24.04.5 LTS / ROCm 10.2 A/B matrix for RX 7800 XT (gfx110
 
 Options:
   --bin <path>           Path to strata-mix binary
+  --baseline-bin <path>  Compare this build to --bin with identical arguments and inherited flags
+  --candidate-first      Reverse the two-build execution order
+  --ids-file <path>      Shared comma-separated prompt IDs for strata-mix
   --model <path>         Path to GGUF/MIX1 model file (required for --execute)
   --cases <csv|all>      Comma-separated case names or 'all' (default: all)
   --out-dir <path>       Output directory for JSONL logs
   --dry-run              Print planned commands only (default)
   --execute              Execute on Ubuntu host with 0-SSD delta checks
   --help, -h             Show help
+
+For a paired build trial, use a fresh output directory for each repetition:
+  STRATA_HIPBLASLT_ALGO_CACHE=1 STRATA_MIX_PREFILL_CHUNK=512 \
+    bash tools/UBUNTU-ROCM102-AB-MATRIX-RUNNER.sh --baseline-bin "$BASE" --bin "$NEW" \
+    --ids-file "$IDS" --model "$MODEL" --out-dir "$OUT" --execute
+Use --candidate-first on alternating repetitions. Inspect summary.jsonl with
+python3 tools/ubuntu_rocm102_ab_judge.py "$OUT/summary.jsonl" --json
+Timing alone is UNMEASURED for adoption. Supply independent peak_ram_mib,
+peak_vram_mib, stable (boolean), delta_kld and needle_pass evidence for both
+arms before judging. Do not substitute prefill time for TTFT.
 EOF
 }
 
@@ -64,6 +80,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --bin) require_arg "$1" "${2:-}"; BIN="$2"; shift 2 ;;
     --bin=*) BIN="${1#*=}"; shift ;;
+    --baseline-bin) require_arg "$1" "${2:-}"; BASELINE_BIN="$2"; shift 2 ;;
+    --candidate-first) CANDIDATE_FIRST=1; shift ;;
+    --ids-file) require_arg "$1" "${2:-}"; IDS_FILE="$2"; shift 2 ;;
     --model) require_arg "$1" "${2:-}"; MODEL="$2"; shift 2 ;;
     --model=*) MODEL="${1#*=}"; shift ;;
     --cases) require_arg "$1" "${2:-}"; SELECTED_CASES="$2"; shift 2 ;;
@@ -93,12 +112,17 @@ ALL_CASES=(
   "wave7_eager_verify"
 )
 
+if [[ -n "$BASELINE_BIN" ]]; then
+  [[ "$SELECTED_CASES" == all ]] || { echo "--baseline-bin cannot be mixed with --cases" >&2; exit 2; }
+  ALL_CASES=(baseline candidate)
+  if (( CANDIDATE_FIRST )); then ALL_CASES=(candidate baseline); fi
+elif (( CANDIDATE_FIRST )); then
+  echo "--candidate-first requires --baseline-bin" >&2; exit 2
+fi
+
 read_vmstat_triple() {
-  if [[ -r /proc/vmstat ]]; then
-    awk '/^(pswpin|pswpout|pgmajfault) /{v[$1]=$2} END{printf "%d %d %d\n", v["pswpin"]+0, v["pswpout"]+0, v["pgmajfault"]+0}' /proc/vmstat
-  else
-    printf '0 0 0\n'
-  fi
+  awk '/^(pswpin|pswpout|pgmajfault) [0-9]+$/ {v[$1]=$2}
+       END {if (length(v)!=3) exit 1; print v["pswpin"], v["pswpout"], v["pgmajfault"]}' /proc/vmstat
 }
 
 case_selected() {
@@ -112,11 +136,15 @@ run_case() {
   local -a env_prefix=()
   local -a cmd_prefix=()
   local -a extra_args=()
-  local note=""
+  local note="" binary="$BIN"
 
   case "${name}" in
     baseline)
-      note="exact baseline (all opt-in OFF)"
+      binary="${BASELINE_BIN:-$BIN}"
+      note="reference build (inherited flags)"
+      ;;
+    candidate)
+      note="candidate build (same inherited flags)"
       ;;
     kernarg_scratch)
       env_prefix=(HIP_FORCE_DEV_KERNARG=1 HSA_NO_SCRATCH_RECLAIM=1)
@@ -173,7 +201,9 @@ run_case() {
   esac
 
   local model_arg="${MODEL:-/path/to/Qwen4-35B-A3B-mix-s.mix}"
-  local -a full_cmd=("${cmd_prefix[@]}" "${BIN}" --mix "${model_arg}" --ids "${STRATA_BENCH_IDS:-1,2,3}" --max-tokens "${STRATA_BENCH_MAX_TOKENS:-64}" "${extra_args[@]}")
+  local -a prompt=(--ids "${STRATA_BENCH_IDS:-1,2,3}")
+  if [[ -n "$IDS_FILE" ]]; then prompt=(--ids-file "$IDS_FILE"); fi
+  local -a full_cmd=("${cmd_prefix[@]}" "$binary" --mix "${model_arg}" "${prompt[@]}" --max-tokens "${STRATA_BENCH_MAX_TOKENS:-64}" "${extra_args[@]}")
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '[DRY-RUN] case=%-20s | note=%s\n' "${name}" "${note}"
@@ -203,20 +233,32 @@ run_case() {
   d_out=$((ap_out - bp_out))
   d_maj=$((a_maj - b_maj))
 
-  printf '{"case":"%s","pswpin_delta":%d,"pswpout_delta":%d,"pgmajfault_delta":%d,"zero_ssd_ok":%s}\n' \
-    "${name}" "${d_in}" "${d_out}" "${d_maj}" \
-    "$([[ "${d_in}" -eq 0 && "${d_out}" -eq 0 && "${d_maj}" -eq 0 ]] && echo true || echo false)" \
-    >> "${OUT_DIR}/summary.jsonl"
+  python3 -IB - "$SCRIPT_DIR" "$name" "$binary" "$d_in" "$d_out" "$d_maj" "${OUT_DIR}/${name}.log" "$model_arg" "$IDS_FILE" >> "${OUT_DIR}/summary.jsonl" <<'PYMETRICS'
+import json, os, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from ubuntu_rocm102_ab_judge import parse_mix_metrics
+_, _, case, binary, swap_in, swap_out, major, log, model, ids_file = sys.argv
+metrics = parse_mix_metrics(pathlib.Path(log).read_text(encoding="utf-8", errors="replace"))
+deltas = list(map(int, (swap_in, swap_out, major)))
+print(json.dumps(dict(metrics, case=case, binary=binary, model=model, ids_file=ids_file, pswpin_delta=deltas[0],
+                      pswpout_delta=deltas[1], pgmajfault_delta=deltas[2],
+                      zero_ssd_ok=not any(deltas),
+                      flags={k: os.environ.get(k) for k in ("STRATA_HIPBLASLT_ALGO_CACHE",
+                             "STRATA_UNIVERSAL_KV_MALL_HINT", "STRATA_MIX_PREFILL_CHUNK")})))
+PYMETRICS
 }
 
 printf '[INFO] Ubuntu 24.04.5 LTS ROCm 10.2 A/B Matrix | Mode=%s | Cases=%s\n' \
   "$([[ "${DRY_RUN}" -eq 1 ]] && echo DRY-RUN || echo EXECUTE)" "${SELECTED_CASES}"
 
+if (( ! DRY_RUN )) && [[ -s "$OUT_DIR/summary.jsonl" ]]; then
+  echo "Refusing to mix runs: use a fresh --out-dir" >&2; exit 2
+fi
 for c in "${ALL_CASES[@]}"; do
   if case_selected "${c}"; then
     run_case "${c}"
   fi
 done
 
-printf '[PASS] Ubuntu ROCm 10.2 A/B matrix complete (Mode=%s)\n' \
+printf '[DONE] A/B collection only; KLD/Needle/stability UNMEASURED (Mode=%s)\n' \
   "$([[ "${DRY_RUN}" -eq 1 ]] && echo DRY-RUN || echo EXECUTE)"

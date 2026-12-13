@@ -693,19 +693,22 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         ms[idx] += dt;
         if (restart) cudaEventRecord(pe0, cs);
     };
+    // One dynamic hint per invocation, not one getenv per 2048-token
+    // segment. A short final segment still uses its own byte threshold.
+    auto segment_bytes = [](uint64_t nch) {
+        const uint64_t seg_h_bytes = nch * CH * C * sizeof(float);
+        const uint64_t seg_ap_bytes = 2ULL * nch * HV * CH * CH * sizeof(float);
+        const uint64_t state_bytes = static_cast<uint64_t>(HV) * S * S * sizeof(float);
+        return strata::kernels::saturating_add_u64(
+            strata::kernels::saturating_add_u64(seg_h_bytes, seg_ap_bytes), state_bytes);
+    };
+    const bool stream_cold = !use_wmma && strata::kernels::kv_mall_stream_nt(
+        segment_bytes(chunks_total < SEG ? chunks_total : SEG));
     for (int64_t t0 = 0; t0 < T64; t0 += (int64_t) SEG * CH) {
         const int64_t left = (T64 - t0) / CH;
         const int nch = (int) (left < SEG ? left : SEG);
         const int ntok = nch * CH;
-        const uint64_t seg_h_bytes = static_cast<uint64_t>(ntok) * static_cast<uint64_t>(C) * sizeof(float);
-        const uint64_t seg_ap_bytes = 2ULL * static_cast<uint64_t>(nch) * static_cast<uint64_t>(HV) *
-                                      static_cast<uint64_t>(CH * CH) * sizeof(float);
-        const uint64_t state_bytes = static_cast<uint64_t>(HV) * static_cast<uint64_t>(S) *
-                                     static_cast<uint64_t>(S) * sizeof(float);
-        const uint64_t seg_work_bytes = strata::kernels::saturating_add_u64(
-            strata::kernels::saturating_add_u64(seg_h_bytes, seg_ap_bytes), state_bytes);
-        const bool nt_stream =
-            (strata::kernels::select_kv_mall_policy(seg_work_bytes) == strata::kernels::KvMallPolicy::ColdStreamNT);
+        const bool nt_stream = stream_cold && segment_bytes(nch) > strata::kernels::kUniversalKvMallSafeCapBytes;
         if (prof) cudaEventRecord(pe0, cs);
         gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), CH, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
         check("cumsum");

@@ -228,6 +228,19 @@ static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* 
     }
 }
 
+static int gr_variant_for(GrReadDevice device) {
+    int dev = 0;
+    (void) device.get(dev);
+    const int v = dev >= 0 && dev < 64 ? g_variant[dev].load() : 0;
+    if (v > 0) return v;
+    // not checked on this card: the plain read, unless STRATA_HC_SPLIT names a variant (a test such as gr_parity)
+    static const int fallback_v = [] {
+        const char* e = std::getenv("STRATA_HC_SPLIT");
+        return e != nullptr && (e[0] == '1' || e[0] == '2') ? env_variant() : kHcPlain;
+    }();
+    return fallback_v;
+}
+
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
@@ -284,7 +297,12 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     static const int v3_env = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     static std::atomic<int> split3[64]{};   // per device: 0 = not decided yet, 1 / 2 = column halves S, -1 = does not fit
     int dev3 = 0;
+#if defined(__HIPCC__)
+    const auto device = GrReadDevice::query(dev3);
+#else
     cudaGetDevice(&dev3);
+    const GrReadDevice device{};
+#endif
     const bool v3 = v3_env >= 0 ? v3_env == 1 : gr_v3_default_on(dev3);
     if (v3) {
         if (dev3 >= 0 && dev3 < 64 && split3[dev3].load(std::memory_order_acquire) == 0) {
@@ -399,7 +417,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     }
 #endif
     // the default read (STRATA_GR_V3 unset): v1, or the bitwise-equal v2 / v3 this card's check accepted
-    launch_multi(m, fused_gr_variant(), st, stamp_buf, stamp_i0);
+    launch_multi(m, gr_variant_for(device), st, stamp_buf, stamp_i0, true, device);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
@@ -709,18 +727,7 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
 
 }  // namespace
 
-int fused_gr_variant() {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const int v = dev >= 0 && dev < 64 ? g_variant[dev].load() : 0;
-    if (v > 0) return v;
-    // not checked on this card: the plain read, unless STRATA_HC_SPLIT names a variant (a test such as gr_parity)
-    static const int fallback_v = [] {
-        const char* e = std::getenv("STRATA_HC_SPLIT");
-        return e != nullptr && (e[0] == '1' || e[0] == '2') ? env_variant() : kHcPlain;
-    }();
-    return fallback_v;
-}
+int fused_gr_variant() { return gr_variant_for({}); }
 
 void fused_gr_check() {
     int dev = 0;

@@ -1,0 +1,54 @@
+#pragma once
+// Only on weight_staging_test's include path. Defer reads until each event
+// completes: premature reuse of a DMA source must corrupt the fixture.
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+
+namespace staging_mock {
+struct Copy { void* dst; const void* src; size_t bytes; };
+inline std::deque<Copy> queue;
+inline bool fail_record = false;
+inline size_t pinned = 0, copies = 0, done = 0;
+inline void flush(size_t end) {
+    while (done < end) {
+        const Copy c = queue.front();
+        std::memcpy(c.dst, c.src, c.bytes);
+        queue.pop_front();
+        ++done;
+    }
+}
+}  // namespace staging_mock
+
+using cudaError_t = int;
+using cudaStream_t = void*;
+using cudaEvent_t = size_t*;
+constexpr int cudaSuccess = 0, cudaHostAllocDefault = 0, cudaEventDisableTiming = 2;
+constexpr int cudaStreamNonBlocking = 1, cudaMemcpyHostToDevice = 1;
+inline int cudaGetLastError() { return 0; }
+inline int cudaMalloc(void** p, size_t n) { *p = std::malloc(n); return *p ? 0 : 1; }
+inline int cudaHostAlloc(void** p, size_t n, int) {
+    staging_mock::pinned = n;
+    return cudaMalloc(p, n);
+}
+inline int cudaFree(void* p) { std::free(p); return 0; }
+inline int cudaFreeHost(void* p) {
+    if (!staging_mock::queue.empty()) std::abort();
+    return cudaFree(p);
+}
+inline int cudaStreamCreateWithFlags(cudaStream_t* s, int) { *s = &staging_mock::queue; return 0; }
+inline int cudaStreamDestroy(cudaStream_t) { return 0; }
+inline int cudaStreamSynchronize(cudaStream_t) { staging_mock::flush(staging_mock::copies); return 0; }
+inline int cudaEventCreateWithFlags(cudaEvent_t* e, int) { *e = new size_t(0); return 0; }
+inline int cudaEventDestroy(cudaEvent_t e) { delete e; return 0; }
+inline int cudaEventRecord(cudaEvent_t e, cudaStream_t) {
+    if (staging_mock::fail_record) return 1;
+    *e = staging_mock::copies;
+    return 0;
+}
+inline int cudaEventSynchronize(cudaEvent_t e) { staging_mock::flush(*e); return 0; }
+inline int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int, cudaStream_t) {
+    staging_mock::queue.push_back({dst, src, bytes});
+    ++staging_mock::copies;
+    return 0;
+}

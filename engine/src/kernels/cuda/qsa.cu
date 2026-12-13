@@ -918,7 +918,7 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
     const bool vec8 = (s.head_dim % 8 == 0) && ((ptr_mask & 15u) == 0u);
     const bool vec4 = !vec8 && (s.head_dim % 4 == 0) && ((ptr_mask & 7u) == 0u);
     const uint64_t kv_bytes = estimate_kv_working_set_bytes(1, max_ids, s.n_head_kv, (uint64_t) s.head_dim * 4ULL);
-    const bool nt_stream = (select_kv_mall_policy(kv_bytes) == KvMallPolicy::ColdStreamNT);
+    const bool nt_stream = kv_mall_stream_nt(kv_bytes);
     if (vec8) {
         const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
         if (nt_stream) {

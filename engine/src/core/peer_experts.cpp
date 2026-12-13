@@ -74,7 +74,12 @@ bool p2p_topology_safe(int dev0, int dev1) {
 #if defined(__linux__)
     auto ancestors = [](int d) -> std::vector<std::string> {
         char bdf[64] = {};
-        if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), d) != cudaSuccess) { (void) cudaGetLastError(); return {}; }
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        const auto bus_status = hipDeviceGetPCIBusId(bdf, sizeof(bdf), d);
+#else
+        const auto bus_status = cudaDeviceGetPCIBusId(bdf, sizeof(bdf), d);
+#endif
+        if (bus_status != cudaSuccess) { (void) cudaGetLastError(); return {}; }
         for (char* p = bdf; *p; ++p) *p = (char) std::tolower((unsigned char) *p);
         std::string sys = std::string("/sys/bus/pci/devices/") + bdf;
         char resolved[PATH_MAX] = {};
@@ -452,7 +457,7 @@ bool PeerExperts::finish(float* out, std::string& err) {
         // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
-            strata::platform::cpu_relax();
+            strata_cpu_pause();
         }
         if (!ck(e, "finish", err)) { launched_rows_ = 0; return false; }
     }

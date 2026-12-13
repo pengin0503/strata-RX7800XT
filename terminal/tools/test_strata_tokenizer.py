@@ -295,6 +295,39 @@ class Margin(unittest.TestCase):
                     base = text + base[cut:]
 
 
+class BoundedTokenWork(unittest.TestCase):
+    def test_cold_byte_mapping_is_the_original_alphabet(self):
+        text = "日本語 emoji 🤔 /\nΩ" + "".join(chr(i) for i in range(256))
+        tok = byte_tokenizer(["<extra>"])
+        self.assertEqual(tok.encode(text), [tok.ids[ST.BYTE_TO_UNICODE[b]] for b in text.encode()])
+        self.assertEqual(tok.decode(iter(tok.encode(text))), text)
+
+    def test_decode_across_join_boundary(self):
+        tok = byte_tokenizer(["<extra>"])
+        text = "a" * 4095 + "語" + "あ" * 4096 + "<extra>"
+        ids = tok.encode(text, parse_special=True)
+        self.assertEqual(tok.decode(ids), text)
+        self.assertEqual(tok.decode(ids[:4096]), "a" * 4095 + "\ufffd")
+        with self.assertRaises(UnicodeDecodeError):
+            tok.decode(ids[:4096], errors="strict")
+
+    def test_exact_entry_without_resume_marks_and_writable_result(self):
+        tok = byte_tokenizer(["<extra>"])
+        enc = ST.PromptEncoder(tok)
+        text = "a b " * 3000
+        ids = enc.encode(text)
+        ids[0] = -1
+        for store in (False, True):
+            self.assertEqual(enc.encode(text, store=store), tok.encode(text))
+            self.assertEqual(enc.last_reused, len(text))
+        self.assertEqual(len(enc.entries), 1)
+        marked = text + "<extra>"
+        enc.encode(marked)
+        plain = ((len(text), len(marked)),)
+        self.assertEqual(enc.encode(marked, plain, store=False), tok.encode(marked, True, plain))
+        enc.forget(tok.encode(text))
+        self.assertFalse(any(e[0] == text for e in enc.entries))
+
 class CommonPrefix(unittest.TestCase):
     def test_against_a_loop(self):
         rnd = random.Random(5)
@@ -418,8 +451,11 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q35, ["a\u0301", "-"])
         self.assertEqual(q2, ["a", "\u0301-"])
 
+    def test_qwen4_is_the_declared_qwen35_alias(self):
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
+
     def test_unknown_types_are_refused_with_the_name(self):
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
+        for p in ("qwen3", "unknown-test-pre", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -434,7 +470,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "unknown-test-pre")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:

@@ -479,7 +479,19 @@ static bool try_hipblaslt_f16_gemm_to_f32(
             }
         };
         std::unordered_map<ShapeKey, CachedPlan, ShapeKeyHash> cache;
-        strata::core::HipblasLtAlgoCache<CachedPlan> lru_cache;
+        struct LruPlan : CachedPlan {
+            strata::core::HipblasLtSecondaryLayouts<hipblasLtMatrixLayout_t> secondary;
+            static void destroy(hipblasLtMatrixLayout_t layout) noexcept {
+                (void)hipblasLtMatrixLayoutDestroy(layout);
+            }
+            void destroy_layouts() noexcept {
+                secondary.clear(destroy);
+                CachedPlan::destroy_layouts();
+            }
+        };
+        // Only updated under st_mu. Avoid a second LRU lock on unchanged capacity.
+        size_t applied_capacity = strata::core::kHipblasLtAlgoCacheDefaultCap;
+        strata::core::HipblasLtAlgoCache<LruPlan> lru_cache{applied_capacity};
         LtState() {
             if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) {
                 handle = nullptr;
@@ -516,7 +528,7 @@ static bool try_hipblaslt_f16_gemm_to_f32(
         }
         ~LtState() {
             if (has_last_evt && last_evt) { (void)hipEventSynchronize(last_evt); }
-            lru_cache.clear([](const strata::core::HipblasLtShapeKey&, CachedPlan& p) {
+            lru_cache.clear([](const strata::core::HipblasLtShapeKey&, LruPlan& p) {
                 p.destroy_layouts();
             });
             for (auto& kv : cache) {
@@ -638,14 +650,21 @@ static bool try_hipblaslt_f16_gemm_to_f32(
     // Quantization-agnostic & model-agnostic bounded LRU shape-keyed cache
     // (M_bucket, N, K, dtype, transA, transB), guarded by dynamic STRATA_HIPBLASLT_ALGO_CACHE (default OFF).
     if (strata::core::hipblaslt_algo_cache_enabled()) {
-        auto evict_plan = [&](const strata::core::HipblasLtShapeKey&, LtState::CachedPlan& p) {
-            if (!capturing && st.has_last_evt && st.last_evt) {
-                (void)hipEventSynchronize(st.last_evt);
+        // All victims share the same last-use event until this call records
+        // the next one under st_mu. Only coalesce successful waits.
+        bool last_event_synced = false;
+        auto evict_plan = [&](const strata::core::HipblasLtShapeKey&, LtState::LruPlan& p) {
+            if (!capturing && st.has_last_evt && st.last_evt && !last_event_synced) {
+                last_event_synced = hipEventSynchronize(st.last_evt) == hipSuccess;
             }
             p.destroy_layouts();
         };
         if (!capturing) {
-            st.lru_cache.set_capacity(strata::core::hipblaslt_algo_cache_capacity(), evict_plan);
+            const size_t capacity = strata::core::hipblaslt_algo_cache_capacity();
+            if (capacity != st.applied_capacity) {
+                st.lru_cache.set_capacity(capacity, evict_plan);
+                st.applied_capacity = capacity;
+            }
         }
         const strata::core::HipblasLtShapeKey lru_key = strata::core::make_hipblaslt_shape_key(
             M, N, K,
@@ -655,7 +674,7 @@ static bool try_hipblaslt_f16_gemm_to_f32(
 
         bool matmul_ok = false;
         bool exact_m_hit = false;
-        const bool hit = st.lru_cache.with_hit(lru_key, [&](LtState::CachedPlan& plan) {
+        const bool hit = st.lru_cache.with_hit(lru_key, [&](LtState::LruPlan& plan) {
             if (!plan.valid || !plan.layA) return;
             if (plan.cached_m == M && plan.layB && plan.layC) {
                 exact_m_hit = true;
@@ -665,20 +684,20 @@ static bool try_hipblaslt_f16_gemm_to_f32(
                     &beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
                     &plan.algo, st.ws, st.ws_bytes, s) == HIPBLAS_STATUS_SUCCESS);
             } else {
-                // Bucket hit for a different exact M: reuse cached layA and heuristic algo
-                // with lightweight per-call layB/layC descriptors.
-                hipblasLtMatrixLayout_t layB_dyn = nullptr;
-                hipblasLtMatrixLayout_t layC_dyn = nullptr;
-                if (hipblasLtMatrixLayoutCreate(&layB_dyn, HIP_R_16F, K, M, K) == HIPBLAS_STATUS_SUCCESS &&
-                    hipblasLtMatrixLayoutCreate(&layC_dyn, HIP_R_16F, N, M, N) == HIPBLAS_STATUS_SUCCESS) {
-                    matmul_ok = (hipblasLtMatmul(
-                        st.handle, st.desc, &alpha,
-                        d_w_f16, plan.layA, d_x_f16, layB_dyn,
-                        &beta, st.tmp_f16, layC_dyn, st.tmp_f16, layC_dyn,
-                        &plan.algo, st.ws, st.ws_bytes, s) == HIPBLAS_STATUS_SUCCESS);
-                }
-                if (layB_dyn) (void)hipblasLtMatrixLayoutDestroy(layB_dyn);
-                if (layC_dyn) (void)hipblasLtMatrixLayoutDestroy(layC_dyn);
+                // Share layA and the bucket algorithm. Keep one additional
+                // successful B/C pair for recurring tails without re-tuning.
+                matmul_ok = plan.secondary.run(M, capturing,
+                    [&](hipblasLtMatrixLayout_t& b, hipblasLtMatrixLayout_t& c) {
+                        return hipblasLtMatrixLayoutCreate(&b, HIP_R_16F, K, M, K) == HIPBLAS_STATUS_SUCCESS &&
+                               hipblasLtMatrixLayoutCreate(&c, HIP_R_16F, N, M, N) == HIPBLAS_STATUS_SUCCESS;
+                    },
+                    [&](hipblasLtMatrixLayout_t b, hipblasLtMatrixLayout_t c) {
+                        return hipblasLtMatmul(
+                            st.handle, st.desc, &alpha,
+                            d_w_f16, plan.layA, d_x_f16, b,
+                            &beta, st.tmp_f16, c, st.tmp_f16, c,
+                            &plan.algo, st.ws, st.ws_bytes, s) == HIPBLAS_STATUS_SUCCESS;
+                    }, LtState::LruPlan::destroy);
             }
         });
         bool need_fresh = !hit;
@@ -695,7 +714,7 @@ static bool try_hipblaslt_f16_gemm_to_f32(
         }
         if (need_fresh) {
             if (capturing) return false;
-            LtState::CachedPlan fresh{};
+            LtState::LruPlan fresh{};
             if (!build_plan(fresh)) {
                 (void)hipGetLastError();
                 return false;

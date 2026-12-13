@@ -1,0 +1,98 @@
+#include "strata/program/prompt_wire.hpp"
+
+#include <iostream>
+
+#define CHECK(x) do { if (!(x)) { std::cerr << "failed line " << __LINE__ << ": " #x "\n"; return 1; } } while (0)
+
+int main() {
+    using namespace strata::program;
+    std::vector<int64_t> ids{900};
+    std::string err;
+    CHECK(!parse_i64_list(nullptr, ids, err) && ids.empty());
+    for (auto s : {"", " ,\v\r\n\t", "1 +2", "1 2m", "1;2", "-1", "1 2147483648", "1 99999999999999999999999",
+                   "1-2", "1 2.0", "\x81"}) {
+        CHECK(!parse_i64_list(s, ids, err) && ids.empty() && !err.empty());
+    }
+    CHECK(parse_i64_list(",\t-0,,1 2\v3\r4\n5\f2147483647, ", ids, err));
+    CHECK(ids == std::vector<int64_t>({0, 1, 2, 3, 4, 5, 2147483647}));
+    std::string line = "  a=b=c  temp=0   0";
+    for (int i = 1; i < 262144; ++i) line += "," + std::to_string((static_cast<int64_t>(i) * 104729LL) % 248320);
+    char* p = line.data();
+    std::string tok;
+    size_t eq;
+    CHECK(read_prompt_key(p, tok, eq) && tok == "a=b=c" && eq == 1);
+    CHECK(read_prompt_key(p, tok, eq) && tok == "temp=0" && eq == 4);
+    CHECK(!read_prompt_key(p, tok, eq) && tok == "temp=0" && *p == '0');
+    CHECK(parse_i64_list(p, ids, err) && ids.size() == 262144);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == (static_cast<int64_t>(i) * 104729LL) % 248320);
+    line = "  file.bin 1=2";
+    p = line.data();
+    CHECK(!read_prompt_key(p, tok, eq) && p == line.data() + 2);
+    line = "   ";
+    p = line.data();
+    CHECK(!read_prompt_key(p, tok, eq) && *p == '\0');
+
+    PromptWire wire;
+    using Result = PromptWire::Result;
+    auto read = [&](const char* s) { return wire.parse(s, ids, err); };
+    CHECK(read("@1:0:3:1,2,3") == Result::ok);
+    CHECK(read("@2:1:5:0,2147483647") == Result::ok);
+    CHECK(ids == std::vector<int64_t>({1, 2, 3, 0, 2147483647}));
+    CHECK(read("@3:2:5:") == Result::ok && ids.size() == 5 && ids[4] == 2147483647);
+    CHECK(read("@4:2:6:9") == Result::miss && ids.empty() && wire.serial() == 4);
+    CHECK(read("@5:0:2:9,0") == Result::ok);
+    wire.clear();
+    CHECK(read("@6:5:3:9") == Result::miss && ids.empty());
+    CHECK(read("@6:0:1:7") == Result::bad && ids.empty());  // replay
+    CHECK(read("@7:0:1:7") == Result::ok);
+    CHECK(read("@8:7:2:") == Result::bad && ids.empty());  // truncated
+    CHECK(read("@9:7:2:5") == Result::miss && ids.empty());
+    PromptWire long_wire;
+    // Boundary growth, several append-only deltas, and an empty continuation.
+    std::string large = "@1:0:262144:1";
+    for (size_t i = 1; i < 262144; ++i) large += ",2";
+    CHECK(long_wire.parse(large.c_str(), ids, err) == Result::ok);
+    CHECK(long_wire.parse("@2:1:262145:7", ids, err) == Result::ok);
+    CHECK(long_wire.parse("@3:2:262146:9", ids, err) == Result::ok);
+    CHECK(long_wire.parse("@4:3:262146:", ids, err) == Result::ok);
+    CHECK(ids.size() == 262146 && ids[0] == 1 && ids[262143] == 2 && ids[262144] == 7 && ids.back() == 9);
+    PromptWire branches;
+    CHECK(branches.parse("@1:0:4:1,2,3,4", ids, err) == Result::ok);
+    CHECK(branches.parse("^2:1:4:2:5,6", ids, err, true) == Result::ok);
+    CHECK(ids == std::vector<int64_t>({1, 2, 5, 6}));
+    CHECK(branches.parse("^3:2:2:2:", ids, err, true) == Result::ok);
+    CHECK(branches.parse("@4:3:4:8,9", ids, err) == Result::ok);
+    CHECK(ids == std::vector<int64_t>({1, 2, 8, 9}));
+    CHECK(branches.parse("^5:1:2:2:", ids, err, true) == Result::miss && ids.empty());
+    CHECK(branches.parse("^6:5:2:2:", ids, err, true) == Result::miss && ids.empty());
+    CHECK(branches.parse("@7:0:2:3,4", ids, err) == Result::ok);
+    CHECK(branches.parse("^8:7:2:1:3", ids, err) == Result::bad && ids.empty()); // no capability
+    for (auto frame : {"^2:0:2:1:4", "^2:1:1:0:4", "^2:1:2:3:", "^2:1:5:4:7", "^2:1:3:2:",
+                       "^2:1:1:1:4", "^2:1:2:1:4,5", "^2:1:2:1:00000000001", "^2:1:2:1:-2",
+                       "^2:1:524289:1:4", "^2:1:2:18446744073709551616:4", "^1:1:2:1:4"}) {
+        PromptWire bad;
+        CHECK(bad.parse("@1:0:3:1,2,3", ids, err) == Result::ok);
+        CHECK(bad.parse(frame, ids, err, true) == Result::bad && ids.empty());
+    }
+    // A full continuation moves the parser storage. An over-reserved
+    // legacy line must not inflate the resident prompt at rest.
+    std::vector<int64_t> current(17, 9), parsed(262144, 13);
+    const auto* incoming = parsed.data();
+    adopt_prompt_ids(current, parsed);
+    CHECK(current.data() == incoming && parsed.capacity() == 0 && current.back() == 13);
+    parsed.reserve(524288);
+    parsed.assign(3, 7);
+    adopt_prompt_ids(current, parsed);
+    CHECK(current == std::vector<int64_t>({7, 7, 7}) && current.capacity() <= 262144 && parsed.capacity() == 0);
+    parsed.assign(4096, 11);
+    incoming = parsed.data();
+    adopt_prompt_ids(current, parsed);
+    CHECK(current.data() == incoming && current.back() == 11 && parsed.capacity() == 0);
+    PromptWire fresh;
+    CHECK(fresh.parse("@2:1:2:1", ids, err) == Result::miss && ids.empty());
+    for (auto s : {"", "1", "@0:0:1:1", "@1:x:1:1", "@1:0:524289:3", "@1:0:0:", "@1:0:1:-1", "@1:0:1:4,5",
+                   "@1:0:2:1", "@1:0:1:", "@1:1:2:9", "@18446744073709551616:0:2:1,2"}) {
+        PromptWire malformed;
+        CHECK(malformed.parse(s, ids, err) == Result::bad && ids.empty());
+    }
+}

@@ -98,7 +98,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     const int64_t primary = ss.qsa_primary();
-    if (pos0 < 0 || primary < 0 || (size_t) primary >= ss.qsa_states.size() ||
+    if (pos0 < 0 || !owns_qsa(ss, primary, g_->n_qsa_layers()) ||
         pos0 > ss.qsa_states[(size_t) primary].max_cells - T) {
         err = "verify: the window runs past the context";
         return false;

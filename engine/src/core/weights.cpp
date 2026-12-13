@@ -27,7 +27,7 @@
 namespace strata::core {
 namespace {
 
-// Double-buffered pinned staging: 2 slots x (4 MiB in + 8 MiB out) = 24 MiB total pinned (0-SSD-wear bounded).
+// Two pinned DMA slots and one shared CPU conversion input (20 MiB worst case).
 // Overlaps NVMe/page-cache fread + Zen 5 conversion with async PCIe H2D DMA to RX 7800 XT VRAM.
 constexpr uint64_t CHUNK = 4ull << 20;
 constexpr uint64_t kDefaultPrefaultWindow = 64ull << 20;  // 64 MiB bounded lookahead to prevent page-cache/SSD thrash
@@ -156,6 +156,28 @@ double now_ms() {
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
+/// How a segment's bytes must be transformed on the way from the pack to the arena.
+enum class Conv : int {
+    Copy = 0,      ///< the bytes are already the engine form
+    Bf16High = 1,  ///< f32 container holding a bf16 value: take the high 16 bits
+    ToF16 = 2,     ///< f32 container holding an f16 value: a real round-to-nearest-even conversion
+    WidenF16 = 3,  ///< fp16 bits to be held as f32: EXACT, and the reason this path exists at all
+};
+
+// Called for validated element-aligned offsets and chunk sizes.
+uint64_t output_span(Conv conv, uint64_t input) {
+    return conv == Conv::Copy ? input : conv == Conv::WidenF16 ? input * 2 : input / 2;
+}
+
+/// One contiguous run of a tensor's source span with a single destination range and one transform.
+struct Seg {
+    uint64_t src_off = 0;   ///< relative to the row's src_off
+    uint64_t src_bytes = 0;
+    uint64_t dst_off = 0;   ///< relative to the row's dst_off
+    uint64_t dst_bytes = 0;
+    Conv conv = Conv::Copy;
+};
+
 struct IndexRow {
     std::string name;
     int file = 0;
@@ -167,23 +189,8 @@ struct IndexRow {
     int scales_fp16 = 0;
     int act_kind = 0;
     bool raw16 = false;   ///< plan v0.3 P6: already 16-bit in the file (kinds 4/5)
-};
-
-/// How a segment's bytes must be transformed on the way from the pack to the arena.
-enum class Conv : int {
-    Copy = 0,      ///< the bytes are already the engine form
-    Bf16High = 1,  ///< f32 container holding a bf16 value: take the high 16 bits
-    ToF16 = 2,     ///< f32 container holding an f16 value: a real round-to-nearest-even conversion
-    WidenF16 = 3,  ///< fp16 bits to be held as f32: EXACT, and the reason this path exists at all
-};
-
-/// One contiguous run of a tensor's source span with a single destination range and one transform.
-struct Seg {
-    uint64_t src_off = 0;   ///< relative to the row's src_off
-    uint64_t src_bytes = 0;
-    uint64_t dst_off = 0;   ///< relative to the row's dst_off
-    uint64_t dst_bytes = 0;
-    Conv conv = Conv::Copy;
+    Seg segs[3];
+    int n_segs = 0;
 };
 
 const char* file_name(int id) {
@@ -416,115 +423,25 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         err = "arena_base is null for non-empty pool";
         return false;
     }
-    // Validate every kept row's destination span stays strictly within arena_bytes before allocating staging buffers.
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (skipped[i]) continue;
+    // Validate and plan the kept rows before allocating pinned storage.
+    uint64_t slot_bytes = 0, scratch_bytes = 0;
+    for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
+        if (skipped[row_i]) continue;
+        IndexRow& r = rows[row_i];
         uint64_t end_off = 0;
-        if (add_overflow_u64(rows[i].dst_off, rows[i].dst_bytes, end_off) || end_off > arena_bytes) {
-            err = rows[i].name + ": destination span exceeds arena bounds";
+        if (add_overflow_u64(r.dst_off, r.dst_bytes, end_off) || end_off > arena_bytes) {
+            err = r.name + ": destination span exceeds arena bounds";
             return false;
         }
-    }
 
-    // Single coalesced pinned arena for 2 double-buffered slots (2 x (CHUNK + 2*CHUNK) = 24 MiB total).
-    // STAGE_OUT IS TWICE STAGE_IN because widening an fp16 scale plane to f32 doubles it.
-    constexpr uint64_t kSlotStride = CHUNK + CHUNK * 2;
-    PinnedGuard stage_arena;
-    StreamGuard upload_stream;
-    EventPairGuard slot_ev;
-    if (cudaHostAlloc(&stage_arena.p, (size_t) (2 * kSlotStride), cudaHostAllocDefault) != cudaSuccess ||
-        !slot_ev.init()) {
-        (void) cudaGetLastError();
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        err = "hipHostMalloc for the staging buffers failed";
-#else
-        err = "cudaHostAlloc for the staging buffers failed";
-#endif
-        return false;
-    }
-    uint8_t* stage_in[2] = {
-        static_cast<uint8_t*>(stage_arena.p),
-        static_cast<uint8_t*>(stage_arena.p) + kSlotStride
-    };
-    uint8_t* stage_out[2] = {
-        stage_in[0] + CHUNK,
-        stage_in[1] + CHUNK
-    };
-    bool slot_busy[2] = {false, false};
-    int cur_slot = 0;
-
-    uint8_t* dst_base = (uint8_t*) arena_base;
-    FileGuard cur;
-    int cur_file = -1;
-    table_.clear();
-    report_ = LoadReport{};
-    pack_dir_ = pack_dir;
-    const uint64_t prefault_budget = prefault_window_bytes();
-    (void) prefault_budget;
-
-    const double t_read0 = now_ms();
-    double upload_ms = 0;
-    for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
-        const IndexRow& r = rows[row_i];
-        if (skipped[row_i]) {
-            WeightRef wr;
-            wr.data = nullptr;
-            wr.resident = false;
-            wr.bytes = r.dst_bytes;
-            wr.ne0 = r.ne0;
-            wr.ne1 = r.ne1;
-            wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
-            wr.kind = r.kind;
-            wr.code_bits = r.code_bits;
-            wr.code_bias = r.code_bias;
-            wr.group_elems = r.group_elems;
-            wr.codebook_iq4nl = r.codebook != 0;
-            wr.has_offset = r.has_offset != 0;
-            wr.codes_bytes = r.codes_bytes;
-            wr.scales_bytes = r.scales_bytes;
-            wr.offset_bytes = r.offset_bytes;
-            wr.src_off = r.src_off;
-            wr.src_bytes = r.src_bytes;
-            wr.file_id = r.file;
-            wr.scales_fp16 = r.scales_fp16 != 0;
-            wr.act_kind = r.act_kind;
-            table_[r.name] = wr;
-            ++report_.tensors;
-            continue;
-        }
         if (r.code_bits != 0 && r.dst_bytes == 0) {
             // plan v0.3 P6: a native pack's row that carries a shape only - the GGUF form must serve it
             err = r.name + ": this pack holds the tensor only in its GGUF form (run with --native SHARD1)";
             return false;
         }
-        if (r.file != cur_file) {
-            const char* fn = file_name(r.file);
-            if (fn == nullptr) {
-                err = r.name + ": unknown pack file id " + std::to_string(r.file);
-                return false;
-            }
-            const std::string p = pack_dir + "/" + fn;
-            cur.reset(std::fopen(p.c_str(), "rb"));
-            if (!cur.f) { err = "cannot open " + p; return false; }
-            cur_file = r.file;
-            advise_sequential(cur.f);
-#if !defined(_WIN32)
-            // Bounded read-ahead prefault window: overlap sequential reads without flooding RAM / causing SSD swap.
-            if (prefault_budget > 0) {
-                uint64_t advised = 0;
-                for (size_t j = row_i; j < rows.size() && advised < prefault_budget; ++j) {
-                    if (rows[j].file != r.file || skipped[j] || rows[j].src_bytes == 0) continue;
-                    const uint64_t take = std::min(rows[j].src_bytes, prefault_budget - advised);
-                    strata::platform::advise_willneed(fileno(cur.f), rows[j].src_off, take);
-                    advised += take;
-                }
-            }
-#endif
-        }
-
         // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms
-        Seg segs[3];
-        int n_segs = 0;
+        auto& segs = r.segs;
+        int& n_segs = r.n_segs;
         bool bad = false;
         uint64_t sum_src = 0, sum_dst = 0;
         if (r.codes_bytes != 0) {
@@ -594,13 +511,142 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             err = buf;
             bad = true;
         }
-        if (bad) {
+        if (bad) return false;
+
+        // Consecutive verbatim planes within one validated tensor are one
+        // byte range on both sides. Keep conversion boundaries and row gaps.
+        if (n_segs > 1 && std::all_of(segs, segs + n_segs, [](const Seg& seg) { return seg.conv == Conv::Copy; })) {
+            segs[0] = Seg{0, sum_src, 0, sum_dst, Conv::Copy};
+            n_segs = 1;
+        }
+        for (int si = 0; si < n_segs; ++si) {
+            const Seg& seg = segs[si];
+            const uint64_t input = std::min(CHUNK, seg.src_bytes);
+            const uint64_t output = output_span(seg.conv, input);
+            slot_bytes = std::max(slot_bytes, output);
+            if (seg.conv != Conv::Copy) scratch_bytes = std::max(scratch_bytes, input);
+        }
+    }
+
+    // Each in-flight transfer owns its output until its event completes. The
+    // CPU finishes each conversion before enqueueing, so its input can be
+    // reused immediately. Verbatim reads land directly in the upload slot.
+    const uint64_t stride = (slot_bytes + 255) & ~uint64_t{255};
+    const uint64_t stage_bytes = 2 * stride + scratch_bytes;
+    PinnedGuard stage_arena;
+    StreamGuard upload_stream;
+    EventPairGuard slot_ev;
+    if (stage_bytes && (cudaHostAlloc(&stage_arena.p, (size_t) stage_bytes, cudaHostAllocDefault) != cudaSuccess ||
+                        !slot_ev.init())) {
+        (void) cudaGetLastError();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        err = "hipHostMalloc for the staging buffers failed";
+#else
+        err = "cudaHostAlloc for the staging buffers failed";
+#endif
+        return false;
+    }
+    uint8_t* const stage = static_cast<uint8_t*>(stage_arena.p);
+    bool slot_busy[2] = {false, false};
+    int cur_slot = 0;
+
+    uint8_t* dst_base = (uint8_t*) arena_base;
+    FileGuard cur;
+    int cur_file = -1;
+    table_.clear();
+    report_ = LoadReport{};
+    pack_dir_ = pack_dir;
+    const uint64_t prefault_budget = prefault_window_bytes();
+    (void) prefault_budget;
+
+    const double t_read0 = now_ms();
+    double upload_ms = 0;
+    // Adjacent short outputs can share an existing slot, even across tensor
+    // boundaries. No CPU repack, extra pinned memory or writes to arena padding.
+    uint64_t batch_off = 0, batch_bytes = 0;
+    const IndexRow* batch_first = nullptr;
+    auto flush = [&]() {
+        if (!batch_bytes) return true;
+        const double u0 = now_ms();
+        if (cudaMemcpyAsync(dst_base + batch_off, stage + cur_slot * stride, (size_t) batch_bytes,
+                            cudaMemcpyHostToDevice, upload_stream.s) != cudaSuccess ||
+            cudaEventRecord(slot_ev.ev[cur_slot], upload_stream.s) != cudaSuccess) {
+            (void) cudaGetLastError();
             (void) upload_stream.sync();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            err = "hipMemcpyAsync failed for " + batch_first->name;
+#else
+            err = "cudaMemcpyAsync failed for " + batch_first->name;
+#endif
             return false;
         }
+        upload_ms += now_ms() - u0;
+        slot_busy[cur_slot] = true;
+        cur_slot ^= 1;
+        batch_bytes = 0;
+        return true;
+    };
+    for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
+        const IndexRow& r = rows[row_i];
+        if (skipped[row_i]) {
+            WeightRef wr;
+            wr.data = nullptr;
+            wr.resident = false;
+            wr.bytes = r.dst_bytes;
+            wr.ne0 = r.ne0;
+            wr.ne1 = r.ne1;
+            wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
+            wr.kind = r.kind;
+            wr.code_bits = r.code_bits;
+            wr.code_bias = r.code_bias;
+            wr.group_elems = r.group_elems;
+            wr.codebook_iq4nl = r.codebook != 0;
+            wr.has_offset = r.has_offset != 0;
+            wr.codes_bytes = r.codes_bytes;
+            wr.scales_bytes = r.scales_bytes;
+            wr.offset_bytes = r.offset_bytes;
+            wr.src_off = r.src_off;
+            wr.src_bytes = r.src_bytes;
+            wr.file_id = r.file;
+            wr.scales_fp16 = r.scales_fp16 != 0;
+            wr.act_kind = r.act_kind;
+            table_[r.name] = wr;
+            ++report_.tensors;
+            continue;
+        }
+        if (r.file != cur_file) {
+            if (!flush()) return false;
+            const char* fn = file_name(r.file);
+            if (fn == nullptr) {
+                (void) upload_stream.sync();
+                err = r.name + ": unknown pack file id " + std::to_string(r.file);
+                return false;
+            }
+            const std::string p = pack_dir + "/" + fn;
+            cur.reset(std::fopen(p.c_str(), "rb"));
+            if (!cur.f) {
+                (void) upload_stream.sync();
+                err = "cannot open " + p;
+                return false;
+            }
+            cur_file = r.file;
+            advise_sequential(cur.f);
+#if !defined(_WIN32)
+            // Bounded read-ahead prefault window: overlap sequential reads without flooding RAM / causing SSD swap.
+            if (prefault_budget > 0) {
+                uint64_t advised = 0;
+                for (size_t j = row_i; j < rows.size() && advised < prefault_budget; ++j) {
+                    if (rows[j].file != r.file || skipped[j] || rows[j].src_bytes == 0) continue;
+                    const uint64_t take = std::min(rows[j].src_bytes, prefault_budget - advised);
+                    strata::platform::advise_willneed(fileno(cur.f), rows[j].src_off, take);
+                    advised += take;
+                }
+            }
+#endif
+        }
 
-        for (int si = 0; si < n_segs; ++si) {
-            const Seg& s = segs[si];
+        for (int si = 0; si < r.n_segs; ++si) {
+            const Seg& s = r.segs[si];
             const bool widening = (s.conv == Conv::WidenF16);
             if (widening && (s.src_bytes & 1ull)) {
                 (void) upload_stream.sync();
@@ -625,6 +671,25 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     err = r.name + ": promoted float plane not 4-byte aligned";
                     return false;
                 }
+                const uint64_t out_bytes = output_span(s.conv, n);
+                const uint64_t out_at = s.dst_off + output_span(s.conv, done);
+                uint64_t write_off = 0, write_end = 0;
+                if (add_overflow_u64(r.dst_off, out_at, write_off) ||
+                    add_overflow_u64(write_off, out_bytes, write_end) ||
+                    write_end > arena_bytes || out_bytes > stride) {
+                    (void) upload_stream.sync();
+                    err = r.name + ": staging upload would exceed arena bounds";
+                    return false;
+                }
+                const size_t alignment = widening ? alignof(float) : s.conv == Conv::Copy ? 1 : alignof(uint16_t);
+                if (batch_bytes && (batch_off + batch_bytes != write_off || batch_bytes % alignment ||
+                                    out_bytes > stride - batch_bytes || n == CHUNK)) {
+                    if (!flush()) return false;
+                }
+                if (!batch_bytes) {
+                    batch_off = write_off;
+                    batch_first = &r;
+                }
                 if (slot_busy[cur_slot]) {
                     const double u0 = now_ms();
                     if (cudaEventSynchronize(slot_ev.ev[cur_slot]) != cudaSuccess) {
@@ -636,8 +701,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     upload_ms += now_ms() - u0;
                     slot_busy[cur_slot] = false;
                 }
-                uint8_t* const sin = stage_in[cur_slot];
-                uint8_t* const sout = stage_out[cur_slot];
+                uint8_t* const sout = stage + cur_slot * stride + batch_bytes;
+                uint8_t* const sin = s.conv == Conv::Copy ? sout : stage + 2 * stride;
                 uint64_t read_off = 0, read_off2 = 0;
                 if (add_overflow_u64(r.src_off, s.src_off, read_off) ||
                     add_overflow_u64(read_off, done, read_off2)) {
@@ -650,16 +715,12 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     return false;
                 }
                 const uint8_t* src = sin;
-                const void* host_src = src;
-                uint64_t out_bytes = n;
-                uint64_t out_at = s.dst_off + done;
 
                 switch (s.conv) {
                     case Conv::Copy:
                         break;
                     case Conv::Bf16High: {
                         const uint64_t elems = n / 4;
-                        out_bytes = elems * 2;
                         uint16_t* o = reinterpret_cast<uint16_t*>(sout);
                         for (uint64_t i = 0; i < elems; ++i) {
                             if ((i & 15u) == 0 && (i + 64) < elems) prefetch_nta_read(src + (i + 64) * 4);
@@ -667,13 +728,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                             std::memcpy(&v, src + i * 4, 4);
                             o[i] = (uint16_t) (v >> 16);
                         }
-                        host_src = sout;
-                        out_at = s.dst_off + done / 2;
                         break;
                     }
                     case Conv::ToF16: {
                         const uint64_t elems = n / 4;
-                        out_bytes = elems * 2;
                         uint16_t* o = reinterpret_cast<uint16_t*>(sout);
                         for (uint64_t i = 0; i < elems; ++i) {
                             if ((i & 15u) == 0 && (i + 64) < elems) prefetch_nta_read(src + (i + 64) * 4);
@@ -681,13 +739,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                             std::memcpy(&v, src + i * 4, 4);
                             o[i] = strata::kernels::f16_from_f32(v);
                         }
-                        host_src = sout;
-                        out_at = s.dst_off + done / 2;
                         break;
                     }
                     case Conv::WidenF16: {
                         const uint64_t elems = n / 2;
-                        out_bytes = elems * 4;
                         float* o = reinterpret_cast<float*>(sout);
                         for (uint64_t i = 0; i < elems; ++i) {
                             if ((i & 31u) == 0 && (i + 128) < elems) prefetch_nta_read(src + (i + 128) * 2);
@@ -695,37 +750,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                             std::memcpy(&h, src + i * 2, 2);
                             o[i] = strata::kernels::f32_from_f16(h);
                         }
-                        host_src = sout;
-                        out_at = s.dst_off + done * 2;
                         break;
                     }
                 }
 
-                uint64_t write_off = 0, write_end = 0;
-                if (add_overflow_u64(r.dst_off, out_at, write_off) ||
-                    add_overflow_u64(write_off, out_bytes, write_end) ||
-                    write_end > arena_bytes) {
-                    (void) upload_stream.sync();
-                    err = r.name + ": staging upload would exceed arena bounds";
-                    return false;
-                }
-
-                const double u0 = now_ms();
-                if (cudaMemcpyAsync(dst_base + write_off, host_src, (size_t) out_bytes, cudaMemcpyHostToDevice,
-                                    upload_stream.s) != cudaSuccess ||
-                    cudaEventRecord(slot_ev.ev[cur_slot], upload_stream.s) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    (void) upload_stream.sync();
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                    err = "hipMemcpyAsync failed for " + r.name;
-#else
-                    err = "cudaMemcpyAsync failed for " + r.name;
-#endif
-                    return false;
-                }
-                upload_ms += now_ms() - u0;
-                slot_busy[cur_slot] = true;
-                cur_slot ^= 1;
+                batch_bytes += out_bytes;
+                // Keep full-chunk DMA overlapped with the next CPU conversion.
+                if ((n == CHUNK || batch_bytes == stride) && !flush()) return false;
                 done += n;
             }
         }
@@ -758,6 +789,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             report_.bytes_saved += r.src_bytes - r.dst_bytes;
         }
     }
+    if (!flush()) return false;
     cur.close();
 
     const double u_tail = now_ms();

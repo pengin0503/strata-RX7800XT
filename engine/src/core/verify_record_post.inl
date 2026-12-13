@@ -361,6 +361,22 @@
         const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump && !lm_head_lora_runtime().ready;
+        // Only materialized, unsplit logits reach this path. Direct
+        // bitplane and sharded heads own their picks and guards as before.
+        auto pick_head = [&](const float* logits, int count, int32_t* picks, uint32_t* flags) {
+            if (argmax_rows_wanted()) {
+#if defined(STRATA_USE_HIP)
+                if (flags && try_guarded_argmax_rows(logits, count, (int) n_vocab_, arg_scratch_, picks, flags, cs)) return;
+#endif
+                argmax_rows(logits, count, (int) n_vocab_, arg_scratch_, picks, cs);
+            } else {
+                SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                sample_tokens(logits, count, (int) n_vocab_, nullptr, 0, sp, picks, cs);
+            }
+            if (flags) strata::kernels::logits_nonfinite_rows(logits, count, (int) n_vocab_, flags, cs);
+        };
       for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
         const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
@@ -451,17 +467,7 @@
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     if (!head_bitplane_used_ && h0 > 0) {
-                        if (argmax_rows_wanted()) {
-                            argmax_rows(head_logits_, h0, (int) n_vocab_, arg_scratch_, m_out_, cs);
-                        } else {
-                            SamplerParams sp;
-                            sp.greedy = true;
-                            sp.temperature = 0.0f;
-                            sample_tokens(head_logits_, h0, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
-                        }
-                        if (nan_guard_on() && m_nf_ != nullptr) {
-                            strata::kernels::logits_nonfinite_rows(head_logits_, h0, (int) n_vocab_, m_nf_, cs);
-                        }
+                        pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
                     }
                     head_bitplane_used_ = true;
                 } else {
@@ -475,15 +481,7 @@
                     // If an earlier chunk used bitplane argmax directly into m_out_ and this chunk fell back to logits,
                     // finalize argmax/nan-guard for this chunk so m_out_ + h0 is never left unpopulated.
                     if (head_bitplane_used_) {
-                        if (argmax_rows_wanted()) {
-                            argmax_rows(hl, HT, (int) n_vocab_, arg_scratch_, m_out_ + h0, cs);
-                        } else {
-                            SamplerParams sp;
-                            sp.greedy = true;
-                            sp.temperature = 0.0f;
-                            sample_tokens(hl, HT, (int) n_vocab_, nullptr, 0, sp, m_out_ + h0, cs);
-                        }
-                        if (nf_dst != nullptr) strata::kernels::logits_nonfinite_rows(hl, HT, (int) n_vocab_, nf_dst, cs);
+                        pick_head(hl, HT, m_out_ + h0, nf_dst);
                     }
                 }
             } catch (const std::exception& e) {
@@ -496,16 +494,7 @@
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
         if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
-            if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
-                argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
-            } else {
-                SamplerParams sp;
-                sp.greedy = true;
-                sp.temperature = 0.0f;
-                sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
-            }
-            // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
-            if (nan_guard_on() && m_nf_ != nullptr) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+            pick_head(head_logits_, T, m_out_, nan_guard_on() ? m_nf_ : nullptr);
         }
     }
     stamp(g.n_layers, 1, 0);

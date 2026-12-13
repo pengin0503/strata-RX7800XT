@@ -26,8 +26,22 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace strata::program::conv_cache {
+
+/// Explicit policy only. This tier evicts RAM conversations to disk; it
+/// is not a deliberately placed PLE file or a user's SAVE operation.
+inline bool spill_forbidden(const char* zero_ssd, const char* allow_spill) {
+    auto lower = [](const char* value) {
+        std::string text = value ? value : "";
+        for (char& c : text) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        return text;
+    };
+    const auto zero = lower(zero_ssd), allow = lower(allow_spill);
+    return zero == "1" || zero == "on" || zero == "true" || zero == "yes" ||
+           allow == "0" || allow == "off" || allow == "false" || allow == "no";
+}
 
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and

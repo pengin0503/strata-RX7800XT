@@ -47,7 +47,7 @@ ROUND3_TOGGLES: dict[str, list[str]] = {
         "engine/src/mix/mix_main.cpp",
     ],
     "STRATA_UNIVERSAL_ASYNC_PREFETCH": [
-        "engine/src/core/expert_cache.cpp",
+        "engine/src/core/universal_h2d.inl",
         "engine/src/core/pinned.cu",
     ],
     "STRATA_ADAPTIVE_SPEC_LEN": [
@@ -114,8 +114,14 @@ class TestRound3UniversalInvariants(unittest.TestCase):
         self.assertIn("kUniversalKvMallSafeCapBytes", kv_mall)
 
         expert_cache = (REPO_ROOT / "engine/src/core/expert_cache.cpp").read_text(encoding="utf-8")
-        self.assertIn("kMallCapTotalStagingBytes = 52ULL * 1024ULL * 1024ULL", expert_cache)
-        self.assertIn("kMallCapHalfBufferBytes = (kMallCapTotalStagingBytes / 2ULL) - kZen5CacheLineBytes", expert_cache)
+        self.assertIn('#include "universal_h2d.inl"', expert_cache)
+        ring = (REPO_ROOT / "engine/src/core/universal_h2d.inl").read_text(encoding="utf-8")
+        # One allocation with shared alignment slack, capped *including* padding.
+        self.assertIn("kMallCapTotalStagingBytes = 52ULL * 1024ULL * 1024ULL", ring)
+        self.assertIn("kMallCapHalfBufferBytes = kMallCapTotalStagingBytes / 2ULL", ring)
+        self.assertIn("bytes = std::min(2 * target + mask, kMallCapTotalStagingBytes)", ring)
+        self.assertIn("cudaHostAlloc(&allocation, bytes, cudaHostAllocDefault)", ring)
+        self.assertIn("buf_cap = ((bytes - skip) / 2) & ~mask", ring)
 
         pinned = (REPO_ROOT / "engine/src/core/pinned.cu").read_text(encoding="utf-8")
         self.assertIn("kPinnedMallCapBytes = 52ULL * 1024ULL * 1024ULL", pinned)
@@ -156,7 +162,8 @@ class TestRound3UniversalInvariants(unittest.TestCase):
 
         qsa_decode = (REPO_ROOT / "engine/src/kernels/cuda/qsa_decode_attn.cu").read_text(encoding="utf-8")
         self.assertIn("#if defined(__HIP_PLATFORM_AMD__)", qsa_decode)
-        self.assertIn("universal_kv_mall_hint_enabled()", qsa_decode)
+        self.assertIn("return kv_mall_stream_nt(active_bytes);", qsa_decode)
+        self.assertIn("active_bytes > kUniversalKvMallSafeCapBytes && universal_kv_mall_hint_enabled()", kv_mall)
 
         # Ensure __builtin_amdgcn_ / __builtin_nontemporal_load never appear outside HIP guards
         # in the Round-3 universal headers/kernels.
@@ -206,15 +213,19 @@ int main() {
     assert(!universal_kv_mall_hint_enabled());
     assert(select_kv_mall_policy(16ULL << 20) == KvMallPolicy::Default);
     assert(select_kv_mall_policy(64ULL << 20) == KvMallPolicy::Default);
+    assert(!kv_mall_stream_nt(64ULL << 20));
 
     set_env_var("STRATA_UNIVERSAL_KV_MALL_HINT", "1");
     assert(universal_kv_mall_hint_enabled());
     assert(select_kv_mall_policy(52ULL << 20) == KvMallPolicy::HotResident);
+    assert(!kv_mall_stream_nt(52ULL << 20));
+    assert(kv_mall_stream_nt((52ULL << 20) + 1ULL));
     assert(select_kv_mall_policy((52ULL << 20) + 1ULL) == KvMallPolicy::ColdStreamNT);
 
     set_env_var("STRATA_UNIVERSAL_KV_MALL_HINT", "0");
     assert(!universal_kv_mall_hint_enabled());
     assert(select_kv_mall_policy(64ULL << 20) == KvMallPolicy::Default);
+    assert(!kv_mall_stream_nt(64ULL << 20));
 
     set_env_var("STRATA_UNIVERSAL_KV_MALL_HINT", "");
     assert(!universal_kv_mall_hint_enabled());

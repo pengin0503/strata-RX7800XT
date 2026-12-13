@@ -383,18 +383,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // ---- mapped staging: coalesce all 17 staging buffers into one 64-byte cache-line-aligned allocation
     // (saves 16 ROCm GPUVM mappings and keeps handshake flags on separate cache lines on Ryzen 7 9700X).
     {
-        struct MappedBump {
-            uint8_t* h = nullptr;
-            uint8_t* m = nullptr;
-            size_t used = 0;
-            template <typename U> void take(size_t bytes, U*& hp, U*& mp) {
-                if (h != nullptr) {
-                    hp = reinterpret_cast<U*>(h + used);
-                    mp = reinterpret_cast<U*>(m + used);
-                }
-                used += (bytes + 63u) & ~size_t(63u);
-            }
-        };
         auto carve_mapped = [&](MappedBump& mb) {
             mb.take(T * 4, h_tok_, m_tok_);
             mb.take(T * strata::kernels::kStepCount * 4, h_step_, m_step_);

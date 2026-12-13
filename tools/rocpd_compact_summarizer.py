@@ -7,6 +7,12 @@ effective memory bandwidth vs. the RX 7800 XT 624 GB/s ceiling, HIP launch
 density, host dispatch gap, and HIP sync stall time, detects the RDNA 3 AUTO
 zero-read PMC trap, and emits compact JSON aligned with BENCHMARK_RECORD_SCHEMA
 v1.4.0 (`overhead_tier: "tier1_on_demand_diagnostic"`).
+
+For ROCm 10.2 public views, --tokens is the actual generated token count.
+Absent evidence is null, not zero. A kernel gap is time uncovered by kernels
+in one process/device span (other work, e.g. DMA, may overlap it). The legacy
+hip_sync_stall_ms field sums blocking API durations, not GPU idle time.
+No profiler attribution from a kernel name alone.
 """
 
 from __future__ import annotations
@@ -40,6 +46,17 @@ HIP_LAUNCH_APIS = (
     "hiplaunchcooperativekernel",
     "hiplaunchkernelgdl",
 )
+
+# Exact launch names from the ROCm 10.2 HIP runtime/extension headers.
+# Classic traces use the broader legacy heuristic. In particular, neither
+# hipLaunchHostFunc nor graph-management calls submit a device kernel.
+DEVICE_SUBMISSIONS = frozenset({
+    "hipLaunchKernel", "hipLaunchKernelExC", "hipLaunchByPtr", "hipDrvLaunchKernelEx",
+    "hipModuleLaunchKernel", "hipExtLaunchKernel", "hipExtModuleLaunchKernel",
+    "hipHccModuleLaunchKernel", "hipLaunchCooperativeKernel", "hipGraphLaunch",
+    "hipModuleLaunchCooperativeKernel", "hipModuleLaunchCooperativeKernelMultiDevice",
+    "hipLaunchCooperativeKernelMultiDevice", "hipExtLaunchMultiKernelMultiDevice",
+})
 
 HIP_SYNC_APIS = (
     "hipdevicesynchronize",
@@ -161,11 +178,90 @@ def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
         return sqlite3.connect(str(db_path), timeout=5.0)
 
 
+def _extract_trace_views(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """ROCm 10.2 public views already join strings/symbols using the capture GUID.
+
+    Do not merge multiple process/device clocks, infer HIP launches from
+    kernel counts (graphs!), or fabricate counters for a trace-only capture.
+    """
+    kernels = []
+    events = set()
+    scopes = set()
+    bad_time = False
+    for guid, pid, agent, event, name, start, end in conn.execute(
+        'SELECT guid,pid,agent_abs_index,event_id,name,start,"end" FROM kernels'
+    ):
+        scopes.add((guid, pid, agent))
+        events.add((guid, event))
+        if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start:
+            bad_time = True
+            continue
+        kernels.append({"name": str(name or "unknown_kernel"), "start_ns": start,
+                        "end_ns": end, "duration_ns": end - start})
+    one_scope = len(scopes) == 1 and None not in next(iter(scopes))
+    timed = one_scope and not bad_time and bool(kernels)
+
+    hip_calls = launches = sync_ns = 0
+    hip_scopes = set()
+    bad_sync = False
+    for guid, pid, category, name, duration in conn.execute(
+        "SELECT guid,pid,category,name,duration FROM regions"
+    ):
+        if not str(category).upper().startswith(("HIP_RUNTIME_API", "HIP_COMPILER_API")):
+            continue
+        hip_scopes.add((guid, pid))
+        hip_calls += 1
+        name = str(name)
+        name = name.removesuffix("_spt")
+        if name in DEVICE_SUBMISSIONS:
+            launches += 1
+        # A stream wait only enqueues a dependency. Synchronous API time
+        # is a host-side sum; it can overlap execution or another thread.
+        if name in {"hipDeviceSynchronize", "hipStreamSynchronize", "hipEventSynchronize", "hipCtxSynchronize"}:
+            if not isinstance(duration, int) or duration < 0:
+                bad_sync = True
+            else:
+                sync_ns += duration
+    paired = timed and launches > 0 and hip_scopes == {scope[:2] for scope in scopes}
+
+    pmc = dict.fromkeys(("GL2C_HIT", "GL2C_MISS", "FETCH_SIZE", "WRITE_SIZE"), 0.0)
+    seen = {key: set() for key in pmc}
+    invalid = set()
+    if timed and _table_exists(conn, "pmc_events"):
+        for guid, event, name, raw in conn.execute(
+            "SELECT guid,event_id,counter_name,counter_value FROM pmc_events"
+        ):
+            key = str(name).strip().upper()
+            if key not in pmc:
+                continue
+            identity = (guid, event)
+            value = _safe_float(raw, math.nan)
+            if (event is None or identity not in events or identity in seen[key]
+                    or not math.isfinite(value) or value < 0):
+                invalid.add(key)
+                continue
+            seen[key].add(identity)
+            pmc[key] += value
+    covered = {k for k in pmc if timed and len(events) == len(kernels) and seen[k] == events
+               and k not in invalid and math.isfinite(pmc[k])}
+    return {
+        "kernels": kernels, "pmc_totals": pmc, "hip_launches": launches, "hip_sync_ns": sync_ns,
+        "trace": {"hip_calls": hip_calls, "kernels": len(kernels), "timed": timed,
+                  "paired": paired, "sync_timed": paired and not bad_sync,
+                  "l2": {"GL2C_HIT", "GL2C_MISS"} <= covered,
+                  "bw": {"FETCH_SIZE", "WRITE_SIZE"} <= covered,
+                  "verifier_to_sampler": "UNMEASURED"},
+    }
+
+
 def _extract_from_sqlite(
     db_path: Path,
 ) -> Dict[str, Any]:
     """Extract kernel dispatches, PMC counters, and HIP API records from rocpd SQLite."""
     with contextlib.closing(_open_sqlite_readonly(db_path)) as conn:
+        if (_table_exists(conn, "kernels") and _table_exists(conn, "regions")
+                and {"guid", "pid", "agent_abs_index", "event_id"} <= _table_columns(conn, "kernels").keys()):
+            return _extract_trace_views(conn)
         str_map = _load_string_map(conn)
 
         # 1. Kernel dispatches
@@ -530,7 +626,7 @@ def summarize_rocpd(
     hip_launches: int = extracted["hip_launches"]
     hip_sync_ns: int = extracted["hip_sync_ns"]
     if tokens is not None:
-        if isinstance(tokens, bool) or tokens <= 0:
+        if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
             raise ValueError("tokens must be a positive integer")
         effective_tokens = tokens
     else:
@@ -577,7 +673,8 @@ def summarize_rocpd(
     fetch_size = pmc["FETCH_SIZE"]
     write_size = pmc["WRITE_SIZE"]
 
-    zero_read_trap = (gl2c_hit == 0.0 and gl2c_miss == 0.0)
+    trace = extracted.get("trace")
+    zero_read_trap = (gl2c_hit == 0.0 and gl2c_miss == 0.0 and (trace is None or trace["l2"]))
     l2_total = gl2c_hit + gl2c_miss
     if math.isfinite(l2_total) and l2_total > 0.0:
         raw_l2 = 100.0 * gl2c_hit / l2_total
@@ -634,6 +731,27 @@ def summarize_rocpd(
         "zero_read_trap": zero_read_trap,
         "warnings": warnings,
     }
+
+    if trace is not None:
+        m = payload["metrics"]
+        trace["kernel_gap_ns"] = None
+        if trace["timed"] and intervals:
+            trace["kernel_gap_ns"] = span_ns - active_ns
+        else:
+            m["host_dispatch_gap_pct"] = None
+        if not trace["l2"] or zero_read_trap:
+            m["L2_hit_rate_pct"] = None
+        if not trace["bw"]:
+            m["effective_bw_gbs"] = m["bw_util_pct"] = None
+        if not trace["paired"] or tokens is None:
+            m["total_hip_launches_per_tok"] = None
+        if not trace["sync_timed"]:
+            m["hip_sync_stall_ms"] = None
+        trace["scope"] = "Kernel gaps = uncovered span, not host attribution; sync = summed blocking API time."
+        payload["trace"] = trace
+        payload["status"] = "MEASURED" if None not in m.values() else "UNMEASURED"
+        if payload["status"] == "UNMEASURED" and not zero_read_trap:
+            warnings.append("Incomplete trace; null = unmeasured.")
 
     # Validate & enforce compact JSON budget
     _enforce_budget(payload, max_chars=max_chars)

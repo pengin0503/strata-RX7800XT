@@ -260,7 +260,7 @@
         int gg_nslots = 0, gg_wait = -1;
         for (size_t j = 0; j < ents.size(); ++j) {
             const int32_t e = ents[j].e;
-            const Grp& gp = grps[gi];
+            const LmGrp& gp = grps[gi];
             if (j == 0 || ents[j - 1].e != e) {   // the next expert: staged ahead, waited for, its blob located
                 if (j > 0) ++u;
                 const size_t u1 = group_lm ? ent_u[gp.j1 - 1] + 1 : uniq.size();

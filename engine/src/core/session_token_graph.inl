@@ -195,7 +195,11 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = "session_capture_token: the doorbell has no flag";
         return false;
     }
-    if (g.n_layers <= 0 || s.qsa_states.empty()) {
+    // This graph records every layer, not a pipeline stage. session_init
+    // allocates by global ordinal, but only the owned states are initialized.
+    const int64_t nqsa = g.qsa_interval > 0 ? g.n_qsa_layers() : 0;
+    if (g.n_layers <= 0 || nqsa <= 0 || !s.qsa_states || s.qsa_ord0 != 0 || s.qsa_alloc != nqsa ||
+        s.layer_lo != 0 || s.layer_hi != g.n_layers) {
         err = "session_capture_token: invalid model or QSA state";
         return false;
     }
@@ -220,7 +224,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     for (int64_t l = 0; l < g.n_layers && ok; ++l) {
         gdn_point_at(g, l, s);
         const bool qsa = is_qsa_layer(g, l);
-        if (qsa && (qsa_index < 0 || (size_t) qsa_index >= s.qsa_states.size())) {
+        if (qsa && (qsa_index < 0 || qsa_index >= nqsa)) {
             err = "session_capture_token: QSA layer index out of range";
             ok = false;
             break;

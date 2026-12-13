@@ -1,0 +1,119 @@
+{
+  "solves": 1984,
+  "boundsChecked": 1121810,
+  "buckets": {
+    "persistent": {
+      "plain1": {
+        "q": 120,
+        "tiles": 1362,
+        "full": 0,
+        "max": 0.625,
+        "min": 0.125,
+        "fraction": 0.23645833333333333
+      },
+      "center1": {
+        "q": 120,
+        "tiles": 377,
+        "full": 0,
+        "max": 0.20833333333333334,
+        "min": 0.020833333333333332,
+        "fraction": 0.06545138888888889
+      },
+      "center2": {
+        "q": 120,
+        "tiles": 377,
+        "full": 0,
+        "max": 0.20833333333333334,
+        "min": 0.020833333333333332,
+        "fraction": 0.06545138888888889
+      }
+    },
+    "switches-anchor": {
+      "plain1": {
+        "q": 120,
+        "tiles": 5760,
+        "full": 120,
+        "max": 1,
+        "min": 1,
+        "fraction": 1
+      },
+      "center1": {
+        "q": 120,
+        "tiles": 4542,
+        "full": 25,
+        "max": 1,
+        "min": 0.125,
+        "fraction": 0.7885416666666667
+      },
+      "center2": {
+        "q": 120,
+        "tiles": 495,
+        "full": 0,
+        "max": 0.20833333333333334,
+        "min": 0.020833333333333332,
+        "fraction": 0.0859375
+      }
+    },
+    "decorrelated": {
+      "plain1": {
+        "q": 120,
+        "tiles": 5760,
+        "full": 120,
+        "max": 1,
+        "min": 1,
+        "fraction": 1
+      },
+      "center1": {
+        "q": 120,
+        "tiles": 4520,
+        "full": 24,
+        "max": 1,
+        "min": 0.16666666666666666,
+        "fraction": 0.7847222222222222
+      },
+      "center2": {
+        "q": 120,
+        "tiles": 4282,
+        "full": 17,
+        "max": 1,
+        "min": 0.125,
+        "fraction": 0.7434027777777777
+      }
+    },
+    "flat": {
+      "plain1": {
+        "q": 120,
+        "tiles": 158,
+        "full": 0,
+        "max": 0.041666666666666664,
+        "min": 0.020833333333333332,
+        "fraction": 0.027430555555555555
+      },
+      "center1": {
+        "q": 120,
+        "tiles": 158,
+        "full": 0,
+        "max": 0.041666666666666664,
+        "min": 0.020833333333333332,
+        "fraction": 0.027430555555555555
+      },
+      "center2": {
+        "q": 120,
+        "tiles": 158,
+        "full": 0,
+        "max": 0.041666666666666664,
+        "min": 0.020833333333333332,
+        "fraction": 0.027430555555555555
+      }
+    }
+  },
+  "negativeStale": 1,
+  "model": {
+    "vocab": 248058,
+    "weightBytes": 416737440,
+    "metadataBytes": 3968928,
+    "anchorLogitBytes": 992232,
+    "centers16Bytes": 65536,
+    "groupCount": 7752
+  }
+}

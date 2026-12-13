@@ -33,6 +33,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     universal_h2d_test
     sampler_penalty_count_test
     sampler_scratch_cache_test
+    prompt_wire_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)

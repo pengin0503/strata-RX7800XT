@@ -417,6 +417,20 @@ RECOMMENDED_ALPHA_STACKS: Tuple[Dict[str, Any], ...] = (
         "uncensored_pillar": "heretic_v3",
     },
     {
+        "id": "swift_super_lora",
+        "name_ja": "Swift専用軽量Super-LoRA 7種",
+        "description_ja": "Heretic適用済みSwift向け能力強化構成。Heretic v3とAtomicChat Repairを除外。互換性・品質は実機検証が必要。",
+        "adapters": (
+            "japanese_fix_lite", "omp_v3", "antislop_v2", "swiftfly_2_0",
+            "pi_coding_070", "stem_rft_v4", "cot_compress_rft",
+        ),
+        "scale_overrides": {
+            "japanese_fix_lite": 1.0, "omp_v3": 0.8, "antislop_v2": 1.0,
+            "swiftfly_2_0": 0.6, "pi_coding_070": 0.5,
+            "stem_rft_v4": 0.5, "cot_compress_rft": 0.8,
+        },
+    },
+    {
         "id": "full_alpha_all",
         "name_ja": "全 13 種フルスタック（参考上限）",
         "description_ja": "カタログ全 13 アダプタ同時積載時の VRAM 上限確認用（Linux / Q8_0 推奨）",

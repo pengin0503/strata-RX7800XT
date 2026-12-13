@@ -207,3 +207,34 @@ Round 4・PR #30・上流マージで `engine/src/` に入っているものの�
 
 ### 網羅確認の結論
 上記 **計 21 項目（Tier 1〜4）** で、`strata` 本体・`strata-mix`・PR #24/#27/#30・Round 4・`docs/agy/`・`docs/research/` に存在する Swift (`q4_lite` / `gfx1101`) 向けの有効候補はほぼ完全に網羅された（これ以外の既知候補は `STRATA_GR_FUSED` / `STRATA_HC_Q8` / `--mtp-q4` / `rdna_gr 3bcu` 等として実測済み・棄却済み）。
+
+## Swift 本線の実装・検証対応表
+
+上の設計時点での見込み値は実測値ではない。以下は Swift GGUF の
+strata / q4_lite 経路を対象とする。ソースにスイッチがあっても、形状や
+デバイス条件で実行されなければ Swift で実装済みとは扱わない。
+比較コマンドと必要なファイルは [Swift 専用 A/B](../SWIFT_Q4LITE_AB.md) を参照。
+
+| 項目 | 本線上の扱い | Swift で残る確認 |
+|---|---|---|
+| T1-1 GDN rolling / history | 既存 HIP 経路。分割、rolling、履歴融合を個別の比較にした。 | グループ化・履歴融合が発火したこと、採択後の状態と速度。 |
+| T1-2 guard / sampler | HIP fused guard を、row argmax と guard をそろえて比較。sampler の plain / split は greedy と別の経路。 | greedy の guard と確率サンプリングの検証を混同しない。 |
+| T1-3 commit / wait | 既存 mapped commit、multi copy、wait/hit、one-token、early PLE を各々比較。 | 対応する窓での発火・ビット一致。既定 ON 項目は切り分け試験。 |
+| T1-4 shared / mixer | 既存 shared stream、side mixer、HC 量子化融合を比較。 | 単一 GPU の対象 verify 窓でイベント依存と実時間を測定。 |
+| T1-5 resident router | 従来は 512 expert / K=10 専用。Swift 256 expert / K=8 は別の配線が必要。 | 出力が変わるため KLD・Needle・CPU miss 数。 |
+| T1-6 nibble | 従来は CUDA/GP100・全 expert 常駐前提。Swift 2048×512 の HIP 専用経路を分ける必要がある。 | 生スロット、CPU/PCIe、prefill と予算の両立。 |
+| T2-1 draft head | [Q4_0 packed Wave32](SWIFT_MTP_Q4_PACKED.md) を Swift のドラフトに配線。 | generic Q4 対 packed Q4、それとは別に元の Q6 との比較。 |
+| T2-2 dense MMVQ | [同一入力の GDN/QSA/共有射影を融合](SWIFT_DENSE_MMVQ_T2_2.md)。 | Swift の型・形状での発火と出力一致。 |
+| T2-3 Auto-SAM | Swift の suffix lookup を有界 4-token インデックスに置換できる。 | 索引メモリ、提案率・受理率と最終 tok/s を別々に計測。 |
+| T2-4 中間層 Top-K | [Swift 256×8 部分常駐で実計算行を削減](SWIFT_MID_TOPK.md)。 | GPU/CPU 行数、採択結果、KLD と Needle。全常駐は対象外。 |
+| T2-5 長文 KV | [INT8 hot-window CLOCK](SWIFT_KV_HOT_WINDOW.md) を実装。Q4 cold ホスト格納は別段階。 | 長文で spill・ページミス・品質。serve / snapshot は個別検証。 |
+| T3-1 headless | Swift A/B に安全な自動判定。確認できなければ display cap のまま。 | 物理的な iGPU 配線と BIOS は、このコード変更では行わない。 |
+| T3-2 COMPUTE / Lt | GPU 専用で元設定に戻る比較モード。Swift の Lt は mix-only キャッシュとは別経路。 | profile と tuning を別々に実機計測し、採用前に品質比較。 |
+| T4-1 RDNA3 K-quant | 既存 Q6_K、V2、KQ_ALL の各比較。目的の量子化型を GGUF から確認する。 | 値 0 では無効にならない presence-only フラグと実 dispatch。 |
+| T4-2 SwiGLU | 既存の共有 SwiGLU/Q8_1 融合を A/B。対応経路では既定 ON。 | B が A より速くても、既定設定からの新記録とは数えない。 |
+| T4-3 DPP Attention | 既存 NC=4 Wave32 DPP を Swift で選択。 | B の発火と 32K〜192K の長文測定。 |
+| T4-4 PLE 転送 | Swift Q8_0 direct は generic copy stream。IQ4_NL compact には切り替えない。 | pinned バッファ、複数 prefill chunk、転送重畳と出力。 |
+| T4-5 WMMA Swizzle | 既存の RDNA3 Swizzle を Swift で比較。 | decode と prefill を混ぜず、対象 GEMM/GDN が発火したか確認。 |
+| T4-6 MALL | 既存 128-byte 経路は残すが既定 OFF。過去の 0.006608 は KLD 上限を超過。 | 同じ失敗経路を再採用しない。変更機構・固定参照と対象の CPU 待ちが条件。 |
+| T4-7 expert profile | Swift 専用の採取ツールで、入力・保存先・保持プロンプトを分ける。 | GPU 上で計測して初めて候補ファイルができる。 |
+| T4-8 draft head 蒸留 | Swift 教師データと学習・エクスポートが必要。旧 mtp-rt-q4 の名前だけでは蒸留済みではない。 | 実モデルから学習し、品質・受理率・速度を別々に確認。 |

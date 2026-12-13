@@ -41,6 +41,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     verify_mapped_test
     batch_layout_fast_test
     guarded_head_test
+    mtp_q4_packed_test
     gdn_rolling_test
   )
 

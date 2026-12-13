@@ -139,6 +139,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(qsa_scores_gfx1100_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
       ENVIRONMENT "STRATA_SCORES_THREAD=1;STRATA_SCORES_THREAD_TRACE=1")
   endif()
+  # Also usable with release builds (no ggml or test-suite dependencies).
+  if(STRATA_ENABLE_HIP AND (STRATA_BUILD_TESTS OR STRATA_PARITY_MTP_Q4_PACKED))
+    add_executable(mtp_q4_packed_parity tests/hip/mtp_q4_packed_parity.cpp)
+    target_link_libraries(mtp_q4_packed_parity PRIVATE strata_kernels strata_hip_runtime)
+    enable_testing()
+    add_test(NAME mtp_q4_packed_parity COMMAND mtp_q4_packed_parity)
+    set_tests_properties(mtp_q4_packed_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
   # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
   if((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_CUDA)

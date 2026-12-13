@@ -401,8 +401,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        project_draft_head((int) N, (int) nv, T, cs);
         const char* qwen4_dh2_v = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
         const bool qwen4_draft_head2_bm = qwen4_dh2_v != nullptr && qwen4_dh2_v[0] == '1' && qwen4_dh2_v[1] == '\0';
         if (qwen4_draft_head2_bm) {

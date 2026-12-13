@@ -17,6 +17,7 @@
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/mtp_q4_packed.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -428,6 +429,10 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q6_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+
+#if defined(__HIPCC__)
+#include "mtp_q4_packed.cuh"
+#endif
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {

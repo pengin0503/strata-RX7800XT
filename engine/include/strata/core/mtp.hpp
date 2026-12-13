@@ -326,7 +326,9 @@ private:
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
-    bool make_q4_head(std::string& err);
+    bool make_q4_head(std::string& err, bool packed);
+    bool dhead_q4_packed_ = false;   ///< private Wave32 layout, not raw ggml even though the type is Q4_0
+    void project_draft_head(int width, int rows, int cols, void* stream);
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;
     std::vector<float> lg_host_;

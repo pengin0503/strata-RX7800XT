@@ -41,24 +41,42 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
 }
 
 // --mtp-q4: the draft head's subset rows as Q4_0 (dequantized from the main head's format)
-bool MtpDrafter::make_q4_head(std::string& err) {
+bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
 #ifdef STRATA_MTP_Q4
     const int64_t N = g_->n_embd;
     if (N % 32 != 0) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
     const size_t in_row = head_->row_bytes(), out_row = (size_t) (N / 32) * 18;
-    std::vector<uint8_t> src((size_t) n_dvocab_ * in_row), dst((size_t) n_dvocab_ * out_row);
-    if (cudaMemcpyAsync(src.data(), dhead_, src.size(), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "mtp: reading the draft head";
-        return false;
-    }
+    namespace pack = strata::kernels::mtp_q4_packed;
+    const int64_t chunk = packed ? pack::gather_rows_per_chunk(n_dvocab_, in_row) : n_dvocab_;
+    if (chunk <= 0) { err = "mtp: invalid draft head shape"; return false; }
+    std::vector<uint8_t> src((size_t) chunk * in_row), dst((size_t) n_dvocab_ * out_row);
     std::vector<float> row((size_t) N);
-    for (int64_t r = 0; r < n_dvocab_; ++r) {
-        if (!mtp_to_float(head_->type(), src.data() + (size_t) r * in_row, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
-        mtp_quant_q4_0(row.data(), dst.data() + (size_t) r * out_row, N);
+    std::vector<uint8_t> q4(packed ? out_row : 0);
+    for (int64_t first = 0; first < n_dvocab_; first += chunk) {
+        const int64_t count = std::min(chunk, n_dvocab_ - first);
+        // Packed: dhead_ is sized for Q4 only, not the wider source. Reuse it
+        // for each native gather, then upload the final packed rows once.
+        if (packed)
+            strata::kernels::gather_rows(static_cast<const uint8_t*>(head_->weights()), in_row, dvocab_ + first,
+                                         count, dhead_, cs_);
+        if (cudaMemcpyAsync(src.data(), dhead_, (size_t) count * in_row, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+            cudaStreamSynchronize(cs_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "mtp: reading the draft head";
+            return false;
+        }
+        for (int64_t r = 0; r < count; ++r) {
+            auto* target = dst.data() + (size_t) (first + r) * out_row;
+            const auto* source = src.data() + (size_t) r * in_row;
+            if (packed && head_->type() == GGML_Q4_0) {
+                pack::pack_row(source, target);
+                continue;
+            }
+            if (!mtp_to_float(head_->type(), source, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
+            mtp_quant_q4_0(row.data(), packed ? q4.data() : target, N);
+            if (packed) pack::pack_row(q4.data(), target);
+        }
     }
-    // the Q4_0 rows replace the subset in place (the buffer holds the wider of the two rows: bind, mtp_draft_head_row_cap)
     if (cudaMemcpyAsync(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
         cudaStreamSynchronize(cs_) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -66,13 +84,28 @@ bool MtpDrafter::make_q4_head(std::string& err) {
         return false;
     }
     dhead_type_ = GGML_Q4_0;
-    std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB read per step, was %.1f)\n",
-                 (long long) n_dvocab_, (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);
+    dhead_q4_packed_ = packed;
+    std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0%s (%.1f MiB read per step, was %.1f)\n",
+                 (long long) n_dvocab_, packed ? " packed Wave32" : "", (double) dst.size() / 1048576.0,
+                 (double) n_dvocab_ * in_row / 1048576.0);
     return true;
 #else
+    (void) packed;
     err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
     return false;
 #endif
+}
+
+void MtpDrafter::project_draft_head(int width, int rows, int cols, void* stream) {
+#if defined(STRATA_USE_HIP)
+    if (dhead_q4_packed_) {
+        strata::kernels::mtp_q4_packed::project(dhead_, xq_, head_logits_, rows, cols, stream);
+        return;
+    }
+#endif
+    const bool sub = dhead_ != nullptr;
+    strata::kernels::native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(),
+                                 xq_, head_logits_, width, rows, cols, stream);
 }
 
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
@@ -760,6 +793,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             return false;
         }
         dhead_ = shared->dhead_;
+        dhead_q4_packed_ = shared->dhead_q4_packed_;
         dhead_type_ = shared->dhead_type_;   // the subset's type (the main head's, or Q4_0): -1 failed every --batch-mtp step
         dvocab_ = shared->dvocab_;
         n_dvocab_ = shared->n_dvocab_;
@@ -783,7 +817,19 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             n_dvocab_ = n_ids;
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
-            const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
+            bool packed = false;
+#if defined(STRATA_USE_HIP) && defined(STRATA_MTP_Q4)
+            const char* flag = std::getenv("STRATA_MTP_Q4_PACKED");
+            if (q4_head_ && flag && !head->is_split() && head->device() == device_) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess)
+                    packed = strata::kernels::mtp_q4_packed::eligible(flag, prop.gcnArchName, prop.warpSize,
+                                                                      g_->n_embd, n_dvocab_, row_bytes);
+                else (void) cudaGetLastError();
+            }
+#endif
+            const int64_t head_cap = packed ? strata::kernels::mtp_q4_packed::row_bytes
+                                            : strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
             if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) {
                 (void) cudaGetLastError();
                 dvocab_ = nullptr;
@@ -840,7 +886,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     if (head_buf) cudaFree(head_buf);
                 }
                 if (!ok_x) { (void) cudaStreamSynchronize(cs_); err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
-            } else {
+            } else if (!packed) {
                 strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, cs_);
                 if (cudaStreamSynchronize(cs_) != cudaSuccess) {
                     (void) cudaGetLastError();
@@ -850,10 +896,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
             vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
             std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
-                         (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                         (double) (n_dvocab_ * head_cap) / 1048576.0);
             dhead_type_ = head->type();
             dhead_plain_ = !q4_head_;
-            if (q4_head_ && !make_q4_head(err)) return false;
+            if (q4_head_ && !make_q4_head(err, packed)) return false;
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,

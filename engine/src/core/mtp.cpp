@@ -40,6 +40,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/mtp_q4_packed.hpp"
 
 #include <algorithm>
 #include <mutex>

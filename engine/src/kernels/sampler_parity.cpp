@@ -9,6 +9,7 @@
 // DIFFER - then requires the kernel to agree with the specified one.  Without the first half, the test would
 // pass against either order.
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/slot_sample_runs.hpp"
 
 #include <cuda_runtime.h>
 
@@ -462,9 +463,70 @@ void bench_sampled() {
     cudaStreamDestroy(s);
 }
 
+#if defined(STRATA_USE_HIP)
+// Focused hardware check; never silently compare the one-row fallback with itself.
+int check_slot_runs() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) {
+        std::fprintf(stderr, "slot runs: UNMEASURED (no HIP device)\n");
+        return 2;
+    }
+    using namespace strata::kernels;
+    cudaStream_t cs = nullptr;
+    check(cudaStreamCreate(&cs), "slot stream");
+    int checked = 0, bad = 0;
+    for (int nv : {4097, 248320}) {
+        const int T = kWindowMaxT, H = 37;
+        std::vector<float> logits((size_t) T * nv);
+        std::vector<int> history(T * H);
+        for (int t = 0; t < T; ++t) {
+            for (int v = 0; v < nv; ++v)
+                logits[(size_t) t * nv + v] = float((v * 101 + t * 13) % 1021) / 64;
+            for (int j = 0; j < H; ++j) history[t * H + j] = (j % 3 + t) % nv;
+            logits[(size_t) t * nv + t] = 18.0f;
+        }
+        DeviceRows rows(logits, T, history, H);
+        for (bool gumbel : {false, true}) for (int h : {0, H}) {
+            SamplerParams p;
+            p.gumbel = gumbel;
+            p.counter = 4294967294ULL;
+            p.seed = 53;
+            p.penalty_last_n = h;
+            p.penalty_freq = 0.125f;
+            std::vector<int> scalar(T), grouped(T);
+            for (int t = 0; t < T; ++t) {
+                auto one = p;
+                one.counter += t;
+                sample_tokens(rows.l + (size_t) t * nv, 1, nv, h ? rows.h + t * h : nullptr, h, one, rows.o + t, cs);
+            }
+            check(cudaStreamSynchronize(cs), "slot scalar sync");
+            check(cudaMemcpy(scalar.data(), rows.o, T * sizeof(int), cudaMemcpyDeviceToHost), "slot scalar read");
+            check(cudaMemsetAsync(rows.o, 0xff, T * sizeof(int), cs), "slot clear");
+            if (!try_sample_slot_run(rows.l, T, nv, h ? rows.h : nullptr, h, p, rows.o, cs)) {
+                std::fprintf(stderr, "slot runs: UNMEASURED (split unavailable)\n");
+                check(cudaStreamDestroy(cs), "slot stream destroy");
+                return 2;
+            }
+            check(cudaStreamSynchronize(cs), "slot grouped sync");
+            check(cudaMemcpy(grouped.data(), rows.o, T * sizeof(int), cudaMemcpyDeviceToHost), "slot grouped read");
+            for (int t = 0; t < T; ++t) {
+                ++checked;
+                if (scalar[t] != grouped[t] || grouped[t] < 0 || grouped[t] >= nv) ++bad;
+            }
+        }
+    }
+    check(cudaStreamDestroy(cs), "slot stream destroy");
+    std::printf("slot runs: %d IDs checked, %d mismatches\n", checked, bad);
+    return bad ? 1 : 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(STRATA_USE_HIP)
+    if (argc == 2 && std::string(argv[1]) == "--slot-runs") return check_slot_runs();
+#endif
     bool selftest = false, bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;

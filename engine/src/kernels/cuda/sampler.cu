@@ -10,6 +10,7 @@
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`, 0.1.20 reference).
 // All Wave32 reductions use `kWarpFullMask`, gfx1101 `__launch_bounds__`, and NaN/Inf guards (dKLD=0).
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/slot_sample_runs.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
@@ -1006,6 +1007,40 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 #endif
 }
 
+// The split backend indexes every row separately. Always reserve the
+// same floor for a single row and a complete verify window: a grouped
+// submission does not grow staging or change the fallback threshold.
+static bool launch_split(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                         const SamplerParams& p, int* out, void* stream) {
+    const int n_blocks = coupled_blocks(n_vocab);
+    if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
+        stream_capturing(stream)) return false;
+    static_assert(kWindowMaxT <= kSlotRunMax && kSlotRunMax <= kSplitMaxRows);
+    const size_t rows = (size_t) (n_tokens > kSlotRunMax ? n_tokens : kSlotRunMax);
+    int2* scratch = split_scratch(stream, rows * n_blocks * kSelMax);
+    if (!scratch) return false;
+    const int k = sampled_k(p.top_k, n_vocab);
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
+                                (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
+    sampler_split_merge_kernel<<<(unsigned) n_tokens, kWarpSize, 0, (cudaStream_t) stream>>>(
+        scratch, n_blocks, n_vocab, p, k, out);
+    return true;
+}
+
+#if defined(STRATA_USE_HIP)
+bool try_sample_slot_run(const float* logits, int rows, int vocab, const int* history, int stride,
+                         const SamplerParams& params, int* out, void* stream) {
+    if (!stream || rows < 2 || rows > kSlotRunMax || vocab <= 0 || params.greedy ||
+        !(params.temperature > 0.0f) || !std::isfinite(params.temperature) ||
+        (params.penalty_last_n > 0 && (!history || stride <= 0))) return false;
+    SamplerParams p = params;
+    p.gumbel = p.gumbel || gumbel_env();
+    if (!launch_split(logits, rows, vocab, history, stride, p, out, stream)) return false;
+    check_launch("sample_tokens");
+    return true;
+}
+#endif
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p_in, int* out, void* stream) {
     SamplerParams p = p_in;
@@ -1033,24 +1068,9 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     } else if (sampled_path() == SampledPath::Old) {
         sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, n_tokens, history, history_len, p, out);
-    } else {
-        const int k = sampled_k(p.top_k, n_vocab);
-        const int n_blocks = coupled_blocks(n_vocab);
-        int2* scratch = nullptr;
-        if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
-            !stream_capturing(stream)) {
-            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
-        }
-        if (scratch != nullptr) {
-            sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
-                                        (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k,
-                                                                 n_blocks, scratch);
-            sampler_split_merge_kernel<<<(unsigned) n_tokens, kWarpSize, 0, (cudaStream_t) stream>>>(
-                scratch, n_blocks, n_vocab, p, k, out);
-        } else {
-            sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
-                logits, n_vocab, history, history_len, p, out);
-        }
+    } else if (!launch_split(logits, n_tokens, n_vocab, history, history_len, p, out, stream)) {
+        sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, history, history_len, p, out);
     }
     check_launch("sample_tokens");
     if (stream == nullptr) cudaDeviceSynchronize();

@@ -301,9 +301,9 @@ bool Verifier::sample_rows(int S, std::string& err) {
         err = "verify batch: invalid sample window size";
         return false;
     }
-    bool any = false;
+    const bool lora_ready = lm_head_lora_runtime().ready;
     bool lora_applied = false;
-    if (lm_head_lora_runtime().ready) {
+    if (lora_ready) {
         ensure_full_logits(S, false);
         ensure_head_logits(S);
         if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, S,
@@ -349,18 +349,34 @@ bool Verifier::sample_rows(int S, std::string& err) {
             return false;
         }
     }
-    for (int t = 0; t < S; ++t) {
-        auto sp = slot_sp_[(size_t) last_rows_[t]];
-        const int hlen = (int) (offsets[t + 1] - offsets[t]);
-        const int32_t* hist = hlen ? slot_hist_d_ + offsets[t] : nullptr;
-        const bool plain = (sp.greedy || sp.temperature <= 0.0f) && !hlen && !sp.logit_bias;
-        if (plain && !lora_applied) continue;
-        if (!plain) sp.counter = (uint64_t) last_pos_b_[t];   // same Philox draw as the solo window
-        if (!hlen) sp.penalty_last_n = 0;
-        ensure_full_logits(S, false);
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
-        any = true;
-    }
+#if defined(STRATA_USE_HIP)
+    static const bool group_requested = [] {
+        const char* v = std::getenv("STRATA_SLOT_SAMPLE_RUNS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    const bool coalesce = group_requested && !lora_ready;
+#else
+    constexpr bool coalesce = false;
+#endif
+    bool materialized = lora_ready;
+    const bool any = strata::kernels::dispatch_slot_samples(
+        last_rows_, last_pos_b_, offsets, slot_sp_.data(), S, lora_applied, coalesce,
+        [&](int t, int count, int hlen, const strata::kernels::SamplerParams& sp) {
+            if (!materialized) {
+                ensure_full_logits(S, false);
+                materialized = true;
+            }
+            const int32_t* hist = hlen ? slot_hist_d_ + offsets[t] : nullptr;
+            const float* logits = head_logits_ + (size_t) t * (size_t) n_vocab_;
+#if defined(STRATA_USE_HIP)
+            if (count > 1)
+                return strata::kernels::try_sample_slot_run(logits, count, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
+#else
+            (void) count;
+#endif
+            strata::kernels::sample_tokens(logits, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
+            return true;
+        });
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }

@@ -20,6 +20,7 @@
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
 #pragma once
 
+#include "strata/kernels/kv_hot_window.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
@@ -73,6 +74,7 @@ struct KvStreamMap {
     int32_t* miss_slot = nullptr;   ///< (n_slots,)
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
+    KvHotConfig hot{};             ///< INT8 only; captured by value, no extra device allocation
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls

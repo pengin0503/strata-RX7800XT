@@ -25,6 +25,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     hipblaslt_algo_cache_test
     hipblaslt_secondary_layout_test
     kv_mall_dispatch_test
+    kv_hot_window_test
     expert_activation_test
     layer_lookup_test
     fused_gr_device_test

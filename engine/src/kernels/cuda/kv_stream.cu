@@ -138,6 +138,7 @@ __device__ __forceinline__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+template <bool Hot>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
@@ -149,8 +150,14 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2).
     //    Bounds-checked against [0, m.n_blocks) and miss_block capacity m.n_slots.
     const int n_slots = (int) m.n_slots;
-    int lookups = 0;
+    int lookups = 0, live = 0;
     for (int q = 0; q < n_q; ++q) {
+        if constexpr (Hot) {
+            // Per sequence, not global across groups. Read live positions on replay, never latch a high
+            // water mark: rejected speculation and prefix reuse can shorten the next window.
+            const int cells = steps[q * kStepCount + kStepNKv];
+            if (cells > live) live = cells;
+        }
         const int raw_width = steps[q * kStepCount + kStepWidth];
         const int width = raw_width < 0 ? 0 : (raw_width > cap ? cap : raw_width);
         const int32_t* qi = ids + (long long) q * cap;
@@ -185,11 +192,17 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int n = n_slots;
     int hand = m.ctl[1];
     if (hand < 0 || hand >= n) hand = 0;
+    KvHotWindow window{};
+    if constexpr (Hot) window = kv_hot_window(m.hot, live, page_size);
     int got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
         const bool mine = m.slot_stamp[j] == epoch;
-        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        const int block = m.slot_block[j];
+        bool cand = !mine && (block < 0 || m.slot_ref[j] == 0);
+        // Protected slots still age below. Never skip a current hit, evict a token, or consume a
+        // slot just to warm it. The third pass can take any unselected slot even under full pressure.
+        if constexpr (Hot) cand = cand && !window.protect(block, scanned + (int) threadIdx.x, n);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;
@@ -201,7 +214,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
             m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
-        } else if (threadIdx.x < cut && !mine) {
+        } else if ((int) threadIdx.x < cut && !mine) {
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
@@ -233,10 +246,11 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     }
 }
 
+template <bool Hot>
 __global__ void STRATA_KVS_LB(RT, 1) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
-    resolve_body(m, ids, steps, n_q, cap, page_size);
+    resolve_body<Hot>(m, ids, steps, n_q, cap, page_size);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA/HIP 4 KB pass-by-value kernel argument limit.
@@ -258,6 +272,7 @@ struct KvCopyGroups {
 static_assert(sizeof(KvCopyGroups) <= 2048, "gfx1101 4KB kernel param limit");
 
 // One block per distinct streamed slot: resolves all ntok[g] contiguous rows of slot g in a single epoch.
+template <bool Hot>
 __global__ void STRATA_KVS_LB(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
                                                             const int32_t* __restrict__ steps, int cap, int page_size) {
     const unsigned g = blockIdx.x;
@@ -265,7 +280,7 @@ __global__ void STRATA_KVS_LB(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body<Hot>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
@@ -379,7 +394,10 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    if (fmt == kKvInt8 && m.hot.enabled())
+        resolve_kernel<true><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    else
+        resolve_kernel<false><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
 #if defined(__HIP_PLATFORM_AMD__)
     copy_kernel<<<kRx7800XtCopyBlocks, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
@@ -407,6 +425,7 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     KvResolveMapGroups mg{};
     KvCopyGroups cg{};
     mg.ng = cg.ng = g.ng;
+    bool hot = false;
     for (int i = 0; i < g.ng; ++i) {
         if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl ||
             !g.map[i].slot_block || !g.map[i].slot_stamp || !g.map[i].slot_ref ||
@@ -423,6 +442,8 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
             }
         }
         mg.map[i] = g.map[i];
+        if (g.fmt[i] != kKvInt8) mg.map[i].hot = {};
+        hot = hot || mg.map[i].hot.enabled();
         mg.first[i] = g.first[i];
         mg.ntok[i] = g.ntok[i];
         cg.ctl[i] = g.map[i].ctl;
@@ -431,7 +452,10 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
-    resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+    if (hot)
+        resolve_groups_kernel<true><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+    else
+        resolve_groups_kernel<false><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
 #if defined(__HIP_PLATFORM_AMD__)
     const unsigned copy_x = g.ng <= 1 ? kRx7800XtCopyBlocks : (g.ng == 2 ? 60u : 30u);

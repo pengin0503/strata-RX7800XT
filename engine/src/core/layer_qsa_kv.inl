@@ -403,6 +403,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.map.n_blocks = pages;
     st.map.n_slots = p.slots;
     if (p.mode == 1) {
+        if (st.kv_int8)
+            st.map.hot = strata::kernels::kv_hot_config(std::getenv("STRATA_KV_HOT_RECENT"),
+                                                        std::getenv("STRATA_KV_HOT_SINK"));
         st.map.slot_block = c.take<int32_t>((uint64_t) p.slots);
         st.map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
         st.map.slot_ref = c.take<int32_t>((uint64_t) p.slots);

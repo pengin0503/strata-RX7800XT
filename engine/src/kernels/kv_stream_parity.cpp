@@ -114,6 +114,60 @@ std::vector<int32_t> selection(int64_t n_kv, int64_t width, std::mt19937& rng) {
     return ids;
 }
 
+// Exercise the real resolver with a full, deliberately non-CTA-aligned cache. No dependency on
+// atomic miss ordering: aim the CLOCK hand at the actual hot slot before each probe.
+bool hot_eviction(k::KvStreamMap m, const Pools& slots, const Pools& host, const k::QsaShapes& s) {
+    constexpr int n = 1025;
+    m.n_slots = n;
+    m.hot = {4, 4};
+    const int last = (int) m.n_blocks - 1;
+    k::kv_stream_reset(m, nullptr);
+    int32_t* ids = dalloc<int32_t>(2 * n);
+    int32_t* steps = dalloc<int32_t>(2 * k::kStepCount);
+    std::vector<int32_t> pt(m.n_blocks), cells(n);
+    auto resolve = [&](int width, int live, bool grouped) {
+        const int first = grouped ? 1 : 0;   // unused row zero must not control this group's window
+        const int32_t st[] = {live - 1, live, live / 4, width};
+        ck(cudaMemcpy(ids + first * n, cells.data(), width * sizeof(int32_t), cudaMemcpyHostToDevice), "probe ids");
+        ck(cudaMemcpy(steps + first * k::kStepCount, st, sizeof(st), cudaMemcpyHostToDevice), "probe step");
+        if (grouped) {
+            k::KvResolveGroups g{};
+            g.ng = 1; g.map[0] = m; g.slots[0] = slots.attn(m.page_table); g.host[0] = host.p;
+            g.fmt[0] = k::kKvInt8; g.first[0] = first; g.ntok[0] = 1;
+            k::kv_stream_resolve_groups(g, ids, steps, n, s, nullptr);
+        } else {
+            k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, k::kKvInt8, ids, steps, 1, n, s, nullptr);
+        }
+        ck(cudaMemcpy(pt.data(), m.page_table, pt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "probe map");
+        for (int i = 0; i < width; ++i)
+            if (pt[cells[i] / 4] < 0 || pt[cells[i] / 4] >= n) return false;
+        return !k::kv_stream_counters(m).overflow;
+    };
+    for (int i = 0; i < n; ++i) cells[i] = 4 * i;
+    cells.back() = 4 * last;
+    if (!resolve(n, 4 * (last + 1), false)) return false;
+    auto probe = [&](int block, int miss, int live, bool grouped, bool retained) {
+        const int32_t slot = pt[block];
+        if (slot < 0) return false;
+        ck(cudaMemcpy(m.ctl + 1, &slot, sizeof(slot), cudaMemcpyHostToDevice), "probe hand");
+        ck(cudaMemset(m.slot_ref, 0, n * sizeof(int32_t)), "probe ref");
+        cells[0] = 4 * miss;
+        return resolve(1, live, grouped) && pt[block] == (retained ? slot : -1);
+    };
+    if (!probe(0, n, 4 * (last + 1), false, true) ||
+        !probe(last, n + 1, 4 * (last + 1), true, true) ||
+        !probe(last, n + 2, 4 * (n + 3), true, false)) return false;   // rollback
+    // Entirely disjoint selection with every old page hot: force a complete third pass.
+    m.hot.recent = 4 * (last + 1);
+    for (int i = 0; i < n; ++i) cells[i] = 4 * (2 * n + i);
+    if (!resolve(n, m.hot.recent, false)) return false;
+    std::set<int32_t> taken;
+    for (int cell : cells) taken.insert(pt[cell / 4]);
+    ck(cudaFree(ids), "probe ids free");
+    ck(cudaFree(steps), "probe steps free");
+    return taken.size() == n;
+}
+
 bool run(int fmt) {
     const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
@@ -182,6 +236,9 @@ bool run(int fmt) {
         ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
         ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
         k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, nullptr);
+        // Alternate both dispatches on the same live INT8 map. The policy may change placement,
+        // but never what attention reads, including partial pages and repeated hits across queries.
+        if (fmt == k::kKvInt8) m.hot = batches % 2 ? k::KvHotConfig{8192, 16} : k::KvHotConfig{};
         k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch");
@@ -232,6 +289,10 @@ bool run(int fmt) {
         const bool ok = std::memcmp(a.data(), b2.data(), (size_t) NH * D * 4) == 0;
         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
         if (!ok) ++bad;
+    }
+    if (fmt == k::kKvInt8 && !hot_eviction(m, slots, host, s)) {
+        std::fprintf(stderr, "  INT8 hot CLOCK failed a residency, rollback or pressure probe\n");
+        ++bad;
     }
     return bad == 0;
 }

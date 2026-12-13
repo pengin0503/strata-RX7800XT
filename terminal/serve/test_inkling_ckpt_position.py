@@ -11,7 +11,6 @@ exact continuation of the held stream (measured on an RTX 3060, two slots, mediu
 from __future__ import annotations
 
 import sys
-import types
 import unittest
 from pathlib import Path
 
@@ -69,9 +68,11 @@ class CkptPosition(unittest.TestCase):
 
 
 def slot_prefix(held, prompt_of_slot, new_prompt, tail):
-    """serve's StrataEngine._slot_prefix for an Inkling engine, on a stand-in with the one slot's state."""
-    eng = types.SimpleNamespace(slot_held=[list(held)], slot_prompt=[list(prompt_of_slot)], inkling_engine=True, tail_role_token=tail)
-    return server.StrataEngine._slot_prefix(eng, 0, list(new_prompt), {})
+    """Use the actual bounded prefix helpers without launching an engine."""
+    eng = server.StrataEngine("missing-executable", [], lazy=True)
+    eng.slot_held, eng.slot_prompt = [list(held)], [list(prompt_of_slot)]
+    eng.inkling_engine, eng.tail_role_token = True, tail
+    return eng._slot_prefix(0, list(new_prompt), {})
 
 
 class SlotPrefix(unittest.TestCase):

@@ -1,6 +1,6 @@
 # Swift / RX 7800 XT：外部手法からの追加設計 第3集
 
-**外部研究を参考にした追加38案。設計のみで、未実装・未計測。** 基準は [`6bd69ce`](https://github.com/pengin0503/strata-RX7800XT/tree/6bd69ceb958c8e8f9f3887cb3b45bddcea1af22e)。Linux / 9700X / 32 GB / gfx1101単体、native `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / 95,324 ID語彙。Linux displayのVRAM capは15360 MiB。swap・意図しないSSD spillは禁止。CPU/Dotの分析は実機性能の証明ではない。
+**外部研究を参考にした追加39案。設計のみで、未実装・未計測。** 基準は [`6bd69ce`](https://github.com/pengin0503/strata-RX7800XT/tree/6bd69ceb958c8e8f9f3887cb3b45bddcea1af22e)。Linux / 9700X / 32 GB / gfx1101単体、native `strata` / `q4_lite` / Swift IQ3_XXS / PLE Q8_0 direct / `mtp-rt-q4` / 95,324 ID語彙。Linux displayのVRAM capは15360 MiB。swap・意図しないSSD spillは禁止。CPU/Dotの分析は実機性能の証明ではない。
 
 [移植21項目](STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md)、[次期21項目](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)、[第1集54案](SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)、[第2集44案](SWIFT_ASTRA_OPTIMIZATION_WAVE2_2026_12_14.md)、[Swift Super-LoRA](SWIFT_SUPER_LORA_LIGHTWEIGHT.md) を対照。外部の手法名だけでは候補に数えず、実際に変わる処理・Swift上の場所・棄却条件を記す。原典の速度値はSwiftの予測値に転用しない。
 
@@ -55,6 +55,7 @@ SwiftのQSAでは完成4セルのpooled key、4頭×128次元から得る `Σ Re
 | M06 | **動的昇降格が割に合わない層を停止。** [SRP/SCH](https://arxiv.org/abs/2505.16056) → `generate.cpp` のusage/adapt / `online_router_hotset_tracker.hpp`。同容量で最良固定セットと理想的に先読みできる仮想cacheをオフライン比較し、差が乏しい層の昇格処理を停止。 | oracleは実行時に使わず、話題が変わったら再開できる因果的な条件を設ける。hit率は速度予測でない。JA→コード切替で露出待ち増なら戻す。 |
 | M07 | **非resident expertの和集合が小さい独立slotを同じbatchへ。** [Expert Activation Patterns](https://arxiv.org/abs/2604.23150) の知見を `verify_batch_run.inl::Verifier::stage_batch` / `expert_pool_dispatch_multi` に翻案。既に待機中のslotの層別sketchを使う。M02の層先行ではなくbatch境界だけ。 | 最古優先、待機延長禁止、graph種類を制限。原典の多ノード成果は流用しない。P99・再capture・CPUのmulti処理込みで悪化なら棄却。 |
 | M08 | **CPU expertをspin待ちから完了駆動へ。** [oneTBB continue_node](https://www.intel.com/content/www/us/en/docs/onetbb/developer-guide-api-reference/2023-2/continue-node.html) の依存完了通知だけを `engine/src/kernels/cpu/pool_dispatch.inl::ExpertPool::dep_task` に適用。mode 7の既存依存を維持し、最後のGU workerが量子化を一度だけ行い、down区画をready bitsetで公開。待つworkerは別GUへ。追加workerやTBB依存なし。 | 全worker数で二重実行・欠落・停止とmemory orderを検証し、CPU miss数×nt別にspin cycles/P95。元のspinが僅少でqueue操作が相殺するなら棄却。 |
+| M09 | **既存PLE slabをio_uring固定バッファとして比較。** [liburingの固定バッファ登録](https://github.com/axboe/liburing/blob/master/man/io_uring_register.2) / [read_fixed](https://github.com/axboe/liburing/blob/master/man/io_uring_prep_read_fixed.3)。`engine/src/platform/direct_file.cpp::DirectFile::submit_batch` は現在Linux native AIO＋eventfdに対応。`ngram/ple_reader.cpp::slot_buf` の既存slabだけを固定登録し、ページ集合と発行順は変更しない。 | 新規slab・SQPOLLなし。pin上限・登録失敗時はAIO、未完了の登録解除は禁止。部分submit・短読・close/wakeを照合。CPU cycles/read、露出P95、TTFTで負ければ棄却。全RAM hitには無関係。 |
 
 ## D. MTP・蒸留・安全な検証
 

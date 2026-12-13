@@ -24,6 +24,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     test_adversarial_mix_numerical_safety
     hipblaslt_algo_cache_test
     hipblaslt_secondary_layout_test
+    swift_hipblaslt_test
     kv_mall_dispatch_test
     kv_hot_window_test
     expert_activation_test

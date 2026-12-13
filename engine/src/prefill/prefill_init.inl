@@ -281,6 +281,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         const core::OnDevice on_stage(m.device);
         m.f16_io = prompt_f16();
         m.gemm.set_f16_io(m.f16_io);
+#if defined(STRATA_USE_HIP)
+        if (N == 2048 && g.n_head == 16 && g.n_head_kv == 2 && g.n_ff_shexp == 512)
+            m.gemm.warm_swift_hipblaslt(chunk);
+#endif
         set_act_f16(m.f16_io);
         static const bool f16_range = env_cfg::f16_range();
         if (f16_range) { set_f16_range(true); gemm_set_f16_range(true); }

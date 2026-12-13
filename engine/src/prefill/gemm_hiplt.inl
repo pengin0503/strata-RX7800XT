@@ -308,6 +308,8 @@ struct HipLtDescriptors {
 };
 
 struct HipLtCachedAlgo {
+    bool swift_warmed = false;
+    bool swift_reported = false;
     bool supported = false;
     strata::prefill::hipblaslt::FallbackRecord fallback;
     hipblasLtMatmulAlgo_t algo{};
@@ -325,6 +327,7 @@ struct HipLtState {
     void* owned_workspace = nullptr;
     size_t owned_workspace_bytes = 0;
     strata::prefill::hipblaslt::TuningTable table;
+    strata::prefill::hipblaslt::SwiftWarm swift;
     std::unordered_map<HipLtCallKey, HipLtCachedAlgo, HipLtCallKeyHash> cache;
     uint64_t lt_launches = 0;
     uint64_t fallbacks = 0;
@@ -518,6 +521,8 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         std::fprintf(stderr, "prefill gemm: %s; using hipBLASEx\n", error.c_str());
         return nullptr;
     }
+    state->swift.configure(arch, version, state->table, std::getenv("STRATA_SWIFT_HIPBLASLT_WARM"),
+                           std::getenv("STRATA_SWIFT_HIPBLASLT_PROBE"));
     std::fprintf(stderr, "prefill gemm: hipBLASLt tuning enabled (%zu rows, %s, version %d)\n",
                  state->table.rows().size(), arch.c_str(), version);
     return state;
@@ -645,6 +650,19 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
                                                    (hipStream_t) stream);
     if (status == HIPBLAS_STATUS_SUCCESS) {
         ++state->lt_launches;
+        // Count evidence only after the actual Lt submission, not merely a
+        // table match or descriptor creation. One line per distinct call key.
+        if (state->swift.probe && !resolved.swift_reported && beta == 0.0f && ldy == n && ldx <= k) {
+            for (const auto& shape : strata::prefill::hipblaslt::swift_shapes) {
+                if (shape.type != type || shape.n != n || shape.k != k) continue;
+                resolved.swift_reported = true;
+                auto algo = resolved.algo;
+                std::fprintf(stderr, "prefill gemm: Swift Lt launch warmed=%d dtype=%s T=%d N=%d K=%d solution=%d\n",
+                             int(resolved.swift_warmed), type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16",
+                             int(t), int(n), int(k), hipblaslt_ext::getIndexFromAlgo(algo));
+                break;
+            }
+        }
         return true;
     }
 
@@ -821,6 +839,24 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
 #endif
 
 }  // namespace
+
+void Gemm::warm_swift_hipblaslt(int64_t tokens) {
+#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    auto* state = static_cast<HipLtState*>(hipblaslt_state_);
+    if (!state || f16_io_) return;
+    state->swift.prepare(state->table, tokens, [&](const strata::prefill::hipblaslt::SwiftShape& s, int t) {
+        const HipLtCallKey key{s.type, t, s.n, s.k, s.n, s.k, 0};
+        if (state->cache.find(key) != state->cache.end()) return;
+        auto& entry = resolve_hipblaslt_algo(*state, s.type, t, s.n, s.k, s.n, 0.0f, s.k);
+        // A speculative failure must not poison the live path. Workspace
+        // selection, launch and any fallback stay with try_hipblaslt.
+        if (entry.supported && entry.desc.valid()) entry.swift_warmed = true;
+        else state->cache.erase(key);
+    });
+#else
+    (void) tokens;
+#endif
+}
 
 bool prompt_f16() {
 #if defined(__HIPCC__)

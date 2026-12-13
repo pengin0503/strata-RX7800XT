@@ -40,6 +40,11 @@
 #else
         const int64_t tap_t0 = 0, tap_rows = 0;
 #endif
+#if defined(STRATA_USE_HIP)
+        // The actual prompt or final tail need not equal --prefill.
+        if (N == 2048 && g.n_head == 16 && g.n_head_kv == 2 && g.n_ff_shexp == 512)
+            m.gemm.warm_swift_hipblaslt(T);
+#endif
         ++stats_.chunks;
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();

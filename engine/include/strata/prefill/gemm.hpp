@@ -65,6 +65,9 @@ public:
     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
     void set_f16_io(bool on) { f16_io_ = on; }
 
+    /// Resolve calibrated q4_lite Lt descriptors only. No launch or scratch allocation.
+    void warm_swift_hipblaslt(int64_t tokens);
+
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 

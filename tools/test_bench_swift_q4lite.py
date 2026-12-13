@@ -185,6 +185,32 @@ class SwiftBench(SwiftFiles):
         with patch.object(bench, "swap", side_effect=[(1, 1), (1, 2)]):
             self.assertNotEqual(bench.main(self.args), 0)
 
+    def test_swift_lt_requires_actual_warmed_dispatch(self):
+        path = self.paths["binary"]
+        table = path.with_name("lt.txt")
+        args = ("--arm", "lt-warm", "--lt-tuning", str(table))
+        self.assertNotEqual(self.run_bench("--dry-run", "--arm", "lt-warm"), 0)
+        header = "STRATA_HIPBLASLT_TUNING_V1 gfx1101 100500\n"
+        table.write_text(header + "f16 10240 2560 10240 8192 42\n")
+        self.assertNotEqual(self.run_bench("--dry-run", *args), 0)
+        table.write_text(header + "f16 8192 2048 8192 8192 42\n")
+        self.assertNotEqual(self.run_bench(*args, "--out", str(path.parent / "zero-hits")), 0)
+        path.write_text(path.read_text() +
+                        'print("prefill gemm: Swift Lt launch warmed=" + os.environ["STRATA_SWIFT_HIPBLASLT_WARM"] '
+                        '+ " dtype=f16 T=2 N=8192 K=2048 solution=42", file=sys.stderr)\n')
+        self.assertEqual(self.run_bench(*args), 0)
+        report = json.loads((self.paths["out"] / "report.json").read_text())
+        self.assertEqual(report["lt_keys"], ["f16 2 8192 2048 42"])
+        self.assertGreater(report["summary"]["A"]["process_seconds"]["min"], 0)
+        original = path.read_text()
+        path.write_text(original.replace("2, 0, 1, 0", "2, float(os.environ['STRATA_SWIFT_HIPBLASLT_WARM'])*1e-5, 1, 0"))
+        self.assertNotEqual(self.run_bench(*args, "--out", str(path.parent / "different-logits")), 0)
+        path.write_text(original)
+        for side in "AB":
+            self.assertEqual(report["env"][side]["STRATA_HIPBLASLT_TUNING"], str(table.resolve()))
+        path.write_text(path.read_text().replace('solution=42"', 'solution=42" + os.environ["STRATA_SWIFT_HIPBLASLT_WARM"]'))
+        self.assertNotEqual(self.run_bench(*args, "--out", str(path.parent / "mismatch")), 0)
+
     def test_verify_positions_exclude_rejected_rows(self):
         file = self.paths["out"]
         file.write_bytes(struct.pack("<4iq6f", 0x53474F4C, 3, 2, 0, 2, 1, 2, 3, 4, 55, 66)
@@ -203,6 +229,10 @@ class SwiftBench(SwiftFiles):
                 candidate = self.paths["profile"].with_name("swift.bin")
                 candidate.write_bytes(b"candidate")
                 opts.extend(["--candidate-profile", str(candidate)])
+            if arm == "lt-warm":
+                table = self.paths["profile"].with_name("lt.txt")
+                table.write_text("STRATA_HIPBLASLT_TUNING_V1 gfx1101 100500\nf16 8192 2048 8192 8192 42\n")
+                opts.extend(["--lt-tuning", str(table)])
             if arm == "ple-copy":
                 self.paths["tokens"].write_text("2 " * 16386)
             self.assertEqual(self.run_bench(*opts), 0, arm)

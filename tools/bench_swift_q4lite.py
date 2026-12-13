@@ -15,6 +15,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import time
 
 if __package__:
     from .swift_vram_profile import detect as detect_vram
@@ -46,6 +47,7 @@ ARMS = {
     "shared": ("SH_STREAM", "0", "1", {}),
     "mixer": ("SIDE_MIXER", "0", "2", {}),
     "hc": ("QFUSE_HC", "0", "1", {}),
+    "lt-warm": ("SWIFT_HIPBLASLT_WARM", "0", "1", {"SWIFT_HIPBLASLT_PROBE": "1"}),
     "q6k": ("RDNA_Q6K", "0", "1", {}),
     "q6k-v2": ("RDNA_Q6K_V2", "0", "1", {"RDNA_Q6K": "1"}),
     "kquant-all": ("RDNA_KQ_ALL", None, "1", {"RDNA_Q6K": "1"}),
@@ -92,6 +94,21 @@ def sha(path):
     return digest.hexdigest()
 
 
+def lt_launches(text, side):
+    # A table load alone proves nothing: WMMA, workspace fallback or stale
+    # calibration may bypass Lt. Require successful live calls with the same
+    # algorithms in both processes. T is the actual token count, not a bucket.
+    found = re.findall(r"^prefill gemm: Swift Lt launch warmed=([01]) dtype=(b?f16) "
+                       r"T=([1-9]\d*) N=([1-9]\d*) K=([1-9]\d*) solution=(\d+)$", text, re.M)
+    require(found, "no successful Swift hipBLASLt dispatch: check calibration, device and WMMA overrides")
+    if side == "A":
+        require(all(w == "0" for w, *_ in found), "baseline used warm cache")
+    else:
+        require(any(w == "1" and n in ("2048", "8192", "512") for w, _, _, n, _, _ in found),
+                "no warmed Swift target projection launched")
+    return sorted({f"{dtype} {t} {n} {k} {solution}" for _, dtype, t, n, k, solution in found})
+
+
 def validate_assets(a, prompts, arm=None, candidate=None):
     pack, mtp = a.pack, a.mtp
     files = [a.binary, a.native, a.ple, a.profile, *prompts, a.vocab,
@@ -101,10 +118,23 @@ def validate_assets(a, prompts, arm=None, candidate=None):
     if candidate:
         files.append(candidate)
         require(sha(a.profile) != sha(candidate), "identical expert profiles")
+    lt_tuning = getattr(a, "lt_tuning", None)
+    if lt_tuning:
+        files.append(lt_tuning)
     for f in files:
         require(f.is_file() and f.stat().st_size, f"missing or empty: {f}")
         require(all(not re.search(r"mix[-_. ]?s\b|mix[-_. ]?s_", str(p), re.I) for p in (f, f.resolve())),
                 f"not a Swift asset: {f}")
+    if lt_tuning:
+        rows = [line.split() for line in lt_tuning.read_text().splitlines()
+                if line.strip() and not line.lstrip().startswith("#")]
+        require(rows and len(rows[0]) == 3 and rows[0][0] in
+                ("STRATA_HIPBLASLT_TUNING_V1", "STRATA_HIPBLASLT_TUNING_V2")
+                and rows[0][1] == "gfx1101" and rows[0][2].isdigit(),
+                "need a gfx1101 hipBLASLt calibration file")
+        require(any(len(row) >= 6 and row[0] in ("bf16", "f16") and row[1] == row[3]
+                    and row[1] in ("8192", "4096", "2048", "512") and row[2] == "2048"
+                    for row in rows[1:]), "missing calibrated Swift N x 2048 projections")
     require(os.access(a.binary, os.X_OK), "binary is not executable")
     require(all(not p.name.lower().startswith("strata-mix") for p in (a.binary, a.binary.resolve())),
             "use the native Swift strata executable, not strata-mix")
@@ -162,6 +192,7 @@ def read_prompt(path, vocab, max_new):
 
 
 def validate(a):
+    require((a.arm == "lt-warm") == bool(a.lt_tuning), "--lt-tuning is required only for --arm lt-warm")
     require((a.arm == "profile") == bool(a.candidate_profile),
             "--candidate-profile is required only for --arm profile")
     files, vocab, draft = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
@@ -250,6 +281,9 @@ def run(a):
         "env": dict(zip("AB", arm_env(a.arm, vram["cap_mib"]))), "runs": [], "kl_limit": LIMIT,
         "status": "dry-run" if a.dry_run else "incomplete",
     }
+    if a.lt_tuning:
+        for env in report["env"].values():
+            env["STRATA_HIPBLASLT_TUNING"] = str(a.lt_tuning.resolve())
     if a.dry_run:
         print(json.dumps(report, indent=2))
         return
@@ -272,8 +306,10 @@ def run(a):
             require(detect_vram() == vram, f"{label}: headless evidence changed; restart with display cap")
         before = swap()
         with log.open("w") as stdout, err.open("w") as stderr:
+            started = time.perf_counter()
             proc = subprocess.run(report["commands"][side][:-1] + [str(count)],
                                   stdout=stdout, stderr=stderr, env=env, timeout=1800)
+        elapsed = time.perf_counter() - started
         after = swap()
         require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")
         require(before == after, f"{label}: swap changed: {before} -> {after}")
@@ -289,6 +325,12 @@ def run(a):
                     "Swift Top-K not active (requires partial residency and device-hit plan)")
         require("upload stream could not be created" not in diagnostic, "PLE stream unavailable")
         ids, metrics = parse(log.read_text(), prompt, count)
+        if a.arm == "lt-warm":
+            # Pre-resolving descriptors shifts some work into init. Report
+            # process wall time as well as the engine's timed token rates.
+            metrics["process_seconds"] = elapsed
+            keys = lt_launches(diagnostic, side)
+            require(report.setdefault("lt_keys", keys) == keys, "Swift hipBLASLt shapes or solutions changed")
         require(min(ids) >= 0 and max(ids) < vocab, "out-of-range output ID")
         return ids, dict(metrics, side=side, label=label, swap_before=before, swap_after=after)
 
@@ -305,6 +347,8 @@ def run(a):
         require(ids == reference, "quality pair output mismatch")
         rows.append(list(committed(dump, len(prompt) - 1, n, vocab)))
     require(len(rows[0]) == len(rows[1]) == n, "incomplete verify prefix")
+    if a.arm == "lt-warm":
+        require(all(x.tobytes() == y.tobytes() for x, y in zip(*rows)), "warming changed committed logits")
     report["quality_kl"] = [compute_row_metrics(x, y)[0] for x, y in zip(*rows)]
     save()
     require(max(report["quality_kl"]) <= LIMIT, "KL > 0.006")
@@ -319,7 +363,8 @@ def run(a):
     report["summary"] = {}
     for side in "AB":
         report["summary"][side] = {}
-        for metric in ("prefill", "decode"):
+        metrics = ("prefill", "decode", "process_seconds") if a.arm == "lt-warm" else ("prefill", "decode")
+        for metric in metrics:
             values = [r[metric] for r in report["runs"] if r["side"] == side]
             report["summary"][side][metric] = {
                 "median": statistics.median(values), "min": min(values), "max": max(values)}
@@ -334,6 +379,7 @@ def main(argv=None):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--candidate-profile", type=Path)
     parser.add_argument("--max-new", type=int, default=256)
+    parser.add_argument("--lt-tuning", type=Path, help="gfx1101 calibration shared by both lt-warm runs")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--arm", choices=ARMS, required=True)
     parser.add_argument("--vram-profile", choices=("display", "auto"), default="display",

@@ -71,6 +71,7 @@ controlled environment settings. Use the same binary containing the relevant por
 | T2 | `dense-fusion`, `autosam` | projection fusion or AutoSAM 0→1; suffix min 4 on both AutoSAM arms; use repeated code and inspect suffix drafts |
 | T2 | `q4-head`, `q4-packed` | native → generic Q4_0 head; **separately** generic Q4_0 → packed Wave32 with `--mtp-q4 head` on both (requires MTP Q4 build) |
 | T2-4 | `topk-mid`, `topk-mass` | Fixed K=6 or mass 0.92 on Swift middle layers, only on the partial-residency device-hit plan; both arms use `--pcie-frac 0` |
+| T3-2 | [`lt-warm`](research/SWIFT_HIPBLASLT_WARM.md) | `--lt-tuning` calibrated on gfx1101, same file on both sides; lazy → pre-resolved Lt descriptors |
 | T4-1 | `q6k`, `q6k-v2`, `kquant-all` | Q6_K switch, V2 with Q6_K enabled, or KQ_ALL **unset**→1 with Q6_K enabled |
 | T4-2/3 | `swiglu`, `dpp` | fused shared SwiGLU or attention DPP 0→1 |
 | T4-4/5 | `ple-copy`, `swizzle` | generic PLE copy (Q8_0, not compact IQ4_NL; >16,385 prompt IDs) or WMMA swizzle |

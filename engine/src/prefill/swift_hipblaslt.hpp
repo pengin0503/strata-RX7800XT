@@ -1,0 +1,50 @@
+// Host-only q4_lite policy. The existing Lt cache, not a second algorithm table,
+// owns each validated descriptor. Never use a padded T as the runtime key.
+#pragma once
+
+#include "hipblaslt_tuning.hpp"
+
+namespace strata::prefill::hipblaslt {
+
+struct SwiftShape {
+    InputType type;
+    int n;
+    int k;
+};
+
+// Contiguous, beta=0 Swift dense projections: GDN/QSA, shared expert,
+// indexer, PLE and HC. Distinguish FP16 native dequant from BF16 weights.
+inline constexpr SwiftShape swift_shapes[] = {
+    {InputType::f16, 8192, 2048}, {InputType::f16, 4096, 2048}, {InputType::f16, 2048, 4096},
+    {InputType::f16, 512, 2048}, {InputType::f16, 2048, 512}, {InputType::f16, 2048, 2048},
+    {InputType::bf16, 8192, 2048}, {InputType::bf16, 512, 2048}, {InputType::bf16, 2048, 2048},
+    {InputType::bf16, 8192, 256}, {InputType::bf16, 256, 8192}
+};
+
+struct SwiftWarm {
+    bool enabled = false;
+    bool probe = false;
+    // Bound speculative rows even for a long-lived server receiving arbitrary
+    // prompt lengths. Repeated chunks already use the ordinary exact-key cache.
+    int lengths[2]{};
+
+    void configure(const std::string& arch, int version, const TuningTable& table, const char* warm, const char* report) {
+        if (!is_gfx1101_arch(arch) || !is_gfx1101_arch(table.arch()) || table.version() != version) return;
+        enabled = warm && warm[0] == '1' && !warm[1];
+        probe = report && report[0] == '1' && !report[1];
+    }
+
+    template<typename Resolve>
+    void prepare(const TuningTable& table, int64_t tokens, Resolve resolve) {
+        if (!enabled || tokens <= 0 || tokens > 32768 || lengths[1] || lengths[0] == tokens) return;
+        const int t = static_cast<int>(tokens);
+        lengths[lengths[0] != 0] = t;
+        for (const auto& s : swift_shapes) {
+            // Match the same calibrated bucket as live dispatch. Always ask
+            // matmulIsAlgoSupported about the actual T, not the bucket size.
+            if (table.closest(s.type, s.n, s.k, s.n, t)) resolve(s, t);
+        }
+    }
+};
+
+} // namespace strata::prefill::hipblaslt

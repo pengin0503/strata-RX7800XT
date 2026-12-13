@@ -1104,9 +1104,9 @@ int main(int argc, char** argv) {
     // equal to the single row the engine staged before 0.1.19.
     {
         int wrong = 0, cases = 0;
-        for (int n_tail : {0, 1, 5, 63, 64, 65, 300}) {
-            for (int T : {1, 3, 8}) {
-                for (int h : {1, 4, 64, 100}) {
+        for (int n_tail : {0, 1, 5, 63, 64, 65, 300, 4097}) {
+            for (int T : {1, 3, 8, 16}) {
+                for (int h : {1, 4, 64, 100, 4096}) {
                     std::vector<int32_t> tail((size_t) n_tail), window((size_t) T);
                     for (int i = 0; i < n_tail; ++i) tail[(size_t) i] = 1000 + i;
                     for (int i = 0; i < T; ++i) window[(size_t) i] = 5000 + i;

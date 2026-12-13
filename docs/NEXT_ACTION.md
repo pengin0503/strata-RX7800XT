@@ -1,11 +1,11 @@
 # Next Action — RX 7800 XT (`gfx1101`) Dual-OS Authoritative Runbook
 
-**Last Updated**: `2026-12-09`
+**Last Updated**: `2026-12-13`
 **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB VRAM) + AMD Ryzen 7 9700X (with iGPU) on **ASUS TUF GAMING B650-PLUS WIFI**
 **Preferred Ubuntu Target**: Permanent Ryzen 7 9700X iGPU display (board DP 1.4) + **headless RX 7800 XT (`15872 MiB` / `15.50 GiB`)** in `~/Strata`
 **Active Stacked PR**: **PR #24** (`docs/reorganize-rx7800xt-blueprint` → `rx7800xt-opt`)
 **CI Status**: `RX 7800 XT Hardware-Free Invariants CI` **100% PASS**
-**Primary Model Focus**: Qwen 4 (`Qwen4-35B-A3B`) under strict **0-SSD** invariants (zero SSD paging / zero spill to disk)
+**Primary Model Focus**: Qwen 4 (`Qwen4-35B-A3B`) with zero unintended SSD spill; intentional PLE SSD placement is permitted
 
 > **Cold-Start Entry Point**: Starting a fresh Google Antigravity (`agy`) session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
@@ -80,7 +80,7 @@ Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_
 
 ## 4. Next Action Queue — Ubuntu Day-1 Priority Optimization (Qwen 4 Focus)
 
-Execute in strict numerical order (or run all 5 priorities + safe ledger append via `python3 tools/agy_priority_pipeline_runner.py --execute --vram-cap-mib 15872 --append-ledger docs/RX7800XT_MEASURED_LEDGER.md`). Audit ideas with `tools/agy_dead_end_checker.py`, hunt bottlenecks with `tools/agy_bottleneck_hunter.py`, enforce KLD/Needle parity with `tools/agy_kld_regression_guard.py`, measure `31 JPY/kWh` power/thermals with `tools/rocm_power_thermal_cost.py`, and generate Win11 A/B tables with `tools/linux_vs_win11_ab_reporter.py`.
+Treat the following as historical bring-up tasks, not a mandatory sequence. Select work from current Linux profiling, expected end-to-end gains and experiment cost. Skip completed tasks. Prefer architectural experiments when incremental tuning is insufficient; allow full rewrites, fusion, scheduling, memory layout, quantization and speculative decoding redesign. Inkling is frozen and low priority, not prohibited. Revisit prior failures only with changed assumptions or implementation. Preserve quality and rollback, and remove obsolete paths after validation. The optional legacy pipeline can run all five tasks ( `python3 tools/agy_priority_pipeline_runner.py --execute --vram-cap-mib 15872 --append-ledger docs/RX7800XT_MEASURED_LEDGER.md`). Audit ideas with `tools/agy_dead_end_checker.py`, hunt bottlenecks with `tools/agy_bottleneck_hunter.py`, enforce KLD/Needle parity with `tools/agy_kld_regression_guard.py`, measure `31 JPY/kWh` power/thermals with `tools/rocm_power_thermal_cost.py`, and generate Win11 A/B tables with `tools/linux_vs_win11_ab_reporter.py`.
 
 1. **Priority 1 — 9700X iGPU Headless Bring-Up (`15872 MiB`) + `SETUP-LINUX-ZERO-SSD-SYSCTL.sh` + `BUILD-STRATA-LINUX-ROCM102.sh`**: Route DP 1.4 permanently through the **ASUS TUF GAMING B650-PLUS WIFI** rear port (`Integrated Graphics = Force`, `UMA = 512M`), check `amd-smi`/`sensors`/`rocprofv3` via `tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, apply `0-SSD` `sysctl`/HugePages/`mlock`, build `gfx1101`, confirm headless `15872 MiB`, and run `tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`.
 2. **Priority 2 — First-Boot Linux Headless Baseline vs. Win11 A/B (`15872 MiB`, `0-SSD`)**: Run `tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh`, `tools/BENCH-MULTITURN-20T-LINUX.sh`, and `tools/linux_vs_win11_ab_reporter.py` under `STRATA_HIP_SAFE_CAP_MIB=15872`, `STRATA_HIP_GRAPH=0` against preserved Win11 `2026-12-07` baselines (`ja 126.42 / 109.73`, `code 161.03`, `p16k 3,904.19`, decode `87.21`).

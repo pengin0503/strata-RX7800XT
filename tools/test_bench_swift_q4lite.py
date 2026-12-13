@@ -107,6 +107,24 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
         self.assertIn("direct", report["commands"]["A"])
         self.assertNotEqual(self.run_bench(), 0)  # no clobber
 
+    def test_auto_vram_is_identical_for_both_sides(self):
+        evidence = {"cap_mib": 15872, "reason": "fixture", "pci": "0000:03:00.0"}
+        with patch.object(bench, "detect_vram", return_value=evidence):
+            self.assertEqual(self.run_bench("--dry-run", "--vram-profile", "auto"), 0)
+        plan = json.loads(self.stdout.getvalue())
+        self.assertEqual(plan["profile"], "Linux-ROCm10.2-headless")
+        self.assertEqual(plan["vram"], evidence)
+        for side in "AB":
+            self.assertEqual(plan["env"][side]["STRATA_HIP_SAFE_CAP_MIB"], "15872")
+
+    def test_auto_vram_refuses_hotplug_before_process(self):
+        with patch.object(bench, "detect_vram", side_effect=[
+                {"cap_mib": 15872, "pci": "0000:03:00.0"}, {"cap_mib": 15360}]), \
+                patch.object(bench.subprocess, "run") as engine:
+            self.assertEqual(self.run_bench("--vram-profile", "auto"), 1)
+            engine.assert_not_called()
+        self.assertIn("headless evidence changed", self.stderr.getvalue())
+
     def test_dry_run_and_presence_only_flag(self):
         self.assertEqual(self.run_bench("--dry-run", "--arm", "kquant-all"), 0)
         self.assertFalse(self.paths["out"].exists())

@@ -1,0 +1,77 @@
+"""Conservative T3-1 profile selection. Read-only; never changes GPU visibility."""
+import ctypes
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def _query_hip_zero():
+    # Match strata's visible ordinal, not a DRM card number or a rocminfo agent
+    # number. Stay out of the benchmark process: the HIP runtime can retain VRAM.
+    hip = ctypes.CDLL("libamdhip64.so")
+    name, pci = ctypes.create_string_buffer(256), ctypes.create_string_buffer(32)
+    if (hip.hipDeviceGetName(name, len(name), 0) == 0
+            and re.fullmatch(rb"(?:AMD )?Radeon RX 7800 XT", name.value.strip(), re.I)
+            and hip.hipDeviceGetPCIBusId(pci, len(pci), 0) == 0):
+        return pci.value.decode("ascii").lower()
+    return ""
+
+
+def hip_zero():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_")
+           and k not in {"GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION"}}
+    proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--hip-zero"],
+                          capture_output=True, text=True, env=env, timeout=8, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _read(path):
+    return path.read_text(encoding="ascii").strip().lower()
+
+
+def _ports(card):
+    # In /sys/class/drm the card is a symlink and connectors appear both
+    # beneath it and as sibling symlinks. A partial view must not hide a port.
+    pattern = re.compile(re.escape(card.name) + r"-.+")
+    paths = {p.resolve(strict=True) for root in (card, card.parent)
+             for p in root.iterdir() if pattern.fullmatch(p.name)}
+    return [(_read(p / "status"), _read(p / "enabled")) for p in paths]
+
+
+def detect(drm=Path("/sys/class/drm")):
+    def fallback(reason):
+        return {"cap_mib": 15360, "reason": reason}
+
+    try:
+        cards = [p for p in drm.iterdir() if re.fullmatch(r"card[0-9]+", p.name)
+                 and _read(p / "device/vendor") == "0x1002"]
+        rx = [p for p in cards if _read(p / "device/device") == "0x747e"]
+        igpu = [p for p in cards if _read(p / "device/device") == "0x164e"]
+        if len(rx) != 1 or len(igpu) != 1:
+            return fallback("expected one Navi 32 and one Raphael iGPU")
+        dev = rx[0] / "device"
+        if _read(dev / "boot_vga") != "0" or int(_read(dev / "mem_info_vram_total")) < (15872 << 20):
+            return fallback("boot VGA or insufficient VRAM")
+        ports = _ports(rx[0])
+        if not ports or any(p != ("disconnected", "disabled") for p in ports):
+            return fallback("dGPU display active, attached or unknown")
+        if ("connected", "enabled") not in _ports(igpu[0]):
+            return fallback("no active iGPU display")
+        pci = dev.resolve(strict=True).name.lower()
+        if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", pci) or hip_zero() != pci:
+            return fallback("visible HIP device 0 not confirmed as this RX 7800 XT")
+        return {"cap_mib": 15872, "reason": "iGPU display active; RX 7800 XT headless", "pci": pci}
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return fallback("incomplete DRM or HIP information")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--hip-zero"]:
+        try:
+            print(_query_hip_zero())
+        except (OSError, AttributeError, ValueError):
+            sys.exit(1)
+    else:
+        print(detect()["cap_mib"])

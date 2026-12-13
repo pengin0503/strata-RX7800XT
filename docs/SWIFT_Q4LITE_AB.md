@@ -35,6 +35,17 @@ python3 tools/bench_swift_q4lite.py "${common[@]}" "${case_args[@]}" --dry-run
 python3 tools/bench_swift_q4lite.py "${common[@]}" "${case_args[@]}"
 ```
 
+**T3-1 (optional):** Add `--vram-profile auto` to both commands to probe Linux DRM and
+the visible HIP device at ordinal 0. A 15872 MiB cap requires a single RX 7800 XT
+confirmed by HIP name and matching PCI address, sufficient VRAM, non-boot VGA,
+all of its ports disconnected and disabled, and an active Raphael iGPU display.
+An unplugged cable alone, missing HIP runtime, ambiguous devices or incomplete
+sysfs evidence leave the cap at 15360 MiB. Check `vram` in the plan. A and B always
+use the same cap. Before each headless launch the probe repeats; a changed result
+stops the run rather than comparing different caps. No monitor switching, GPU
+visibility changes, BIOS, clocks, sysctl or persistent environment writes. The
+default `display` never probes. The cap is not a guarantee against memory pressure.
+
 The prompt is comma- or whitespace-separated integer IDs from the **Swift tokenizer**.
 Supply a fresh output directory for each case; logs include prompt/output IDs. Dry-run
 reads metadata and prints the plan, never executes the binary. It checks GGUF tensor

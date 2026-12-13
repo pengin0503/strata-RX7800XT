@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swift Heretic IQ3_XXS, Linux ROCm display (15360 MiB). One controlled contrast per run.
+"""Swift Heretic IQ3_XXS, Linux ROCm (default display, 15360 MiB). One controlled contrast per run.
 
 See docs/SWIFT_Q4LITE_AB.md. --dry-run validates assets and prints the plan without
 launching strata. No discovery, profile writes or model defaults from the old suites.
@@ -17,8 +17,10 @@ import subprocess
 import sys
 
 if __package__:
+    from .swift_vram_profile import detect as detect_vram
     from .verify_kld_gate import compute_row_metrics
 else:
+    from swift_vram_profile import detect as detect_vram
     from verify_kld_gate import compute_row_metrics
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
 from gguf_reader import GGUFFile  # noqa: E402
@@ -69,9 +71,9 @@ def clean_env():
             if not k.startswith("STRATA_") and k not in {"GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION"}}
 
 
-def arm_env(arm):
+def arm_env(arm, cap_mib=15360):
     flag, a, b, extra = ARMS[arm]
-    base = {"HIP_SAFE_CAP_MIB": "15360", "NATIVE_ROUTER_256": "1",
+    base = {"HIP_SAFE_CAP_MIB": str(cap_mib), "NATIVE_ROUTER_256": "1",
             "HC_Q8": "0", "KV_FP8": "0", **extra}
     return [{"STRATA_" + k: v for k, v in {**base, flag: value}.items() if v is not None}
             for value in (a, b)]
@@ -223,13 +225,16 @@ def committed(path, pos, count, vocab):
 def run(a):
     files, prompt, vocab, draft = validate(a)
     stamps = {f: (f.stat().st_size, f.stat().st_mtime_ns) for f in files}
+    vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": 15360, "reason": "display default"}
+    headless = vram["cap_mib"] == 15872
     report = {
-        "arm": a.arm, "repeats": a.repeats, "profile": "Linux-ROCm10.2-display",
+        "arm": a.arm, "repeats": a.repeats, "vram": vram,
+        "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
         "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
         "inputs": {str(f): {"bytes": n, "mtime_ns": m, "sha256": sha(f) if f == a.binary or n < 128 << 20 else None}
                    for f, (n, m) in stamps.items()},
         "commands": {side: command(a, side) for side in "AB"},
-        "env": dict(zip("AB", arm_env(a.arm))), "runs": [], "kl_limit": LIMIT,
+        "env": dict(zip("AB", arm_env(a.arm, vram["cap_mib"]))), "runs": [], "kl_limit": LIMIT,
         "status": "dry-run" if a.dry_run else "incomplete",
     }
     if a.dry_run:
@@ -250,6 +255,8 @@ def run(a):
             env["STRATA_LOGITS_DUMP"] = str(dump)
         log = a.out / (label + ".log")
         err = a.out / (label + ".stderr")
+        if headless:
+            require(detect_vram() == vram, f"{label}: headless evidence changed; restart with display cap")
         before = swap()
         with log.open("w") as stdout, err.open("w") as stderr:
             proc = subprocess.run(report["commands"][side][:-1] + [str(count)],
@@ -316,6 +323,8 @@ def main(argv=None):
     parser.add_argument("--max-new", type=int, default=256)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--arm", choices=ARMS, required=True)
+    parser.add_argument("--vram-profile", choices=("display", "auto"), default="display",
+                        help="auto: 15872 MiB only with verified iGPU display and headless HIP 0; otherwise 15360")
     parser.add_argument("--dry-run", action="store_true")
     try:
         run(parser.parse_args(argv))

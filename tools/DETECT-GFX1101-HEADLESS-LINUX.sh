@@ -12,8 +12,6 @@ readonly HEADLESS_CAP_MIB=15872
 readonly DISPLAY_CAP_MIB=15360
 readonly TARGET_GFX="gfx1101"
 readonly IGPU_GFX="gfx1036"
-readonly RX7800XT_PCI_DEVICE="0x747e"
-readonly AMD_PCI_VENDOR="0x1002"
 readonly DRM_SYSFS_DIR="${STRATA_DRM_SYSFS_DIR:-/sys/class/drm}"
 
 MODE="summary"
@@ -181,79 +179,18 @@ probe_rocminfo() {
 }
 
 probe_drm_headless() {
-  if [[ ! -d "${DRM_SYSFS_DIR}" ]]; then
-    return 0
-  fi
-
-  local card_dir card_name vendor_file device_file vram_file
-  local vendor_id device_id vram_bytes
-  local exact_card=""
-  local largest_amd_card=""
-  local largest_amd_vram=-1
-
-  shopt -s nullglob
-  for card_dir in "${DRM_SYSFS_DIR}"/card[0-9]*; do
-    card_name="$(basename "${card_dir}")"
-    [[ "${card_name}" =~ ^card[0-9]+$ ]] || continue
-
-    vendor_file="${card_dir}/device/vendor"
-    device_file="${card_dir}/device/device"
-    [[ -r "${vendor_file}" && -r "${device_file}" ]] || continue
-
-    vendor_id="$(tr '[:upper:]' '[:lower:]' < "${vendor_file}" | tr -d '[:space:]')"
-    device_id="$(tr '[:upper:]' '[:lower:]' < "${device_file}" | tr -d '[:space:]')"
-
-    [[ "${vendor_id}" == "${AMD_PCI_VENDOR}" ]] || continue
-
-    if [[ "${device_id}" == "${RX7800XT_PCI_DEVICE}" ]]; then
-      exact_card="${card_dir}"
-      break
-    fi
-
-    vram_file="${card_dir}/device/mem_info_vram_total"
-    vram_bytes=0
-    if [[ -r "${vram_file}" ]]; then
-      vram_bytes="$(tr -d '[:space:]' < "${vram_file}")"
-      [[ "${vram_bytes}" =~ ^[0-9]+$ ]] || vram_bytes=0
-    fi
-
-    if (( vram_bytes > largest_amd_vram )); then
-      largest_amd_vram="${vram_bytes}"
-      largest_amd_card="${card_dir}"
-    fi
-  done
-
-  local target_card="${exact_card:-${largest_amd_card}}"
-  if [[ -z "${target_card}" ]]; then
-    shopt -u nullglob
-    return 0
-  fi
-
-  local target_card_name
-  target_card_name="$(basename "${target_card}")"
-
-  local status_file conn_status
-  local connected_count=0
-  local connector_count=0
-
-  for status_file in "${target_card}/${target_card_name}"-*/status; do
-    [[ -r "${status_file}" ]] || continue
-    connector_count=$((connector_count + 1))
-    conn_status="$(tr '[:upper:]' '[:lower:]' < "${status_file}" | tr -d '[:space:]')"
-    if [[ "${conn_status}" == "connected" ]]; then
-      connected_count=$((connected_count + 1))
-    fi
-  done
-  shopt -u nullglob
-
-  if (( connected_count == 0 && connector_count > 0 )); then
+  # A disconnected dGPU alone proves nothing. Require a live motherboard
+  # display and cross-check the actual visible HIP ordinal before raising the
+  # cap. No promotion when changing visibility would change the probe result.
+  [[ "${GFX1101_INDEX}" == "0" && "${DRM_SYSFS_DIR}" == "/sys/class/drm" ]] || return 0
+  [[ -z "${HIP_VISIBLE_DEVICES+x}${ROCR_VISIBLE_DEVICES+x}${CUDA_VISIBLE_DEVICES+x}" ]] || return 0
+  local helper cap
+  helper="$(dirname "${BASH_SOURCE[0]}")/swift_vram_profile.py"
+  if [[ -r "${helper}" ]] && cap="$(python3 "${helper}" 2>/dev/null)" && [[ "${cap}" == "${HEADLESS_CAP_MIB}" ]]; then
     HEADLESS="true"
+    IGPU_DETECTED="true"
     PROFILE="linux-headless"
     SAFE_CAP_MIB="${HEADLESS_CAP_MIB}"
-  else
-    HEADLESS="false"
-    PROFILE="linux-display"
-    SAFE_CAP_MIB="${DISPLAY_CAP_MIB}"
   fi
 }
 

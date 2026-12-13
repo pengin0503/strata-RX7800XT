@@ -1,0 +1,117 @@
+# Swift Qwen4 q4_lite: Linux display A/B
+
+This is a **new paired baseline** for the single-request `strata` generator on RX 7800 XT
+(Linux / ROCm 10.2, stock auto, display attached, 15360 MiB cap). It does **not** replay
+the Sprint 3 serving record. In particular, `STRATA_MTP_ROOM_MIN` requires `--serve` and
+`--kv-grow` is inactive with `--resident-experts`. Neither is requested. No change is
+made to historical benchmarks, model files, the server or launch defaults.
+
+## Run
+
+Use the **Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_XXS** split trunk GGUF,
+not a mix-s model, not an unsplit 41-layer source and not a raw PLE shard as the target.
+Pass the matching standalone `terminal/tools/iq_pack.py --compat-bf16` output, including
+the original `conversions.json`, `native_experts.txt` and `experts.bin.src.json`. The native
+path must contain “Swift”. A generic trunk basename inside a Swift folder works.
+The PLE is the existing separate `Qwen4-35B-A3B-PLE-Q8_0.gguf`. The MTP is the
+Q4_0/Q4_0 **directory**. Use the actual 95,324-ID JA+Code draft subset for the main test;
+check `draft_tokens` in the plan. If testing a different subset, label it separately.
+Use a compatible 40-layer/256-expert profile. No path is inferred from an older suite.
+
+From the repository root, replace the sample paths with your own (Bash, Python 3.10+):
+
+```bash
+swift=/data/Swift-Heretic
+common=(--binary "$PWD/build/strata"
+  --native "$swift/trunk40.gguf" --pack "$swift/pack-trunk40"
+  --ple /data/Qwen4-35B-A3B-PLE-Q8_0.gguf
+  --mtp "$swift/mtp-rt-q4" --vocab "$swift/draft_vocab_ja_code_95k.bin"
+  --profile "$swift/expert-profile.bin")
+case_args=(--tokens "$swift/ja.ids" --arm guard --out results/swift-guard-ja)
+python3 tools/bench_swift_q4lite.py "${common[@]}" "${case_args[@]}" --dry-run
+python3 tools/bench_swift_q4lite.py "${common[@]}" "${case_args[@]}"
+```
+
+The prompt is comma- or whitespace-separated integer IDs from the **Swift tokenizer**.
+Supply a fresh output directory for each case; logs include prompt/output IDs. Dry-run
+reads metadata and prints the plan, never executes the binary. It checks GGUF tensor
+types and the pack's source names, sizes and index hash, not the full origin or contents
+of multi-GiB weights. Retain upstream checksums and the build revision with your results.
+Do not run concurrent benchmarks. Keep the same GPU, power profile, clock and display
+state. Use separate JA and Code prompts, 16K prefill and 32,511-token Needle + 256;
+check the decoded Japanese Needle answer independently for **AMBER-7419, Morimoto,
+418.75** (3/3). Equal token IDs do not prove the baseline answered correctly.
+
+## One arm at a time
+
+A/B are explicit control → treatment, **not necessarily** stock → opt-in. Unrelated
+`STRATA_*` and `GPU_MAX_HW_QUEUES` are removed; the report records both commands and
+controlled environment settings. Use the same binary containing the relevant port.
+
+| Design | `--arm` | Contrast |
+|---|---|---|
+| T1-1 | `commit-split` | GDN commit split 0→1, per-layer commit and GDN_SPLIT=0 on both |
+| T1-2 | `guard` | fused nonfinite/argmax 0→1 with row argmax and guard enabled |
+| T1-3 | `commit-batch`, `mtp-copy`, `wait`, `hits`, `one-token`, `early-ple` | one switch 0→1 each, except early PLE 1→2 |
+| T1-4 | `shared`, `mixer`, `hc` | SH_STREAM 0→1, SIDE_MIXER 0→2, QFUSE_HC 0→1 |
+| T2 | `dense-fusion`, `autosam` | projection fusion or AutoSAM 0→1; suffix min 4 on both AutoSAM arms; use repeated code and inspect suffix drafts |
+| T2 | `q4-head`, `q4-packed` | native → generic Q4_0 head; **separately** generic Q4_0 → packed Wave32 with `--mtp-q4 head` on both (requires MTP Q4 build) |
+| T4-1 | `q6k`, `q6k-v2`, `kquant-all` | Q6_K switch, V2 with Q6_K enabled, or KQ_ALL **unset**→1 with Q6_K enabled |
+| T4-2/3 | `swiglu`, `dpp` | fused shared SwiGLU or attention DPP 0→1 |
+| T4-4/5 | `ple-copy`, `swizzle` | generic PLE copy (Q8_0, not compact IQ4_NL; >16,385 prompt IDs) or WMMA swizzle |
+| T4-7 | `profile` | `--profile` → `--candidate-profile` with distinct contents; no training in measured runs |
+
+Commit split, commit batch, MTP multi-copy and fused SwiGLU are **already on** in the
+corresponding default code paths. A winning B here is not a new speedup over stock.
+No HIP nibble arm, no speculative rerun of previously rejected L2 prefetch, no
+approximate routing or CLI sampler-only flag in the exact-verify set.
+
+## Evidence and limits
+
+* First an untimed quality pair writes `STRATA_LOGITS_DUMP` for up to 8 generated tokens.
+  The verifier's LOGS window positions exclude rejected draft rows. Each committed
+  position must have finite logits and KL(A || B) ≤ 0.006, with identical greedy IDs.
+  The dump synchronizes the device and can change head dispatch, so it is **off** in
+  the timed pairs. This is a short quality screen, not a full corpus KLD result.
+* Then ≥3 timed pairs (default AB/BA/AB, `--repeats` to increase) require exact full
+  output IDs and the same prefix as the quality run. `report.json` includes individual
+  rates, medians and ranges. Every process must return zero, acknowledge the draft
+  subset, report zero expert file reads (resident and decode tiers) and have unchanged
+  system pswpin/pswpout. Deliberate PLE direct reads are not expert spill. Missing
+  evidence, counter drift or mismatch stops the run. Inspect stderr and OS GPU memory
+  pressure independently for KFD evictions; these counters alone cannot exclude them.
+* DPP and Q4 arms check engine diagnostics. Other switches may be bypassed by shape,
+  graph or device dispatch. Verify the relevant kernel trace/counters separately before
+  crediting a change. An old binary ignoring a flag can output identical IDs and speed.
+  A completed report is **not** a pass for adoption; check long-context behavior,
+  corpus KLD, correctness, variance and actual dispatch before changing any defaults.
+
+## Optional T4-7: collect a Swift candidate before measuring
+
+This is a separate training session, not an option to the A/B script. Use the same
+validated Swift assets and a fresh private directory. Keep the original profile as
+input; never point the save option at an existing profile. From a clean shell:
+
+```bash
+capture=$(mktemp -d) || exit 1
+unset GPU_MAX_HW_QUEUES STRATA_DRIVE_TEMP
+STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_NATIVE_ROUTER_256=1 \
+  "$PWD/build/strata" --serve --pack "$swift/pack-trunk40" --native "$swift/trunk40.gguf" \
+  --ple-gguf /data/Qwen4-35B-A3B-PLE-Q8_0.gguf --ple-io direct --kv int8 \
+  --mtp "$swift/mtp-rt-q4" --mtp-draft-vocab "$swift/draft_vocab_ja_code_95k.bin" \
+  --spec 3 --prefill 16384 --max-context 32768 --resident-experts \
+  --expert-profile "$swift/expert-profile.bin" --expert-cache auto --expert-cache-per-layer \
+  --adapt-every 16 --adapt-swaps 32 --expert-profile-save "$capture/swift.bin" \
+  2>"$capture/serve.log"
+```
+
+Wait for READY. Submit `GEN 256 <comma-separated Swift token IDs>` on stdin for each
+representative JA and Code training prompt, waiting for DONE each time. Use held-out
+prompts for the actual comparison. Send `QUIT` after the last DONE. The server only
+saves when the adaptive tier collected usable heat with evictable experts. Check
+`expert profile saved to` in the log and verify the new file exists, is nonempty and
+differs from the original. Otherwise there is **no candidate**. When available use
+`--arm profile --candidate-profile "$capture/swift.bin"` with the common arguments.
+
+CPU-only tests: `python3 -m unittest tools.test_bench_swift_q4lite`. They exercise a
+synthetic child process and binary records, never the real GPU or model.

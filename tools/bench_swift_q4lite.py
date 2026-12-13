@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Swift Heretic IQ3_XXS, Linux ROCm display (15360 MiB). One controlled contrast per run.
+
+See docs/SWIFT_Q4LITE_AB.md. --dry-run validates assets and prints the plan without
+launching strata. No discovery, profile writes or model defaults from the old suites.
+"""
+import argparse
+import array
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import struct
+import subprocess
+import sys
+
+if __package__:
+    from .verify_kld_gate import compute_row_metrics
+else:
+    from verify_kld_gate import compute_row_metrics
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
+from gguf_reader import GGUFFile  # noqa: E402
+
+
+
+# (switch, A, B, common prerequisites). Do not assume "off" is the shipped
+# default. In particular GDN_COMMIT_SPLIT/COMMIT_BATCH/MTP_MULTI_COPY and
+# FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
+ARMS = {
+    "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
+    "guard": ("VERIFY_FUSED_GUARD", "0", "1", {"ARGMAX_ROWS": "1", "NAN_GUARD": "1"}),
+    "commit-batch": ("COMMIT_BATCH", "0", "1", {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1"}),
+    "mtp-copy": ("MTP_MULTI_COPY", "0", "1", {}),
+    "wait": ("FUSE_WAIT", "0", "1", {}),
+    "hits": ("FUSE_HITS", "0", "1", {}),
+    "one-token": ("ONE_TOKEN_COMMIT", "0", "1", {}),
+    "early-ple": ("VERIFY_EARLY_PLE_FLAG", "1", "2", {}),
+    "shared": ("SH_STREAM", "0", "1", {}),
+    "mixer": ("SIDE_MIXER", "0", "2", {}),
+    "hc": ("QFUSE_HC", "0", "1", {}),
+    "q6k": ("RDNA_Q6K", "0", "1", {}),
+    "q6k-v2": ("RDNA_Q6K_V2", "0", "1", {"RDNA_Q6K": "1"}),
+    "kquant-all": ("RDNA_KQ_ALL", None, "1", {"RDNA_Q6K": "1"}),
+    "swiglu": ("FUSED_SWIGLU_Q81", "0", "1", {}),
+    "dpp": ("ATTN_RDNA3_DPP", "0", "1", {}),
+    # The Q8_0 PLE uses the generic upload branch, not the IQ4_NL compact layout.
+    "ple-copy": ("PLE_COPY_STREAM_GENERIC", "0", "1", {"PLE_COMPACT": "0"}),
+    "swizzle": ("RDNA3_WMMA_SWIZZLE", "0", "1", {}),
+    "dense-fusion": ("FUSE_DENSE_PROJ", "0", "1", {}),
+    "autosam": ("MTP_AUTOSAM", "0", "1", {"MTP_AUTOSAM_MIN_MATCH": "4"}),
+    "q4-head": (None, None, None, {"MTP_Q4_PACKED": "0"}),
+    "q4-packed": ("MTP_Q4_PACKED", "0", "1", {}),
+    "profile": (None, None, None, {}),
+}
+LIMIT = 0.006
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith("STRATA_") and k != "GPU_MAX_HW_QUEUES"}
+
+
+def arm_env(arm):
+    flag, a, b, extra = ARMS[arm]
+    base = {"HIP_SAFE_CAP_MIB": "15360", "NATIVE_ROUTER_256": "1",
+            "HC_Q8": "0", "KV_FP8": "0", **extra}
+    return [{"STRATA_" + k: v for k, v in {**base, flag: value}.items() if v is not None}
+            for value in (a, b)]
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate(a):
+    pack, mtp = a.pack, a.mtp
+    files = [a.binary, a.native, a.ple, a.profile, a.tokens, a.vocab,
+             *(pack / f for f in ("index.txt", "dense.bin", "native_experts.txt",
+                                   "experts.bin", "experts.bin.src.json", "conversions.json")),
+             *(mtp / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
+    require((a.arm == "profile") == bool(a.candidate_profile),
+            "--candidate-profile is required only for --arm profile")
+    if a.candidate_profile:
+        files.append(a.candidate_profile)
+        require(sha(a.profile) != sha(a.candidate_profile), "identical expert profiles")
+    for f in files:
+        require(f.is_file() and f.stat().st_size, f"missing or empty: {f}")
+        require(not re.search(r"mix[-_. ]?s\b|mix[-_. ]?s_", f"{f} {f.resolve()}", re.I),
+                f"not a Swift asset: {f}")
+    require(os.access(a.binary, os.X_OK), "binary is not executable")
+    require(not any(re.search(r"strata[-_]mix", name, re.I)
+                    for name in (a.binary.name, a.binary.resolve().name)), "use strata, not strata-mix")
+    require(a.native.resolve() != a.ple.resolve(), "need separate native and PLE assets")
+    require("swift" in str(a.native).lower(), "use an explicitly Swift-named native path")
+    require(re.search(r"ple[-_]q8_0\.gguf$", a.ple.name, re.I), "expected PLE-Q8_0.gguf")
+    ple = GGUFFile(a.ple)
+    require(any(t.name == "per_layer_token_embd.weight" and t.type_id == 8 for t in ple.tensors),
+            "not a Q8_0 PLE table")
+    target = GGUFFile(a.native)
+    require(not re.search(r"mix[-_. ]?s\b", str(target.metadata.get("general.name", "")), re.I),
+            "unexpected mix-s metadata")
+    target_types = {t.name: t.type_id for t in target.tensors}
+    if a.arm in ("q6k", "q6k-v2", "kquant-all"):
+        kinds = (12, 13) if a.arm == "kquant-all" else (14,)
+        require(any(t.type_id in kinds and "_exps." not in t.name for t in target.tensors),
+                "target has no matching dense K-quant tensor")
+
+    # iq_pack.py binds expert and dense outputs separately. Match both to the
+    # single post-split trunk, not a source that still includes the MTP layer.
+    source = [{"name": a.native.name, "size": a.native.stat().st_size}]
+    index = pack / "native_experts.txt"
+    metadata = json.loads((pack / "experts.bin.src.json").read_text())
+    dense = json.loads((pack / "conversions.json").read_text())
+    require(metadata["shards"] == dense["source_shards"] == source and dense["compat_bf16"] is True
+            and metadata["bytes"] == (pack / "experts.bin").stat().st_size
+            and metadata["native_experts_sha256"] == sha(index), "stale or mismatched iq_pack output")
+    rows = [line.split() for line in index.read_text().splitlines() if line and not line.startswith("#")]
+    require(len(rows) == 40 and all(row[0] == str(i) for i, row in enumerate(rows))
+            and any("18" in row[1:3] for row in rows), "expected 40-layer IQ3_XXS (GGML 18)")
+    for i, row in enumerate(rows):
+        for role, col in (("gate", 1), ("up", 1), ("down", 2)):
+            name = f"blk.{i}.ffn_{role}_exps.weight"
+            require(target_types.get(name) == int(row[col]), f"index/type mismatch: {name}")
+    types = dict(line.split() for line in (mtp / "experts.txt").read_text().splitlines() if line)
+    require(types["gu_type"] == types["d_type"] == "2", "expected Q4_0/Q4_0 MTP")
+    dims = [int(s.split()[8]) for s in (pack / "index.txt").read_text().splitlines()
+            if s.startswith("output.weight ")]
+    require(len(dims) == 1 and dims[0] > 0 and dims ==
+            [t.shape[1] for t in target.tensors if t.name == "output.weight"],
+            "missing or mismatched output.weight vocab dimension")
+    vocab = dims[0]
+    ids = array.array("i", a.vocab.read_bytes())
+    require(len(set(ids)) == len(ids) and min(ids) >= 0 and max(ids) < vocab, "invalid draft vocab")
+    prompt = [int(s) for s in re.split(r"[\s,]+", a.tokens.read_text().strip()) if s]
+    require(len(prompt) >= 2 and min(prompt) >= 0 and max(prompt) < vocab, "bad prompt IDs")
+    require(a.max_new >= 2 and len(prompt) + a.max_new <= 32768, "invalid generation/context length")
+    require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
+    require(a.repeats >= 3, "at least three timed pairs required")
+    return files, prompt, vocab, len(ids)
+
+
+def command(a, side):
+    profile = a.candidate_profile if side == "B" and a.arm == "profile" else a.profile
+    extra = ["--suffix-draft", 4 if a.arm == "autosam" else 3]
+    if a.arm == "q4-packed" or (side == "B" and a.arm == "q4-head"):
+        extra += ["--mtp-q4", "head"]
+    return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
+                          "--ple-gguf", a.ple, "--ple-io", "direct",
+                          "--expert-profile", profile, "--expert-cache", "auto",
+                          "--expert-cache-per-layer", "--resident-experts", "--kv", "int8",
+                          "--mtp", a.mtp, "--mtp-draft-vocab", a.vocab, "--spec", 3, *extra,
+                          "--prefill", 16384, "--max-context", 32768, "--greedy",
+                          "--tokens-file", a.tokens, "--max-new", a.max_new)))
+
+
+def swap():
+    fields = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+    return int(fields["pswpin"]), int(fields["pswpout"])
+
+
+def parse(text, prompt, count):
+    def match(pattern):
+        result = re.search("^" + pattern, text, re.M)
+        require(result, "missing or invalid engine counter: " + pattern)
+        return result.group(1)
+
+    require(list(map(int, match(r"prompt +: (.+)").split())) == prompt, "prompt changed")
+    ids = list(map(int, match(r"output +: (.+)").split()))
+    require(len(ids) == count, "short output")
+    require(int(match(r"resident RAM +.*?, (\d+) blob reads from the file")) == 0 and
+            int(match(r"expert tiers +decode: RAM \d+ blobs, files (\d+) blobs")) == 0,
+            "expert spill (file reads)")
+    metrics = {}
+    for name, n in (("decode", count), ("prefill", len(prompt) - 1)):
+        rate = float(match(rf"{name} +{n} tokens in [\d.]+ ms +-> +([\d.]+) tok/s"))
+        require(rate > 0, f"invalid {name} rate")
+        metrics[name] = rate
+    return ids, metrics
+
+
+def committed(path, pos, count, vocab):
+    # verify.cpp LOGS: position advances by the accepted prefix + 1. Discard
+    # rejected speculative rows, never compare them as if they were committed.
+    end = pos + count
+    records = []  # spec 3 + up to two suffix lookup rows
+    with path.open("rb") as stream:
+        while header := stream.read(24):
+            magic, t, v, seq, p = struct.unpack("<4iq", header)
+            require(magic == 0x53474F4C and 1 <= t <= 5 and v == vocab and seq == len(records)
+                    and pos <= p < end, "invalid LOGS header")
+            data = array.array("f")
+            data.fromfile(stream, t * v)
+            records.append((p, t, data))
+    require(records and records[0][0] == pos, "missing first verify record")
+    for (p, t, data), (next_pos, _, _) in zip(records, records[1:] + [(end, 0, None)]):
+        require(0 < next_pos - p <= t, "gap or overlap in verify dump")
+        for i in range(next_pos - p):
+            yield data[i * vocab:(i + 1) * vocab]
+
+
+def run(a):
+    files, prompt, vocab, draft = validate(a)
+    stamps = {f: (f.stat().st_size, f.stat().st_mtime_ns) for f in files}
+    report = {
+        "arm": a.arm, "repeats": a.repeats, "profile": "Linux-ROCm10.2-display",
+        "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
+        "inputs": {str(f): {"bytes": n, "mtime_ns": m, "sha256": sha(f) if f == a.binary or n < 128 << 20 else None}
+                   for f, (n, m) in stamps.items()},
+        "commands": {side: command(a, side) for side in "AB"},
+        "env": dict(zip("AB", arm_env(a.arm))), "runs": [], "kl_limit": LIMIT,
+        "status": "dry-run" if a.dry_run else "incomplete",
+    }
+    if a.dry_run:
+        print(json.dumps(report, indent=2))
+        return
+
+    a.out.mkdir(parents=True, exist_ok=False)
+    dest = a.out / "report.json"
+
+    def save():
+        dest.write_text(json.dumps(report, indent=2) + "\n")
+
+    def launch(label, side, count, dump=None):
+        for f, stamp in stamps.items():
+            require((f.stat().st_size, f.stat().st_mtime_ns) == stamp, f"input changed: {f}")
+        env = {**clean_env(), **report["env"][side]}
+        if dump:
+            env["STRATA_LOGITS_DUMP"] = str(dump)
+        log = a.out / (label + ".log")
+        err = a.out / (label + ".stderr")
+        before = swap()
+        with log.open("w") as stdout, err.open("w") as stderr:
+            proc = subprocess.run(report["commands"][side][:-1] + [str(count)],
+                                  stdout=stdout, stderr=stderr, env=env, timeout=1800)
+        after = swap()
+        require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")
+        require(before == after, f"{label}: swap changed: {before} -> {after}")
+        diagnostic = err.read_text(errors="replace")
+        require(f"draft head over {draft} tokens " in diagnostic, "draft subset not confirmed")
+        if "--mtp-q4" in report["commands"][side]:
+            require("tokens as Q4_0" in diagnostic and ("Q4_0 packed Wave32" in diagnostic) ==
+                    (a.arm == "q4-packed" and side == "B"), "wrong draft head path")
+        if side == "B" and a.arm == "dpp":
+            require("RDNA3 Wave32 DPP NC=4 kernel active" in diagnostic, "DPP not active")
+        require("upload stream could not be created" not in diagnostic, "PLE stream unavailable")
+        ids, metrics = parse(log.read_text(), prompt, count)
+        require(min(ids) >= 0 and max(ids) < vocab, "out-of-range output ID")
+        return ids, dict(metrics, side=side, label=label, swap_before=before, swap_after=after)
+
+    save()
+    # Separate warm-up/quality pair: the dump synchronises and changes the head
+    # path. A timed run must not inherit it. Bound the dump to eight tokens.
+    n = min(8, a.max_new)
+    rows = []
+    for side in "AB":
+        dump = a.out / (side + ".logs.bin")
+        ids, _ = launch("quality-" + side, side, n, dump)
+        if side == "A":
+            reference = ids
+        require(ids == reference, "quality pair output mismatch")
+        rows.append(list(committed(dump, len(prompt) - 1, n, vocab)))
+    require(len(rows[0]) == len(rows[1]) == n, "incomplete verify prefix")
+    report["quality_kl"] = [compute_row_metrics(x, y)[0] for x, y in zip(*rows)]
+    save()
+    require(max(report["quality_kl"]) <= LIMIT, "KL > 0.006")
+    for pair in range(a.repeats):
+        for side in ("AB" if pair % 2 == 0 else "BA"):
+            ids, metrics = launch(f"{pair + 1}-{side}", side, a.max_new)
+            if not report["runs"]:
+                expected = ids
+            require(ids == expected and ids[:n] == reference, "greedy output mismatch")
+            report["runs"].append(metrics)
+            save()
+    report["summary"] = {}
+    for side in "AB":
+        report["summary"][side] = {}
+        for metric in ("prefill", "decode"):
+            values = [r[metric] for r in report["runs"] if r["side"] == side]
+            report["summary"][side][metric] = {
+                "median": statistics.median(values), "min": min(values), "max": max(values)}
+    report["status"] = "measured; not a promotion gate"
+    save()
+    print(json.dumps(report["summary"], indent=2))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("binary", "pack", "native", "ple", "profile", "mtp", "vocab", "tokens", "out"):
+        parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--candidate-profile", type=Path)
+    parser.add_argument("--max-new", type=int, default=256)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--arm", choices=ARMS, required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    try:
+        run(parser.parse_args(argv))
+    except (OSError, ValueError, KeyError, IndexError, TypeError, EOFError,
+            struct.error, subprocess.TimeoutExpired) as exc:
+        print(f"Swift A/B stopped: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

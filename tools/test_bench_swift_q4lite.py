@@ -1,0 +1,192 @@
+"""CPU-only checks; run python3 tools/test_bench_swift_q4lite.py."""
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import bench_swift_q4lite as bench
+else:
+    import bench_swift_q4lite as bench
+
+
+def gguf(tensors):
+    data = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), 0)
+    for name, kind in tensors.items():
+        data += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<IQQIQ", 2, 32, 4, kind, 0)
+    return data
+
+
+class SwiftBench(unittest.TestCase):
+    def setUp(self):
+        self.stdout, self.stderr = io.StringIO(), io.StringIO()
+        capture = contextlib.ExitStack()
+        self.addCleanup(capture.close)
+        capture.enter_context(contextlib.redirect_stdout(self.stdout))
+        capture.enter_context(contextlib.redirect_stderr(self.stderr))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.paths = {k: root / name for k, name in {
+            "binary": "strata", "native": "Swift-Heretic-trunk40.gguf",
+            "ple": "Qwen4-35B-A3B-PLE-Q8_0.gguf", "pack": "pack",
+            "mtp": "mtp-rt-q4", "vocab": "draft_vocab_ja_code_95k.bin",
+            "profile": "expert-profile.bin", "tokens": "ja tokens.txt", "out": "out",
+        }.items()}
+        p = self.paths
+        pack, mtp = p["pack"], p["mtp"]
+        pack.mkdir()
+        mtp.mkdir()
+        p["binary"].write_text("""#!/usr/bin/env python3
+import os, struct, sys
+print('strata mtp: draft head over 4 tokens (1.1 MiB)', file=sys.stderr)
+if 'STRATA_LOGITS_DUMP' in os.environ:
+    with open(os.environ['STRATA_LOGITS_DUMP'], 'wb') as dump:
+        for seq in range(2):
+            dump.write(struct.pack('<4iq', 0x53474F4C, 1, 4, seq, 2 + seq))
+            dump.write(struct.pack('<4f', 2, 0, 1, 0))
+print('prompt  : 1 2 3')
+print('output  : 3 1')
+print('resident RAM   1.00 GiB of experts in RAM, 0 exchanged with the VRAM tier, 0 blob reads from the file')
+print('expert tiers   decode: RAM 2 blobs, files 0 blobs, 0.0 MB read from the files')
+print('decode  2 tokens in 33.1 ms  ->  60.42 tok/s')
+print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 ms)')
+""")
+        p["binary"].chmod(0o700)
+        tensors = {f"blk.{i}.ffn_{role}_exps.weight": 18 for i in range(40)
+                   for role in ("gate", "up", "down")}
+        tensors["blk.0.ssm_in.weight"] = 12
+        tensors["output.weight"] = 14
+        p["native"].write_bytes(gguf(tensors))
+        p["ple"].write_bytes(gguf({"per_layer_token_embd.weight": 8}))
+        p["tokens"].write_text("1,2,3")
+        p["vocab"].write_bytes(struct.pack("<4i", 0, 2, 3, 1))
+        p["profile"].write_bytes(b"profile")
+        for file in (pack / "dense.bin", pack / "experts.bin", mtp / "experts.bin",
+                     mtp / "dense.bin", mtp / "dense.txt"):
+            file.write_bytes(b"x")
+        (mtp / "experts.txt").write_text("format native\ngu_type 2\nd_type 2\n")
+        (pack / "index.txt").write_text("output.weight 0 0 0 0 0 0 1024 4 0 8 0 32\n")
+        index = "".join(f"{i} 18 18 0 1 0 0 0\n" for i in range(40))
+        (pack / "native_experts.txt").write_text(index)
+        (pack / "conversions.json").write_text(json.dumps({
+            "compat_bf16": True, "source_shards": [{"name": p["native"].name, "size": p["native"].stat().st_size}],
+        }))
+        (pack / "experts.bin.src.json").write_text(json.dumps({
+            "schema": 1, "bytes": 1, "shards": [{"name": p["native"].name, "size": p["native"].stat().st_size}],
+            "native_experts_sha256": hashlib.sha256(index.encode()).hexdigest(),
+        }))
+        self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
+        self.args.extend(["--arm", "commit-split", "--max-new", "2"])
+
+    def run_bench(self, *args):
+        with patch.object(bench, "swap", return_value=(0, 0)):
+            return bench.main(self.args + list(args))
+
+    def test_real_subprocess_and_alternating_order(self):
+        with patch.dict("os.environ", {"STRATA_SH_STREAM": "1", "GPU_MAX_HW_QUEUES": "2"}):
+            self.assertEqual(self.run_bench(), 0)
+        out = self.paths["out"]
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual([r["side"] for r in report["runs"]], list("ABBAAB"))
+        self.assertEqual(report["quality_kl"], [0, 0])
+        self.assertEqual(report["summary"]["A"]["decode"]["median"], 60.42)
+        self.assertNotIn("STRATA_SH_STREAM", bench.clean_env())
+        self.assertNotIn("GPU_MAX_HW_QUEUES", bench.clean_env())
+        self.assertNotIn("--expert-profile-save", report["commands"]["A"])
+        self.assertEqual(report["commands"]["A"], report["commands"]["B"])
+        self.assertEqual(report["env"]["A"]["STRATA_GDN_COMMIT_SPLIT"], "0")
+        self.assertEqual(report["env"]["B"]["STRATA_GDN_COMMIT_SPLIT"], "1")
+        self.assertEqual(report["env"]["B"]["STRATA_HIP_SAFE_CAP_MIB"], "15360")
+        self.assertIn("direct", report["commands"]["A"])
+        self.assertNotEqual(self.run_bench(), 0)  # no clobber
+
+    def test_dry_run_and_presence_only_flag(self):
+        self.assertEqual(self.run_bench("--dry-run", "--arm", "kquant-all"), 0)
+        self.assertFalse(self.paths["out"].exists())
+        a, b = bench.arm_env("kquant-all")
+        self.assertNotIn("STRATA_RDNA_KQ_ALL", a)
+        self.assertEqual(b["STRATA_RDNA_KQ_ALL"], "1")
+        self.assertEqual(a["STRATA_RDNA_Q6K"], "1")
+
+    def test_deny_mix_s_and_stale_pack(self):
+        for field, name in (("native", "Swift-mix-s.gguf"), ("ple", "PLE-Q5_1.gguf"),
+                            ("mtp", "mix_s"), ("pack", "MIX-S-pack")):
+            with self.subTest(field=field):
+                path = self.paths[field]
+                link = path.with_name(name)
+                link.symlink_to(path)
+                self.assertNotEqual(self.run_bench("--dry-run", "--" + field, str(link)), 0)
+        with self.paths["native"].open("ab") as f:
+            f.write(b"x")
+        self.assertNotEqual(self.run_bench("--dry-run"), 0)
+
+    def test_spill_swap_truncation_and_wrong_ids_rejected(self):
+        path = self.paths["binary"]
+        script = path.read_text()
+        for i, (needle, bad) in enumerate([("files 0 blobs", "files 2 blobs"),
+                                          ("0 blob reads", "1 blob reads"),
+                                          ("resident RAM", "resident ?"),
+                                          ("<4f', 2,", "<3f',"),
+                                          ("3 1'", "3 2' if os.environ['STRATA_GDN_COMMIT_SPLIT']=='1' else 'output  : 3 1'"),
+                                          ("2, 0, 1, 0", "2, 0, float('nan'), 0"),
+                                          ("2, 0, 1, 0", "2, float(os.environ['STRATA_GDN_COMMIT_SPLIT']), 1, 0")]):
+            with self.subTest(needle=needle, bad=bad):
+                path.write_text(script.replace(needle, bad))
+                self.assertNotEqual(self.run_bench("--out", str(path.parent / str(i))), 0)
+        path.write_text(script)
+        with patch.object(bench, "swap", side_effect=[(1, 1), (1, 2)]):
+            self.assertNotEqual(bench.main(self.args), 0)
+
+    def test_verify_positions_exclude_rejected_rows(self):
+        file = self.paths["out"]
+        file.write_bytes(struct.pack("<4iq6f", 0x53474F4C, 3, 2, 0, 2, 1, 2, 3, 4, 55, 66)
+                         + struct.pack("<4iq2f", 0x53474F4C, 1, 2, 1, 4, 5, 6))
+        self.assertEqual([list(row) for row in bench.committed(file, 2, 3, 2)],
+                         [[1, 2], [3, 4], [5, 6]])
+        with self.assertRaises(ValueError):
+            list(bench.committed(file, 2, 4, 2))
+
+    def test_arm_contracts(self):
+        for arm in bench.ARMS:
+            self.stdout.seek(0)
+            self.stdout.truncate()
+            opts = ["--dry-run", "--arm", arm]
+            if arm == "profile":
+                candidate = self.paths["profile"].with_name("swift.bin")
+                candidate.write_bytes(b"candidate")
+                opts.extend(["--candidate-profile", str(candidate)])
+            if arm == "ple-copy":
+                self.paths["tokens"].write_text("2 " * 16386)
+            self.assertEqual(self.run_bench(*opts), 0, arm)
+            plan = json.loads(self.stdout.getvalue())
+            a, b = (plan["commands"][side] for side in "AB")
+            self.assertEqual("--mtp-q4" in a, arm == "q4-packed")
+            self.assertEqual("--mtp-q4" in b, arm in ("q4-packed", "q4-head"))
+            self.assertEqual(a == b, arm not in ("profile", "q4-head"))
+            self.assertEqual(plan["env"]["A"] == plan["env"]["B"], arm in ("profile", "q4-head"))
+            self.assertNotIn("STRATA_MTP_ROOM_MIN", plan["env"]["A"])
+            self.assertNotIn("--kv-grow", a)
+
+    def test_mislabeled_ple_and_mtp(self):
+        self.paths["ple"].write_bytes(gguf({"per_layer_token_embd.weight": 6}))
+        self.assertNotEqual(self.run_bench("--dry-run"), 0)
+        self.assertIn("not a Q8_0", self.stderr.getvalue())
+        self.paths["ple"].write_bytes(gguf({"per_layer_token_embd.weight": 8}))
+        (self.paths["mtp"] / "experts.txt").write_text("gu_type 2\nd_type 8\n")
+        self.assertNotEqual(self.run_bench("--dry-run"), 0)
+        self.assertIn("expected Q4_0", self.stderr.getvalue())
+
+    def test_profile_and_stream_guards(self):
+        for extra in (["--arm", "profile"], ["--arm", "profile", "--candidate-profile",
+                       str(self.paths["profile"])], ["--arm", "ple-copy"], ["--arm", "dpp"]):
+            self.assertNotEqual(self.run_bench(*extra), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

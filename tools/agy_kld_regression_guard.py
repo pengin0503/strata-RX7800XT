@@ -145,19 +145,16 @@ def main(argv: list[str] | None = None) -> int:
             return val
         return float(val)
 
-    def _req_int(val: Any) -> Any:
-        return val
-
     if args.input:
         for rec in load_batch(args.input):
             results.append(
                 evaluate_record(
                     kld=_opt_float(rec.get("kld")),
-                    needle_passed=_req_int(rec.get("needle_passed")),
-                    needle_total=_req_int(rec.get("needle_total", 3)),
+                    needle_passed=rec.get("needle_passed"),
+                    needle_total=rec.get("needle_total", 3),
                     ppl_delta_pct=_opt_float(rec.get("ppl_delta_pct")),
-                    swap_in_delta=_req_int(rec.get("swap_in_delta")),
-                    swap_out_delta=_req_int(rec.get("swap_out_delta")),
+                    swap_in_delta=rec.get("swap_in_delta"),
+                    swap_out_delta=rec.get("swap_out_delta"),
                     max_kld=args.max_kld,
                     warn_kld=args.warn_kld,
                     max_ppl_delta_pct=args.max_ppl_delta_pct,

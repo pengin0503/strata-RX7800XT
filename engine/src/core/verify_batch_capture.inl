@@ -129,9 +129,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     }
     bool ok = true;
     try {
-        for (int t = 0; t < S; ++t)
-            if (t == 0 || rows[t] != rows[t - 1])
-                copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
+        copy_commit_ranges(rows, S, CB, commitb_, m_commitb_, cs_,
+                           verify_multi_copy("STRATA_BATCH_COMMIT_MULTI"));
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         for (int64_t l = lb_; l < le_ && ok; ++l) {
@@ -337,9 +336,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         }
         bool ok = true;
         try {
-            for (int t = 0; t < S; ++t)
-                if (t == 0 || rows[t] != rows[t - 1])
-                    copy_i32_from_mapped(commitd_ + (size_t) rows[t] * CB, m_commitd_ + (size_t) rows[t] * CB, CB, cs_);
+            copy_commit_ranges(rows, S, CB, commitd_, m_commitd_, cs_,
+                               verify_multi_copy("STRATA_BATCH_COMMIT_MULTI"));
             int64_t qsa_index = 0, gdn_index = 0;
             layer_index(qsa_index, gdn_index);
             for (int64_t l = lb_; l < le_ && ok; ++l) {

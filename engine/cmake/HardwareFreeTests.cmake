@@ -36,6 +36,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     prompt_wire_test
     batch_graph_key_test
     slot_sample_runs_test
+    verify_mapped_test
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)

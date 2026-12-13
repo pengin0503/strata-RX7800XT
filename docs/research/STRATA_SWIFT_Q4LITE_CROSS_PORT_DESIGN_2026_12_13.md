@@ -157,3 +157,53 @@ Round 4・PR #30・上流マージで `engine/src/` に入っているものの�
 - **短文 Code Decode**: `156.20` → **`~180–195 tok/s`**
 - **32K Needle 後 Decode**: `150.97` → **`~175–185 tok/s`**
 - **16K / 32K Prefill**: `4,278` → **`~4,500–4,700 tok/s`**
+
+---
+
+## 追加調査で新たに発見した未適用最適化（Tier 4: 8 項目）
+
+`engine/src/kernels/cuda/`・`engine/src/prefill/`・`docs/research/WAVE14_16_*` の全スイッチおよび設計書を網羅照合した結果、上記 13 項目とは別に以下の **8 項目** が Swift（`strata` / `Heretic IQ3_XXS`）で未適用・未実測のまま残っていることを確認した。
+
+### T4-1. RDNA3 専用 `Q6_K` / `K-Quant` デコードカーネル群（実装済み・既定 OFF）
+- **場所**: [rdna_mmvq.cu](file:///home/pengin0503/Strata/engine/src/kernels/cuda/rdna_mmvq.cu)（L9, L680, L701, L752）
+- **対象スイッチ**: `STRATA_RDNA_Q6K=1`, `STRATA_RDNA_Q6K_V2=1`, `STRATA_RDNA_KQ_ALL=1`
+- **狙い**: 最新プロファイルで `Q6_K`（`1.58 ms/rnd`）+ `Q5_K/Q4_K`（`1.47 ms/rnd`）= **`3.05 ms/rnd`** を占めるデコード射影を、`gfx1101` 向け専用 RDNA3 MMVQ 経路へ切り替える。コード変更ゼロで即 A/B 可能（KLD=0）。
+
+### T4-2. 共有エキスパート SwiGLU + Q8_1 量子化融合（実装済み・既定 OFF）
+- **場所**: [shared_expert.cu](file:///home/pengin0503/Strata/engine/src/kernels/cuda/shared_expert.cu)（L315）
+- **対象スイッチ**: `STRATA_FUSED_SWIGLU_Q81=1`
+- **狙い**: 共有エキスパートの `SiLU(gate) * up` と後段 `down` 用の `Q8_1` 量子化を 1 カーネルへ融合し、40 層分の起動オーバーヘッドと中間バッファ往復を削減する（KLD=0）。
+
+### T4-3. RDNA3 Wave32 DPP デコード Attention（実装済み・既定 OFF）
+- **場所**: [qsa_decode_attn.cu](file:///home/pengin0503/Strata/engine/src/kernels/cuda/qsa_decode_attn.cu)（L351）
+- **対象スイッチ**: `STRATA_ATTN_RDNA3_DPP=1`
+- **狙い**: QSA 層のデコード Attention（`NC=4`）を RDNA3 Wave32 DPP リダクションでビット完全一致のまま高速化。特に 32K〜192K 長文デコード時の `attn_chunk_kernel` に効く（KLD=0）。
+
+### T4-4. Prefill 専用 PLE 非同期コピーストリーム（NVIDIA のみ既定 ON / HIP は既定 OFF）
+- **場所**: [prefill.cpp](file:///home/pengin0503/Strata/engine/src/prefill/prefill.cpp)（L303–311）, [nv_defaults.cpp](file:///home/pengin0503/Strata/engine/src/core/nv_defaults.cpp)（L65, L97, L125）
+- **対象スイッチ**: `STRATA_PLE_COPY_STREAM=1`（+ `STRATA_PLE_COMPACT=1` または `STRATA_PLE_COPY_STREAM_GENERIC=1`）
+- **狙い**: NVIDIA 環境では既定 ON になっている PLE 行アップロードの専用ストリーム重畳が、HIP（`gfx1101`）では既定 OFF のまま残っている。16K / 32K / 96K Prefill での PLE 転送待ちを計算ストリームと完全オーバーラップできる（KLD=0）。
+
+### T4-5. RDNA3 バンクコンフリクト回避 WMMA Swizzle カーネル（実装済み・既定 OFF）
+- **場所**: [wmma_gemm.cu](file:///home/pengin0503/Strata/engine/src/prefill/wmma_gemm.cu)（L397, L506）, [kernels_gdn_hip_wmma.cuh](file:///home/pengin0503/Strata/engine/src/prefill/kernels_gdn_hip_wmma.cuh)（L52）
+- **対象スイッチ**: `STRATA_RDNA3_WMMA_SWIZZLE=1`
+- **狙い**: `64×128×64`・8-wave（256 スレッド）の LDS スウィズル付き RDNA3 WMMA カーネルで、16K / 32K Prefill の GEMM / GDN スループットをさらに引き上げる（KLD=0）。
+
+### T4-6. 128B コアレスド 64 MiB MALL プリフェッチ（`STRATA_L2_PF=2`, 実装済み・既定 OFF）
+- **場所**: [verify_kernels.cu](file:///home/pengin0503/Strata/engine/src/kernels/cuda/verify_kernels.cu)（L908–944）
+- **対象スイッチ**: `STRATA_L2_PF=2`（`STRATA_L2_PF_BLOCKS=8` 等）
+- **狙い**: 旧 `=1` は PCIe ストリーミング主体の部分常駐カードで悪化したが、`=2`（128B キャッシュライン整合 MALL プリフェッチ）は **96〜100% VRAM 常駐の Heretic `IQ3_XXS`（64 MiB Infinity Cache 搭載）** で未計測。
+
+### T4-7. Heretic 専用 `expert-profile` の再採取（モデルアセット最適化）
+- **現状**: 現在使用している `expert-profile-q4lite-freq.bin` は **2026-12-04 のベースモデル（`UD-IQ3_S`）で採取した古い頻度表**。
+- **設計**: Heretic `IQ3_XXS` 自身で JA + Code のルーティング頻度を採取し直し、`--expert-profile` を更新する。表示付き `15360 MiB` 環境で VRAM から漏れる上位 4〜6%（約 400〜600 エキスパート）の配置精度が上がり、CPU ミス率と `pool` 待ちを無劣化（KLD=0）で削減できる。
+
+### T4-8. Heretic 自己蒸留 MTP Head（FastMTP 型 1-layer `Q4_0` 再学習）
+- **現状と根拠**: Heretic 短文 JA の MTP 受理率が `38–40%` に留まっている（32K Needle は `78%`）最大要因は、ベース Qwen4 由来の `mtp-rt-q4` と Heretic ファインチューン後重みとの出力分布ズレにある。
+- **設計**: `WAVE14_16_TEN_OPTIMIZATION_BLUEPRINT` #6 に基づき、Heretic `IQ3_XXS` のロジットに対して 1 層 MTP Head のみを自己蒸留（KL 最小化）し、`Q4_0/Q4_0` サイドカーとして書き出す。
+- **期待効果**: ターゲット Verify は 100% そのままのため **出力は完全一致（KLD=0）** のまま、短文 JA の受理率が `40% → 65–70%` へ改善し、**JA Decode が単独で `+35〜45%`（`113 → 155–165 tok/s`）** 跳ね上がる最大の一手。
+
+---
+
+### 網羅確認の結論
+上記 **計 21 項目（Tier 1〜4）** で、`strata` 本体・`strata-mix`・PR #24/#27/#30・Round 4・`docs/agy/`・`docs/research/` に存在する Swift (`q4_lite` / `gfx1101`) 向けの有効候補はほぼ完全に網羅された（これ以外の既知候補は `STRATA_GR_FUSED` / `STRATA_HC_Q8` / `--mtp-q4` / `rdna_gr 3bcu` 等として実測済み・棄却済み）。

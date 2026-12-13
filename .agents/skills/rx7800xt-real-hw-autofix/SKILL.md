@@ -42,7 +42,7 @@ python3 tools/sync_lgplv3_licenses.py --verify-only
    pytest terminal/tools/ -q
    cmake --preset cpu
    ```
-2. 既存の保護対象（`engine/src/q4lite/*.cu`, `*.cpp`, `engine/src/split/`, `engine/src/inkling2/`）を壊さない範囲で、環境依存・パス不整合・テスト前提崩れを最小差分で修正する。
+2. 環境依存・パス不整合・テスト前提崩れを修正する。エンジンの保護パスは設けない。Inkling は開発凍結中だが合理的な変更は許可する。
 3. 既存 Win11 `2026-12-07` 実測アンカー（`126.42`, `109.73`, `161.03`, `3,904.19`, `87.21`）を一切消さないこと。
 
 ## Gate 4: `mix-s`（12.44 GiB）実機 A/B 計測と統合判定
@@ -54,6 +54,6 @@ python3 tools/sync_lgplv3_licenses.py --verify-only
    bash tools/BENCH-XESTRATA-MIX-S-AB.sh
    ```
 2. 判定基準：
-   - `/proc/vmstat` の `pswpin` / `pswpout` / `pgmajfault` 増分が **0（0-SSD 厳守）**。
+   - `/proc/vmstat` の `pswpin` / `pswpout` 増分が **0**、意図しない SSD spill が 0 B。`pgmajfault` はファイル読み込みでも増えるため別途記録・原因分析する。
    - VRAM ピークが Ubuntu Headless `15,872 MiB` 未満（Win11 は `14,848 MiB` 未満）。
    - 実測 Decode `tok/s` と品質のバランスが既存ベースラインを上回る場合、LGPL-3.0-or-later 準拠で XeStrata の `.mix`（`FWHT128 + L=12`）ローダー統合へ進む。

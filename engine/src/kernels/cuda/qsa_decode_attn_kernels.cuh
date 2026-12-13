@@ -63,41 +63,9 @@ template <bool DPP = false> __device__ __forceinline__ float warp_max_x(float v)
 __device__ __forceinline__ float warp_sum(float v) { return warp_sum_x<false>(v); }
 __device__ __forceinline__ float warp_max(float v) { return warp_max_x<false>(v); }
 
-// Opt-in (STRATA_QSA_DECODE_PERMLANE=1, default OFF, ΔKLD=0.0): RDNA3/4 Wave32 cross-half-wave
-// reduction using v_permlanex16_b32 on gfx11/gfx12 (inspired by llama.cpp#32867), eliminating
-// ds_bpermute LDS/swizzle overhead on the 16-lane cross-half butterfly.
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_QSA_DECODE_HAS_PERMLANEX16 1
-#else
-#define STRATA_QSA_DECODE_HAS_PERMLANEX16 0
-#endif
-
-template <bool PERMLANE, int M> __device__ __forceinline__ float shfl_permlane_x(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    (void) PERMLANE;
-    return shfl_wave32_xor<M>(v);
-#elif defined(__HIP_PLATFORM_AMD__)
-    (void) PERMLANE;
-    return __shfl_xor(v, M, 32);
-#else
-    (void) PERMLANE;
-    return __shfl_xor_sync(kWarpFullMask, v, M);
-#endif
-}
-template <bool PERMLANE> __device__ __forceinline__ float warp_sum_pl(float v) {
-    v += shfl_permlane_x<PERMLANE, 16>(v); v += shfl_permlane_x<PERMLANE, 8>(v);
-    v += shfl_permlane_x<PERMLANE, 4>(v);  v += shfl_permlane_x<PERMLANE, 2>(v);
-    v += shfl_permlane_x<PERMLANE, 1>(v);
-    return v;
-}
-template <bool PERMLANE> __device__ __forceinline__ float warp_max_pl(float v) {
-    v = fmaxf(v, shfl_permlane_x<PERMLANE, 16>(v)); v = fmaxf(v, shfl_permlane_x<PERMLANE, 8>(v));
-    v = fmaxf(v, shfl_permlane_x<PERMLANE, 4>(v));  v = fmaxf(v, shfl_permlane_x<PERMLANE, 2>(v));
-    v = fmaxf(v, shfl_permlane_x<PERMLANE, 1>(v));
-    return v;
-}
+// STRATA_QSA_DECODE_PERMLANE used to compile two identical butterflies:
+// shfl_x already performs the Wave32 cross-half permutation at M=16.
+// Keep a single specialization and the same CUDA/Wave64 fallbacks.
 // 12-head reduce-scatter with warp_sum's exact butterfly pairing order (16 shuffles instead of 60).
 template <bool DPP = false> __device__ __forceinline__ float reduce12(const float (&part)[16], int lane) {
     float r8[8];
@@ -331,7 +299,7 @@ template <int GG> __device__ __forceinline__ void fold_cell_v3(float (&acc)[GG],
 // The chunk kernel's body; `p` is the query's KV pools (the call's one set, or blockIdx.z's slot's set).
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
-template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool PERMLANE = false, bool NT_KV = false>
+template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool NT_KV = false>
 __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                                                 int n_kv_heads, int page_size, float scale,
@@ -457,7 +425,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         }
 #pragma unroll
         for (int h = G; h < 16; ++h) part[h] = 0.0f;
-        const float score = reduce12<PERMLANE>(part, lane);
+        const float score = reduce12<false>(part, lane);
         const int head = head_of_lane(lane);
         if ((lane & 1) == 0 && head < G) sp[head][c] = score * scale;
         } else {
@@ -470,7 +438,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
             float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
                       k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
-            s = warp_sum_pl<PERMLANE>(s);
+            s = warp_sum(s);
             if (lane == 0) sp[h][c] = s * scale;
         }
         }
@@ -481,12 +449,12 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     const bool valid_b = (lane + 32 < n_here && srow[lane + 32] >= 0);
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
-        const float m = warp_max_pl<PERMLANE>(fmaxf(a, b));
+        const float m = warp_max(fmaxf(a, b));
         const float ea = valid_a ? safe_expf_fast(a - m) : 0.0f;
         const float eb = valid_b ? safe_expf_fast(b - m) : 0.0f;
         sp[h][lane] = ea;
         sp[h][lane + 32] = eb;
-        const float l = warp_sum_pl<PERMLANE>(ea + eb);
+        const float l = warp_sum(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[slot * G + h] = isfinite(l) ? l : 0.0f; }
     }
     STRATA_HIP_LDS_BARRIER();
@@ -523,21 +491,21 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool PERMLANE = false, bool NT_KV = false>
+template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, PERMLANE, NT_KV>(q, p, ids, step, n_kv_heads, page_size,
+    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, NT_KV>(q, p, ids, step, n_kv_heads, page_size,
                                                                                   scale, part_acc, part_m, part_l, n_chunks,
                                                                                   cap, scratch_stride);
 }
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
-template <int KV_MODE, bool LANE_CELL, bool PERMLANE = false, bool NT_KV = false>
+template <int KV_MODE, bool LANE_CELL, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_slots_kernel(const float* __restrict__ q, QsaAttnSlotPools ps,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
@@ -546,13 +514,13 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_slots_kerne
                                                                    float* __restrict__ part_m,
                                                                    float* __restrict__ part_l, int n_chunks, int cap,
                                                                    long long scratch_stride) {
-    attn_chunk_body<KV_MODE, LANE_CELL, false, false, PERMLANE, NT_KV>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size,
+    attn_chunk_body<KV_MODE, LANE_CELL, false, false, NT_KV>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size,
                                                                        scale, part_acc, part_m, part_l, n_chunks, cap,
                                                                        scratch_stride);
 }
 
 // Batch windows: query blockIdx.z attends over its own slot's pools (rows.p[z]); the default kernel otherwise.
-template <int KV_MODE, bool PERMLANE = false, bool NT_KV = false>
+template <int KV_MODE, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows,
                                                                   const int32_t* __restrict__ ids,
                                                                   const int32_t* __restrict__ step, int n_kv_heads,
@@ -561,7 +529,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_kernel
                                                                   float* __restrict__ part_m,
                                                                   float* __restrict__ part_l, int n_chunks, int cap,
                                                                   long long scratch_stride) {
-    attn_chunk_body<KV_MODE, false, false, false, PERMLANE, NT_KV>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size,
+    attn_chunk_body<KV_MODE, false, false, false, NT_KV>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size,
                                                                    scale, part_acc, part_m, part_l, n_chunks, cap,
                                                                    scratch_stride);
 }

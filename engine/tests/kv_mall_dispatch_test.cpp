@@ -19,8 +19,8 @@ namespace hip_chunk {
 static int reads;
 static bool dpp_on;
 static bool rdna3_dpp_attn() { ++reads; return dpp_on; }
-template<int M, bool Lane = false, bool Swizzle = false, bool Reduce = false, bool Pl = false, bool Nt = false>
-int attn_chunk_kernel() { return M * 100 + (Lane ? 10 : Pl ? 20 : 0) + Nt; }
+template<int M, bool Lane = false, bool Swizzle = false, bool Reduce = false, bool Nt = false>
+int attn_chunk_kernel() { return M * 100 + (Lane ? 10 : 0) + Nt; }
 template<int M, int NC, bool Dpp, bool Nt>
 int attn_chunk_kernel_pre75() { return M * 100 + NC * 10 + Nt; }
 #include "../src/kernels/cuda/qsa_hip_chunk_dispatch.cuh"
@@ -34,14 +34,14 @@ template<int M> int check() {
             CHECK(reads == (kernel < 0));
             CHECK(dpp == (flag && kernel < 0));
             const bool pre = kernel == 1;
-            CHECK(STRATA_ATTN_CHUNK_SEL_NT(M, pre, false, false, dpp)() ==
+            CHECK(STRATA_ATTN_CHUNK_SEL_NT(M, pre, false, dpp)() ==
                   M * 100 + (dpp ? 40 : pre ? 80 : 0));
         }
     }
     CHECK(STRATA_ATTN_LANE_SEL(M, false)() == M * 100 + 10);
     CHECK(STRATA_ATTN_LANE_SEL(M, true)() == M * 100 + 11);
-    CHECK(STRATA_ATTN_CHUNK_SEL_NT(M, false, true, true, false)() == M * 100 + 21);
-    CHECK(STRATA_ATTN_CHUNK_SEL_NT(M, true, true, true, true)() == M * 100 + 41);
+    CHECK(STRATA_ATTN_CHUNK_SEL_NT(M, false, true, false)() == M * 100 + 1);
+    CHECK(STRATA_ATTN_CHUNK_SEL_NT(M, true, true, true)() == M * 100 + 41);
     return 0;
 }
 #undef STRATA_ATTN_CHUNK_SEL_NT

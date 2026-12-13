@@ -45,7 +45,7 @@ check the decoded Japanese Needle answer independently for **AMBER-7419, Morimot
 ## One arm at a time
 
 A/B are explicit control → treatment, **not necessarily** stock → opt-in. Unrelated
-`STRATA_*` and `GPU_MAX_HW_QUEUES` are removed; the report records both commands and
+`STRATA_*`, `GPU_MAX_HW_QUEUES` and `HSA_OVERRIDE_GFX_VERSION` are removed; the report records both commands and
 controlled environment settings. Use the same binary containing the relevant port.
 
 | Design | `--arm` | Contrast |
@@ -94,7 +94,7 @@ input; never point the save option at an existing profile. From a clean shell:
 
 ```bash
 capture=$(mktemp -d) || exit 1
-unset GPU_MAX_HW_QUEUES STRATA_DRIVE_TEMP
+unset GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION STRATA_DRIVE_TEMP
 STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_NATIVE_ROUTER_256=1 \
   "$PWD/build/strata" --serve --pack "$swift/pack-trunk40" --native "$swift/trunk40.gguf" \
   --ple-gguf /data/Qwen4-35B-A3B-PLE-Q8_0.gguf --ple-io direct --kv int8 \

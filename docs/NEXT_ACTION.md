@@ -108,6 +108,20 @@ Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_
 
 See the [Swift cross-port design](research/STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md) and [measured ledger](RX7800XT_MEASURED_LEDGER.md). Verify the Swift GGUF artifact and `PLE LOADED` with `format=Q8_0`; a `MIX1 LOADED` run is not a Swift measurement. Use matched host, VRAM cap, binary source, prompts, MTP/vocabulary and PLE I/O. Require KLD ≤ 0.006, Needle 3/3, repeatability and no unintended spill before enabling a new default.
 
+### Swift experiment branch handoff
+
+Use [the Swift-only A/B runner](SWIFT_Q4LITE_AB.md) on the same GGUF and MTP assets in both arms. It compares individual switches and keeps a separate short logits check. It does not certify dispatch, full-context quality or a performance gain by itself.
+
+| Design | Implemented path | What remains |
+|---|---|---|
+| T2-1 | [Packed draft-only Q4_0 head](research/SWIFT_MTP_Q4_PACKED.md), `--mtp-q4 head` + `STRATA_MTP_Q4_PACKED=1` | Measure both generic-Q4 vs packed-Q4 and original-Q6 vs packed-Q4. |
+| T2-2 | [Same-input dense MMVQ](research/SWIFT_DENSE_MMVQ_T2_2.md), `STRATA_FUSE_DENSE_PROJ=1` | Confirm the fused dispatch on Swift; flags that select other kernels can bypass it. |
+| T2-3 | Native Swift bounded suffix lookup, `STRATA_MTP_AUTOSAM=1` | Compare memory, JA/code acceptance and end-to-end speed. Smaller host working set does not imply higher throughput. |
+| T2-4 | [Adaptive middle-layer Top-K](research/SWIFT_MID_TOPK.md) on the partial-residency device-hit path | Run a separate quality A/B. Fully resident and batched paths are unchanged. |
+| T2-5 | [INT8 QSA hot-window residency](research/SWIFT_KV_HOT_WINDOW.md) | A/B the residency policy first; mixed-format Q4 cold storage is **not** implemented. |
+
+T4-4 already reaches Swift's generic FP32 upload path with `STRATA_PLE_COPY_STREAM_GENERIC=1` when the prompt uses chunk-major prefill and the copy buffers are pinned. The compact path is for memory-backed IQ4_NL, not Swift's direct Q8_0 PLE. T4-6 stays off; the earlier MALL-prefetch experiment exceeded the current KLD cap. A new Swift expert profile (T4-7) and distilled MTP asset (T4-8) must be produced separately on a suitable machine.
+
 ## 5. Authoritative References (Verified Links)
 
 - [`AGENTS.md`](../AGENTS.md) — Repo-wide agent contract, invariants, and workflow rules

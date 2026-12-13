@@ -59,7 +59,7 @@ LIMIT = 0.006
 
 def clean_env():
     return {k: v for k, v in os.environ.items()
-            if not k.startswith("STRATA_") and k != "GPU_MAX_HW_QUEUES"}
+            if not k.startswith("STRATA_") and k not in {"GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION"}}
 
 
 def arm_env(arm):
@@ -96,9 +96,11 @@ def validate(a):
         require(sha(a.profile) != sha(a.candidate_profile), "identical expert profiles")
     for f in files:
         require(f.is_file() and f.stat().st_size, f"missing or empty: {f}")
-        require(not re.search(r"mix[-_. ]?s\b|mix[-_. ]?s_", f"{f} {f.resolve()}", re.I),
+        require(all(not re.search(r"mix[-_. ]?s\b|mix[-_. ]?s_", str(p), re.I) for p in (f, f.resolve())),
                 f"not a Swift asset: {f}")
     require(os.access(a.binary, os.X_OK), "binary is not executable")
+    require(all(not p.name.lower().startswith("strata-mix") for p in (a.binary, a.binary.resolve())),
+            "use the native Swift strata executable, not strata-mix")
     require(not any(re.search(r"strata[-_]mix", name, re.I)
                     for name in (a.binary.name, a.binary.resolve().name)), "use strata, not strata-mix")
     require(a.native.resolve() != a.ple.resolve(), "need separate native and PLE assets")

@@ -89,15 +89,16 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
             return bench.main(self.args + list(args))
 
     def test_real_subprocess_and_alternating_order(self):
-        with patch.dict("os.environ", {"STRATA_SH_STREAM": "1", "GPU_MAX_HW_QUEUES": "2"}):
+        blocked = {"STRATA_SH_STREAM": "1", "GPU_MAX_HW_QUEUES": "2", "HSA_OVERRIDE_GFX_VERSION": "11.0.0"}
+        with patch.dict("os.environ", blocked):
+            for key in blocked:
+                self.assertNotIn(key, bench.clean_env())
             self.assertEqual(self.run_bench(), 0)
         out = self.paths["out"]
         report = json.loads((out / "report.json").read_text())
         self.assertEqual([r["side"] for r in report["runs"]], list("ABBAAB"))
         self.assertEqual(report["quality_kl"], [0, 0])
         self.assertEqual(report["summary"]["A"]["decode"]["median"], 60.42)
-        self.assertNotIn("STRATA_SH_STREAM", bench.clean_env())
-        self.assertNotIn("GPU_MAX_HW_QUEUES", bench.clean_env())
         self.assertNotIn("--expert-profile-save", report["commands"]["A"])
         self.assertEqual(report["commands"]["A"], report["commands"]["B"])
         self.assertEqual(report["env"]["A"]["STRATA_GDN_COMMIT_SPLIT"], "0")
@@ -115,7 +116,7 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
         self.assertEqual(a["STRATA_RDNA_Q6K"], "1")
 
     def test_deny_mix_s_and_stale_pack(self):
-        for field, name in (("native", "Swift-mix-s.gguf"), ("ple", "PLE-Q5_1.gguf"),
+        for field, name in (("binary", "strata-mix"), ("native", "Swift-mix-s.gguf"), ("ple", "PLE-Q5_1.gguf"),
                             ("mtp", "mix_s"), ("pack", "MIX-S-pack")):
             with self.subTest(field=field):
                 path = self.paths[field]

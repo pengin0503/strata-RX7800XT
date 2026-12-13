@@ -278,6 +278,129 @@ router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert
 }
 
 #if defined(__HIPCC__)
+// 1-wave (32-thread) register-only bit-identical router for n_expert <= 256 on Wave32 (gfx1101).
+// Eliminates all LDS traffic, barriers, and 7 idle waves from router_top10_fast_kernel.
+__global__ void __launch_bounds__(32, 16)
+router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
+                            int* __restrict__ ids, float* __restrict__ weights) {
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const int lane = threadIdx.x;
+    const float* l = logits + (size_t) t * n_expert;
+
+    constexpr int PER = 8;
+    float lv[PER];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int e = lane + 32 * j;
+        if (e < n_expert) {
+            const float v = __ldg(l + e);
+            lv[j] = v;
+            if (isfinite(v)) mx = fmaxf(mx, v);
+        } else {
+            lv[j] = -INFINITY;
+        }
+    }
+    mx = fmaxf(mx, __shfl_xor_sync(kWarpFullMask, mx, 16));
+    mx = fmaxf(mx, __shfl_xor_sync(kWarpFullMask, mx, 8));
+    mx = fmaxf(mx, __shfl_xor_sync(kWarpFullMask, mx, 4));
+    mx = fmaxf(mx, __shfl_xor_sync(kWarpFullMask, mx, 2));
+    mx = fmaxf(mx, __shfl_xor_sync(kWarpFullMask, mx, 1));
+
+    double ex[PER];
+    double part = 0.0;
+    unsigned live = 0;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int e = lane + 32 * j;
+        if (e < n_expert) {
+            const double x = safe_exp_shifted(lv[j], mx);
+            ex[j] = x;
+            part += x;
+            live |= 1u << j;
+        } else {
+            ex[j] = 0.0;
+        }
+    }
+    double tot = part;
+    tot += router_shfl_xor_f64<16>(tot);
+    tot += router_shfl_xor_f64<8>(tot);
+    tot += router_shfl_xor_f64<4>(tot);
+    tot += router_shfl_xor_f64<2>(tot);
+    tot += router_shfl_xor_f64<1>(tot);
+    const double lo = tot * (1.0 - 0x1p-40), hi = tot * (1.0 + 0x1p-40);
+    const float f_lo = (float) (1.0 / hi), f_hi = (float) (1.0 / lo);
+    float inv;
+    if (tot >= 1.0 && hi < 1e300 && f_lo == f_hi) {
+        inv = f_lo;
+    } else {
+        // Rare borderline/non-finite fallback: exact ascending-order serial sum via Wave32 shuffle.
+        double sum = 0.0;
+        for (int j = 0; j < PER; ++j) {
+            for (int r = 0; r < 32; ++r) {
+                const int e = r + 32 * j;
+                const uint32_t lo32 = __shfl_sync(kWarpFullMask, (uint32_t) (__double_as_longlong(ex[j]) & 0xffffffffull), r);
+                const uint32_t hi32 = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) __double_as_longlong(ex[j]) >> 32), r);
+                const double v = __longlong_as_double((long long) (((uint64_t) hi32 << 32) | lo32));
+                if (e < n_expert) sum += v;
+            }
+        }
+        inv = safe_inv_sum(sum);
+    }
+
+    float pv[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int e = lane + 32 * j;
+        pv[j] = (e < n_expert) ? (float) (ex[j] * inv) : -INFINITY;
+    }
+
+    float my_w = 0.0f;
+    int my_id = 0, nsel = 0;
+    for (int i = 0; i < k; ++i) {
+        float bv = -INFINITY;
+        int bi = n_expert;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const int e = lane + 32 * j;
+            if (((live >> j) & 1u) && (pv[j] > bv || (pv[j] == bv && e < bi))) {
+                bv = pv[j];
+                bi = e;
+            }
+        }
+        warp_argmax_xor(bv, bi);
+        if (bi >= n_expert) break;
+        if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
+        if (lane == i) { my_w = bv; my_id = bi; }
+        nsel = i + 1;
+    }
+    if (nsel == k) {
+        double s = 0.0;
+        for (int i = 0; i < k; ++i) {
+            const float wi = __shfl_sync(kWarpFullMask, my_w, i);
+            if (isfinite(wi)) s += (double) wi;
+        }
+        const double sc = safe_renorm_denom(s);
+        if (lane < k) {
+            ids[(size_t) t * k + lane] = my_id;
+            weights[(size_t) t * k + lane] = isfinite(my_w) ? (float) ((double) my_w / sc) : 0.0f;
+        }
+    } else {
+        if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
+        __threadfence();
+        if (lane == 0) {
+            float* row_w = weights + (size_t) t * k;
+            double s = 0.0;
+            for (int i = 0; i < k; ++i) {
+                const float wi = row_w[i];
+                if (isfinite(wi)) s += (double) wi;
+            }
+            renormalize_row_safe(row_w, k, k, s);
+        }
+    }
+}
+
 // Bit-identical router without serial bottlenecks on Wave32 (gfx1101).
 // Uses a certified FP64 bracket for `inv = (float)(1.0 / sum)` (falling back to the serial sum on borderline or
 // non-finite rows), Wave32 register butterfly argmax on wave 0, and register-order renormalization.
@@ -499,6 +622,11 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
     const int threads = router_threads(n_expert);
     const size_t smem = router_smem_bytes(n_expert);
     if (mode == 1) {
+        if (n_expert <= 256) {
+            router_top10_w32_256_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                logits, n_tokens, n_expert, k, ids, weights);
+            return;
+        }
         router_top10_fast_kernel<false><<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
             logits, n_tokens, n_expert, k, ids, weights);
         return;

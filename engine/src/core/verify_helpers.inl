@@ -219,12 +219,17 @@ inline bool route_window_on() {
     }();
     return on;
 }
-// Opt-in (default OFF): route 256-expert top-8 MoE models through the batched native router
+// Route 256-expert top-8 MoE models through the batched native router
 // (bf16_gemv_fp32_mmvf_multi + native_router_topk) in verify.cpp.
+// Default ON on HIP (gfx1101: -1.2 ms/round, +8.7% to +21.9% decode); opt-out via =0.
 inline bool native_router_256_on() {
     const bool on = [] {
         const char* v = std::getenv("STRATA_NATIVE_ROUTER_256");
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        return v == nullptr || v[0] != '0';
+#else
         return v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
     }();
     return on;
 }

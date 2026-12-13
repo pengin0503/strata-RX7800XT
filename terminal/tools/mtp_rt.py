@@ -119,9 +119,13 @@ def main() -> int:
     q8_0_id = int(gguf.GGMLQuantizationType.Q8_0)
 
     if is_q4exp:
-        # Find blk.<N>. prefix dynamically (e.g. blk.40.)
-        gate_key = next(k for k in tens if k.endswith(".ffn_gate_exps.weight"))
-        blk_prefix = gate_key[: -len("ffn_gate_exps.weight")]
+        # Find the MTP blk.<N>. prefix dynamically (prefer the block holding nextn.eh_proj.weight, e.g. blk.40.)
+        nextn_keys = [k for k in tens if k.endswith(".nextn.eh_proj.weight")]
+        if nextn_keys:
+            blk_prefix = nextn_keys[-1][: -len("nextn.eh_proj.weight")]
+        else:
+            gate_keys = [k for k in tens if k.endswith(".ffn_gate_exps.weight")]
+            blk_prefix = gate_keys[-1][: -len("ffn_gate_exps.weight")]
         gt, ut, dt = tens[blk_prefix + "ffn_gate_exps.weight"], tens[blk_prefix + "ffn_up_exps.weight"], tens[blk_prefix + "ffn_down_exps.weight"]
         h, ff, ne = int(gt.shape[0]), int(gt.shape[1]), int(gt.shape[2])
         gu_type, d_type = int(gt.tensor_type), int(dt.tensor_type)
@@ -235,28 +239,41 @@ def main() -> int:
             if "experts." in name or "_exps." in name or name in ("token_embd.weight", "output.weight"):
                 continue
             if is_q4exp:
-                short = name[len(blk_prefix):] if name.startswith(blk_prefix) else name
+                if not name.startswith(blk_prefix):
+                    continue
+                short = name[len(blk_prefix):]
             else:
                 short = name[len("mtp."):]
                 short = short[len("layers.0."):] if short.startswith("layers.0.") else short
             data = np.asarray(t.data)
             tt = int(t.tensor_type)
+            bf16_id = int(gguf.GGMLQuantizationType.BF16)
             if is_q4exp and short == "nextn.eh_proj.weight":
-                # Split [4096, 2048] Q8_0 along input cols into fc_embedding [2048, 2048] and fc_hidden [2048, 2048]
+                # Split [4096, 2048] along input cols into fc_embedding [2048, 2048] and fc_hidden [2048, 2048] (q8_0)
                 cols, rows = int(t.shape[0]), int(t.shape[1])
                 half_cols = cols // 2
-                row_bytes = (cols // 32) * 34
-                half_bytes = (half_cols // 32) * 34
-                u8 = np.ascontiguousarray(data).view(np.uint8).reshape(rows, row_bytes)
-                emit("fc_embedding.weight", "q8_0", rows, half_cols, np.ascontiguousarray(u8[:, :half_bytes]).tobytes())
-                emit("fc_hidden.weight", "q8_0", rows, half_cols, np.ascontiguousarray(u8[:, half_bytes:]).tobytes())
+                if tt == q8_0_id:
+                    row_bytes = (cols // 32) * 34
+                    half_bytes = (half_cols // 32) * 34
+                    u8 = np.ascontiguousarray(data).view(np.uint8).reshape(rows, row_bytes)
+                    emit("fc_embedding.weight", "q8_0", rows, half_cols, np.ascontiguousarray(u8[:, :half_bytes]).tobytes())
+                    emit("fc_hidden.weight", "q8_0", rows, half_cols, np.ascontiguousarray(u8[:, half_bytes:]).tobytes())
+                else:
+                    f32 = gguf.quants.dequantize(data, t.tensor_type).astype(np.float32).reshape(rows, cols)
+                    emit("fc_embedding.weight", "q8_0", rows, half_cols, q8_0(np.ascontiguousarray(f32[:, :half_cols])))
+                    emit("fc_hidden.weight", "q8_0", rows, half_cols, q8_0(np.ascontiguousarray(f32[:, half_cols:])))
                 continue
             if is_q4exp and short in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
                 # Split [8192, lr+hc] into down [lr, 8192] and inject [hc, 8192] as bf16
                 cols, rows = int(t.shape[0]), int(t.shape[1])
                 hc = int(r.fields["qwen4exp.hyper_connection.count"].contents()) if "qwen4exp.hyper_connection.count" in r.fields else 4
                 lr = rows - hc
-                f32 = dequant_q8_0(data, rows, cols) if tt == q8_0_id else data.astype(np.float32).reshape(rows, cols)
+                if tt == q8_0_id:
+                    f32 = dequant_q8_0(data, rows, cols)
+                elif tt == 0:
+                    f32 = data.astype(np.float32).reshape(rows, cols)
+                else:
+                    f32 = gguf.quants.dequantize(data, t.tensor_type).astype(np.float32).reshape(rows, cols)
                 pref = "attn_hyper_connection" if short.startswith("hc_attn") else "mlp_hyper_connection"
                 emit(f"{pref}.input_mix_weight_down.weight", "bf16", lr, cols, f32_to_bf16_bytes(f32[:lr]))
                 emit(f"{pref}.block_inject_weight.weight", "bf16", hc, cols, f32_to_bf16_bytes(f32[lr:]))
@@ -282,7 +299,7 @@ def main() -> int:
                 else:
                     f32 = dequant_q8_0(data, rows, cols)
                     raw, kind = f32_to_bf16_bytes(f32), "bf16"
-            else:              # BF16
+            elif tt == bf16_id:  # BF16
                 u16 = data.view(np.uint16) if data.dtype != np.uint16 else data
                 u16 = u16.reshape(data.shape[0], -1)
                 rows, cols = u16.shape
@@ -291,6 +308,13 @@ def main() -> int:
                     raw, kind = q8_0(f32), "q8_0"
                 else:
                     raw, kind = u16.tobytes(), "bf16"
+            else:              # Quantized GGML dense tensor (e.g. Q4_K in in-file blk.40)
+                cols, rows = int(t.shape[0]), (int(t.shape[1]) if len(t.shape) > 1 else 1)
+                f32 = gguf.quants.dequantize(data, t.tensor_type).astype(np.float32).reshape(rows, cols)
+                if short in Q8:
+                    raw, kind = q8_0(f32), "q8_0"
+                else:
+                    raw, kind = f32_to_bf16_bytes(f32), "bf16"
             emit(short, kind, rows, cols, raw)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"experts.bin {exp_bytes} B [{exp_desc}], dense.bin {off} B, {len(lines)} tensors -> {out}")

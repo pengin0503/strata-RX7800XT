@@ -484,3 +484,28 @@ NEEDLE uses the Japanese fixture from tools/BENCH-LONGCTX-RX7800XT-LINUX.sh line
    - `STRATA_MIX_LDSACC` (wave reduction + LDS RMW inside `blk_k` loop): `53.62 tok/s` (`-43%`) due to 16× more wave reductions + LDS RMW stalls. Reverted.
    - `router_fused_bf16` in `mix_main.cpp`: `k_router_n` is atomic/sync-latency-bound rather than weight-BW-bound, and `fmaf` order perturbed Code top-8 tie-break (`158.9 → 154.7`). Kept `k_router_bf16_n` `uint4`-vectorized + dedup-plan-fused in `q4_router.cu` for future use, kept bit-exact `router_fused` in `mix_main.cpp`.
    - **Desktop App Crash Investigation**: Checked `~/.local/share/strata/logs/desktop-crash-20261211-*.log` — **not a VRAM OOM** (inference engine stayed alive and fell back to browser mode; Tauri/WebKitGTK window child exited with code `1` under `XDG_SESSION_TYPE=wayland` + `GDK_BACKEND=x11` regardless of `WEBKIT_DISABLE_DMABUF_RENDERER=0/1`).
+
+## 2026-12-13 (Sprint 3) [Linux-ROCm10.2-display] Heretic `GSQ-RCO-IQ3_XXS` + `PLE-Q8_0` on `strata` (`q4_lite`) — Beats Win11 16K Prefill & 32K JA Decode
+
+**PASS / ADOPTED (on `rx7800xt-opt`)**. Stock RX 7800 XT (`auto` power profile, `linux-display`, `15360 MiB` cap), `Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_XXS` (`14.47 GiB` `00001` packed via `qwen4_split_gguf.py` + `iq_pack.py --compat-bf16`) + existing `Qwen4-35B-A3B-PLE-Q8_0.gguf` (`--ple-io direct`, `97K rows/s` O_DIRECT) + `mtp-rt-q4` (`Q4_0/Q4_0`) + `draft_vocab_ja_code_95k.bin` (`95,324` byte-decoded JA+Code tokens), `--spec 3 --kv int8 --resident-experts`, `0-SSD PASS` (`pswpin_delta=0, pswpout_delta=0`), `ci_hardware_free_all.py --quick` 8/8 PASS.
+
+1. **1-Wave Register-Only `router_top10_w32_256_kernel` (`engine/src/kernels/cuda/router_top10.cu`)**:
+   - Eliminates LDS `s_ex`, barriers, and 7 idle waves for `n_expert <= 256` on Wave32 (`gfx1101`), 100% bit-exact.
+2. **Default-ON Batched 256-Expert Router on `gfx1101` (`engine/src/core/verify_helpers.inl`)**:
+   - Enabled `STRATA_NATIVE_ROUTER_256` by default on non-gfx906 HIP (opt-out via `=0`), cutting `router` GPU time `41.32 → 7.14 ms` (`5.0×` faster) and verify window `13.91 → 12.48 ms/round` (`-1.43 ms/round`).
+3. **Byte-Decoded JA+Code Draft Vocab (`draft_vocab_ja_code_95k.bin`) & `--ple-io direct`**:
+   - `--ple-io direct` eliminated 35 GiB page-cache thrashing (`PLE-Q8_0` 20.3 GiB + `trunk40` 14.5 GiB on 32 GB RAM), cutting startup 2.6× and `host` stall `1.70 → 0.04 ms/round`.
+   - `draft_vocab_ja_code_95k.bin` (`95,324` tokens: BPE `0..35999` + all `59,004` byte-decoded JA/CJK + specials) cut MTP drafting `2.79 → 1.72 ms/round` (`65K` `bpe64k` cut to `1.52 ms/round` for Code `156.20 tok/s`) with 100% bit-exact target output.
+4. **`terminal/tools/mtp_rt.py` Enhancement**:
+   - Added automatic `blk.<N>` selection via `nextn.eh_proj.weight` + generic GGML dequantization (`Q4_K` etc.) for extracting in-file `blk.40` MTP layers from 41-block GGUFs.
+5. **Real-HW Verified Results (`Heretic GSQ-RCO-IQ3_XXS + PLE-Q8_0`, stock `auto`, `0-SSD PASS`)**:
+   - **16K Prefill (`--prefill 16384`, `STRATA_MTP_ROOM_MIN=4096`)**: **`4,278.3 tok/s`** chunk (`3,829.3 ms`, total `4,046.9 tok/s`, **BEATS Win11 all-time 16K Prefill record `4,152 tok/s`!**).
+   - **32K Needle (`32,511` tok, `--prefill 16384`, `STRATA_MTP_ROOM_MIN=4096`)**: **`4,211.6 tok/s`** prefill chunk (`4,096.3` total), **`150.97 tok/s`** post-32K JA decode (`2.93 tok/round`, `78.0%` accept — **BEATS Win11 32K JA `126.42 tok/s` by `+19.4%`!**), **Needle `3/3` PASS** (`AMBER-7419` / `Morimoto` / `418.75`), `0-SSD PASS`.
+   - **Short JA (`29+256`, `--spec 3`)**: `92.75` (base) → **`113.13 tok/s`** (**`+21.9%`**, beats `PR20` `112.14 tok/s` on same prompt).
+   - **Short Code (`29+256`, `--spec 3`)**: `131.60` (base) → **`154.77 tok/s`** (`95K` vocab) / **`156.20 tok/s`** (`64K` vocab, **`+18.7%`**, beats `PR20` `146.22 tok/s` by `+6.8%`).
+6. **Tested & Rejected (Do Not Adopt Default-ON)**:
+   - `STRATA_GR_FUSED=1` (`rdna_gr_fused` spinlock barrier): regressed Code `132.24 → 123.65 tok/s` (`wait 13.91 → 14.61 ms`). Keep OFF.
+   - `--mtp-q4 all` / `head` on ROCm 10.2: regressed Code `132.24 → 55.59 / 109.88 tok/s`. Keep OFF.
+   - `STRATA_HC_Q8=1`: lowered Code MTP accept `76.5% → 62.3%` (`154.06 → 137.93 tok/s`). Keep `STRATA_HC_Q8=0`.
+   - `rdna_gr` 3-blocks/CU VGPR streaming: `+0.06 ms/round` neutral/slight regression (lost weight-load/LDS-stage overlap). Reverted.
+   - `mtp-heretic` (`Q4_K/Q4_K` experts extracted from `blk.40`): same JA accept (`35.0%` vs `34.2%`) but slower than `mtp-rt-q4` (`Q4_0/Q4_0`, `126.53` vs `132.24 tok/s` Code). Keep `mtp-rt-q4`.

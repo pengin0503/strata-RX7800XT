@@ -68,9 +68,11 @@ controlled environment settings. Use the same binary containing the relevant por
 | T1-2 | `guard` | fused nonfinite/argmax 0→1 with row argmax and guard enabled |
 | T1-3 | `commit-batch`, `mtp-copy`, `wait`, `hits`, `one-token`, `early-ple` | one switch 0→1 each, except early PLE 1→2 |
 | T1-4 | `shared`, `mixer`, `hc` | SH_STREAM 0→1, SIDE_MIXER 0→2, QFUSE_HC 0→1 |
+| T1-5 | `resident-router` | Swift 256×8 rank 7/8 swaps with margin 0.125; both sides use `--pcie-frac 0`, and B must log the actual dispatch |
 | T2 | `dense-fusion`, `autosam` | projection fusion or AutoSAM 0→1; suffix min 4 on both AutoSAM arms; use repeated code and inspect suffix drafts |
 | T2 | `q4-head`, `q4-packed` | native → generic Q4_0 head; **separately** generic Q4_0 → packed Wave32 with `--mtp-q4 head` on both (requires MTP Q4 build) |
 | T2-4 | `topk-mid`, `topk-mass` | Fixed K=6 or mass 0.92 on Swift middle layers, only on the partial-residency device-hit plan; both arms use `--pcie-frac 0` |
+| T2-5 | `kv-hot`, `kv-cold-q4` | First compare INT8 CLOCK → 8192 recent + 16 sink cells; separately compare INT8 → Q4_64 cold prompt pages with the same hot policy. Use a longer prompt and an explicit streaming window, e.g. `--max-context 131072 --kv-resident 32768` |
 | T3-2 | [`lt-warm`](research/SWIFT_HIPBLASLT_WARM.md) | `--lt-tuning` calibrated on gfx1101, same file on both sides; lazy → pre-resolved Lt descriptors |
 | T4-1 | `q6k`, `q6k-v2`, `kquant-all` | Q6_K switch, V2 with Q6_K enabled, or KQ_ALL **unset**→1 with Q6_K enabled |
 | T4-2/3 | `swiglu`, `dpp` | fused shared SwiGLU or attention DPP 0→1 |
@@ -80,9 +82,11 @@ controlled environment settings. Use the same binary containing the relevant por
 Commit split, commit batch, MTP multi-copy and fused SwiGLU are **already on** in the
 corresponding default code paths. A winning B here is not a new speedup over stock.
 No HIP nibble arm, no speculative rerun of previously rejected L2 prefetch, and
-no CLI sampler-only flag in this greedy verify set. Top-K is a behavior-changing
-experiment: the tool requires its Swift dispatch banner, rejects a different
-greedy token sequence, and is only a conservative short screen, not a corpus gate.
+no CLI sampler-only flag in this greedy verify set. Top-K and resident routing
+are behavior-changing: the tool requires their Swift dispatch banners, rejects
+a different greedy token sequence, and is only a conservative short screen.
+For resident routing also require nonzero swaps in the device statistics;
+touching no experts is not a performance experiment.
 
 ## Evidence and limits
 

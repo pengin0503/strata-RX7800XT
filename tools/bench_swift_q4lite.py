@@ -60,11 +60,15 @@ ARMS = {
     "autosam": ("MTP_AUTOSAM", "0", "1", {"MTP_AUTOSAM_MIN_MATCH": "4"}),
     "topk-mid": ("SWIFT_TOPK_MID", None, "6", {"VERIFY_DEVICE_HITS": "1"}),
     "topk-mass": ("SWIFT_TOPK_MASS", None, "0.92", {"VERIFY_DEVICE_HITS": "1"}),
+    "resident-router": ("SWIFT_RESIDENT_MARGIN", None, "0.125", {"VERIFY_DEVICE_HITS": "1"}),
+    "kv-hot": ("KV_HOT_RECENT", None, "8192", {"KV_HOT_SINK": "16"}),
+    "kv-cold-q4": ("KV_COLD_Q4", None, "1", {"KV_HOT_RECENT": "8192", "KV_HOT_SINK": "16"}),
     "q4-head": (None, None, None, {"MTP_Q4_PACKED": "0"}),
     "q4-packed": ("MTP_Q4_PACKED", "0", "1", {}),
     "profile": (None, None, None, {}),
 }
-PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass"}
+PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router"}
+STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"}
 LIMIT = 0.006
 
 
@@ -184,10 +188,10 @@ def validate_assets(a, prompts, arm=None, candidate=None):
     return files, vocab, len(ids)
 
 
-def read_prompt(path, vocab, max_new):
+def read_prompt(path, vocab, max_new, max_context=32768):
     prompt = [int(s) for s in re.split(r"[\s,]+", path.read_text().strip()) if s]
     require(len(prompt) >= 2 and min(prompt) >= 0 and max(prompt) < vocab, "bad prompt IDs")
-    require(max_new >= 2 and len(prompt) + max_new <= 32768, "invalid generation/context length")
+    require(max_new >= 2 and len(prompt) + max_new <= max_context, "invalid generation/context length")
     return prompt
 
 
@@ -196,19 +200,25 @@ def validate(a):
     require((a.arm == "profile") == bool(a.candidate_profile),
             "--candidate-profile is required only for --arm profile")
     files, vocab, draft = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
-    prompt = read_prompt(a.tokens, vocab, a.max_new)
+    require(4096 <= a.max_context <= 1048576, "context must be between 4096 and 1048576 cells")
+    require(a.kv_resident == 0 or 4096 <= a.kv_resident < a.max_context, "invalid streamed KV window")
+    prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context)
+    require(a.arm not in STREAMED_KV_ARMS or (a.kv_resident >= 8192 and len(prompt) > a.kv_resident + 16),
+            "streamed KV arm needs --kv-resident >=8192 and a longer prompt")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
     require(a.repeats >= 3, "at least three timed pairs required")
     return files, prompt, vocab, draft
 
 
 def engine_command(a, profile, extra):
+    resident = getattr(a, "kv_resident", 0)
+    kv = ["--kv-resident", resident] if resident else []
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
                           "--expert-profile", profile, "--expert-cache", "auto",
                           "--expert-cache-per-layer", "--resident-experts", "--kv", "int8",
                           "--mtp", a.mtp, "--mtp-draft-vocab", a.vocab, "--spec", 3, *extra,
-                          "--prefill", 16384, "--max-context", 32768, "--greedy")))
+                          "--prefill", 16384, "--max-context", getattr(a, "max_context", 32768), *kv, "--greedy")))
 
 
 def command(a, side):
@@ -323,6 +333,12 @@ def run(a):
         if side == "B" and a.arm in {"topk-mid", "topk-mass"}:
             require("experimental Swift top-k layers 6..33" in diagnostic,
                     "Swift Top-K not active (requires partial residency and device-hit plan)")
+        if side == "B" and a.arm == "resident-router":
+            require("experimental Swift resident routing ranks 7..8" in diagnostic,
+                    "Swift resident routing not active (requires partial residency and device-hit plan)")
+        if a.arm in STREAMED_KV_ARMS:
+            require(re.search(r"KV streaming: [\d]+ of [\d]+ cells per QSA layer in VRAM", diagnostic),
+                    "not a streamed Swift KV run")
         require("upload stream could not be created" not in diagnostic, "PLE stream unavailable")
         ids, metrics = parse(log.read_text(), prompt, count)
         if a.arm == "lt-warm":
@@ -379,6 +395,8 @@ def main(argv=None):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--candidate-profile", type=Path)
     parser.add_argument("--max-new", type=int, default=256)
+    parser.add_argument("--max-context", type=int, default=32768)
+    parser.add_argument("--kv-resident", type=int, default=0, help="explicit K/V streaming window, in cells")
     parser.add_argument("--lt-tuning", type=Path, help="gfx1101 calibration shared by both lt-warm runs")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--arm", choices=ARMS, required=True)

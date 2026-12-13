@@ -141,6 +141,7 @@ class SwiftBench(SwiftFiles):
             ("gdn-history", "GDN_FUSE_HISTORY", "1", {"GDN_ROLLING_COMMIT": "1"}),
             ("topk-mid", "SWIFT_TOPK_MID", "6", {"VERIFY_DEVICE_HITS": "1"}),
             ("topk-mass", "SWIFT_TOPK_MASS", "0.92", {"VERIFY_DEVICE_HITS": "1"}),
+            ("resident-router", "SWIFT_RESIDENT_MARGIN", "0.125", {"VERIFY_DEVICE_HITS": "1"}),
         ):
             with self.subTest(arm=arm):
                 self.stdout.seek(0)
@@ -152,9 +153,21 @@ class SwiftBench(SwiftFiles):
                 for key, val in common.items():
                     self.assertEqual(report["env"]["A"]["STRATA_" + key], val)
                     self.assertEqual(report["env"]["B"]["STRATA_" + key], val)
-                if arm.startswith("topk"):
+                if arm.startswith("topk") or arm == "resident-router":
                     for args in report["commands"].values():
                         self.assertEqual(args[args.index("--pcie-frac") + 1], "0")
+
+    def test_long_context_and_kv_hot_arm(self):
+        self.paths["tokens"].write_text("1 " * 32769)
+        args = ("--dry-run", "--arm", "kv-hot", "--max-context", "65536", "--kv-resident", "16384")
+        self.assertEqual(self.run_bench(*args), 0)
+        report = json.loads(self.stdout.getvalue())
+        self.assertNotIn("STRATA_KV_HOT_RECENT", report["env"]["A"])
+        self.assertEqual(report["env"]["B"]["STRATA_KV_HOT_RECENT"], "8192")
+        for command in report["commands"].values():
+            self.assertEqual(command[command.index("--max-context") + 1], "65536")
+            self.assertEqual(command[command.index("--kv-resident") + 1], "16384")
+        self.assertNotEqual(self.run_bench(*args, "--kv-resident", "65536"), 0)
 
     def test_deny_mix_s_and_stale_pack(self):
         for field, name in (("binary", "strata-mix"), ("native", "Swift-mix-s.gguf"), ("ple", "PLE-Q5_1.gguf"),
@@ -235,6 +248,9 @@ class SwiftBench(SwiftFiles):
                 opts.extend(["--lt-tuning", str(table)])
             if arm == "ple-copy":
                 self.paths["tokens"].write_text("2 " * 16386)
+            if arm in bench.STREAMED_KV_ARMS:
+                self.paths["tokens"].write_text("2 " * 16386)
+                opts.extend(["--kv-resident", "8192"])
             self.assertEqual(self.run_bench(*opts), 0, arm)
             plan = json.loads(self.stdout.getvalue())
             a, b = (plan["commands"][side] for side in "AB")

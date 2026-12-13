@@ -23,7 +23,7 @@
 ## Zero-History Cold-Start Protocol (100% Repo-Backed)
 
 1. Read this guide first. If a local checkout is available, run `python3 tools/agy_context_pack.py --compact` (`/session-resume`).
-2. Read `docs/NEXT_ACTION.md` and `docs/RX7800XT_MEASURED_LEDGER.md`.
+2. Read `docs/NEXT_ACTION.md` and `docs/RX7800XT_MEASURED_LEDGER.md`. Follow `docs/ARCHITECTURE_EXPERIMENT_PROTOCOL.md` for experiments and handoff.
 3. On the target Linux machine, run `bash tools/ROCM-ENV-DOCTOR-LINUX.sh`, `bash tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, and `bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh`.
 4. Hunt bottlenecks via `tools/agy_bottleneck_hunter.py` (`/linux-bottleneck-hunt`) and screen ideas via `tools/agy_dead_end_checker.py` — avoid identical retries; reassess when conditions change.
 5. Select experiments from current profiling evidence; the priority pipeline is optional, not mandatory. Validate KLD/Needle/zero unintended SSD spill with `tools/agy_kld_regression_guard.py`, and log via `tools/agy_session_logger.py`.

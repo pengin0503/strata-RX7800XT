@@ -785,12 +785,38 @@ class _PromptWire:
 
     idsuffix1: @serial:base:total:csv, base 0 sends every ID. A delta
     appends to the complete previous prompt (not the generated answer).
+    idprefix2: ^serial:base:total:keep:csv (additional capability) can
+    replace a suffix or truncate the prior prompt without changing v1.
     Only the FIFO owner prepares/commits; the pipe object bounds lifetime.
     """
-    def __init__(self, proc):
+    def __init__(self, proc, branch=False):
         self.proc = proc
+        self.branch = branch
         self.serial = 0
         self.previous = b""
+
+    @staticmethod
+    def _shared_ids(a, b):
+        # Native i32 snapshots in this process. Exact byte comparisons,
+        # rounded DOWN to whole tokens. Bound temporary slices to 64 KiB.
+        minimum = 4096 * 4
+        end = min(len(a), len(b))
+        if end < minimum or a[:minimum] != b[:minimum]:
+            return 0
+        lo = minimum
+        while lo < end:
+            hi = min(lo + 65536, end)
+            if a[lo:hi] == b[lo:hi]:
+                lo = hi
+                continue
+            while hi - lo > 4:
+                mid = lo + ((hi - lo) // 8) * 4
+                if a[lo:mid] == b[lo:mid]:
+                    lo = mid
+                else:
+                    hi = mid
+            break
+        return lo // 4
 
     def prepare(self, ids):
         prior, self.previous = self.previous, b""
@@ -806,6 +832,12 @@ class _PromptWire:
         view = memoryview(snapshot).cast("i")
         base = self.serial if prior and snapshot.startswith(prior) else 0
         self.serial += 1
+        if self.branch and prior and not base:
+            keep = self._shared_ids(prior, snapshot)
+            if keep:
+                csv = _prompt_csv(view[keep:])
+                frame = f"^{self.serial}:{self.serial - 1}:{len(view)}:{keep}:{csv}"
+                return frame, snapshot, f"ERR idprefix2 miss {self.serial}"
         start = len(prior) // view.itemsize if base else 0
         csv = _prompt_csv(view[start:])
         miss = f"ERR idsuffix1 miss {self.serial}" if base else None
@@ -975,7 +1007,7 @@ class StrataEngine:
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
                 if "idsuffix1" in f[2:] and not self.batch and array("i").itemsize == 4:
-                    self._prompt_wire = _PromptWire(proc)
+                    self._prompt_wire = _PromptWire(proc, branch="idprefix2" in f[2:])
                 break
         loading.set()
         if self.max_context <= 0:

@@ -15973,7 +15973,10 @@ int main(int argc, char** argv) {
         strata::program::PromptWire prompt_wire;
         const char* wire_env = std::getenv("STRATA_PROMPT_SUFFIX");
         const bool suffix_enabled = o.batch <= 0 && wire_env && std::strcmp(wire_env, "1") == 0;
-        if (suffix_enabled) std::printf("READY %lld stop hold holdb idsuffix1\n", (long long) o.max_context);
+        const char* branch_env = std::getenv("STRATA_PROMPT_PREFIX");
+        const bool prefix_enabled = suffix_enabled && branch_env && std::strcmp(branch_env, "1") == 0;
+        if (suffix_enabled) std::printf("READY %lld stop hold holdb idsuffix1%s\n", (long long) o.max_context,
+                                        prefix_enabled ? " idprefix2" : "");
         else std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -18583,11 +18586,13 @@ int main(int argc, char** argv) {
                 std::printf("ERR bad request: max_new\n");
                 continue;
             }
-            if (suffix_enabled && !geni && !bgen_rewritten && !req_prefill_only && *endp == '@') {
+            if (suffix_enabled && !geni && !bgen_rewritten && !req_prefill_only &&
+                (*endp == '@' || (prefix_enabled && *endp == '^'))) {
                 using Result = strata::program::PromptWire::Result;
-                const auto result = prompt_wire.parse(endp, ids, pe);
+                const auto result = prompt_wire.parse(endp, ids, pe, prefix_enabled);
                 if (result == Result::miss) {
-                    std::printf("ERR idsuffix1 miss %llu\n", (unsigned long long) prompt_wire.serial());
+                    std::printf("ERR %s miss %llu\n", *endp == '^' ? "idprefix2" : "idsuffix1",
+                                (unsigned long long) prompt_wire.serial());
                     std::fflush(stdout);
                     continue;
                 }

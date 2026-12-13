@@ -56,6 +56,24 @@ int main() {
     CHECK(long_wire.parse("@3:2:262146:9", ids, err) == Result::ok);
     CHECK(long_wire.parse("@4:3:262146:", ids, err) == Result::ok);
     CHECK(ids.size() == 262146 && ids[0] == 1 && ids[262143] == 2 && ids[262144] == 7 && ids.back() == 9);
+    PromptWire branches;
+    CHECK(branches.parse("@1:0:4:1,2,3,4", ids, err) == Result::ok);
+    CHECK(branches.parse("^2:1:4:2:5,6", ids, err, true) == Result::ok);
+    CHECK(ids == std::vector<int64_t>({1, 2, 5, 6}));
+    CHECK(branches.parse("^3:2:2:2:", ids, err, true) == Result::ok);
+    CHECK(branches.parse("@4:3:4:8,9", ids, err) == Result::ok);
+    CHECK(ids == std::vector<int64_t>({1, 2, 8, 9}));
+    CHECK(branches.parse("^5:1:2:2:", ids, err, true) == Result::miss && ids.empty());
+    CHECK(branches.parse("^6:5:2:2:", ids, err, true) == Result::miss && ids.empty());
+    CHECK(branches.parse("@7:0:2:3,4", ids, err) == Result::ok);
+    CHECK(branches.parse("^8:7:2:1:3", ids, err) == Result::bad && ids.empty()); // no capability
+    for (auto frame : {"^2:0:2:1:4", "^2:1:1:0:4", "^2:1:2:3:", "^2:1:5:4:7", "^2:1:3:2:",
+                       "^2:1:1:1:4", "^2:1:2:1:4,5", "^2:1:2:1:00000000001", "^2:1:2:1:-2",
+                       "^2:1:524289:1:4", "^2:1:2:18446744073709551616:4", "^1:1:2:1:4"}) {
+        PromptWire bad;
+        CHECK(bad.parse("@1:0:3:1,2,3", ids, err) == Result::ok);
+        CHECK(bad.parse(frame, ids, err, true) == Result::bad && ids.empty());
+    }
     PromptWire fresh;
     CHECK(fresh.parse("@2:1:2:1", ids, err) == Result::miss && ids.empty());
     for (auto s : {"", "1", "@0:0:1:1", "@1:x:1:1", "@1:0:524289:3", "@1:0:0:", "@1:0:1:-1", "@1:0:1:4,5",

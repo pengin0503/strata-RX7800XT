@@ -22,12 +22,13 @@ inline bool read_prompt_key(char*& p, std::string& tok, size_t& eq) {
     return true;
 }
 
-inline bool parse_i64_range(const char* s, size_t slen, std::vector<int64_t>& out, std::string& err) {
+inline bool parse_i64_range(const char* s, size_t slen, std::vector<int64_t>& out, std::string& err,
+                            size_t limit = SIZE_MAX) {
     out.clear();
     if (s == nullptr) { err = "token list was empty"; return false; }
     // Scan in place with identical comma/whitespace delimiters and [0, INT32_MAX] validation
     // as istringstream, without duplicating a multi-megabyte prompt line on the heap.
-    if (slen >= 64) out.reserve(slen / 5);
+    if (slen >= 64) out.reserve(std::min(slen / 5, limit));
     const char* p = s;
     const char* const end = s + slen;
     auto is_delim = [](unsigned char c) {
@@ -38,7 +39,7 @@ inline bool parse_i64_range(const char* s, size_t slen, std::vector<int64_t>& ou
         if (p >= end) break;
         int32_t id = 0;
         const auto parsed = std::from_chars(p, end, id);
-        if (parsed.ec != std::errc{} || id < 0 || (parsed.ptr != end && !is_delim((unsigned char) *parsed.ptr))) {
+        if (out.size() >= limit || parsed.ec != std::errc{} || id < 0 || (parsed.ptr != end && !is_delim((unsigned char) *parsed.ptr))) {
             err = "invalid token id: expected an integer in [0, 2147483647]";
             out.clear();
             return false;
@@ -64,15 +65,18 @@ public:
     uint64_t serial() const { return serial_; }
     void clear() { previous_.clear(); }  // never reuse a serial on this pipe
 
-    Result parse(const char* p, std::vector<int64_t>& ids, std::string& err) {
+    // A separate leading marker keeps idprefix2 unambiguous: its base
+    // must be the exact previous serial and only its first keep IDs survive.
+    Result parse(const char* p, std::vector<int64_t>& ids, std::string& err, bool allow_branch = false) {
         ids.clear();
+        const bool branch = allow_branch && p && *p == '^';
         auto bad = [&] {
             clear();
             ids.clear();
-            err = "invalid idsuffix1 payload";
+            err = branch ? "invalid idprefix2 payload" : "invalid idsuffix1 payload";
             return Result::bad;
         };
-        if (!p || *p != '@') return bad();
+        if (!p || (!branch && *p != '@')) return bad();
         ++p;
         const char* end = p + std::strlen(p);
         auto field = [&](uint64_t& value) {
@@ -84,23 +88,31 @@ public:
         uint64_t next, base, total;
         if (!field(next) || !field(base) || !field(total) || next <= serial_ || base >= next ||
             total == 0 || total > 524288) return bad();
+        uint64_t keep = base ? previous_.size() : 0;
+        if (branch && (!base || !field(keep) || !keep || keep > total)) return bad();
         const bool miss = base && (base != serial_ || previous_.empty());
         serial_ = next;
         if (miss) {
             clear();
             return Result::miss;  // explicit, pre-generation legacy retry only
         }
-        if (*p && !parse_i64_range(p, static_cast<size_t>(end - p), ids, err)) return bad();
+        if (keep > previous_.size() || keep > total) return bad();
+        const size_t count = static_cast<size_t>(total - keep);
+        const size_t bytes = static_cast<size_t>(end - p);
+        // Canonical v2 CSV has 1..10 digits per ID and one comma per gap.
+        // Reject impossible sizes before parsing/allocating a large suffix.
+        if (branch && (count ? bytes < 2 * count - 1 || bytes > 11 * count - 1 : bytes != 0)) return bad();
+        if (*p && !parse_i64_range(p, bytes, ids, err, count)) return bad();
+        if (ids.size() != count) return bad();
         if (base) {
-            if (previous_.size() > total || ids.size() != total - previous_.size()) return bad();
-            ids.insert(ids.begin(), previous_.begin(), previous_.end());
+            ids.insert(ids.begin(), previous_.begin(), previous_.begin() + keep);
+            previous_.resize(keep);
             // The validated prefix is already in previous_. Only narrow
             // the new IDs; cap geometric vector growth at the protocol limit.
             if (previous_.capacity() < total)
                 previous_.reserve(std::max<size_t>(total, std::min<size_t>(524288, previous_.capacity() * 2)));
             previous_.insert(previous_.end(), ids.begin() + previous_.size(), ids.end());
         } else {
-            if (ids.size() != total) return bad();
             previous_.assign(ids.begin(), ids.end());
         }
         return Result::ok;

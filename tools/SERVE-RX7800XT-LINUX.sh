@@ -22,7 +22,7 @@
 #
 # Opt-in RDNA3 / Wave X + Wave AA Speed Toggle:
 #   - --tuned / --fast        : Enable verified RDNA3/Wave X + Wave AA (Delta-KLD=0.0)
-#                               opt-in flags (Wave X + STRATA_MOE_SHEXP_EARLY,
+#                               opt-in flags (Wave X + Wave AA:
 #                               STRATA_SCORES_DX_NQ16, STRATA_QSA_PATTN_W32,
 #                               STRATA_QSA_DECODE_PERMLANE, STRATA_RDNA3_WMMA_SWIZZLE,
 #                               STRATA_Q4_BF16_ROUTER, STRATA_Q4_ELASTIC_MTP,
@@ -95,7 +95,7 @@ Speed / A/B Testing Toggles:
                         (Wave X: STRATA_ROUTE_WIN, STRATA_QSA_ROWS, STRATA_MTP_HIP_PRIO,
                         STRATA_ATTN_PRE75, STRATA_VERIFY_QDEDUP, STRATA_Q4_HC_WAVE32_FUSE,
                         STRATA_Q4_MIXERS_WAVE32, STRATA_Q4_MTP_WAVE32;
-                        Wave AA: STRATA_MOE_SHEXP_EARLY, STRATA_SCORES_DX_NQ16,
+                        Wave AA: STRATA_SCORES_DX_NQ16,
                         STRATA_QSA_PATTN_W32, STRATA_QSA_DECODE_PERMLANE,
                         STRATA_RDNA3_WMMA_SWIZZLE, STRATA_Q4_BF16_ROUTER,
                         STRATA_Q4_ELASTIC_MTP, STRATA_SYSFS_VRAM_ACCOUNTING,
@@ -281,7 +281,7 @@ ALL_OPT_IN_VARS=(
   STRATA_ROUTE_WIN STRATA_QSA_ROWS STRATA_MTP_HIP_PRIO STRATA_ATTN_PRE75
   STRATA_VERIFY_QDEDUP STRATA_Q4_HC_WAVE32_FUSE STRATA_Q4_MIXERS_WAVE32
   STRATA_Q4_MTP_WAVE32
-  STRATA_MOE_SHEXP_EARLY STRATA_SCORES_DX_NQ16 STRATA_QSA_PATTN_W32
+  STRATA_SCORES_DX_NQ16 STRATA_QSA_PATTN_W32
   STRATA_QSA_DECODE_PERMLANE STRATA_RDNA3_WMMA_SWIZZLE STRATA_GDN_VGPR_VERIFY
   STRATA_Q4_BF16_ROUTER STRATA_Q4_ELASTIC_MTP STRATA_SYSFS_VRAM_ACCOUNTING
   STRATA_EXPERT_CACHE_PER_LAYER
@@ -319,15 +319,16 @@ detect_gfx1101_hip_device() {
   if command -v rocminfo >/dev/null 2>&1; then
     local idx
     idx="$(rocminfo 2>/dev/null | awk '
-      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { in_agent=1; is_gpu=0; arch="" }
-      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
-      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ {
-        arch=$2
-        if (is_gpu) {
-          if (arch == "gfx1101") { print gpu_idx; exit 0 }
+      function flush_agent() {
+        if (in_agent && is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; found=1; exit 0 }
           gpu_idx++
         }
       }
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { flush_agent(); in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ { arch=$2 }
+      END { if (!found) flush_agent() }
     ' || true)"
     if [[ "${idx}" =~ ^[0-9]+$ ]]; then
       printf '%s' "${idx}"
@@ -413,7 +414,6 @@ apply_wave_x_flags() {
   add_env "STRATA_Q4_MTP_WAVE32" "1"
 
   # Wave AA Opt-In Speed/Runtime Flags (verified Delta-KLD=0.0; diagnostic VGPR_VERIFY stays 0)
-  add_env "STRATA_MOE_SHEXP_EARLY" "1"
   add_env "STRATA_SCORES_DX_NQ16" "1"
   add_env "STRATA_QSA_PATTN_W32" "1"
   add_env "STRATA_QSA_DECODE_PERMLANE" "1"
@@ -566,7 +566,6 @@ case "${PROFILE}" in
     add_env "STRATA_Q4_HC_WAVE32_FUSE" "0"
     add_env "STRATA_Q4_MIXERS_WAVE32" "0"
     add_env "STRATA_Q4_MTP_WAVE32" "0"
-    add_env "STRATA_MOE_SHEXP_EARLY" "0"
     add_env "STRATA_SCORES_DX_NQ16" "0"
     add_env "STRATA_QSA_PATTN_W32" "0"
     add_env "STRATA_QSA_DECODE_PERMLANE" "0"

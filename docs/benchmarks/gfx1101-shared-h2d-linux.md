@@ -104,3 +104,67 @@ dry-run の数値はサンプル。実機ログの `output  :` の生成 ID 列�
   RSS を A/B 比較する。完全一致しない場合は比較と複製の分だけ遅くなり得るので、
   初回・連続ヒット・不一致を別集計し、実際のヒット率でも判定する。
   バイト数だけ測り、プロンプト内容は記録しない。速度と品質の採否基準は上記と同じ。
+
+## 別試験: 同一スロットの連続行をまとめる（HIP、既定 OFF、実機未測定）
+
+対象は Linux / Ryzen 7 9700X / RAM 32 GB / RX 7800 XT 16 GB。上記の単発 greedy
+ハーネスでは発火しない。まず ROCm 10.2 の gfx1101 Release ビルドで、同じ logits
+から 1 行ずつ選ぶ場合とまとめて選ぶ場合のトークン ID を照合する。
+`BUILD` は既にこの構成で初期化した CMake ディレクトリ。OS 設定は変更しない。
+
+```bash
+set -euo pipefail
+awk '$1=="SwapTotal:" && $2=="0" && $3=="kB" {ok=1} END {exit !ok}' /proc/meminfo
+export STRATA_ZERO_SSD_PASS=1 STRATA_ALLOW_SSD_KV_SPILL=0
+export STRATA_OLD_SAMPLER=0 STRATA_SAMPLER_ONE_BLOCK=0
+unset STRATA_SPEC_GUMBEL STRATA_VERIFY_ROCTX STRATA_SLOT_SAMPLE_RUNS
+cmake -S engine -B "${BUILD:?}" -DSTRATA_BUILD_TESTS=ON
+cmake --build "$BUILD" --target strata sampler_parity --parallel 4
+"$BUILD/sampler_parity" --slot-runs
+```
+
+合格は終了 0 かつ `0 mismatches`（16 行ビルドなら語彙 2 種 × 乱数方式 2 種 × 履歴 2 種 × 16 = 128 ID）。
+終了 2 は未測定。OS swap 禁止と意図したストレージ配置は別。上の環境変数は暗黙の会話キャッシュ退避を止める。
+明示 SAVE や選んだ配置は可。例えば PLE は既存の `--ple-io ram` / `mmap` / `direct` を両側で固定し、SSD を強制しない。
+
+1. 同じバイナリで、実績のある native 起動引数を Bash 配列 `args` に入れる。
+   単一 GPU、`--serve --batch 2 --batch-mtp --spec 2 --mtp "$MTP"` を含め、LM head LoRA なし。
+   先に各スロットの文脈が収まることを確認。A は `STRATA_SLOT_SAMPLE_RUNS=0 "$BUILD/strata" "${args[@]}"`、
+   B は 1 に替え、A→B→B→A と再起動。戻すには未設定にする。
+2. READY 後に標準入力へ `BGEN 0 128 temperature=0.7 top_k=20 seed=53 <カンマ区切りの同じ入力ID列>` を 1 行送る。
+   初回 `T` と `BADM 0 1`、継続 `BT 0`、`BDONE 0` を記録し、完了まで stdin を閉じない。終了は `QUIT`。
+   MTP 無効の警告、短すぎる出力、未発火は比較対象外。生成 ID 全列・採用数を先に照合する。
+   プロファイラなしで上記の速度・品質条件、各試行前後の `SwapTotal=0`、`/proc/vmstat` の
+   `pswpin` / `pswpout` 差分ゼロ、実プロセスの `/proc/<PID>/status` の `VmSwap=0 kB` を確認。
+   `VmHWM` は共有・ファイルマップ分を含み、最終ピークを取り逃し得る。汎用ハーネスでは
+   同じ status 読込から `peak_process_rss_kib` として別記（欠落時 null、VRAM とは別）。
+3. **発火確認だけ別実行**。A/B ごとに新しい出力先を使い、同じ BGEN を送る。
+
+```bash
+trace=$(mktemp -d)
+STRATA_VERIFY_ROCTX=1 STRATA_SLOT_SAMPLE_RUNS=1 \
+  rocprofv3 --marker-trace --hip-trace --kernel-trace --output-format rocpd \
+  -d "$trace" -- "$BUILD/strata" "${args[@]}"
+find "$trace" -name '*results.db'
+```
+
+対象 PID の ROCpd DB で次を実行する（同一 GPU、同期窓のみ）。B で `grid_y > 1` が観測され、
+A では 1 の場合にまとめ処理を確認できる。空結果は未測定。
+
+```sql
+SELECT k.pid, k.grid_y, count(*) AS launches
+FROM kernels k JOIN regions s ON s.pid=k.pid AND s.nid=k.nid AND s.guid=k.guid
+  AND k.start>=s.start AND k.end<=s.end
+JOIN regions w ON w.pid=s.pid AND w.tid=s.tid AND w.nid=s.nid AND w.guid=s.guid
+  AND s.start>=w.start AND s.end<=w.end
+WHERE s.category='MARKER_CORE_RANGE_API' AND w.category=s.category
+  AND w.name='strata.batch.window' AND s.name='strata.batch.sample'
+  AND instr(k.name,'sampler_split_part_kernel')>0
+GROUP BY k.pid,k.grid_y;
+```
+
+外側は同期バッチのグラフ投入直前から結果回収まで、内側は履歴準備・サンプリング・同期を含むホスト区間。
+`hipStreamSynchronize` の待ち時間は GPU 実行と重なり得る。検証末尾からサンプラー先頭までを求めるには
+同じ窓の HIP API と `graph_launches` / `kernels` をプロセス・デバイス・キュー・`corr_id` 等で一意に対応付け、
+グラフの dispatch 数も照合して GPU 時刻で引く。途中の転送・別のカーネル・他キューの活動を除外できなければ
+GPU 空転とみなさない。対応が曖昧なら **UNMEASURED**。トレースの時間を速度向上の根拠にしない。

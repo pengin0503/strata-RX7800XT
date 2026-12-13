@@ -739,10 +739,12 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 bool PleTable::issue(const uint32_t* rows16) {
     if (rows16 == nullptr) return false;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    // Mmap decodes from impl_->rows at collect time; Direct also needs
+    // those exact keys for validation. Never overwrite an outstanding token.
+    if (impl_->pending) return false;
     wait_prefetches();
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
-        if (impl_->pending) return false;              // one token in flight per table
         impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
         impl_->pending = true;
         return true;
@@ -784,43 +786,66 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
-        // Fast path: match each requested token to any in-flight/completed prefetch slot, then collect directly
-        // without issuing a second PleReader ticket or copying through RowCache.
-        if (n_tokens <= Impl::kMaxPrefetch) {
+        // Speculation can change the chosen window after read-ahead.
+        // Keep exact hits even when some other tokens were not prefetched.
+        const size_t prefetched = impl_->n_prefetch;
+        if (prefetched && n_tokens <= Impl::kMaxPrefetch) {
             size_t matched[Impl::kMaxPrefetch];
-            bool exact_match = true;
+            bool used[Impl::kMaxPrefetch] = {};
+            size_t misses = 0;
             for (size_t t = 0; t < n_tokens; ++t) {
                 size_t i = 0;
-                while (i < impl_->n_prefetch &&
+                while (i < prefetched &&
                        std::memcmp(impl_->prefetch_keys[i], rows + t * PLE_N_HEADS,
                                    sizeof(uint32_t) * PLE_N_HEADS) != 0) ++i;
-                if (i == impl_->n_prefetch) { exact_match = false; break; }
                 matched[t] = i;   // duplicate requests may share one immutable prefetch slot
+                if (i < prefetched) used[i] = true;
+                else ++misses;
             }
-            if (exact_match) {
+            if (misses < n_tokens) {
                 bool collect_ok = true;
-                for (size_t i = 0; i < impl_->n_prefetch; ++i) {
+                for (size_t i = 0; i < prefetched; ++i) {
                     std::string ignored;
-                    if (!impl_->reader.collect(impl_->prefetch_tickets[i], collect_ok ? err : ignored))
-                        collect_ok = false;   // retain the first error, but drain every output buffer
+                    // An all-hit batch retains the original error policy. A
+                    // partial batch can retry through the ordinary gather.
+                    if (!impl_->reader.collect(impl_->prefetch_tickets[i], !misses && collect_ok ? err : ignored) &&
+                        (!misses || used[i]))
+                        collect_ok = false;
                 }
                 impl_->n_prefetch = 0;
-                if (!collect_ok) return false;
-                const bool do_check = Impl::check_on();
-                for (size_t t = 0; t < n_tokens; ++t) {
-                    const uint8_t* slot_raw = impl_->prefetch_raw[matched[t]];
-                    for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        if (h + 2 < PLE_N_HEADS) prefetch_row_l1(slot_raw + (size_t) (h + 2) * impl_->rb);
-                        impl_->decode(slot_raw + (size_t) h * impl_->rb,
-                                      out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
-                        if (do_check)
-                            impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
-                                             slot_raw + (size_t) h * impl_->rb,
-                                             out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                if (!collect_ok && !misses) return false;
+                if (collect_ok) {
+                    std::vector<uint8_t> missing_raw;
+                    if (misses) {
+                        uint32_t missing_rows[Impl::kMaxPrefetch * PLE_N_HEADS];
+                        size_t packed = 0;
+                        for (size_t t = 0; t < n_tokens; ++t) if (matched[t] == prefetched) {
+                            std::memcpy(missing_rows + packed, rows + t * PLE_N_HEADS,
+                                        sizeof(uint32_t) * PLE_N_HEADS);
+                            packed += PLE_N_HEADS;
+                        }
+                        missing_raw.resize(packed * impl_->rb);
+                        const auto ticket = impl_->reader.issue(missing_rows, packed, missing_raw.data());
+                        if (!impl_->reader.collect(ticket, err)) return false;
                     }
+                    const bool do_check = Impl::check_on();
+                    size_t new_slot = 0;
+                    for (size_t t = 0; t < n_tokens; ++t) {
+                        const uint8_t* slot_raw = matched[t] < prefetched ? impl_->prefetch_raw[matched[t]]
+                            : missing_raw.data() + new_slot++ * PLE_N_HEADS * impl_->rb;
+                        for (int h = 0; h < PLE_N_HEADS; ++h) {
+                            if (h + 2 < PLE_N_HEADS) prefetch_row_l1(slot_raw + (size_t) (h + 2) * impl_->rb);
+                            impl_->decode(slot_raw + (size_t) h * impl_->rb,
+                                          out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                            if (do_check)
+                                impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
+                                                 slot_raw + (size_t) h * impl_->rb,
+                                                 out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                        }
+                    }
+                    impl_->bytes_read += (uint64_t) n * impl_->rb;
+                    return true;
                 }
-                impl_->bytes_read += (uint64_t) n * impl_->rb;
-                return true;
             }
         }
         wait_prefetches();

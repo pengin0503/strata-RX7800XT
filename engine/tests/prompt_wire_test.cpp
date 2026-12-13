@@ -56,6 +56,22 @@ int main() {
     CHECK(long_wire.parse("@3:2:262146:9", ids, err) == Result::ok);
     CHECK(long_wire.parse("@4:3:262146:", ids, err) == Result::ok);
     CHECK(ids.size() == 262146 && ids[0] == 1 && ids[262143] == 2 && ids[262144] == 7 && ids.back() == 9);
+    // Replacing most of a long prompt must not grow an already-parsed
+    // suffix geometrically when inserting the retained prefix.
+    constexpr size_t wire_count = 32768;
+    std::string known_frame = "@1:0:32768:248319";
+    for (size_t i = 1; i < wire_count; ++i) known_frame += ",123456";
+    PromptWire known_wire;
+    CHECK(known_wire.parse(known_frame.c_str(), ids, err) == Result::ok);
+    std::string changed = "^2:1:32768:4096:65432";
+    for (size_t i = 4097; i < wire_count; ++i) changed += ",65432";
+    std::vector<int64_t> exact;
+    exact.reserve(wire_count);
+    std::vector<int64_t> known_ids;
+    CHECK(known_wire.parse(changed.c_str(), known_ids, err, true) == Result::ok);
+    CHECK(known_ids.size() == wire_count && known_ids.front() == 248319 && known_ids[4095] == 123456);
+    CHECK(known_ids[4096] == 65432 && known_ids.back() == 65432);
+    CHECK(known_ids.capacity() <= exact.capacity());
     PromptWire branches;
     CHECK(branches.parse("@1:0:4:1,2,3,4", ids, err) == Result::ok);
     CHECK(branches.parse("^2:1:4:2:5,6", ids, err, true) == Result::ok);

@@ -291,7 +291,10 @@ void prefetched_keys_are_reused(const std::string& dir) {
         {"subset", {0, 1, 2, 3, 4, 5}, {4, 1}, 0},
         {"duplicates", {0}, {0, 0, 0}, 0},
         {"duplicate prefetch", {0, 0, 1}, {0, 1}, 0},
-        {"missing key", {0, 1}, {0, 2}, 32},
+        {"missing tail", {0, 1}, {0, 2}, 16},
+        {"missing head", {0, 1}, {2, 0}, 16},
+        {"mixed duplicate hits", {1, 2}, {1, 3, 1, 4, 2}, 32},
+        {"no overlap", {0, 1}, {2, 3}, 32},
         {"extra prefetch", {0, 1, 2}, {1}, 0},
         {"none", {0}, {}, 0},
         {"over the window", {0, 1}, seventeen, 17u * k::PLE_N_HEADS},
@@ -320,6 +323,23 @@ void prefetched_keys_are_reused(const std::string& dir) {
             refs[c].resize(cases[c].want.size() * tok);
             CHECK(mapped.gather_batch(r.data(), cases[c].want.size(), refs[c].data(), err), "mapped gather: %s", err.c_str());
         }
+    }
+    // A second issue must not replace the outstanding token, in either I/O mode.
+    for (auto mode : {k::PleIo::Direct, k::PleIo::Mmap}) {
+        k::PleTable t;
+        k::PleIoOptions io;
+        io.mode = mode;
+        io.cache_rows = 0;
+        const auto rows = keys({0, 1});
+        std::string err;
+        std::vector<float> out(tok);
+        if (!t.open(path, err, io)) { CHECK(false, "open: %s", err.c_str()); return; }
+        CHECK(t.issue(rows.data()), "first issue rejected");
+        CHECK(!t.issue(rows.data() + k::PLE_N_HEADS), "second issue overwrote the first");
+        CHECK(t.collect(out.data(), err), "first collect: %s", err.c_str());
+        CHECK(std::memcmp(out.data(), refs.front().data(), tok * sizeof(float)) == 0, "first result changed");
+        CHECK(t.issue(rows.data() + k::PLE_N_HEADS) && t.collect(out.data(), err), "retry: %s", err.c_str());
+        CHECK(std::memcmp(out.data(), refs.front().data() + tok, tok * sizeof(float)) == 0, "retry result changed");
     }
     for (uint64_t cache : {uint64_t(0), uint64_t(256)}) for (bool worker : {false, true}) {
         for (size_t c = 0; c < cases.size(); ++c) {

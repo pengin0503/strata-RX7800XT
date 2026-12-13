@@ -739,10 +739,12 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 bool PleTable::issue(const uint32_t* rows16) {
     if (rows16 == nullptr) return false;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    // Mmap decodes from impl_->rows at collect time; Direct also needs
+    // those exact keys for validation. Never overwrite an outstanding token.
+    if (impl_->pending) return false;
     wait_prefetches();
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
-        if (impl_->pending) return false;              // one token in flight per table
         impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
         impl_->pending = true;
         return true;

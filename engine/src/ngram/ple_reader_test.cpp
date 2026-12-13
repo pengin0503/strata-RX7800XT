@@ -321,6 +321,23 @@ void prefetched_keys_are_reused(const std::string& dir) {
             CHECK(mapped.gather_batch(r.data(), cases[c].want.size(), refs[c].data(), err), "mapped gather: %s", err.c_str());
         }
     }
+    // A second issue must not replace the outstanding token, in either I/O mode.
+    for (auto mode : {k::PleIo::Direct, k::PleIo::Mmap}) {
+        k::PleTable t;
+        k::PleIoOptions io;
+        io.mode = mode;
+        io.cache_rows = 0;
+        const auto rows = keys({0, 1});
+        std::string err;
+        std::vector<float> out(tok);
+        if (!t.open(path, err, io)) { CHECK(false, "open: %s", err.c_str()); return; }
+        CHECK(t.issue(rows.data()), "first issue rejected");
+        CHECK(!t.issue(rows.data() + k::PLE_N_HEADS), "second issue overwrote the first");
+        CHECK(t.collect(out.data(), err), "first collect: %s", err.c_str());
+        CHECK(std::memcmp(out.data(), refs.front().data(), tok * sizeof(float)) == 0, "first result changed");
+        CHECK(t.issue(rows.data() + k::PLE_N_HEADS) && t.collect(out.data(), err), "retry: %s", err.c_str());
+        CHECK(std::memcmp(out.data(), refs.front().data() + tok, tok * sizeof(float)) == 0, "retry result changed");
+    }
     for (uint64_t cache : {uint64_t(0), uint64_t(256)}) for (bool worker : {false, true}) {
         for (size_t c = 0; c < cases.size(); ++c) {
             k::PleTable t;

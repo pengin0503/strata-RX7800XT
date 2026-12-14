@@ -1,4 +1,51 @@
 // Split from verify.cpp: Verifier lifecycle, diagnostics, taps, and init().
+namespace {
+inline long verify_init_parse_long(const char* s, long fallback = 0) noexcept {
+    if (s == nullptr || s[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return (end != s) ? v : fallback;
+}
+
+inline void verify_init_parse_tap_layers(const char* tl, int max_layer_excl, std::vector<int>& dst) {
+    const char* p = (tl != nullptr && tl[0] != '\0') ? tl : "5,15,25,35,45";
+    while (*p != '\0') {
+        char* end = nullptr;
+        const long l = std::strtol(p, &end, 10);
+        if (end != p && l >= 0 && l < max_layer_excl) dst.push_back(static_cast<int>(l));
+        const char* comma = std::strchr(end != p ? end : p, ',');
+        if (comma == nullptr) break;
+        p = comma + 1;
+    }
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+inline bool verify_init_piped_concurrent_prio() noexcept {
+    static std::atomic<int8_t> cached{-1};
+    int8_t v = cached.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    const char* pc = std::getenv("STRATA_PIPED_CONCURRENT");
+    const char* pp = std::getenv("STRATA_PIPED_CONCURRENT_PRIO");
+    const bool on = (pc != nullptr && verify_init_parse_long(pc, 0) != 0) &&
+                    (pp == nullptr || verify_init_parse_long(pp, 1) != 0);
+    cached.store(on ? 1 : 0, std::memory_order_release);
+    return on;
+}
+#endif
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+inline bool verify_init_copy_hip_prio() noexcept {
+    static std::atomic<int8_t> cached{-1};
+    int8_t v = cached.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    const char* cp = std::getenv("STRATA_COPY_HIP_PRIO");
+    const bool on = (cp != nullptr && verify_init_parse_long(cp, 0) != 0);
+    cached.store(on ? 1 : 0, std::memory_order_release);
+    return on;
+}
+#endif
+}  // namespace
+
 bool Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
     trace_ev("RELEASE", -1, -1, timeout_ms);
@@ -69,8 +116,10 @@ void Verifier::trace_dump(std::FILE* f) const {
     std::fprintf(f, "strata verify trace: GPU breadcrumbs (us after the window's first), the GPU got as far as layer "
                     "%lld:\n", (long long) last_l);
     for (int64_t l = std::max<int64_t>(0, last_l - 2); l <= std::min<int64_t>(g_->n_layers, last_l + 1); ++l)
+        std::string line;
+        line.reserve(256);
         for (int grp = 0; grp < 2; ++grp) {
-            std::string line;
+            line.clear();
             char b[64];
             for (int i = 0; i < kProfPer; ++i) {
                 const unsigned long long t = trace_h_[(size_t) ((l * kProfPer + i) * 2 + grp)];
@@ -437,15 +486,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const char* tap_split_path = nullptr;
     if (!tap_whole) {
         if (tap_path != nullptr && tap_req_.empty()) {
-            const char* tl = std::getenv("STRATA_TAP_LAYERS");
-            std::string list = tl != nullptr && tl[0] != '\0' ? tl : "5,15,25,35,45";
-            for (size_t i = 0; i < list.size();) {
-                const size_t j = list.find(',', i);
-                const int l = std::atoi(list.substr(i, j == std::string::npos ? std::string::npos : j - i).c_str());
-                if (l >= 0 && l < g.n_layers - 1) tap_req_.push_back(l);
-                if (j == std::string::npos) break;
-                i = j + 1;
-            }
+            verify_init_parse_tap_layers(std::getenv("STRATA_TAP_LAYERS"), (int) g.n_layers - 1, tap_req_);
             std::sort(tap_req_.begin(), tap_req_.end());
             tap_req_.erase(std::unique(tap_req_.begin(), tap_req_.end()), tap_req_.end());
             if (lb_ == 0 && !tap_req_.empty()) tap_split_path = tap_path;
@@ -462,15 +503,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             const auto style = tap_block_input_ ? tap_plan::Style::BlockInput : tap_plan::Style::Output;
             tap_layers_ = tap_plan::stage_layers(tap_req_, style, lb_, le_, g.n_layers);
         } else {
-            const char* tl = std::getenv("STRATA_TAP_LAYERS");
-            std::string list = tl != nullptr && tl[0] != '\0' ? tl : "5,15,25,35,45";
-            for (size_t i = 0; i < list.size();) {
-                const size_t j = list.find(',', i);
-                const int l = std::atoi(list.substr(i, j == std::string::npos ? std::string::npos : j - i).c_str());
-                if (l >= 0 && l < g.n_layers - 1) tap_layers_.push_back(l);
-                if (j == std::string::npos) break;
-                i = j + 1;
-            }
+            verify_init_parse_tap_layers(std::getenv("STRATA_TAP_LAYERS"), (int) g.n_layers - 1, tap_layers_);
         }
         tap_slot_.assign((size_t) g.n_layers, -1);
         for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
@@ -542,12 +575,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sink_.ctx = this;
     }
 
-    // APR: the rotated copy of the expert input (nat_xr_, T x N floats) only where a layer's gate/up is
-    // Hadamard-folded; its one reader is that layer's f.had_gu branch in the expert-input step below
+    // APR: the rotated copy of the expert input (nat_xr_, T x N floats) and device Hadamard sign vectors
+    // are only allocated/uploaded when a layer in [lb_, le_) actually uses Hadamard folding.
+    const auto& exp_lay = strata::kernels::cpu::expert_layout();
+    const bool native_exp = exp_lay.native;
     bool had_gu_any = false;
-    {
-        const auto& lay = strata::kernels::cpu::expert_layout();
-        for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
+    bool had_d_any = false;
+    if (native_exp) {
+        const size_t l0 = (size_t) lb_;
+        const size_t l1 = std::min<size_t>((size_t) le_, exp_lay.fmt.size());
+        for (size_t l = l0; l < l1; ++l) {
+            had_gu_any = had_gu_any || exp_lay.fmt[l].had_gu;
+            had_d_any = had_d_any || exp_lay.fmt[l].had_d;
+        }
     }
     // ---- streams & events first so arena initialization and uploads run stream-asynchronously on cs_
     int gp_lo = 0, gp_hi = 0;
@@ -560,15 +600,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const int gp_mid = gprio ? (gp_lo + gp_hi) / 2 : 0;
     if (gprio) std::fprintf(stderr, "strata verify: STRATA_GRAPH_PRIO: stream priorities side %d, cs / side2 %d, shared expert %d\n",
                             gp_hi, gp_mid, gp_lo);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    const bool piped_hi_prio = verify_init_piped_concurrent_prio();
+#endif
     auto make_stream = [&](cudaStream_t* s, int gp = 0) -> cudaError_t {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        const bool hi = [] {
-            const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
-            const char* p = std::getenv("STRATA_PIPED_CONCURRENT_PRIO");
-            return v != nullptr && std::atoi(v) != 0 && (p == nullptr || std::atoi(p) != 0);
-        }();
         int lo = 0, top = 0;
-        if (hi) {
+        if (piped_hi_prio) {
             if (cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess &&
                 cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, top) == cudaSuccess)
                 return cudaSuccess;
@@ -589,7 +627,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // its own (ROCm hands queues out per priority).  Sharing one with the window's stream, --pcie-mode dma's copies and
     // their host function queue behind the window's graph, which spins on the flag they raise (a timeout at layer 1).
     {
-        const bool cp = [] { const char* v = std::getenv("STRATA_COPY_HIP_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
+        const bool cp = verify_init_copy_hip_prio();
         int lo = 0, hi = 0;
         if (cp && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
             copy_made = hipStreamCreateWithPriority(&copy_, hipStreamNonBlocking, hi) == hipSuccess;
@@ -614,7 +652,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches (read dynamically).
         const char* v = std::getenv("STRATA_DF_BRANCH");
-        df_branch_ = v != nullptr && std::atoi(v) != 0;
+        df_branch_ = verify_init_parse_long(v, 0) != 0;
         if (df_branch_ && df_fork_ == nullptr) {
             bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
             for (int i = 0; i < 2 && okb; ++i)
@@ -652,7 +690,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
         const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
-        if (v_ar == nullptr || std::atoi(v_ar) != 0) {
+        if (v_ar == nullptr || verify_init_parse_long(v_ar, 1) != 0) {
             bool all_ok = true;
             for (int64_t l = lb_; l < le_ && all_ok; ++l) {
                 for (int64_t e = 0; e < g.n_expert; ++e) {
@@ -674,12 +712,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     {
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         if (v == nullptr) v = dh_env;
-        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);
+        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && verify_init_parse_long(v, 0) != 0);
         device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
                        (dh_env_on || strata::core::is_zero_copy_moe_mailbox_enabled());
         if (device_hits_) device_plan_ = false;
     }
     bool mall_trace = false;
+#if defined(STRATA_USE_HIP)
+    int gfx1101_cached = -1;
+    auto is_gfx1101 = [&]() -> bool {
+        if (gfx1101_cached < 0) {
+            cudaDeviceProp props{};
+            gfx1101_cached = (cudaGetDeviceProperties(&props, device_) == cudaSuccess &&
+                              strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) ? 1 : 0;
+        }
+        return gfx1101_cached != 0;
+    };
+#endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // A cold-only request must not silently fall back to the old unconditional arm.
     swift_mall_ = false;
@@ -689,9 +738,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         SwiftMidTopK::geometry(g.n_layers, g.n_expert, ss.k, g.n_embd, g.n_ff) &&
         !ColdDynamicTopKConfig::from_env().enabled && tail_skip_rank() == 0 &&
         !std::getenv("STRATA_MOE_DECOUPLED_K1") && !std::getenv("STRATA_MOE_DECOUPLED_K2")) {
-        cudaDeviceProp props{};
-        swift_mall_ = cudaGetDeviceProperties(&props, device_) == cudaSuccess &&
-                      strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101");
+        swift_mall_ = is_gfx1101();
         const char* trace = std::getenv("STRATA_SWIFT_MALL_TRACE");
         mall_trace = swift_mall_ && trace && std::strcmp(trace, "1") == 0;
     }
@@ -700,6 +747,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const bool need_qcnt     = (g_qfuse() || g_qfuse_hc());
     const bool need_skip     = device_plan_;
     const bool need_slot_off = (all_resident_ || device_plan_ || device_hits_) && hits.slot_off != nullptr && hits.n_slots > 0;
+    const bool need_head     = (le_ == g.n_layers);
+    const uint64_t hit_scratch_bytes = native_exp
+        ? strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)
+        : strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff);
 
     // ---- the device arena: the same sequence counted, then carved (coalescing all small scratch cudaMallocs)
     auto carve = [&](Bump& b) {
@@ -728,20 +779,20 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
-        hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
+        hit_slot_ = nullptr; hit_dst_ = nullptr; hit_count_ = nullptr;
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * exp_lay.max_blob);
+        hit_xq_ = native_exp ? nullptr : b.take<uint8_t>(T * (N / 32) * 34);
+        hit_xs_ = native_exp ? nullptr : b.take<float>(T * (N / 32));
+        nat_xq_ = native_exp ? b.take<uint8_t>(T * (N / 32) * 36) : nullptr;
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
-        hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
-            strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
-            strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
-        head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
+        hit_scratch_ = b.take<uint8_t>(hit_scratch_bytes);
+        head_mixed_ = need_head ? b.take<float>(T * N) : nullptr;
+        head_inj_ = need_head ? b.take<float>(HC) : nullptr;
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
-        head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
-        arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
+        head_logits_ = need_head ? b.take<float>(T * (uint64_t) n_vocab_) : nullptr;
+        arg_scratch_ = need_head ? b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T)) : nullptr;
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
@@ -781,11 +832,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             trace_n_ = 0;
         }
 #if defined(STRATA_USE_HIP)
+        const char* env_coh = std::getenv("HIP_HOST_COHERENT");
+        const char* env_sdma = std::getenv("HSA_ENABLE_SDMA");
+        const char* env_hwq = std::getenv("GPU_MAX_HW_QUEUES");
         std::fprintf(stderr, "strata verify trace (#649): on; coherent words %s, doorbell %s, HIP_HOST_COHERENT=%s "
                              "HSA_ENABLE_SDMA=%s GPU_MAX_HW_QUEUES=%s\n", g_coherent ? "explicit" : "default",
-                     g_doorbell_store ? "stored" : "incremented", std::getenv("HIP_HOST_COHERENT") ? std::getenv("HIP_HOST_COHERENT") : "-",
-                     std::getenv("HSA_ENABLE_SDMA") ? std::getenv("HSA_ENABLE_SDMA") : "-",
-                     std::getenv("GPU_MAX_HW_QUEUES") ? std::getenv("GPU_MAX_HW_QUEUES") : "-");
+                     g_doorbell_store ? "stored" : "incremented", env_coh ? env_coh : "-",
+                     env_sdma ? env_sdma : "-", env_hwq ? env_hwq : "-");
 #else
         std::fprintf(stderr, "strata verify trace (#649): on\n");
 #endif
@@ -810,9 +863,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: arena initialization sync failed";
         return false;
     }
-    {   // APR (prism.hadamard, hadamard.txt): the sign vectors on this device, before any graph capture
-        had_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_embd), (int) g.n_embd);
-        had_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_ff), (int) g.n_ff);
+    {   // APR (prism.hadamard, hadamard.txt): upload device sign vectors only when a layer in [lb_, le_) uses them
+        had_sx_ = had_gu_any ? strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_embd), (int) g.n_embd) : nullptr;
+        had_sh_ = had_d_any ? strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_ff), (int) g.n_ff) : nullptr;
     }
 #if defined(STRATA_USE_HIP)
     // Freeze the policy before any graph is captured. No per-step environment lookups;
@@ -828,8 +881,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         SwiftMidTopK::geometry(g.n_layers, g.n_expert, ss.k, g.n_embd, g.n_ff) &&
         !ColdDynamicTopKConfig::from_env().enabled && tail_skip_rank() == 0 &&
         !std::getenv("STRATA_MOE_DECOUPLED_K1") && !std::getenv("STRATA_MOE_DECOUPLED_K2")) {
-        cudaDeviceProp props{};
-        if (cudaGetDeviceProperties(&props, device_) == cudaSuccess && strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) {
+        if (is_gfx1101()) {
             swift_topk_ = requested;
             if (!std::getenv("STRATA_REMOE_TRUSTKL_ROUTER")) swift_resident_margin_ = margin;
         }

@@ -54,6 +54,9 @@
     // activations [tmax][...]
     float *x, *h, *y, *qkv, *hc, *z, *alpha, *beta, *gdn_y, *qg, *kx, *vx, *q, *gate, *att, *logits_r, *eparts, *moe_out,
         *sg, *su, *shh, *sy, *sgate, *ewts, *logits;
+    float* mixer_buf = nullptr;   // shared 256B-aligned arena for mutually exclusive GDN / Attn / Shared-expert scratch
+    void* moe_scr = nullptr;      // shared 256B-aligned arena for escr and (mq_gu, mq_h) when MMQ is enabled
+    float* verify_gdn_buf = nullptr;  // single slab for MTP verify GDN buffers
     float* hmain = nullptr;   // [tmax][N] the main model's final normed hidden of each row (the MTP seeds)
     float* hlast = nullptr;   // [N] that of the last processed position (zeros before the first): the current session's
     void *q8, *xq, *escr;
@@ -425,15 +428,37 @@
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        auto align_f32 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };   // 256-byte alignment
+        auto align_b = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
         x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
-        qkv = dalloc(T * C); hc = dalloc(T * C); z = dalloc(T * g.ssm_value_dim);
-        alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads); gdn_y = dalloc(T * g.ssm_value_dim);
-        qg = dalloc(T * 2 * g.n_head * g.head_dim); kx = dalloc(T * g.n_head_kv * g.head_dim);
-        vx = dalloc(T * g.n_head_kv * g.head_dim); q = dalloc(T * g.n_head * g.head_dim);
-        gate = dalloc(T * g.n_head * g.head_dim); att = dalloc(T * g.n_head * g.head_dim);
+        // GDN mixer, Attention mixer, and Shared-expert scratch have strictly disjoint lifetimes in layer().
+        const size_t gdn_off_qkv = 0;
+        const size_t gdn_off_hc = gdn_off_qkv + align_f32(T * C);
+        const size_t gdn_off_z = gdn_off_hc + align_f32(T * C);
+        const size_t gdn_off_alpha = gdn_off_z + align_f32(T * (size_t) g.ssm_value_dim);
+        const size_t gdn_off_beta = gdn_off_alpha + align_f32(T * (size_t) g.ssm_v_heads);
+        const size_t gdn_off_y = gdn_off_beta + align_f32(T * (size_t) g.ssm_v_heads);
+        const size_t gdn_floats = gdn_off_y + align_f32(T * (size_t) g.ssm_value_dim);
+        const size_t attn_off_qg = 0;
+        const size_t attn_off_kx = attn_off_qg + align_f32(T * 2 * (size_t) g.n_head * (size_t) g.head_dim);
+        const size_t attn_off_vx = attn_off_kx + align_f32(T * (size_t) g.n_head_kv * (size_t) g.head_dim);
+        const size_t attn_off_q = attn_off_vx + align_f32(T * (size_t) g.n_head_kv * (size_t) g.head_dim);
+        const size_t attn_off_gate = attn_off_q + align_f32(T * (size_t) g.n_head * (size_t) g.head_dim);
+        const size_t attn_off_att = attn_off_gate + align_f32(T * (size_t) g.n_head * (size_t) g.head_dim);
+        const size_t attn_floats = attn_off_att + align_f32(T * (size_t) g.n_head * (size_t) g.head_dim);
+        const size_t sh_off_sg = 0;
+        const size_t sh_off_su = sh_off_sg + align_f32(T * (size_t) g.n_ff_shexp);
+        const size_t sh_off_shh = sh_off_su + align_f32(T * (size_t) g.n_ff_shexp);
+        const size_t sh_off_sy = sh_off_shh + align_f32(T * (size_t) g.n_ff_shexp);
+        const size_t sh_floats = sh_off_sy + align_f32(T * N);
+        mixer_buf = dalloc(std::max({gdn_floats, attn_floats, sh_floats}));
+        qkv = mixer_buf + gdn_off_qkv; hc = mixer_buf + gdn_off_hc; z = mixer_buf + gdn_off_z;
+        alpha = mixer_buf + gdn_off_alpha; beta = mixer_buf + gdn_off_beta; gdn_y = mixer_buf + gdn_off_y;
+        qg = mixer_buf + attn_off_qg; kx = mixer_buf + attn_off_kx; vx = mixer_buf + attn_off_vx;
+        q = mixer_buf + attn_off_q; gate = mixer_buf + attn_off_gate; att = mixer_buf + attn_off_att;
+        sg = mixer_buf + sh_off_sg; su = mixer_buf + sh_off_su; shh = mixer_buf + sh_off_shh; sy = mixer_buf + sh_off_sy;
         logits_r = dalloc(T * (g.n_expert + 1));
         eparts = dalloc(T * Kp * N); moe_out = dalloc(T * N);
-        sg = dalloc(T * g.n_ff_shexp); su = dalloc(T * g.n_ff_shexp); shh = dalloc(T * g.n_ff_shexp); sy = dalloc(T * N);
         sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
         const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp});
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
@@ -449,7 +474,13 @@
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
-        const bool no_mmq_env = std::getenv("STRATA_Q36_NO_MMQ") != nullptr;
+        static std::atomic<int8_t> s_no_mmq{-1};
+        int8_t no_mmq_v = s_no_mmq.load(std::memory_order_relaxed);
+        if (no_mmq_v < 0) {
+            no_mmq_v = std::getenv("STRATA_Q36_NO_MMQ") != nullptr ? 1 : 0;
+            s_no_mmq.store(no_mmq_v, std::memory_order_relaxed);
+        }
+        const bool no_mmq_env = no_mmq_v != 0;
         const bool mmq_avail = MMQ::built() && !no_mmq_env;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
@@ -470,7 +501,12 @@
         // STRATA_EXPERT_I8 as 1 (the standalone engine does not link prefill.cpp's start-up list, so it tells the kernel library itself).
         const bool mmq_free = !MMQ::built();
         if (mmq_free) K::native_expert_i8_set_mmq_free();
-        const int i8_raw = K::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
+        static std::atomic<int> s_i8_raw{INT32_MIN};
+        int i8_raw = s_i8_raw.load(std::memory_order_relaxed);
+        if (i8_raw == INT32_MIN) {
+            i8_raw = K::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
+            s_i8_raw.store(i8_raw, std::memory_order_relaxed);
+        }
         i8_on.assign(n_state, 0);
         i8_few = K::native_expert_i8_few_rows_limit();
         use_pf = true;
@@ -496,7 +532,7 @@
             any_mmq = false;
         }
         use_mmq = use_pf && any_mmq;
-        if (n_i8 > 0) CK(cudaMalloc(&i8x, K::native_q8_1_bytes((int) N, 1) * T));
+        if (n_i8 > 0) i8x = xq;   // same byte size as xq; strictly disjoint lifetimes in layer()
         if (use_pf) {
             const int64_t ne = (int64_t) T * Kp;
             rcnt = dalloc_t<int32_t>((size_t) g.n_expert);
@@ -528,8 +564,7 @@
             MMQ::iota(ident, ids_rows, st);
             CK(cudaMalloc(&mq_x, MMQ::q8_bytes(ne, g.n_embd)));
             CK(cudaMalloc(&mq_hq, MMQ::q8_bytes(ne, g.n_ff)));
-            mq_gu = dalloc((size_t) ne * 2 * FF);
-            mq_h = dalloc((size_t) ne * FF);
+            // mq_gu and mq_h are aliased with escr in moe_scr below (mutually exclusive MoE paths).
         }
         if (n_i8 > 0)
             std::fprintf(stderr, "strata-q36: prompt experts: %zu of %zu layers on the fused int8 kernels, %zu on our int8 kernels, %zu on MMQ (int8)\n", n_fused, n_state, n_i8,
@@ -558,7 +593,22 @@
                 std::exit(1);
             }
         }
-        CK(cudaMalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
+        {
+            const size_t escr_b = K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF);
+            if (use_mmq) {
+                const size_t ne_mmq = T * Kp;
+                const size_t gu_b = align_b(ne_mmq * 2 * FF * sizeof(float));
+                const size_t h_b = align_b(ne_mmq * FF * sizeof(float));
+                const size_t scr_b = std::max(escr_b, gu_b + h_b);
+                CK(cudaMalloc(&moe_scr, scr_b));
+                CK(cudaMemsetAsync(moe_scr, 0, scr_b, st));
+                escr = moe_scr;
+                mq_gu = (float*) moe_scr;
+                mq_h = (float*) ((uint8_t*) moe_scr + gu_b);
+            } else {
+                CK(cudaMalloc(&escr, escr_b));
+            }
+        }
         ids = dalloc_t<int32_t>(T * Kp);
         grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
         grp_start = dalloc_t<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
@@ -576,14 +626,27 @@
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
-        for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
-            if (L.attn) {
-                for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
-            } else {
-                v_qkv.push_back(dalloc((size_t) kVerify * C));
-                v_hc.push_back(dalloc((size_t) kVerify * C));
-                v_alpha.push_back(dalloc((size_t) kVerify * g.ssm_v_heads));
-                v_beta.push_back(dalloc((size_t) kVerify * g.ssm_v_heads));
+        {   // the verify windows' GDN inputs: only needed when MTP speculative verification can run
+            const size_t nl = m->layers.size();
+            v_qkv.assign(nl, nullptr); v_hc.assign(nl, nullptr);
+            v_alpha.assign(nl, nullptr); v_beta.assign(nl, nullptr);
+            if (m->has_mtp) {
+                const size_t c_stride = align_f32((size_t) kVerify * C);
+                const size_t hv_stride = align_f32((size_t) kVerify * (size_t) g.ssm_v_heads);
+                const size_t per_layer = 2 * c_stride + 2 * hv_stride;
+                size_t n_gdn_v = 0;
+                for (const Layer& L : m->layers) if (!L.attn) ++n_gdn_v;
+                if (n_gdn_v > 0) {
+                    verify_gdn_buf = dalloc(n_gdn_v * per_layer);
+                    size_t off = 0;
+                    for (size_t li = 0; li < nl; ++li) {
+                        if (m->layers[li].attn) continue;
+                        v_qkv[li] = verify_gdn_buf + off; off += c_stride;
+                        v_hc[li] = verify_gdn_buf + off; off += c_stride;
+                        v_alpha[li] = verify_gdn_buf + off; off += hv_stride;
+                        v_beta[li] = verify_gdn_buf + off; off += hv_stride;
+                    }
+                }
             }
         }
         if (m->has_mtp) {
@@ -609,7 +672,9 @@
                 std::fprintf(stderr, "strata-q36: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
                              "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
                              (double) per * n_sess / (1 << 30), (double) fr0 / (1 << 30));
-            if (n_sess > 1 && (fr0 < ((size_t) 1 << 30) || per > (fr0 - ((size_t) 1 << 30)) / (size_t) n_sess)) {
+            const size_t batch_reserve = (tot0 > 0 && tot0 <= ((size_t) 16 << 30) + ((size_t) 512 << 20))
+                                             ? ((size_t) 512 << 20) : ((size_t) 1 << 30);
+            if (n_sess > 1 && (fr0 < batch_reserve || per > (fr0 - batch_reserve) / (size_t) n_sess)) {
                 std::fprintf(stderr, "strata-q36: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
                              "free): use fewer slots (\"parallel\" / --batch) or a shorter --max-context\n", n_sess, ctx,
                              (double) per / (1 << 30), (double) fr0 / (1 << 30));
@@ -626,7 +691,8 @@
                 }
                 if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
                 for (const auto& pk : m->packed) packed += std::get<2>(pk);
-                const size_t peer_headroom = peer_device >= 1 ? ((size_t) 192 << 20) : 0;
+                const size_t peer_headroom = strata::qwen35::one_session_headroom_bytes(
+                    peer_device >= 1, m->layers.size() + (m->has_mtp ? 1 : 0), ne);
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
                     {(size_t) ctx, kv_tok, shared_tok, per - kv_tok * (size_t) ctx, fr0, total_main, packed,
                      kAttScoreFloats > ((size_t) 16 << 20) ? (kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0,
@@ -680,15 +746,25 @@
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
         {   // GDN checkpoints: the two knobs and the geometry each one costs (nothing hardcoded: the runtime's own sizes)
-            auto envn = [](const char* name, long long dflt) -> long long {
-                const char* v = std::getenv(name);
-                if (v == nullptr || *v == '\0') return dflt;
-                char* e = nullptr;
-                const long long x = std::strtoll(v, &e, 10);
-                return e == v ? dflt : x;
+            auto envn_cached = [](std::atomic<int64_t>& cache, const char* name, int64_t dflt) -> int64_t {
+                int64_t x = cache.load(std::memory_order_relaxed);
+                if (x == INT64_MIN) {
+                    const char* v = std::getenv(name);
+                    if (v == nullptr || *v == '\0') {
+                        x = dflt;
+                    } else {
+                        char* e = nullptr;
+                        const long long parsed = std::strtoll(v, &e, 10);
+                        x = (e == v) ? dflt : (int64_t) parsed;
+                    }
+                    cache.store(x, std::memory_order_relaxed);
+                }
+                return x;
             };
-            ckpt_n = (int) std::min<long long>(1000000, std::max<long long>(0, envn("STRATA_Q36_CKPT_N", 4)));
-            ckpt_every = std::max<long long>(1, envn("STRATA_Q36_CKPT_EVERY", 4096));
+            static std::atomic<int64_t> s_ckpt_n{INT64_MIN};
+            static std::atomic<int64_t> s_ckpt_every{INT64_MIN};
+            ckpt_n = (int) std::min<long long>(1000000, std::max<long long>(0, envn_cached(s_ckpt_n, "STRATA_Q36_CKPT_N", 4)));
+            ckpt_every = std::max<long long>(1, envn_cached(s_ckpt_every, "STRATA_Q36_CKPT_EVERY", 4096));
             if (ckpt_n > 0) {
                 ckpt_conv_bytes = (size_t) g.ssm_conv_channels * (size_t) std::max<int64_t>(0, g.ssm_d_conv - 1) * 4;
                 ckpt_S_bytes = (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * (size_t) g.ssm_state_size * 4;

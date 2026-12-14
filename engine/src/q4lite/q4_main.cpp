@@ -246,12 +246,10 @@ int main(int argc, char** argv) {
     eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
-    if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
     int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
     if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
     eo.slots = slots_asked;
-    if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     KvElastic kv_el;
     if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
@@ -265,6 +263,11 @@ int main(int argc, char** argv) {
         eo.loop_file = o.loop_file;
         eo.loop_coda = o.loop_coda == "auto" ? (tier_lc.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
     }
+    // Size logits buffer to exact active requirement: 1 row for plain single-slot serve/CLI/loop (saves ~14.3 MiB VRAM vs 16),
+    // 16 rows when MTP/bench-window is active, slots_asked for parallel batching (including batched --jobs), full max_tokens only for single-slot --jobs/--capture.
+    const bool need_spec_rows = !o.mtp.empty() || !o.bench_win.empty();
+    const bool need_full_logits = o.capture || (!o.jobs.empty() && slots_asked <= 1);
+    if (!need_full_logits) eo.logits_rows = std::max(slots_asked, need_spec_rows ? 16 : 1);
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
@@ -385,6 +388,7 @@ int main(int argc, char** argv) {
         int cur = -1;
         if (!prefill(cur)) { std::fprintf(stderr, "bench prefill: %s\n", err.c_str()); return 1; }
         std::vector<int> g;
+        g.reserve(static_cast<size_t>(G));
         g.push_back(cur);
         for (int i = 1; i < G; ++i) {
             int nxt = -1;
@@ -486,11 +490,13 @@ int main(int argc, char** argv) {
         long plain_toks = 0, spec_toks = 0;
         SpecStats tot;
         tot.K = o.spec;
+        std::vector<int> out, sout;
+        out.reserve(static_cast<size_t>(std::max(0, o.gen)));
+        if (use_mtp) sout.reserve(static_cast<size_t>(std::max(0, o.gen)));
         for (size_t pi = 0; pi < plist.size(); ++pi) {
             const std::vector<int>& ids = plist[pi];
-            std::vector<int> out, sout;
-            out.reserve(static_cast<size_t>(std::max(0, o.gen)));
-            if (use_mtp) sout.reserve(static_cast<size_t>(std::max(0, o.gen)));
+            out.clear();
+            sout.clear();
             // plain greedy (device argmax, CUDA-graph decode)
             eng.reset();
             auto t0 = std::chrono::steady_clock::now();
@@ -591,6 +597,10 @@ int main(int argc, char** argv) {
             }
             const int K = std::min(o.top, V), S = eng.slots();
             int n_jobs = 0;
+            std::vector<int> slots_v, toks_v;
+            slots_v.reserve(static_cast<size_t>(S));
+            toks_v.reserve(static_cast<size_t>(S));
+            std::vector<float> lgb;
             for (size_t g0 = 0; g0 < all.size(); g0 += S) {
                 const size_t g1 = std::min(all.size(), g0 + static_cast<size_t>(S));
                 const int G = static_cast<int>(g1 - g0);
@@ -613,10 +623,6 @@ int main(int argc, char** argv) {
                     }
                 }
                 eng.select_slot(0);
-                std::vector<int> slots_v, toks_v;
-                slots_v.reserve(static_cast<size_t>(G));
-                toks_v.reserve(static_cast<size_t>(G));
-                std::vector<float> lgb;
                 for (int r = 0; r < maxrows; ++r) {
                     slots_v.clear();
                     toks_v.clear();
@@ -642,12 +648,18 @@ int main(int argc, char** argv) {
         }
         std::string line;
         int n_jobs = 0;
+        const int K = std::min(o.top, V);
+        std::vector<int> ids;
+        std::vector<int32_t> top_ids;
+        std::vector<float> top_lg, lse, lg, r39;
         while (std::getline(jf, line)) {
             if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
             strata::ling32::json::JVal j = strata::ling32::json::json_parse(line);
             const std::string id = j.at("id").str();
-            std::vector<int> ids;
-            for (const auto& v : j.at("full_ids").a) ids.push_back(static_cast<int>(v.i()));
+            const auto& full_ids_a = j.at("full_ids").a;
+            ids.clear();
+            ids.reserve(full_ids_a.size());
+            for (const auto& v : full_ids_a) ids.push_back(static_cast<int>(v.i()));
             const int co = static_cast<int>(j.at("cont_offset").i());
             const int rows = j.get("rows") ? static_cast<int>(j.at("rows").i()) : 160;
             const int P = static_cast<int>(ids.size());
@@ -655,10 +667,10 @@ int main(int argc, char** argv) {
             const auto t0 = std::chrono::steady_clock::now();
             double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
-            const int K = std::min(o.top, V);
-            std::vector<int32_t> top_ids(static_cast<size_t>(rows) * K);
-            std::vector<float> top_lg(static_cast<size_t>(rows) * K), lse(rows);
-            std::vector<float> lg;
+            top_ids.resize(static_cast<size_t>(rows) * K);
+            top_lg.resize(static_cast<size_t>(rows) * K);
+            lse.resize(static_cast<size_t>(rows));
+            lg.clear();
             bool nan = false;
             int a = 0;
             while (a < P - 1) {
@@ -681,7 +693,7 @@ int main(int argc, char** argv) {
             }
             // the last position alone (R39 streams)
             if (!eng.forward(ids.data() + (P - 1), 1, 0, nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
-            std::vector<float> r39;
+            r39.clear();
             eng.last_streams(r39, 1, err);
             if (!o.out.empty()) write_tf_job_outputs(o.out + "/" + id, rows, K, top_ids, top_lg, lse, nan, &r39);
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

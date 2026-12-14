@@ -9,15 +9,128 @@ int staged_blob_fallbacks() {
 #endif
 }
 
+// Lock-free atomic env caches for prefill MoE dispatch (zero hot-path std::getenv, zero static-init locks).
+static int pf_iq_env_fused_tri() {
+    static std::atomic<int> cached{-2};   // -2 uninit, -1 unset/empty, 0 '0', 1 '1', 2 other
+    int c = cached.load(std::memory_order_relaxed);
+    if (c == -2) {
+        const char* v = std::getenv("STRATA_PF_FUSED");
+        if (v == nullptr || v[0] == '\0') c = -1;
+        else if (v[0] == '0') c = 0;
+        else if (v[0] == '1') c = 1;
+        else c = 2;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c;
+}
+
+static bool pf_iq_env_native_off() {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
+        c = (v != nullptr && v[0] == '0') ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+
+static int pf_iq_env_nvfp4_mode() {
+    static std::atomic<int> cached{-1};   // -1 uninit, 0 unset/empty/"w4a8", 1 "w4a4", 2 other
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "w4a8") == 0) c = 0;
+        else if (std::strcmp(v, "w4a4") == 0) c = 1;
+        else c = 2;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c;
+}
+
+#if !defined(__HIPCC__)
+static int pf_iq_env_sm40() {
+    static std::atomic<int> cached{-2};   // -2 uninit, -1 unset, 0 '0', 1 other
+    int c = cached.load(std::memory_order_relaxed);
+    if (c == -2) {
+        const char* v = std::getenv("STRATA_PF_FUSED_SM40");
+        c = v == nullptr ? -1 : (v[0] == '0' ? 0 : 1);
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c;
+}
+#endif
+
+#if defined(__HIPCC__)
+static bool pf_iq_env_moe_fused_dequant() {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+        c = (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+
+static bool pf_iq_env_p1a() {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        const char* v = std::getenv("STRATA_PF_P1A");
+        c = (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+
+static bool pf_iq_env_p1a_l2() {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        const char* v = std::getenv("STRATA_PF_P1A_L2");
+        c = (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+
+static bool pf_iq_env_f16_mode2() {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        const char* v = std::getenv("STRATA_PF_F16");
+        c = (v != nullptr && v[0] == '2' && v[1] == '\0') ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+
+#ifndef STRATA_W_NO_OCC
+static bool pf_iq_env_kq_occ() {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
+        const char* v = std::getenv("STRATA_PF_KQ_OCC");
+        c = (v != nullptr && v[0] == '1') ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+#endif
+#endif
+
 bool gfx12_iq2s_default() {
-    const bool on = [] {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
         const char* v = std::getenv("STRATA_PF_FUSED_IQ2S");
-        const char* all = std::getenv("STRATA_PF_FUSED");
         // ON by default on gfx12 (owner decision 11-01, amd-q RESULTS.md section 12; the quick quality suite lost 2 of 19 tasks with it on, the full suite
         // decided).  STRATA_PF_FUSED_IQ2S=0 turns it off, as does STRATA_PF_FUSED=0.
-        return strata::core::kGfx12PromptDefaultsOn && !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
-    }();
-    return on;
+        c = (strata::core::kGfx12PromptDefaultsOn && !(v != nullptr && v[0] == '0') && pf_iq_env_fused_tri() != 0) ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
 }
 
 #if defined(__HIPCC__)
@@ -26,29 +139,26 @@ bool gfx12_iq2s_default() {
 // gate PASS, first-8K reads PASS).  STRATA_PF_FUSED_IQ2X=0 keeps these layers on MMQ (the earlier route, kept two releases), as does STRATA_PF_FUSED=0.
 // Windows gfx12: opt-in (STRATA_PF_FUSED=1), as before.  Like gfx12_iq2s_default, native_supported applies it to gfx12 cards only (d.w12).
 static bool gfx12_iq2x_default() {
-    const bool on = [] {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
         const char* v = std::getenv("STRATA_PF_FUSED_IQ2X");
-        const char* all = std::getenv("STRATA_PF_FUSED");
-        return strata::core::kGfx12PromptDefaultsOn && !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
-    }();
-    return on;
+        c = (strata::core::kGfx12PromptDefaultsOn && !(v != nullptr && v[0] == '0') && pf_iq_env_fused_tri() != 0) ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
 }
 #endif
 
 bool native_supported(int gu_type, int d_type) {
-    const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
-        const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
-        return v != nullptr && v[0] == '0';
-    }();
+    const bool off = pf_iq_env_native_off();   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
     // gfx12: fused::available() (the Q2_0 pack's expert_w11_kernel, not ported) stays false, so requested() does too; the
     // same opt-in (STRATA_PF_FUSED=1) is read here.  Every other device: requested() as before.
     // unset: on by default on gfx12 for IQ3_S, IQ3_XXS and (148-amd) Q2_0 gate/up (R9700: prompt +13..+20%, first-token KL against the FP16
     // prompt path equal to MMQ's within noise, 96 prompts each; Q2_0: prompt 4K +16.7%, 20K +19.0%, teacher-forced KL 0.0004 / 0.0016,
     // tasks equal to MMQ's); STRATA_PF_FUSED=0 turns it off, =1 keeps the opt-in for every covered format
-    const int env_set = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED");
-        return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0);
-    }();
+    const int fused_tri = pf_iq_env_fused_tri();
+    const int env_set = fused_tri < 0 ? -1 : (fused_tri == 1 ? 1 : 0);
     // the small-card prompt path (pf_fused_override.hpp) reads an unset STRATA_PF_FUSED as 1
     const int env = strata::prefill::pf_fused_env_effective(env_set, strata::prefill::pf_fused_override().load(std::memory_order_relaxed));
     if (off || env == 0 || !gu_covered(gu_type)) return false;
@@ -96,13 +206,13 @@ bool native_supported(int gu_type, int d_type) {
         constexpr bool fp4_avail = false;
 #endif
         bool degraded = false;
-        const char* const nvfp4_env = std::getenv("STRATA_PREFILL_NVFP4");
+        const int nvfp4_mode = pf_iq_env_nvfp4_mode();
+        const char* const nvfp4_env = nvfp4_mode == 0 ? "w4a8" : (nvfp4_mode == 1 ? "w4a4" : "fp16");
         const bool mode_ok = strata::prefill::nvfp4_fused_covers(nvfp4_env, fp4_avail,
                                                                  strata::prefill::mmq::built(), &degraded);
         if (degraded) {
-            static bool said_deg = false;
-            if (!said_deg) {
-                said_deg = true;
+            static std::atomic<bool> said_deg{false};
+            if (!said_deg.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "strata: STRATA_PREFILL_NVFP4=w4a4 requested, but native Blackwell FP4 tensor-core "
                                      "prompt kernels are not active on this device/build; staying on fused W4A8 tensor "
                                      "cores instead of falling back to FP16 cuBLAS\n");
@@ -150,7 +260,7 @@ bool native_supported(int gu_type, int d_type) {
         // the owner's word of 11-12 (RTX A4000, IQ3_XXS set, end to end: prompt time MMQ / fused 1.000 / 1.003 / 1.028 / 1.012 at 2K / 4K / 8K / 20K, forced-token KL against the FP16 prompt path
         // 0.930 [0.881, 0.988] at 2,048 and 0.973 [0.898, 1.057] at 8,192 ids); STRATA_PF_FUSED_SM40=0 takes them back to MMQ (a diagnostic like STRATA_PF_FUSED_SM86=0).  The rule itself is
         // fused_tile::default_takes_env (unit-tested over every card flag, SM count, switch state and launch kind).  This whole branch is CUDA-only (the #if !defined(__HIPCC__) above): a HIP build never reads it.
-        const int sm40_env = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM40"); return v == nullptr ? -1 : (v[0] == '0' ? 0 : 1); }();
+        const int sm40_env = pf_iq_env_sm40();
         return d.ok && strata::prefill::fused_tile::default_takes_env(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, sw_on(gu_type, true), d_type == T_IQ4_NL || d_type == T_Q2_0, gu_type) && !d.t75 &&
                d_covered_on(d_type, d);
     }
@@ -179,16 +289,14 @@ bool native_supported(int gu_type, int d_type) {
     // STRATA_PF_MOE_FUSED_DEQUANT=1 (opt-in, default OFF, gfx11 WMMA): fused on-the-fly dequant+WMMA GEMM
     // (native_h11p_kernel) for both gate/up and 256-value super-block down formats when D_ROWS_K % 256 == 0.
     if constexpr (D_ROWS_K % 256 == 0) {
-        const char* fd_env = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
-        const bool pf_fd = fd_env != nullptr && fd_env[0] == '1' && fd_env[1] == '\0';
-        if (pf_fd) {
+        if (pf_iq_env_moe_fused_dequant()) {
             const DevInfo& d = dev_info();
             if (d.ok && d.g11_wmma && !d.w12 && h11p_takes_pair(gu_type, d_type)) return true;
         }
     }
     // NVFP4 / NVFP4 pair on gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4> (applies per-expert s_gate/s_up/s_down tail in FP32 epilogue).
     if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
-        const bool mode_ok = [] { const char* v = std::getenv("STRATA_PREFILL_NVFP4"); return v == nullptr || v[0] == '\0' || std::strcmp(v, "w4a8") == 0; }();
+        const bool mode_ok = pf_iq_env_nvfp4_mode() == 0;
         const DevInfo& d = dev_info();
         return gu_type == T_NVFP4 && d_type == T_NVFP4 && mode_ok && d.ok && d.g11_wmma && !d.w12 && h11p_wanted();
     }
@@ -248,26 +356,22 @@ static thread_local size_t g_p1a_h_bytes = 0;
 static thread_local bool g_p1a_used = false;
 bool p1a_wanted() {
 #if defined(__HIPCC__)
-    const char* v = std::getenv("STRATA_PF_P1A");
-    return v != nullptr && v[0] == '1' && v[1] == '\0' && dev_info().g11_wmma;
+    return pf_iq_env_p1a() && dev_info().g11_wmma;
 #else
     return false;
 #endif
 }
 [[maybe_unused]] static bool p1a_l2() {
 #if defined(__HIPCC__)
-    const char* v = std::getenv("STRATA_PF_P1A_L2");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    return pf_iq_env_p1a_l2();
 #else
     return false;   // (the P1A kernels run on gfx1151 only: p1a_wanted)
 #endif
 }
 bool h11p_wanted() {
 #if defined(__HIPCC__)
-    const char* v = std::getenv("STRATA_PF_F16");
-    const char* fd = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
-    const bool f16_2 = v != nullptr && v[0] == '2' && v[1] == '\0';
-    const bool fd_on = (D_ROWS_K % 256 == 0) && fd != nullptr && fd[0] == '1' && fd[1] == '\0';
+    const bool f16_2 = pf_iq_env_f16_mode2();
+    const bool fd_on = (D_ROWS_K % 256 == 0) && pf_iq_env_moe_fused_dequant();
     return (f16_2 || fd_on) && dev_info().g11_wmma && !dev_info().w12;
 #else
     return false;
@@ -282,9 +386,7 @@ bool h11p_takes_pair(int gu_type, int d_type) {
                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
     bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0;
     if constexpr (D_ROWS_K % 256 == 0) {
-        const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
-        const bool fd_on = v != nullptr && v[0] == '1' && v[1] == '\0';
-        if (fd_on) {
+        if (pf_iq_env_moe_fused_dequant()) {
             d_ok = d_ok || d_type == T_IQ2_XXS || d_type == T_IQ2_XS || d_type == T_IQ2_S ||
                    d_type == T_IQ3_XXS || d_type == T_IQ3_S || d_type == T_IQ4_XS ||
                    d_type == T_Q4_K || d_type == T_Q5_K;
@@ -414,8 +516,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
         // STRATA_PF_KQ_OCC=1 (a trial switch, off by default, HIP only): the K-quant kernels too (Q4_K / Q5_K gate/up, Q5_1 down) take the
         // occupancy launch above (the H tile on the weight buffers, occ_blocks per WGP; the VGPR cap only where nw_capped says so).
-        const char* kq_env = std::getenv("STRATA_PF_KQ_OCC");
-        const bool kq_occ = kq_env != nullptr && kq_env[0] == '1';
+        const bool kq_occ = pf_iq_env_kq_occ();
         const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_IQ2_S ||
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS || g.gu_type == T_Q2_0 ||
                             (kq_occ && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.gu_type == T_Q6_K));

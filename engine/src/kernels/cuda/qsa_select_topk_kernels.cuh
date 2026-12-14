@@ -101,7 +101,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    const int64_t n_kv = __ldg(st + kStepNKv), n_bid = __ldg(st + kStepNBid), width = __ldg(st + kStepWidth);
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (width <= 0) return;
@@ -115,7 +115,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
     uint32_t key[PER];
 #pragma unroll
-    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? order_key(sc[b0 + j]) : 0u;
+    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? order_key(__ldg(sc + b0 + j)) : 0u;
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
@@ -226,7 +226,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    const int64_t n_kv = __ldg(st + kStepNKv), n_bid = __ldg(st + kStepNBid), width = __ldg(st + kStepWidth);
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (width <= 0) return;
@@ -275,16 +275,12 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
             }
         }
         STRATA_HIP_LDS_BARRIER();
-        if (t < 256) {                                // fold the warps' histograms into warp 0's
-            int sum = 0;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) sum += hist[w2][t];
-            hist[0][t] = sum;
-        }
-        STRATA_HIP_LDS_BARRIER();
-        // Parallel 8-warp Wave32 DPP descending prefix scan (replaces 256-iter serial thread-0 loop).
+        // FoldRelay: threads 0-255 fold the 32 per-warp histograms in descending bin order directly into `v`
+        // and immediately run the Wave32 DPP inclusive scan, eliminating the intermediate hist[0] write + 2 barriers/pass.
         int v = 0, x = 0;
         if (t < 256) {
-            v = hist[0][255 - t];
+            const int bin = 255 - t;
+            for (int w2 = 0; w2 < TK_T / 32; ++w2) v += hist[w2][bin];
             x = qsa_warp_incl_scan_i32(v, lane);
             if (lane == 31) s_warp[warp] = x;
         }
@@ -304,7 +300,6 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
         STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        STRATA_HIP_LDS_BARRIER();
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
@@ -313,7 +308,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
     for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
         const int w = weight(b);
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = order_key(__ldg(sc + b));
         if (k > thr) gt += w;
         else if (k == thr) eq += w;
     }
@@ -321,23 +316,20 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
     eq = qsa_warp_sum_i32(eq);
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
     STRATA_HIP_LDS_BARRIER();
-    if (t == 0) {                                     // per warp: the selected cells and the tied cells before it
-        int eb = 0, sb = 0;
-        for (int w2 = 0; w2 < TK_T / 32; ++w2) {
-            const int g2 = s_gt[w2], e2 = s_eq[w2];
-            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
-            s_gt[w2] = sb;
-            s_eq[w2] = eb;
-            sb += g2 + take;
-            eb += e2;
-        }
+    if (warp == 0) {                                  // parallel Wave32 DPP prefix over all 32 warps (telescoped eq_prior)
+        const int g2 = s_gt[lane], e2 = s_eq[lane];
+        const int gt_before = qsa_warp_incl_scan_i32(g2, lane) - g2;
+        const int eb = qsa_warp_incl_scan_i32(e2, lane) - e2;
+        const int eq_prior = (eq_budget <= 0) ? 0 : (eb < eq_budget ? eb : eq_budget);
+        s_gt[lane] = gt_before + eq_prior;
+        s_eq[lane] = eb;
     }
     STRATA_HIP_LDS_BARRIER();
     int run_sel = s_gt[warp], run_eq = s_eq[warp];
     for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
         const int64_t b = r0 + lane;
         const int w = b < nb ? weight(b) : 0;
-        const uint32_t k = w ? order_key(sc[b]) : 0u;
+        const uint32_t k = w ? order_key(__ldg(sc + b)) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
         if (qsa_ballot((my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         const int pe = qsa_warp_incl_scan_i32(my_eq, lane);                          // tied cells up to and with this lane
@@ -448,7 +440,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     cl_arrive_relaxed();                                // phase 0: this CTA runs
     const int64_t qi = blockIdx.y;
     const int32_t* st = steps + qi * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    const int64_t n_kv = __ldg(st + kStepNKv), n_bid = __ldg(st + kStepNBid), width = __ldg(st + kStepWidth);
     int32_t* out = ids + qi * cap;
     if (n_kv <= width) {                                // the identity, split over the cluster; no remote access
         for (int64_t j = (int64_t) rank * CL_T + t; j < n_kv; j += (int64_t) CL_N * CL_T) out[j] = (int32_t) j;
@@ -597,9 +589,9 @@ struct MtQuery {
 __device__ __forceinline__ MtQuery mt_query(const int32_t* __restrict__ steps) {
     const int32_t* st = steps + (int64_t) blockIdx.y * kStepCount;
     MtQuery m;
-    m.n_kv = st[kStepNKv];
-    m.n_bid = st[kStepNBid];
-    m.width = st[kStepWidth];
+    m.n_kv = __ldg(st + kStepNKv);
+    m.n_bid = __ldg(st + kStepNBid);
+    m.width = __ldg(st + kStepWidth);
     m.all = m.n_kv <= m.width;
     // the tail block n_bid weighs its cells (0..3); with none it is not a candidate (the reference skips w == 0)
     m.wtail = (int) (m.n_kv - m.n_bid * R);
@@ -622,7 +614,8 @@ __device__ __forceinline__ void mt_load(const MtQuery& m, const float* __restric
     }
 }
 
-// inclusive scan of one int value per thread over the MT_T threads (Wave32 DPP)
+// inclusive scan of one int value per thread over the MT_T threads (Wave32 DPP).
+// Called once per kernel launch (s_w is never overwritten afterward), so no trailing barrier is needed.
 __device__ __forceinline__ int mt_incl_scan(int v, int* s_w) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int x = qsa_warp_incl_scan_i32(v, lane);
@@ -630,11 +623,11 @@ __device__ __forceinline__ int mt_incl_scan(int v, int* s_w) {
     STRATA_HIP_LDS_BARRIER();
     int off = 0;
     for (int w = 0; w < warp; ++w) off += s_w[w];
-    STRATA_HIP_LDS_BARRIER();
     return x + off;
 }
 
 // The digit at `shift` from the 256 counts (thread t holds digit 255 - t's): block_topk_kernel's rule.
+// Called at most once per kernel launch (s_ex / s_i are never overwritten afterward), so no trailing barrier is needed.
 __device__ __forceinline__ void mt_choose(int v, int64_t width, int shift, uint32_t& prefix, int& above, int* s_w,
                                           int* s_ex, int* s_i) {
     const int t = threadIdx.x;
@@ -647,7 +640,6 @@ __device__ __forceinline__ void mt_choose(int v, int64_t width, int shift, uint3
     const int i = *s_i;
     prefix |= (uint32_t) (255 - i) << shift;
     above += s_ex[i];
-    STRATA_HIP_LDS_BARRIER();
 }
 
 // pass PASS's histogram of the CTA's keys under the prefix so far (PASS >= 1 first takes digit PASS - 1)

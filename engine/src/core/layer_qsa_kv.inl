@@ -215,6 +215,9 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
     return n;
 }
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
+    if (g_pools.empty()) return true;
+    if (strata::core::vmm_granularity() == 0) return false;
+    if (qsa_kv_elastic_need(cells) == 0) return true;
     KvInitStream st_stream;
     for (auto& p : g_pools)
         if (!pool_grow(*p, cells, take, st_stream.s)) return false;
@@ -260,9 +263,9 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pooled_rows = max_cells / s.idx_block + 2;
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
-    const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
-    const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
-    if (ring_cells > 0 ? ring_off : main_off) return p;
+    if (ring_cells > 0 ? (std::getenv("STRATA_KV_RING_OFF") != nullptr)
+                       : (std::getenv("STRATA_KV_MAIN_OFF") != nullptr))
+        return p;
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
@@ -508,30 +511,68 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once asynchronously on init_stream.
+    // Stage cos/sin and identity page_table in a single temporary pinned buffer (falling back to pageable vectors
+    // if the pin budget declines) so init_stream transfers run as true async SDMA copies.
+    const size_t rope_elems = share_rope == nullptr ? (size_t) max_cells * (size_t) (s.n_rot / 2) : 0u;
+    const size_t rope_bytes = rope_elems * sizeof(float);
+    const size_t tab_bytes = p.mode == 0 ? (size_t) pages * sizeof(int32_t) : 0u;
+    const size_t stage_bytes = align_up16(rope_bytes) + align_up16(rope_bytes) + tab_bytes;
+    void* pinned_stage = nullptr;
+    if (stage_bytes > 0u) {
+        if (strata::core::host_alloc_guarded(&pinned_stage, stage_bytes, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            pinned_stage = nullptr;
+        }
+    }
+    auto release_stage = [&]() {
+        if (pinned_stage != nullptr) {
+            (void) cudaFreeHost(pinned_stage);
+            pinned_stage = nullptr;
+        }
+    };
     std::vector<float> hc, hs;
     std::vector<int32_t> tab;
     if (share_rope == nullptr) {
-        hc.resize((size_t) max_cells * (s.n_rot / 2));
-        hs.resize((size_t) max_cells * (s.n_rot / 2));
-        strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
-                                          hc.data(), hs.data());
-        if (cudaMemcpyAsync(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess ||
-            cudaMemcpyAsync(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
+        float* hc_ptr = nullptr;
+        float* hs_ptr = nullptr;
+        if (pinned_stage != nullptr) {
+            auto* sb = static_cast<uint8_t*>(pinned_stage);
+            hc_ptr = reinterpret_cast<float*>(sb);
+            hs_ptr = reinterpret_cast<float*>(sb + align_up16(rope_bytes));
+        } else {
+            hc.resize(rope_elems);
+            hs.resize(rope_elems);
+            hc_ptr = hc.data();
+            hs_ptr = hs.data();
+        }
+        const auto rscale = strata::kernels::rope_scaling();
+        strata::kernels::build_rope_table((int) s.n_rot, rscale, (int) max_cells, hc_ptr, hs_ptr);
+        if (cudaMemcpyAsync(st.cos_tab, hc_ptr, rope_bytes, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess ||
+            cudaMemcpyAsync(st.sin_tab, hs_ptr, rope_bytes, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
             (void) init_stream.sync();
+            release_stage();
             rollback_init();
             return 0;
         }
         st.owns_rope = true;
         if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
-            strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
+            strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, rscale);
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
     if (p.mode == 0) {
-        tab.resize((size_t) pages);
-        for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-        if (cudaMemcpyAsync(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
+        int32_t* tab_ptr = nullptr;
+        if (pinned_stage != nullptr) {
+            auto* sb = static_cast<uint8_t*>(pinned_stage);
+            tab_ptr = reinterpret_cast<int32_t*>(sb + align_up16(rope_bytes) + align_up16(rope_bytes));
+        } else {
+            tab.resize((size_t) pages);
+            tab_ptr = tab.data();
+        }
+        for (int64_t i = 0; i < pages; ++i) tab_ptr[(size_t) i] = (int32_t) i;
+        if (cudaMemcpyAsync(st.page_table, tab_ptr, tab_bytes, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
             (void) init_stream.sync();
+            release_stage();
             rollback_init();
             return 0;
         }
@@ -540,7 +581,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, init_stream.s);
     }
-    if (!init_stream.sync()) {
+    const bool synced = init_stream.sync();
+    release_stage();
+    if (!synced) {
         rollback_init();
         return 0;
     }

@@ -10,6 +10,36 @@ namespace {
 #define STRATA_IQ_GRP_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
+// Streaming quantized weight-payload NT loads on AMD HIP for IQ3_XXS (18) and IQ3_S (21)
+// so grouped MoE sweeps preserve 64 MiB MALL for KV cache, block_q8_1 activations, grids, and scales.
+template<int TY>
+inline constexpr bool kGrpNtLoad =
+#if defined(__HIP_PLATFORM_AMD__)
+    (STRATA_RDNA3_NT_MOE_LOAD != 0) || (TY == 18) || (TY == 21);
+#else
+    (STRATA_RDNA3_NT_MOE_LOAD != 0);
+#endif
+
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, bool NT_LOAD = kGrpNtLoad<TY>>
+__device__ __forceinline__ void row_dot_multi_nt(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
+                                                 int nb, int lane, float (&s)[NC],
+                                                 const uint32_t* __restrict__ s_grid = nullptr) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+    for (int k = lane; k < nb * F::ipb; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), NT_LOAD>(row, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (EXACT_N || c < n) s[c] = ::strata::core::wave32_reduce_sum_f32(s[c]);
+}
+
 
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
@@ -133,22 +163,22 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_multi_kernel(const unsigned l
                     if (n == 1) {
                         const int off1[1] = { ent_tok[e] * 80 };
                         float s1[1];
-                        row_dot_80_sub16<TG, 1, true, STAGE_GRID>(wr, xq, off1, 1, t, s1, s_grid);
+                        row_dot_80_sub16<TG, 1, true, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TG>>(wr, xq, off1, 1, t, s1, s_grid);
                         if (t == 0) dst[(size_t) e * L.n_ff + r] = s1[0] * sc;
                     } else if (n == 2) {
                         const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
                         float s2[2];
-                        row_dot_80_sub16<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, t, s2, s_grid);
+                        row_dot_80_sub16<TG, 2, true, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TG>>(wr, xq, off2, 2, t, s2, s_grid);
                         if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = s2[t] * sc;
                     } else if (n == 3) {
                         const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
                         float s3[3];
-                        row_dot_80_sub16<TG, 3, true, STAGE_GRID>(wr, xq, off3, 3, t, s3, s_grid);
+                        row_dot_80_sub16<TG, 3, true, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TG>>(wr, xq, off3, 3, t, s3, s_grid);
                         if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = s3[t] * sc;
                     } else {
                         const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
                         float s4[4];
-                        row_dot_80_sub16<TG, 4, true, STAGE_GRID>(wr, xq, off4, 4, t, s4, s_grid);
+                        row_dot_80_sub16<TG, 4, true, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TG>>(wr, xq, off4, 4, t, s4, s_grid);
                         if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = s4[t] * sc;
                     }
                 }
@@ -174,22 +204,22 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_multi_kernel(const unsigned l
                     if (n == 1) {
                         const int off1[1] = { ent_tok[e] * 64 };
                         float s1[1];
-                        row_dot_64_sub16<TG, 1, true, STAGE_GRID>(wr, xq, off1, 1, t, s1, s_grid);
+                        row_dot_64_sub16<TG, 1, true, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TG>>(wr, xq, off1, 1, t, s1, s_grid);
                         if (t == 0) dst[(size_t) e * L.n_ff + r] = s1[0] * sc;
                     } else if (n == 2) {
                         const int off2[2] = { ent_tok[e] * 64, ent_tok[e + 1] * 64 };
                         float s2[2];
-                        row_dot_64_sub16<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, t, s2, s_grid);
+                        row_dot_64_sub16<TG, 2, true, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TG>>(wr, xq, off2, 2, t, s2, s_grid);
                         if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = s2[t] * sc;
                     } else if (n == 3) {
                         const int off3[3] = { ent_tok[e] * 64, ent_tok[e + 1] * 64, ent_tok[e + 2] * 64 };
                         float s3[3];
-                        row_dot_64_sub16<TG, 3, true, STAGE_GRID>(wr, xq, off3, 3, t, s3, s_grid);
+                        row_dot_64_sub16<TG, 3, true, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TG>>(wr, xq, off3, 3, t, s3, s_grid);
                         if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = s3[t] * sc;
                     } else {
                         const int off4[4] = { ent_tok[e] * 64, ent_tok[e + 1] * 64, ent_tok[e + 2] * 64, ent_tok[e + 3] * 64 };
                         float s4[4];
-                        row_dot_64_sub16<TG, 4, true, STAGE_GRID>(wr, xq, off4, 4, t, s4, s_grid);
+                        row_dot_64_sub16<TG, 4, true, STAGE_GRID, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TG>>(wr, xq, off4, 4, t, s4, s_grid);
                         if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = s4[t] * sc;
                     }
                 }
@@ -211,12 +241,12 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_multi_kernel(const unsigned l
                 const int e0 = grp_start[g], e1 = grp_start[g + 1];
                 for (int e = e0; e < e1; e += GRP_NC) {
                     const int n = min(GRP_NC, e1 - e);
-                    if (e > e0 || g > (int) blockIdx.y) iq_sync_lds();
+                    if (e > e0 || g > (int) blockIdx.y) STRATA_HIP_LDS_BARRIER();
                     for (int i = 0; i < n; ++i) {
                         const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + i] * xb);
                         stage_u32_vec128(s_x + i * xb * 9, src, xb * 9, threadIdx.x, 256);
                     }
-                    iq_sync_lds();
+                    STRATA_HIP_LDS_BARRIER();
                     for (int rc = blockIdx.x; rc * GU_ROWS < 2 * L.n_ff; rc += gridDim.x) {
                         const int row = rc * GU_ROWS + warp;
                         if (row >= 2 * L.n_ff) continue;
@@ -229,22 +259,22 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_multi_kernel(const unsigned l
                         if (n == 1) {
                             const int off1[1] = { 0 };
                             float s1[1];
-                            row_dot_multi<TG, 1, true, STAGE_GRID>(wr, xs, off1, 1, nb, lane, s1, s_grid);
+                            row_dot_multi_nt<TG, 1, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xs, off1, 1, nb, lane, s1, s_grid);
                             if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0] * sc;
                         } else if (n == 2) {
                             const int off2[2] = { 0, xb };
                             float s2[2];
-                            row_dot_multi<TG, 2, true, STAGE_GRID>(wr, xs, off2, 2, nb, lane, s2, s_grid);
+                            row_dot_multi_nt<TG, 2, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xs, off2, 2, nb, lane, s2, s_grid);
                             if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane] * sc;
                         } else if (n == 3) {
                             const int off3[3] = { 0, xb, 2 * xb };
                             float s3[3];
-                            row_dot_multi<TG, 3, true, STAGE_GRID>(wr, xs, off3, 3, nb, lane, s3, s_grid);
+                            row_dot_multi_nt<TG, 3, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xs, off3, 3, nb, lane, s3, s_grid);
                             if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = s3[lane] * sc;
                         } else {
                             const int off4[4] = { 0, xb, 2 * xb, 3 * xb };
                             float s4[4];
-                            row_dot_multi<TG, 4, true, STAGE_GRID>(wr, xs, off4, 4, nb, lane, s4, s_grid);
+                            row_dot_multi_nt<TG, 4, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xs, off4, 4, nb, lane, s4, s_grid);
                             if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = s4[lane] * sc;
                         }
                     }
@@ -272,22 +302,22 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_multi_kernel(const unsigned l
             if (n == 1) {
                 const int off1[1] = { ent_tok[e] * xb };
                 float s1[1];
-                row_dot_multi<TG, 1, true, STAGE_GRID>(wr, xq, off1, 1, nb, lane, s1, s_grid);
+                row_dot_multi_nt<TG, 1, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off1, 1, nb, lane, s1, s_grid);
                 if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0] * sc;
             } else if (n == 2) {
                 const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
                 float s2[2];
-                row_dot_multi<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, nb, lane, s2, s_grid);
+                row_dot_multi_nt<TG, 2, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off2, 2, nb, lane, s2, s_grid);
                 if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane] * sc;
             } else if (n == 3) {
                 const int off3[3] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb };
                 float s3[3];
-                row_dot_multi<TG, 3, true, STAGE_GRID>(wr, xq, off3, 3, nb, lane, s3, s_grid);
+                row_dot_multi_nt<TG, 3, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off3, 3, nb, lane, s3, s_grid);
                 if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = s3[lane] * sc;
             } else {
                 const int off4[4] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb, ent_tok[e + 3] * xb };
                 float s4[4];
-                row_dot_multi<TG, 4, true, STAGE_GRID>(wr, xq, off4, 4, nb, lane, s4, s_grid);
+                row_dot_multi_nt<TG, 4, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off4, 4, nb, lane, s4, s_grid);
                 if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = s4[lane] * sc;
             }
         }
@@ -313,11 +343,11 @@ __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restr
     if (signs) v *= signs[col];
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32) && !defined(STRATA_HIP_GFX906)
-    if (n > 1)  { const float p = iq_shfl_xor_f32<1>(v);  v = (i & 1)  == 0 ? (v + p) : (p - v); }
-    if (n > 2)  { const float p = iq_shfl_xor_f32<2>(v);  v = (i & 2)  == 0 ? (v + p) : (p - v); }
-    if (n > 4)  { const float p = iq_shfl_xor_f32<4>(v);  v = (i & 4)  == 0 ? (v + p) : (p - v); }
-    if (n > 8)  { const float p = iq_shfl_xor_f32<8>(v);  v = (i & 8)  == 0 ? (v + p) : (p - v); }
-    if (n > 16) { const float p = iq_shfl_xor_f32<16>(v); v = (i & 16) == 0 ? (v + p) : (p - v); }
+    if (n > 1)  { const float p = ::strata::core::wave32_shfl_xor_f32<1>(v);  v = (i & 1)  == 0 ? (v + p) : (p - v); }
+    if (n > 2)  { const float p = ::strata::core::wave32_shfl_xor_f32<2>(v);  v = (i & 2)  == 0 ? (v + p) : (p - v); }
+    if (n > 4)  { const float p = ::strata::core::wave32_shfl_xor_f32<4>(v);  v = (i & 4)  == 0 ? (v + p) : (p - v); }
+    if (n > 8)  { const float p = ::strata::core::wave32_shfl_xor_f32<8>(v);  v = (i & 8)  == 0 ? (v + p) : (p - v); }
+    if (n > 16) { const float p = ::strata::core::wave32_shfl_xor_f32<16>(v); v = (i & 16) == 0 ? (v + p) : (p - v); }
     if (n <= 32) {
         st_f<T>(y + at, v * scale);
         return;
@@ -325,26 +355,26 @@ __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restr
 
     hbuf[i] = v;
     for (int len = 32; len < n; len <<= 1) {
-        iq_sync_lds();
+        STRATA_HIP_LDS_BARRIER();
         if ((i & len) == 0) {
             const float a = hbuf[i], c = hbuf[i + len];
             hbuf[i] = a + c;
             hbuf[i + len] = a - c;
         }
     }
-    iq_sync_lds();
+    STRATA_HIP_LDS_BARRIER();
     st_f<T>(y + at, hbuf[i] * scale);
 #else
     hbuf[i] = v;
     for (int len = 1; len < n; len <<= 1) {
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if ((i & len) == 0) {
             const float a = hbuf[i], c = hbuf[i + len];
             hbuf[i] = a + c;
             hbuf[i + len] = a - c;
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     st_f<T>(y + at, hbuf[i] * scale);
 #endif
 }
@@ -419,9 +449,9 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    if (e > e0 || g > (int) blockIdx.y) iq_sync_lds();
+                    if (e > e0 || g > (int) blockIdx.y) STRATA_HIP_LDS_BARRIER();
                     stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
-                    iq_sync_lds();
+                    STRATA_HIP_LDS_BARRIER();
                     for (int rc = blockIdx.x; rc * 32 < L.n_embd; rc += gridDim.x) {
                         const int r = rc * 32 + (threadIdx.x >> 3);
                         if (r >= L.n_embd) continue;
@@ -470,9 +500,9 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                    if (g > (int) blockIdx.y || e > e0) STRATA_HIP_LDS_BARRIER();
                     stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
-                    iq_sync_lds();
+                    STRATA_HIP_LDS_BARRIER();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
@@ -517,9 +547,9 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                    if (g > (int) blockIdx.y || e > e0) STRATA_HIP_LDS_BARRIER();
                     stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
-                    iq_sync_lds();
+                    STRATA_HIP_LDS_BARRIER();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
@@ -567,29 +597,29 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
                     const int words = n * (16 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                    if (g > (int) blockIdx.y || e > e0) STRATA_HIP_LDS_BARRIER();
                     stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
-                    iq_sync_lds();
+                    STRATA_HIP_LDS_BARRIER();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
                             float s1[1];
-                            row_dot_16_sub8<TD, 1, true, STAGE_TQ>(wr, s_hq, off1, 1, t, s1, s_grid);
+                            row_dot_16_sub8<TD, 1, true, STAGE_TQ, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TD>>(wr, s_hq, off1, 1, t, s1, s_grid);
                             if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0] * sd;
                         } else if (n == 2) {
                             const int off2[2] = { 0, 16 };
                             float s2[2];
-                            row_dot_16_sub8<TD, 2, true, STAGE_TQ>(wr, s_hq, off2, 2, t, s2, s_grid);
+                            row_dot_16_sub8<TD, 2, true, STAGE_TQ, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TD>>(wr, s_hq, off2, 2, t, s2, s_grid);
                             if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s2[t] * sd;
                         } else if (n == 3) {
                             const int off3[3] = { 0, 16, 32 };
                             float s3[3];
-                            row_dot_16_sub8<TD, 3, true, STAGE_TQ>(wr, s_hq, off3, 3, t, s3, s_grid);
+                            row_dot_16_sub8<TD, 3, true, STAGE_TQ, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TD>>(wr, s_hq, off3, 3, t, s3, s_grid);
                             if (t < 3) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s3[t] * sd;
                         } else {
                             const int off4[4] = { 0, 16, 32, 48 };
                             float s4[4];
-                            row_dot_16_sub8<TD, 4, true, STAGE_TQ>(wr, s_hq, off4, 4, t, s4, s_grid);
+                            row_dot_16_sub8<TD, 4, true, STAGE_TQ, (STRATA_IQ3_SWAR_NEG != 0), kGrpNtLoad<TD>>(wr, s_hq, off4, 4, t, s4, s_grid);
                             if (t < 4) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s4[t] * sd;
                         }
                     }
@@ -614,26 +644,26 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                 const int n = min(GRP_NC, e1 - e);
                 const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                 const int words = n * (20 * 9);
-                if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                if (g > (int) blockIdx.y || e > e0) STRATA_HIP_LDS_BARRIER();
                 stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
-                iq_sync_lds();
+                STRATA_HIP_LDS_BARRIER();
                 if (valid_r) {
                     if (n == 1) {
                         const int off1[1] = { 0 };
                         float s1[1];
-                        row_dot_multi<TD, 1, true, STAGE_TQ>(wr, s_hq, off1, 1, nb, lane, s1, s_grid);
+                        row_dot_multi_nt<TD, 1, true, STAGE_TQ, kGrpNtLoad<TD>>(wr, s_hq, off1, 1, nb, lane, s1, s_grid);
                         if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0] * sd;
                     } else if (n == 2) {
                         const int off2[2] = { 0, 20 };
                         float s2[2];
-                        row_dot_multi<TD, 2, true, STAGE_TQ>(wr, s_hq, off2, 2, nb, lane, s2, s_grid);
+                        row_dot_multi_nt<TD, 2, true, STAGE_TQ, kGrpNtLoad<TD>>(wr, s_hq, off2, 2, nb, lane, s2, s_grid);
                         if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane] * sd;
                     } else {
                         int off[GRP_NC];
 #pragma unroll
                         for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
                         float s[GRP_NC];
-                        row_dot_multi<TD, GRP_NC, false, STAGE_TQ>(wr, s_hq, off, n, nb, lane, s, s_grid);
+                        row_dot_multi_nt<TD, GRP_NC, false, STAGE_TQ, kGrpNtLoad<TD>>(wr, s_hq, off, n, nb, lane, s, s_grid);
 #pragma unroll
                         for (int c = 0; c < GRP_NC; ++c)
                             if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c] * sd;
@@ -647,7 +677,7 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
                 float s[GRP_NC];
-                row_dot_multi<TD, GRP_NC, false, STAGE_TQ>(wr, hq, off, n, nb, lane, s, s_grid);
+                row_dot_multi_nt<TD, GRP_NC, false, STAGE_TQ, kGrpNtLoad<TD>>(wr, hq, off, n, nb, lane, s, s_grid);
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)
                     if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c] * sd;

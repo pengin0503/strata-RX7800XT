@@ -31,10 +31,48 @@ void pr18_ensure_model_loaded(Pr18RuntimeHooks& hooks) {
     }
 }
 
+inline void pr18_prefetch_r(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#else
+    (void) p;
+#endif
+}
+
+inline bool pr18_unlikely(bool cond) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_expect(cond, 0) != 0;
+#else
+    return cond;
+#endif
+}
+
+inline bool pr18_env_flag_cached(std::atomic<int>& cache, const char* name) noexcept {
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv(name);
+    const int parsed = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+    cache.store(parsed, std::memory_order_relaxed);
+    return parsed != 0;
+}
+
+inline bool pr18_route_per_token() noexcept {
+    static std::atomic<int> cache{-1};
+    return pr18_env_flag_cached(cache, "STRATA_ROUTE_PER_TOKEN");
+}
+
+inline bool pr18_route_proj_per_token() noexcept {
+    static std::atomic<int> cache{-1};
+    return pr18_env_flag_cached(cache, "STRATA_ROUTE_PROJ_PER_TOKEN");
+}
+
 struct Pr18LayerRouteScratch {
     std::vector<float> host_logits;
     std::vector<uint8_t> hot_mask;
-    std::vector<std::vector<uint8_t>> prev_active;
+    // Flat contiguous [layers x n_expert] table avoids per-layer heap allocations and pointer chasing.
+    std::vector<uint8_t> prev_active_flat;
+    std::size_t prev_active_stride = 0;
+    std::size_t prev_active_layers = 0;
     std::vector<RoutedExpertCandidate> candidates;
 };
 
@@ -71,19 +109,24 @@ bool pr18_maybe_apply_remoe_logits(Pr18RuntimeHooks& hooks, int64_t layer, int64
         std::lock_guard<std::mutex> lock(pr18_layer_hooks_mutex());
         const auto& tracker = hooks.hotset_tracker();
         const auto& tcfg = tracker.config();
+        const std::size_t ulayer = static_cast<std::size_t>(layer);
         const bool tracker_covers_layer =
             (static_cast<uint64_t>(layer) < static_cast<uint64_t>(tcfg.num_layers));
-        const bool has_prev = (static_cast<std::size_t>(layer) < sc.prev_active.size() &&
-                               sc.prev_active[static_cast<std::size_t>(layer)].size() == ne);
+        const std::size_t tracker_limit =
+            tracker_covers_layer ? (std::min)(ne, static_cast<std::size_t>(tcfg.experts_per_layer)) : 0u;
+        const uint8_t* prev_row =
+            (sc.prev_active_stride == ne && ulayer < sc.prev_active_layers)
+                ? (sc.prev_active_flat.data() + ulayer * ne)
+                : nullptr;
+        uint8_t* hot_out = sc.hot_mask.data();
+        const uint32_t u32_layer = static_cast<uint32_t>(layer);
         for (std::size_t e = 0; e < ne; ++e) {
-            const bool vram_hot = tracker_covers_layer &&
-                                  (e < static_cast<std::size_t>(tcfg.experts_per_layer)) &&
-                                  tracker.is_expert_in_vram(static_cast<uint32_t>(layer),
-                                                            static_cast<uint32_t>(e));
-            const bool recent = has_prev && (sc.prev_active[static_cast<std::size_t>(layer)][e] != 0u);
-            sc.hot_mask[e] = (vram_hot || recent) ? 1u : 0u;
+            const bool vram_hot = (e < tracker_limit) &&
+                                  tracker.is_expert_in_vram(u32_layer, static_cast<uint32_t>(e));
+            const bool recent = (prev_row != nullptr) && (prev_row[e] != 0u);
+            hot_out[e] = (vram_hot || recent) ? 1u : 0u;
         }
-        step = hooks.on_layer_route_logits(sc.host_logits.data(), ne, sc.hot_mask.data(),
+        step = hooks.on_layer_route_logits(sc.host_logits.data(), ne, hot_out,
                                            static_cast<std::size_t>(k));
     }
 
@@ -109,8 +152,8 @@ void pr18_maybe_track_hotset(Pr18RuntimeHooks& hooks, int64_t layer, int64_t n_e
         k <= 0 || k > 64 || pr18_stream_capturing(stream)) {
         return;
     }
-    int32_t h_ids[64] = {};
-    float h_weights[64] = {};
+    int32_t h_ids[64];
+    float h_weights[64];
     const std::size_t kk = static_cast<std::size_t>(k);
     if (cudaMemcpyAsync(h_ids, d_ids, kk * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess ||
@@ -124,15 +167,20 @@ void pr18_maybe_track_hotset(Pr18RuntimeHooks& hooks, int64_t layer, int64_t n_e
     auto& sc = pr18_route_scratch();
     const std::size_t ulayer = static_cast<std::size_t>(layer);
     const std::size_t ne = static_cast<std::size_t>(n_expert);
-    if (sc.prev_active.size() <= ulayer) {
-        sc.prev_active.resize(ulayer + 1);
+    if (sc.prev_active_stride != ne) {
+        sc.prev_active_stride = ne;
+        sc.prev_active_layers = ulayer + 1;
+        sc.prev_active_flat.assign(sc.prev_active_layers * ne, 0u);
+    } else if (ulayer >= sc.prev_active_layers) {
+        sc.prev_active_layers = ulayer + 1;
+        sc.prev_active_flat.resize(sc.prev_active_layers * ne, 0u);
     }
-    auto& prev_layer = sc.prev_active[ulayer];
-    if (prev_layer.size() != ne) prev_layer.assign(ne, 0u);
-    else if (ne > 0) std::memset(prev_layer.data(), 0, ne);
+    uint8_t* prev_row = sc.prev_active_flat.data() + ulayer * ne;
+    std::memset(prev_row, 0, ne);
     for (std::size_t i = 0; i < kk; ++i) {
-        if (h_ids[i] >= 0 && static_cast<std::size_t>(h_ids[i]) < ne) {
-            sc.prev_active[ulayer][static_cast<std::size_t>(h_ids[i])] = 1u;
+        const int32_t eid = h_ids[i];
+        if (eid >= 0 && static_cast<std::size_t>(eid) < ne) {
+            prev_row[static_cast<std::size_t>(eid)] = 1u;
         }
     }
 
@@ -145,18 +193,18 @@ void pr18_maybe_track_hotset(Pr18RuntimeHooks& hooks, int64_t layer, int64_t n_e
     const auto& tcfg = tracker.config();
     const bool tracker_covers_layer =
         (static_cast<uint64_t>(layer) < static_cast<uint64_t>(tcfg.num_layers));
+    const uint32_t u32_layer = static_cast<uint32_t>(layer);
     sc.candidates.clear();
-    sc.candidates.reserve(kk);
+    if (sc.candidates.capacity() < kk) sc.candidates.reserve(kk);
     for (std::size_t i = 0; i < kk; ++i) {
         const int32_t eid = h_ids[i];
         const bool hot = tracker_covers_layer && eid >= 0 &&
                          (static_cast<uint32_t>(eid) < tcfg.experts_per_layer) &&
-                         tracker.is_expert_in_vram(static_cast<uint32_t>(layer),
-                                                   static_cast<uint32_t>(eid));
+                         tracker.is_expert_in_vram(u32_layer, static_cast<uint32_t>(eid));
         const double w = std::isfinite(h_weights[i]) ? static_cast<double>(h_weights[i]) : 0.0;
         sc.candidates.push_back(RoutedExpertCandidate{eid, w, hot});
     }
-    (void) hooks.on_layer_route(static_cast<uint32_t>(layer), sc.candidates);
+    (void) hooks.on_layer_route(u32_layer, sc.candidates);
 }
 }  // namespace
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
@@ -380,7 +428,15 @@ const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = 
     }
 // The conv kernel and the two norms are F32 source types, and the loader copied them verbatim - so their
 // device bytes ARE f32 and can be handed straight to the kernels that want `const float*`.
-const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    strata::kernels::SForm f_qkv, f_gate, f_out;    if (!sform_of(*w_qkv, f_qkv, {v, "attn_qkv.weight"}, err)) return false;    if (!sform_of(*w_gate, f_gate, {v, "attn_gate.weight"}, err)) return false;    if (!sform_of(*w_out, f_out, {v, "ssm_out.weight"}, err)) return false;    Planes p_qkv, p_gate, p_out;    if (!plane_ptrs(*w_qkv, {v, "attn_qkv.weight"}, p_qkv, err)) return false;    if (!plane_ptrs(*w_gate, {v, "attn_gate.weight"}, p_gate, err)) return false;    if (!plane_ptrs(*w_out, {v, "ssm_out.weight"}, p_out, err)) return false;    using namespace strata::kernels;    cudaStream_t st = (cudaStream_t) stream;
+const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;
+    pr18_prefetch_r(w_gate);
+    pr18_prefetch_r(w_out);
+    strata::kernels::SForm f_qkv{}, f_gate{}, f_out{};
+    Planes p_qkv{}, p_gate{}, p_out{};
+    if (!w_qkv->native_data && (!sform_of(*w_qkv, f_qkv, {v, "attn_qkv.weight"}, err) || !plane_ptrs(*w_qkv, {v, "attn_qkv.weight"}, p_qkv, err))) return false;
+    if (!w_gate->native_data && (!sform_of(*w_gate, f_gate, {v, "attn_gate.weight"}, err) || !plane_ptrs(*w_gate, {v, "attn_gate.weight"}, p_gate, err))) return false;
+    if (!w_out->native_data && (!sform_of(*w_out, f_out, {v, "ssm_out.weight"}, err) || !plane_ptrs(*w_out, {v, "ssm_out.weight"}, p_out, err))) return false;
+    using namespace strata::kernels;    cudaStream_t st = (cudaStream_t) stream;
 // ---- 1. the activation, in EVERY format a weight on this layer might ask for.  BOTH quantized images are
 //         produced, because which one is wanted is a property of the TENSOR and the pack mixes them by
 //         layer - producing only the "right" one is how the per-role assumption gets baked back in.
@@ -529,11 +585,12 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 //      `bf16_gemv_split` exists for precisely this case; its own header says so.  Measured here:
 //      LEDGER L41 -> L42.
 auto& pr18 = pr18_layer_hooks();
-if (pr18.flags().rdna3_mall_pin) {
+const auto& pr18_flags = pr18.flags();
+if (pr18_unlikely(pr18_flags.rdna3_mall_pin)) {
     pr18_ensure_model_loaded(pr18);
 }
 project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
-if (pr18.flags().remoe_trustkl_router) {
+if (pr18_unlikely(pr18_flags.remoe_trustkl_router)) {
     (void) pr18_maybe_apply_remoe_logits(pr18, layer, g.n_expert, k, b.logits, stream);
 }
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
@@ -558,7 +615,7 @@ if (db != nullptr && g_publish_kernel) {
 // write idempotent across replays of the same graph - a captured literal would ring the same number
 // forever and the host would never see a change.
 strata::kernels::doorbell_ring(db->d_seq, stream);    }
-if (pr18.flags().online_hotset_tracker || pr18.flags().remoe_trustkl_router) {
+if (pr18_unlikely(pr18_flags.online_hotset_tracker || pr18_flags.remoe_trustkl_router)) {
     pr18_maybe_track_hotset(pr18, layer, g.n_expert, k, b.ids, b.weights, stream);
 }
 return true;}
@@ -573,11 +630,14 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
         err = "moe_route_window: invalid arguments or geometry";
         return false;
     }
-    const char* rpt_env = std::getenv("STRATA_ROUTE_PER_TOKEN");
-    const bool route_per_token = rpt_env != nullptr && rpt_env[0] != '\0' && rpt_env[0] != '0';
+    if (n == 1) {
+        MoEBuffers mb = b;
+        mb.logits = logits; mb.ids = ids; mb.weights = weights;
+        return moe_route(tables, g, layer, k, mb, x, stream, err, nullptr);
+    }
     const bool batched = native_bf16_projections && !(native_router_enabled() && g.n_expert == 512 && k == 10) &&
-                         !route_per_token;
-    if (!batched || n == 1) {
+                         !pr18_route_per_token();
+    if (!batched) {
         for (int t = 0; t < n; ++t) {
             MoEBuffers mb = b;
             mb.logits = logits + t * g.n_expert; mb.ids = ids + t * k; mb.weights = weights + t * k;
@@ -588,8 +648,7 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     const LayerView v(tables, layer);
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     if (w_router == nullptr || w_router->data == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }
-    const char* rppt_env = std::getenv("STRATA_ROUTE_PROJ_PER_TOKEN");
-    const bool route_proj_per_token = rppt_env != nullptr && rppt_env[0] != '\0' && rppt_env[0] != '0';
+    const bool route_proj_per_token = pr18_route_proj_per_token();
     if (route_proj_per_token)
         for (int t = 0; t < n; ++t)
             bf16_gemv_fp32_mmvf(x + t * g.n_embd, (const uint16_t*) w_router->data, logits + t * g.n_expert, g.n_embd,
@@ -602,7 +661,14 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,                const float* x, void* stream, std::string& err) {    using namespace strata::kernels;    const LayerView v(tables, layer);    const WeightRef* w_ginp = v.get("ffn_gate_inp_shexp.weight");    const WeightRef* w_sgate = v.get("ffn_gate_shexp.weight");    const WeightRef* w_sup = v.get("ffn_up_shexp.weight");    const WeightRef* w_sdown = v.get("ffn_down_shexp.weight");    const char* missing = !w_ginp ? "ffn_gate_inp_shexp.weight" : !w_sgate ? "ffn_gate_shexp.weight"                          : !w_sup ? "ffn_up_shexp.weight" : !w_sdown ? "ffn_down_shexp.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
     if (!x || !w_ginp->data || g.n_embd <= 0 || g.n_ff <= 0) { err = v.name("moe_shared") + ": invalid input or geometry"; return false; }
 // ---- the shared expert.  Its three weights are quantized, so they need their planes.
-SForm f_gate, f_up, f_down;    if (!sform_of(*w_sgate, f_gate, {v, "ffn_gate_shexp.weight"}, err)) return false;    if (!sform_of(*w_sup, f_up, {v, "ffn_up_shexp.weight"}, err)) return false;    if (!sform_of(*w_sdown, f_down, {v, "ffn_down_shexp.weight"}, err)) return false;    Planes p_gate, p_up, p_down;    if (!plane_ptrs(*w_sgate, {v, "ffn_gate_shexp.weight"}, p_gate, err)) return false;    if (!plane_ptrs(*w_sup, {v, "ffn_up_shexp.weight"}, p_up, err)) return false;    if (!plane_ptrs(*w_sdown, {v, "ffn_down_shexp.weight"}, p_down, err)) return false;
+SForm f_gate{}, f_up{}, f_down{};
+    Planes p_gate{}, p_up{}, p_down{};
+    const bool sgate_native = w_sgate->native_data != nullptr && native_mmvq_supported(w_sgate->native_type);
+    const bool sup_native = w_sup->native_data != nullptr && native_mmvq_supported(w_sup->native_type);
+    const bool sdown_native = w_sdown->native_data != nullptr && native_mmvq_supported(w_sdown->native_type);
+    if (!sgate_native && (!sform_of(*w_sgate, f_gate, {v, "ffn_gate_shexp.weight"}, err) || !plane_ptrs(*w_sgate, {v, "ffn_gate_shexp.weight"}, p_gate, err))) return false;
+    if (!sup_native && (!sform_of(*w_sup, f_up, {v, "ffn_up_shexp.weight"}, err) || !plane_ptrs(*w_sup, {v, "ffn_up_shexp.weight"}, p_up, err))) return false;
+    if (!sdown_native && (!sform_of(*w_sdown, f_down, {v, "ffn_down_shexp.weight"}, err) || !plane_ptrs(*w_sdown, {v, "ffn_down_shexp.weight"}, p_down, err))) return false;
 // `ffn_gate_inp_shexp` is a 1-D BF16 vector, so THE ARENA HOLDS 2 BYTES PER ELEMENT, not 4 - the loader
 // re-rounded it to the engine form like any other BF16 tensor.  Reading it as f32 is 5120 bytes past the
 // end of a 5120-byte tensor inside a 4.5 GiB arena, where nothing faults.  Refuse here rather than trust
@@ -630,7 +696,7 @@ if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_s
     // The NativeDense owner publishes one shared workspace for this ordered session stream.
     native.q8_1 = w_sgate->native_q8_1 ? w_sgate->native_q8_1 :
                   w_sup->native_q8_1 ? w_sup->native_q8_1 : w_sdown->native_q8_1;
-    if (auto& pr18 = pr18_layer_hooks(); pr18.flags().rdna3_mall_pin) {
+    if (auto& pr18 = pr18_layer_hooks(); pr18_unlikely(pr18.flags().rdna3_mall_pin)) {
         pr18_ensure_model_loaded(pr18);
     }
     try {

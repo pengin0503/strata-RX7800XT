@@ -15,9 +15,30 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace strata::qwen35 {
+
+inline constexpr size_t ctx_add_sat(size_t a, size_t b) noexcept {
+    const size_t mx = (std::numeric_limits<size_t>::max)();
+    return b > mx - a ? mx : a + b;
+}
+
+inline constexpr size_t ctx_mul_sat(size_t a, size_t b) noexcept {
+    if (a == 0 || b == 0) return 0;
+    const size_t mx = (std::numeric_limits<size_t>::max)();
+    return a > mx / b ? mx : a * b;
+}
+
+/// Tight driver / allocator / slot-table headroom shared by one_session_fit and hybrid_plan.
+/// Accounts for per-layer slot tables (n_layers * ne * 4 B), streams/events, allocator alignment,
+/// and portable pinned-mapping page tables when a peer device is active.
+inline constexpr size_t one_session_headroom_bytes(bool has_peer, size_t n_layers, size_t ne) noexcept {
+    const size_t base = has_peer ? ((size_t) 160 << 20) : ((size_t) 64 << 20);
+    const size_t slot_tables = ctx_mul_sat(ctx_mul_sat(n_layers, ne), sizeof(int));
+    return ctx_add_sat(base, slot_tables);
+}
 
 struct OneSessionInput {
     size_t ctx;            // --max-context
@@ -49,19 +70,22 @@ inline bool one_session_staging_counted(bool use_mmq, bool any_i8, bool use_pf, 
 
 inline OneSessionFit one_session_fit(const OneSessionInput& in) {
     OneSessionFit f;
-    const size_t session = in.kv_tok * in.ctx + in.state;
+    const size_t session = ctx_add_sat(ctx_mul_sat(in.kv_tok, in.ctx), in.state);
     const size_t after = in.fr0 > session ? in.fr0 - session : 0;
     // every main layer's experts could still fit (the all-in-VRAM or MTP-on-CPU placements): no hybrid minimum is asked here
-    const bool hybrid = in.total_main + ((size_t) 64 << 20) > after + in.packed + in.att_save;
-    const size_t floor = hybrid ? in.staging + in.outputs + in.headroom : 0;
-    const size_t shared = in.shared_tok * in.ctx;
+    const size_t main_req = ctx_add_sat(in.total_main, (size_t) 64 << 20);
+    const size_t main_room = ctx_add_sat(ctx_add_sat(after, in.packed), in.att_save);
+    const bool hybrid = main_req > main_room;
+    const size_t floor = hybrid ? ctx_add_sat(ctx_add_sat(in.staging, in.outputs), in.headroom) : 0;
+    const size_t shared = ctx_mul_sat(in.shared_tok, in.ctx);
     const double GiB = (double) (1ull << 30);
-    f.x_gib = (double) (session + shared) / GiB;
-    const size_t y = in.fr0 + shared > floor ? in.fr0 + shared - floor : 0;
+    f.x_gib = (double) ctx_add_sat(session, shared) / GiB;
+    const size_t avail = ctx_add_sat(in.fr0, shared);
+    const size_t y = avail > floor ? avail - floor : 0;
     f.y_gib = (double) y / GiB;
-    const size_t per_tok = in.kv_tok + in.shared_tok;
+    const size_t per_tok = ctx_add_sat(in.kv_tok, in.shared_tok);
     f.fit = y > in.state && per_tok ? (long long) (((y - in.state) / per_tok) / 1024 * 1024) : 0;
-    f.refuse = session + floor > in.fr0 && f.fit >= 1024 && (size_t) f.fit < in.ctx;
+    f.refuse = ctx_add_sat(session, floor) > in.fr0 && f.fit >= 1024 && (size_t) f.fit < in.ctx;
     return f;
 }
 

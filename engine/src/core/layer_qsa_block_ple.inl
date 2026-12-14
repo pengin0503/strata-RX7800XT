@@ -548,49 +548,73 @@ public:
     static constexpr size_t kElems = static_cast<size_t>(strata::kernels::NG_N_EMBD);
     static constexpr size_t kEntryBytes = kElems * sizeof(float);
 
-    // Single-lock hot-path lookup + pending staging (eliminates double lock & intermediate hit_buf copy).
+    // Single-lock hot-path lookup + in-place pending staging (reuses Pending::emb across tokens to avoid per-token
+    // 10 KiB heap churn and carries budget_mib to ple_finish_token so it performs zero std::getenv calls).
     bool lookup_and_set_pending(const strata::kernels::PleTable* table, const PleLayerTokenKey& key,
                                 uint64_t budget_mib) {
         std::lock_guard<std::mutex> lk(mu_);
         ensure_budget_locked_(budget_mib);
-        const float* hit_src = nullptr;
-        if (num_sets_ > 0u) {
-            const size_t base = static_cast<size_t>(key.hash() & (num_sets_ - 1u)) * kWays;
-            const uint64_t now = ++tick_;
-            for (size_t w = 0u; w < kWays; ++w) {
-                Slot& s = meta_[base + w];
-                if (s.valid && s.key == key) {
-                    s.prev_tick = s.last_tick;
-                    s.last_tick = now;
-                    if (s.freq < UINT32_MAX) ++s.freq;
-                    hit_src = slab_.data() + (base + w) * kElems;
-                    break;
-                }
-            }
-        }
+        const float* hit_src = lookup_locked_(key);
         const bool hit = (hit_src != nullptr);
+        Pending* slot = nullptr;
+        Pending* free_slot = nullptr;
         for (Pending& p : pending_) {
             if (p.table == table) {
-                p.key = key;
-                p.cache_hit = hit;
-                if (hit) {
-                    if (p.emb.size() != kElems) p.emb.resize(kElems);
-                    std::memcpy(p.emb.data(), hit_src, kEntryBytes);
-                }
-                return hit;
+                slot = &p;
+                break;
             }
+            if (!p.active && free_slot == nullptr) free_slot = &p;
+        }
+        if (slot == nullptr) slot = free_slot;
+        if (slot != nullptr) {
+            if (!slot->active) {
+                slot->active = true;
+                ++active_pending_;
+                pending_count_.store(active_pending_, std::memory_order_release);
+            }
+            slot->table = table;
+            slot->key = key;
+            slot->budget_mib = budget_mib;
+            slot->cache_hit = hit;
+            if (hit) {
+                if (slot->emb.size() != kElems) slot->emb.resize(kElems);
+                std::memcpy(slot->emb.data(), hit_src, kEntryBytes);
+            }
+            return hit;
         }
         Pending np;
         np.table = table;
         np.key = key;
+        np.budget_mib = budget_mib;
+        np.active = true;
         np.cache_hit = hit;
         if (hit) {
             np.emb.resize(kElems);
             std::memcpy(np.emb.data(), hit_src, kEntryBytes);
         }
         pending_.push_back(std::move(np));
-        pending_count_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+        ++active_pending_;
+        pending_count_.store(active_pending_, std::memory_order_release);
         return hit;
+    }
+
+    // Direct lookup for single-call ple_stage_token (copies straight into out_emb with one lock and no Pending copy).
+    bool lookup_direct(const strata::kernels::PleTable* table, const PleLayerTokenKey& key,
+                       uint64_t budget_mib, float* out_emb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ensure_budget_locked_(budget_mib);
+        for (Pending& p : pending_) {
+            if (p.active && p.table == table) {
+                p.active = false;
+                if (active_pending_ > 0u) --active_pending_;
+                pending_count_.store(active_pending_, std::memory_order_release);
+                break;
+            }
+        }
+        const float* hit_src = lookup_locked_(key);
+        if (hit_src == nullptr) return false;
+        if (out_emb != nullptr) std::memcpy(out_emb, hit_src, kEntryBytes);
+        return true;
     }
 
     void admit(const PleLayerTokenKey& key, uint64_t budget_mib, const float* emb) {
@@ -637,19 +661,20 @@ public:
     }
 
     bool take_pending(const strata::kernels::PleTable* table, PleLayerTokenKey& out_key, bool& out_hit,
-                      float* out_emb) {
+                      uint64_t& out_budget_mib, float* out_emb) {
         if (pending_count_.load(std::memory_order_acquire) == 0u) return false;
         std::lock_guard<std::mutex> lk(mu_);
-        for (size_t i = 0u; i < pending_.size(); ++i) {
-            if (pending_[i].table == table) {
-                out_key = pending_[i].key;
-                out_hit = pending_[i].cache_hit;
-                if (out_hit && out_emb != nullptr && pending_[i].emb.size() == kElems) {
-                    std::memcpy(out_emb, pending_[i].emb.data(), kEntryBytes);
+        for (Pending& p : pending_) {
+            if (p.active && p.table == table) {
+                out_key = p.key;
+                out_hit = p.cache_hit;
+                out_budget_mib = p.budget_mib;
+                if (out_hit && out_emb != nullptr && p.emb.size() == kElems) {
+                    std::memcpy(out_emb, p.emb.data(), kEntryBytes);
                 }
-                pending_[i] = std::move(pending_.back());
-                pending_.pop_back();
-                pending_count_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+                p.active = false;
+                if (active_pending_ > 0u) --active_pending_;
+                pending_count_.store(active_pending_, std::memory_order_release);
                 return true;
             }
         }
@@ -668,9 +693,27 @@ private:
     struct Pending {
         const strata::kernels::PleTable* table = nullptr;
         PleLayerTokenKey key;
+        uint64_t budget_mib = 0ull;
+        bool active = false;
         bool cache_hit = false;
         std::vector<float> emb;
     };
+
+    const float* lookup_locked_(const PleLayerTokenKey& key) {
+        if (num_sets_ == 0u) return nullptr;
+        const size_t base = static_cast<size_t>(key.hash() & (num_sets_ - 1u)) * kWays;
+        const uint64_t now = ++tick_;
+        for (size_t w = 0u; w < kWays; ++w) {
+            Slot& s = meta_[base + w];
+            if (s.valid && s.key == key) {
+                s.prev_tick = s.last_tick;
+                s.last_tick = now;
+                if (s.freq < UINT32_MAX) ++s.freq;
+                return slab_.data() + (base + w) * kElems;
+            }
+        }
+        return nullptr;
+    }
 
     void ensure_budget_locked_(uint64_t budget_mib) {
         if (budget_mib == configured_mib_) return;
@@ -695,6 +738,7 @@ private:
     uint64_t configured_mib_ = 0ull;
     size_t num_sets_ = 0u;
     uint64_t tick_ = 0ull;
+    uint32_t active_pending_ = 0u;
     std::vector<Slot> meta_;
     std::vector<float> slab_;
     std::vector<Pending> pending_;
@@ -708,6 +752,122 @@ PleLayerRamCache& ple_layer_ram_cache() {
 
 inline PleLayerTokenKey make_ple_layer_key(const PleRun& p, int32_t tok, int32_t prev0, int32_t prev1) noexcept {
     return PleLayerTokenKey{p.table, p.table->rows(), p.consts.mult[0], tok, prev0, prev1};
+}
+
+// Coalesced portable pinned staging ring for per-token PLE H2D uploads (8 x 10 KiB = 80 KiB total).
+// Avoids synchronous pageable-memory staging stalls on ROCm/CUDA when callers pass a pageable emb_host,
+// using non-timing events to recycle slots asynchronously without touching CUDA/HIP during static teardown.
+bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream, std::string& err) {
+    constexpr size_t kBytes = static_cast<size_t>(strata::kernels::NG_N_EMBD) * sizeof(float);
+    cudaStream_t cs = (cudaStream_t) stream;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        if (cudaMemcpyAsync(emb_dev, emb_host, kBytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            err = "ple_finish_token: the row upload failed";
+            return false;
+        }
+        return true;
+    }
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cur_dev = -1;
+    }
+    if (cur_dev >= 0) {
+        struct PlePinSlot {
+            float* buf = nullptr;
+            cudaEvent_t ev = nullptr;
+            int ev_dev = -1;
+            bool in_flight = false;
+        };
+        struct PlePinRing {
+            static constexpr size_t kSlots = 8u;
+            std::mutex mu;
+            PlePinSlot slots[kSlots];
+            size_t next = 0u;
+            bool init_attempted = false;
+            bool available = false;
+        };
+        static PlePinRing* ring = new PlePinRing();
+        std::lock_guard<std::mutex> lk(ring->mu);
+        if (!ring->init_attempted) {
+            ring->init_attempted = true;
+            void* base = nullptr;
+            if (strata::core::host_alloc_guarded(&base, kBytes * PlePinRing::kSlots,
+                                                 cudaHostAllocPortable) == cudaSuccess &&
+                base != nullptr) {
+                auto* fbase = static_cast<float*>(base);
+                for (size_t i = 0u; i < PlePinRing::kSlots; ++i) {
+                    ring->slots[i].buf = fbase + i * static_cast<size_t>(strata::kernels::NG_N_EMBD);
+                }
+                ring->available = true;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (ring->available) {
+            PlePinSlot& s = ring->slots[ring->next];
+            ring->next = (ring->next + 1u) % PlePinRing::kSlots;
+            if (s.in_flight && s.ev != nullptr) {
+                if (s.ev_dev == cur_dev) {
+                    const cudaError_t q = cudaEventQuery(s.ev);
+                    if (q == cudaErrorNotReady) {
+                        (void) cudaEventSynchronize(s.ev);
+                    } else if (q != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) cudaEventSynchronize(s.ev);
+                    }
+                } else {
+                    if (cudaSetDevice(s.ev_dev) == cudaSuccess) {
+                        (void) cudaEventSynchronize(s.ev);
+                        (void) cudaEventDestroy(s.ev);
+                    }
+                    s.ev = nullptr;
+                    s.ev_dev = -1;
+                    (void) cudaSetDevice(cur_dev);
+                    (void) cudaGetLastError();
+                }
+                s.in_flight = false;
+            }
+            if (s.ev != nullptr && s.ev_dev != cur_dev) {
+                if (cudaSetDevice(s.ev_dev) == cudaSuccess) {
+                    (void) cudaEventDestroy(s.ev);
+                }
+                s.ev = nullptr;
+                s.ev_dev = -1;
+                (void) cudaSetDevice(cur_dev);
+                (void) cudaGetLastError();
+            }
+            if (s.ev == nullptr) {
+                if (cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming) == cudaSuccess) {
+                    s.ev_dev = cur_dev;
+                } else {
+                    (void) cudaGetLastError();
+                    s.ev = nullptr;
+                    s.ev_dev = -1;
+                }
+            }
+            if (s.ev != nullptr) {
+                std::memcpy(s.buf, emb_host, kBytes);
+                if (cudaMemcpyAsync(emb_dev, s.buf, kBytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                    err = "ple_finish_token: the row upload failed";
+                    return false;
+                }
+                if (cudaEventRecord(s.ev, cs) == cudaSuccess) {
+                    s.in_flight = true;
+                } else {
+                    (void) cudaGetLastError();
+                    (void) cudaStreamSynchronize(cs);
+                }
+                return true;
+            }
+        }
+    }
+    if (cudaMemcpyAsync(emb_dev, emb_host, kBytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+        err = "ple_finish_token: the row upload failed";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -731,7 +891,8 @@ bool ple_issue_token(const PleRun& p, std::string& err) {
         if (recorded_pending) {
             PleLayerTokenKey unused_key;
             bool unused_hit = false;
-            (void) ple_layer_ram_cache().take_pending(p.table, unused_key, unused_hit, nullptr);
+            uint64_t unused_budget = 0ull;
+            (void) ple_layer_ram_cache().take_pending(p.table, unused_key, unused_hit, unused_budget, nullptr);
         }
         err = "ple_issue_token: the previous token's rows were never collected";
         return false;
@@ -743,27 +904,42 @@ bool ple_finish_token(const PleRun& p, void* stream, std::string& err) {
     if (!p.ready()) { err = "ple_finish_token: the PLE run is not ready"; return false; }
     PleLayerTokenKey pending_key;
     bool was_hit = false;
-    const bool had_pending = ple_layer_ram_cache().take_pending(p.table, pending_key, was_hit, p.emb_host);
+    uint64_t pending_budget_mib = 0ull;
+    const bool had_pending =
+        ple_layer_ram_cache().take_pending(p.table, pending_key, was_hit, pending_budget_mib, p.emb_host);
     if (!had_pending || !was_hit) {
         if (!p.table->collect(p.emb_host, err)) { err = "ple_finish_token: " + err; return false; }
-        if (had_pending && ple_layer_predictive_prefetch_enabled()) {
-            const uint64_t cache_mib = ple_layer_ram_cache_mib();
-            if (cache_mib > 0ull) {
-                ple_layer_ram_cache().admit(pending_key, cache_mib, p.emb_host);
-            }
+        if (had_pending && pending_budget_mib > 0ull) {
+            ple_layer_ram_cache().admit(pending_key, pending_budget_mib, p.emb_host);
         }
     }
-    if (cudaMemcpyAsync(p.emb_dev, p.emb_host, (size_t) strata::kernels::NG_N_EMBD * sizeof(float),
-                        cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
-        err = "ple_finish_token: the row upload failed";
-        return false;
-    }
-    return true;
+    return ple_upload_pinned_async(p.emb_dev, p.emb_host, stream, err);
 }
 
 bool ple_stage_token(const PleRun& p, void* stream, std::string& err) {
-    if (!ple_issue_token(p, err)) return false;
-    return ple_finish_token(p, stream, err);
+    if (!p.ready()) { err = "ple_issue_token: the PLE run is not ready"; return false; }
+    const uint64_t cache_mib = ple_layer_predictive_prefetch_enabled() ? ple_layer_ram_cache_mib() : 0ull;
+    PleLayerTokenKey key;
+    if (cache_mib > 0ull) {
+        key = make_ple_layer_key(p, p.token[0], p.prev[0], p.prev[1]);
+        if (ple_layer_ram_cache().lookup_direct(p.table, key, cache_mib, p.emb_host)) {
+            return ple_upload_pinned_async(p.emb_dev, p.emb_host, stream, err);
+        }
+    }
+    uint32_t rows[strata::kernels::PLE_N_HEADS];
+    strata::kernels::ngram_rows(p.token, p.prev, 1, p.consts, rows);
+    if (!p.table->issue(rows)) {
+        err = "ple_issue_token: the previous token's rows were never collected";
+        return false;
+    }
+    if (!p.table->collect(p.emb_host, err)) {
+        err = "ple_finish_token: " + err;
+        return false;
+    }
+    if (cache_mib > 0ull) {
+        ple_layer_ram_cache().admit(key, cache_mib, p.emb_host);
+    }
+    return ple_upload_pinned_async(p.emb_dev, p.emb_host, stream, err);
 }
 
 uint64_t ple_run_scratch_bytes() {

@@ -94,6 +94,55 @@ __device__ __forceinline__ int vk_warp_scan_inclusive_i32(int v, int lane) {
 #endif
 }
 
+#if defined(__gfx1101__) || (defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32)
+#define STRATA_VK_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_VK_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define STRATA_VK_HAS_NT_LOAD 1
+#endif
+#endif
+#endif
+#ifndef STRATA_VK_HAS_NT_LOAD
+#define STRATA_VK_HAS_NT_LOAD 0
+#endif
+
+#if STRATA_VK_HAS_NT_LOAD
+using vk_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+#endif
+
+template <typename T>
+__device__ __forceinline__ T vk_nt_load(const T* ptr) {
+#if STRATA_VK_HAS_NT_LOAD
+    return __builtin_nontemporal_load(ptr);
+#else
+    return __ldg(ptr);
+#endif
+}
+
+template <>
+__device__ __forceinline__ uint4 vk_nt_load<uint4>(const uint4* ptr) {
+#if STRATA_VK_HAS_NT_LOAD
+    const vk_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const vk_u32x4*>(ptr));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ float vk_nt_load_half_f32(const __half* ptr) {
+#if STRATA_VK_HAS_NT_LOAD
+    const uint16_t bits = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(ptr));
+    return __half2float(__ushort_as_half(bits));
+#else
+    return __half2float(__ldg(ptr));
+#endif
+}
+
 }  // namespace
 
 #include "verify_kernels_gdn.cuh"
@@ -101,7 +150,7 @@ __device__ __forceinline__ int vk_warp_scan_inclusive_i32(int v, int lane) {
 
 namespace {
 
-__global__ void __launch_bounds__(256) embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
                                             const float* __restrict__ offsets, const int32_t* __restrict__ tokens,
                                             int64_t n, int code_bits, int code_bias, int group_elems,
                                             unsigned long long row_codes, unsigned long long row_groups,
@@ -121,14 +170,14 @@ __global__ void __launch_bounds__(256) embedding_gather_dev_kernel(const uint8_t
     out[(size_t) t * n + i] = __fadd_rn(product, of ? of[group] : 0.0f);
 }
 
-__global__ void __launch_bounds__(256) broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
     R[(size_t) t * n * hc + i] = x[(size_t) t * n + i % n];
 }
 
-__global__ void __launch_bounds__(256) hc_mean_streams_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t n, int hc) {
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) hc_mean_streams_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float s = 0.0f;
@@ -151,15 +200,25 @@ __global__ void __launch_bounds__(32) route_marginal_stats_kernel(const int32_t*
     atomicAdd(acc + r, (unsigned long long) fresh);
 }
 
-__global__ void __launch_bounds__(256) copy_indexed_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t stride,
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_indexed_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t stride,
                                     const int32_t* __restrict__ index, int64_t n) {
     const int idx = *index;
     if (idx < 0) return;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        dst[i] = src[(size_t) idx * stride + i];
+    const float* s = src + (size_t) idx * stride;
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t step = (int64_t) gridDim.x * blockDim.x;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(s)) & 15u) == 0u && n >= 4) {
+        const int64_t n4 = n >> 2;
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(s);
+        for (int64_t i = i0; i < n4; i += step) d4[i] = __ldg(s4 + i);
+        for (int64_t i = (n4 << 2) + i0; i < n; i += step) dst[i] = s[i];
+    } else {
+        for (int64_t i = i0; i < n; i += step) dst[i] = s[i];
+    }
 }
 
-__global__ void __launch_bounds__(256) fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
     const long long total = (long long) *n * per;
     long long kd = -1;
@@ -171,7 +230,7 @@ __global__ void __launch_bounds__(256) fetch_blobs_kernel(const unsigned long lo
             kd = k;
             d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + k * per;
         }
-        d[off] = ((const uint4*) src[k])[off];
+        d[off] = vk_nt_load(((const uint4*) src[k]) + off);
     }
 }
 
@@ -185,7 +244,7 @@ __global__ void __launch_bounds__(128) rebase_ptrs_kernel(unsigned long long* pt
     if (k < *n) ptr[k] = dst2 != nullptr && dst2[k] != 0 ? dst2[k] : base + (unsigned long long) k * (unsigned long long) bytes;
 }
 
-__global__ void __launch_bounds__(256) add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
                                              float* __restrict__ R, int64_t n, int hc) {
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -195,12 +254,12 @@ __global__ void __launch_bounds__(256) add_streams_broadcast_kernel(const float*
 
 // E = the widest element the row size divides into (16, 4 or 1 bytes): a Q6_K head row of 2560 values is 2100 bytes
 template<typename E>
-__global__ void __launch_bounds__(256) gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids,
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids,
                                    long long n, E* __restrict__ dst) {
     const long long total = n * row_e;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
         const long long r = i / row_e, o = i - r * row_e;
-        dst[i] = src[(long long) ids[r] * row_e + o];
+        dst[i] = vk_nt_load(src + (long long) ids[r] * row_e + o);
     }
 }
 
@@ -688,7 +747,7 @@ __global__ void __launch_bounds__(128) copy_i32_unless_kernel(int32_t* __restric
     if (*skip == value) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
-__global__ void __launch_bounds__(256) copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
     const bool zero = *skip == value;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
@@ -1022,7 +1081,7 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream) {
 }
 
 namespace {
-__global__ void __launch_bounds__(256) copy_rows_strided_kernel(float4* __restrict__ dst, const float4* __restrict__ src, long long rows,
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_rows_strided_kernel(float4* __restrict__ dst, const float4* __restrict__ src, long long rows,
                                          int w4, int src_w4) {
     const long long total = rows * w4;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;

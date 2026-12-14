@@ -1,14 +1,15 @@
 // Split from verify.cpp: QSA attention/indexer branch inside Verifier::record_window::pre.
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
-                if (!owns_qsa(ss, qi, g.n_qsa_layers())) {
+                if (!owns_qsa(ss, qi, nQall)) {
                     err = "verify: invalid QSA layer index";
                     return false;
                 }
                 // Check every slot before the first per-row read (also the ungrouped fallback).
                 if (batch_rec_) {
                     for (int t = tb; t < te; ++t) {
-                        if (!owns_qsa(slot_ss(t), qi, g.n_qsa_layers())) {
+                        if (t + 1 < te) vr_prefetch_r(slots_[(size_t) brow_[t + 1]]);
+                        if (!owns_qsa(slot_ss(t), qi, nQall)) {
                             err = "verify: invalid slot QSA layer index";
                             return false;
                         }
@@ -28,9 +29,7 @@
                 if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
-                const bool nat_qsa = native_qsa_enabled();
-                const bool nat_rope = native_rope_enabled();
-                const auto rscale = rope_scaling();
+                // nat_qsa, nat_rope, rscale, fuse_nr_hd, and fuse_nr_id are hoisted to record_window scope.
                 auto norm_rope_on = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos,
                                         cudaStream_t sx) {
                     if (nat_qsa) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, sx);
@@ -40,14 +39,20 @@
                 };
                 // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope in one launch, bit-identical to the pair
                 // (rope_parity check 6); STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes
-                const bool fuse_nr = nat_qsa && nat_rope && native_norm_rope_usable((int) HD, (int) s.n_rot);
-                auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
-                    if (fuse_nr && native_norm_rope_usable(cols, (int) s.n_rot)) {
+                const bool fuse_nr = fuse_nr_hd;
+                auto norm_rope_s = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos, cudaStream_t ns) {
+                    const bool can_fuse = (cols == (int) HD) ? fuse_nr_hd
+                                        : (cols == (int) ID) ? fuse_nr_id
+                                        : (fuse_nr_hd && native_norm_rope_usable(cols, (int) s.n_rot));
+                    if (can_fuse) {
                         native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
-                                                 rscale, pos, cs);
+                                                 rscale, pos, ns);
                         return;
                     }
-                    norm_rope_on(data, norm, rows, cols, pos, cs);
+                    norm_rope_on(data, norm, rows, cols, pos, ns);
+                };
+                auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
+                    norm_rope_s(data, norm, rows, cols, pos, cs);
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
@@ -82,14 +87,7 @@
                 // attention's projections; =2 also the queries' chain on a second branch.  Each step below is
                 // the in-line code with its stream as a parameter; with the switch off they run on cs in the same order
                 // as before (STRATA_DF_BRANCH, the same idea for fewer of these steps, is off whenever this is on).
-                auto norm_rope_s = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos, cudaStream_t ns) {
-                    if (fuse_nr && native_norm_rope_usable(cols, (int) s.n_rot)) {
-                        native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
-                                                 rscale, pos, ns);
-                        return;
-                    }
-                    norm_rope_on(data, norm, rows, cols, pos, ns);
-                };
+                // norm_rope_s is defined above using window-hoisted fuse_nr_hd / fuse_nr_id.
                 auto idx_key = [&](cudaStream_t ns) {
                     if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, ns);
                     else for (int t = tb; t < te; ++t)
@@ -141,13 +139,16 @@
                 };
                 // Precompute batch QSA slot groups & mode flags so selection, resolve, and attention can be batched
                 // across distinct slots (even with kv_mode==1 streamed KV).
-                bool stream_opt_ok = batch_rec_ && batch_qsa_stream_opt_on() && te > tb;
-                strata::kernels::QsaScoreGroups sg{};
-                strata::kernels::KvResolveGroups rg{};
+                bool stream_opt_ok = batch_qsa_stream_opt && te > tb;
+                strata::kernels::QsaScoreGroups sg;
+                strata::kernels::KvResolveGroups rg;
+                sg.ng = 0;
+                rg.ng = 0;
                 if (stream_opt_ok) {
                     for (int t = tb; t < te && stream_opt_ok;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
+                        if (t < te) vr_prefetch_r(slots_[(size_t) brow_[t]]);
                         const int ntok = t - first;
                         const QsaState& sx = slot_ss(first).qsa_states[qi];
                         if (sg.ng >= strata::kernels::kScoreMaxGroups || ntok > 8 || !sx.idx_pooled || !sx.idx_dead) {
@@ -190,14 +191,23 @@
                     }
                 }
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
-                if (batch_rec_ && g_qsa_slots && !stream_opt_ok)
-                    for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // STRATA_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
                 // own indexer keys, the top-k over all rows (row-independent), attention with each row's own pools -
                 // instead of 3-4 one-row launches per row; the same per-row arithmetic.  Not with KV streaming
                 // (qsa_kv_resolve has work per slot then).
                 bool rows_ok = batch_rec_ && !stream_opt_ok && g_batch_attn_rows && te > tb && te - tb <= strata::kernels::kAttnRowsMax;
-                for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
+                if (batch_rec_ && !stream_opt_ok && (g_qsa_slots || rows_ok)) {
+                    bool any_streamed = false;
+                    for (int t = tb; t < te; ++t) {
+                        if (t + 1 < te) vr_prefetch_r(slots_[(size_t) brow_[t + 1]]);
+                        if (slot_ss(t).qsa_states[qi].kv_mode == 1) {
+                            any_streamed = true;
+                            break;
+                        }
+                    }
+                    streamed = g_qsa_slots && any_streamed;
+                    if (any_streamed) rows_ok = false;
+                }
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
                         const int n_rows = te - tb;

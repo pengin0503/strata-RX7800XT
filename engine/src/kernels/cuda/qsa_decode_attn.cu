@@ -48,17 +48,6 @@ constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 
-// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-#if defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-constexpr unsigned long long kWarpFullMask = 0xffffffffffffffffull;
-#else
-constexpr unsigned long long kWarpFullMask = 0xffffffffull;
-#endif
-#else
-constexpr unsigned int kWarpFullMask = 0xffffffffu;
-#endif
-
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -414,6 +403,11 @@ bool kv_v_tq4_enabled() {
 }
 
 // 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 int8 K with TQ4 (4-bit Gaussian Lloyd-Max) V
+int attn_kv_mode_with_tq4(const QsaAttnPools& p, bool tq4) {
+    if (p.k_q4 != nullptr) return 2;
+    if (p.k_q != nullptr && p.v_q4 != nullptr) return tq4 ? 4 : 3;
+    return p.k_q != nullptr ? 1 : 0;
+}
 int attn_kv_mode(const QsaAttnPools& p) {
     if (p.k_q4 != nullptr) return 2;
     if (p.k_q != nullptr && p.v_q4 != nullptr) return kv_v_tq4_enabled() ? 4 : 3;
@@ -485,9 +479,6 @@ bool maybe_launch_photon_hip_wave32_merge(const float* part_acc, const float* pa
                                           int n_chunks, long long scratch_stride, const float* photon_acc,
                                           const float* photon_m, const float* photon_l, int n_photon_splits,
                                           float* attn, unsigned n_head, unsigned n_q, cudaStream_t st) {
-    if (!photon_hip::qsa_photon_hip_env_enabled()) {
-        return false;
-    }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     const photon_hip::QsaPhotonHipConfig cfg = qsa_photon_hip_runtime_config();
     if (!cfg.enabled) {
@@ -578,28 +569,25 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const int kv_mode = attn_kv_mode(pools);
     const AttnScratchLayout L = make_scratch_layout(cap, s, scratch, /*batched=*/true);
     const dim3 grid((unsigned) L.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-#if defined(STRATA_ATTN_PRE75_BUILT)
-    const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
-#endif
-    const bool lane_cell = kernel < 0 && lane_cell_attn();
     const bool nt_kv = (kernel < 0) && attn_nt_kv_stream(kv_mode, n_q, cap, s);
-#if defined(STRATA_HIP_GFX906)
-    const bool use_query_swizzle = kernel < 0 && query_swizzle_env() && !lane_cell && kv_mode == 1 &&
-                                   query_swizzle_gfx906_device();
-    static thread_local bool query_swizzle_said = false;
-    if (std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE_TRACE") != nullptr && !query_swizzle_said) {
-        query_swizzle_said = true;
-        std::fprintf(stderr, "strata attn-query-swizzle: active=%d nq=%lld cap=%lld kv_mode=%d lane_cell=%d\n",
-                     use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
-    }
-#endif
 #if defined(__HIPCC__) && defined(STRATA_ATTN_PRE75_BUILT)
     const bool use_rdna3_dpp = qsa_use_rdna3_dpp(kernel);
 #else
     constexpr bool use_rdna3_dpp = false;
 #define STRATA_ATTN_LANE_SEL(M, NT) ((NT) ? attn_chunk_kernel<M, true, false, false, true> : attn_chunk_kernel<M, true>)
 #endif
-    if (lane_cell && !use_rdna3_dpp) {
+    const bool lane_cell = kernel < 0 && !use_rdna3_dpp && lane_cell_attn();
+#if defined(STRATA_HIP_GFX906)
+    const bool use_query_swizzle = kernel < 0 && !lane_cell && kv_mode == 1 && query_swizzle_env() &&
+                                   query_swizzle_gfx906_device();
+    static thread_local bool query_swizzle_said = false;
+    if (!query_swizzle_said && std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE_TRACE") != nullptr) {
+        query_swizzle_said = true;
+        std::fprintf(stderr, "strata attn-query-swizzle: active=%d nq=%lld cap=%lld kv_mode=%d lane_cell=%d\n",
+                     use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
+    }
+#endif
+    if (lane_cell) {
         dispatch_kv_mode(kv_mode, [&](auto m_tag) {
             constexpr int M = decltype(m_tag)::value;
             STRATA_ATTN_LANE_SEL(M, nt_kv)<<<grid, THREADS, 0, st>>>(
@@ -616,7 +604,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                 q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
                 L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
             static thread_local bool said = false;
-            if (env_is_1("STRATA_GFX906_ATTN_REDUCE12_TRACE") && !said) {
+            if (!said && env_is_1("STRATA_GFX906_ATTN_REDUCE12_TRACE")) {
                 said = true;
                 std::fprintf(stderr, "strata attn-reduce12: selected=1 query_swizzle=1 kv_mode=1 nq=%lld cap=%lld\n",
                              (long long) n_q, (long long) cap);
@@ -636,6 +624,9 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
             L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
         return;
     }
+#endif
+#if defined(STRATA_ATTN_PRE75_BUILT)
+    const bool pre = use_rdna3_dpp ? false : (kernel < 0 ? pre75_attn() : kernel == 1);
 #endif
     dispatch_kv_mode(kv_mode, [&](auto m_tag) {
         constexpr int M = decltype(m_tag)::value;
@@ -682,21 +673,24 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         std::exit(1);
     }
     const int kv_mode = attn_kv_mode(pools.p[0]);
+    const bool tq4 = (kv_mode == 4);
     for (int64_t z = 0; z < n_q; ++z) {
         if (!pools.p[z].page_table) {
             std::fprintf(stderr, "qsa_decode_attn_slots: missing page table\n");
             std::exit(1);
         }
-        if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
+        if (z > 0 && attn_kv_mode_with_tq4(pools.p[z], tq4) != kv_mode) return false;
     }
-    const bool lane_cell = lane_cell_attn();
 #if defined(STRATA_ATTN_PRE75_BUILT)
     const bool use_rdna3_dpp = rdna3_dpp_attn();
+    const bool lane_cell = !use_rdna3_dpp && lane_cell_attn();
     bool use_pre75 = use_rdna3_dpp;
     if (!use_pre75 && !lane_cell && pre75_attn()) {
         if (!pre75_slots_on()) return false;
         use_pre75 = true;
     }
+#else
+    const bool lane_cell = lane_cell_attn();
 #endif
 #if defined(STRATA_HIP_GFX906)
     if (query_swizzle_env() && !lane_cell && kv_mode == 1 && query_swizzle_gfx906_device()) return false;
@@ -742,13 +736,14 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         std::exit(1);
     }
     const int kv_mode = attn_kv_mode(rows.p[0]);
+    const bool tq4 = (kv_mode == 4);
     const AttnScratchLayout L = make_scratch_layout(cap, s, scratch, /*batched=*/true);
     const dim3 grid((unsigned) L.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
     const bool use_rdna3_dpp = rdna3_dpp_attn();
-    bool per_row = lane_cell_attn() && !use_rdna3_dpp;
+    bool per_row = !use_rdna3_dpp && lane_cell_attn();
     for (int64_t r = 0; !per_row && r < n_q; ++r) {
-        if (!rows.p[r].page_table || attn_kv_mode(rows.p[r]) != kv_mode) per_row = true;
+        if (!rows.p[r].page_table || (r > 0 && attn_kv_mode_with_tq4(rows.p[r], tq4) != kv_mode)) per_row = true;
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = !per_row && use_rdna3_dpp;
@@ -830,7 +825,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     } else
 #endif
     {
-        const bool lane_cell = lane_cell_attn() && !rdna3_dpp_attn();
+        const bool use_rdna3_dpp = rdna3_dpp_attn();
+        const bool lane_cell = !use_rdna3_dpp && lane_cell_attn();
+#if defined(STRATA_ATTN_PRE75_BUILT)
+        const bool pre = (!lane_cell && !use_rdna3_dpp) ? pre75_attn() : false;
+#else
+        constexpr bool pre = false;
+#endif
         dispatch_kv_mode(kv_mode, [&](auto m_tag) {
             constexpr int M = decltype(m_tag)::value;
             if (lane_cell) {
@@ -839,7 +840,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                     q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, L.scale,
                     L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0);
             } else {
-                STRATA_ATTN_CHUNK(M, nt_kv)<<<grid, THREADS, 0, st>>>(
+                STRATA_ATTN_CHUNK_SEL(M, pre, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(
                     q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, L.scale,
                     L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0);
             }

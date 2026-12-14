@@ -9,6 +9,145 @@
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+// Lock-free per-process atomic env caches and Zen 5 prefetch helper for Verifier::record_window.
+namespace {
+inline void vr_prefetch_r(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#else
+    (void) p;
+#endif
+}
+
+inline long vr_parse_long(const char* s, long def) noexcept {
+    if (s == nullptr || *s == '\0') return def;
+    char* endp = nullptr;
+    const long v = std::strtol(s, &endp, 10);
+    return (endp != s) ? v : def;
+}
+
+inline int vr_env_dummy_nodes() noexcept {
+    static std::atomic<int> cache{(std::numeric_limits<int>::min)()};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v != (std::numeric_limits<int>::min)()) return v;
+    const long parsed = vr_parse_long(std::getenv("STRATA_DUMMY_NODES"), 0L);
+    v = (parsed < -1000000L) ? -1000000 : (parsed > 1000000L ? 1000000 : static_cast<int>(parsed));
+    cache.store(v, std::memory_order_relaxed);
+    return v;
+}
+
+inline bool vr_env_dec_batch() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv("STRATA_DEC_BATCH");
+    v = (e == nullptr || vr_parse_long(e, 0L) != 0L) ? 1 : 0;
+    cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
+inline bool vr_env_batch_slot_runs() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv("STRATA_BATCH_SLOT_RUNS");
+    v = (e != nullptr && vr_parse_long(e, 0L) != 0L) ? 1 : 0;
+    cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
+#if !defined(STRATA_GPU_METAL)
+inline bool vr_env_route_tail_renorm() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    v = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM")) ? 1 : 0;
+    cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+#endif
+
+inline bool vr_env_df_pdl_present() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    v = (std::getenv("STRATA_DF_PDL") != nullptr) ? 1 : 0;
+    cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
+inline int vr_env_l2_pf() noexcept {
+    static std::atomic<int> cache{(std::numeric_limits<int>::min)()};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v != (std::numeric_limits<int>::min)()) return v;
+    const long parsed = vr_parse_long(std::getenv("STRATA_L2_PF"), 0L);
+    v = (parsed < -1000000L) ? -1000000 : (parsed > 1000000L ? 1000000 : static_cast<int>(parsed));
+    cache.store(v, std::memory_order_relaxed);
+    return v;
+}
+
+inline bool vr_env_swift_mall_cold_off() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* cold = std::getenv("STRATA_SWIFT_MALL_COLD");
+    v = (!cold || !*cold || std::strcmp(cold, "0") == 0) ? 1 : 0;
+    cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
+inline long vr_env_l2_pf_mib() noexcept {
+    static std::atomic<long> cache{(std::numeric_limits<long>::min)()};
+    long v = cache.load(std::memory_order_relaxed);
+    if (v != (std::numeric_limits<long>::min)()) return v;
+    v = vr_parse_long(std::getenv("STRATA_L2_PF_MIB"), 0L);
+    cache.store(v, std::memory_order_relaxed);
+    return v;
+}
+
+// 0 => '0' (off), 1 => '1' (legacy batched), 2 => unset/other (default on for kv batch)
+inline int vr_env_ple_batch_mode() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    const char* e = std::getenv("STRATA_PLE_BATCH");
+    if (e == nullptr) v = 2;
+    else if (e[0] == '0') v = 0;
+    else if (e[0] == '1') v = 1;
+    else v = 2;
+    cache.store(v, std::memory_order_relaxed);
+    return v;
+}
+
+inline bool vr_env_df_ple() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv("STRATA_DF_PLE");
+    v = (e != nullptr && vr_parse_long(e, 0L) != 0L) ? 1 : 0;
+    cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
+#if !defined(STRATA_USE_HIP)
+// -1 => unset or negative (use device_is_sm75()), 0 => off, 1 => on
+inline int vr_env_qil() noexcept {
+    static std::atomic<int> cache{-2};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v != -2) return v;
+    const char* e = std::getenv("STRATA_QIL");
+    if (e == nullptr) {
+        v = -1;
+    } else {
+        const long parsed = vr_parse_long(e, 0L);
+        v = (parsed < 0L) ? -1 : (parsed != 0L ? 1 : 0);
+    }
+    cache.store(v, std::memory_order_relaxed);
+    return v;
+}
+#endif
+}  // namespace
+
 bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err) {
     bitplane = false;
     using namespace strata::kernels;
@@ -20,8 +159,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_state_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t gdn_floats = gdn_state_floats + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
@@ -43,16 +182,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const bool sh_fork = sh_stream_enabled && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
     const bool sh_fork_late = sh_fork && env_default_on("STRATA_SH_FORK_LATE") && !ar_on();
     const bool sh_reuse_enabled = sh_fork && env_default_on("STRATA_SH_Q8_REUSE");
-    const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e ? std::atoi(e) : 0; }();
+    const int dummy = vr_env_dummy_nodes();
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !qfuse && one_token_self_commit();   // see Verifier::commit
-    const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool dec_batch = vr_env_dec_batch();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
     // a streamed K/V's resolve and the attention once per run instead of once per row.  They are the same kernels with
     // n rows instead of 1, as the solo window runs them over its rows.  Opt-in (#5864, off until the two-card
     // measurement): STRATA_BATCH_SLOT_RUNS=1; unset, row by row, as before.
-    const bool slot_runs_env = [] { const char* v = std::getenv("STRATA_BATCH_SLOT_RUNS"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool slot_runs_env = vr_env_batch_slot_runs();
     const bool slot_runs = batch_rec_ && dec_batch && slot_runs_env;
     // the end of the run of rows of row `first`'s slot in [first, end) (one row when the runs are off)
     auto run_end = [&](int first, int end, bool on) {
@@ -94,10 +233,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
-    const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
+    const bool tail_renorm_env = vr_env_route_tail_renorm();
     const strata::core::ColdDynamicTopKConfig cold_topk_cfg = strata::core::ColdDynamicTopKConfig::from_env();
 #endif
-    const bool pdl_on = G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_));
+    const bool pdl_on = G == 1 && pdl_supported() && (vr_env_df_pdl_present() || ((ar_on() || dev_hits) && !batch_rec_));
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
@@ -118,25 +257,31 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     // the shared expert's) into the L2 / Infinity Cache with prefetch hints.  The hints read and write nothing: the window's values
     // are the same bits.  STRATA_L2_PF_MIB=n keeps only the first n MiB of a layer's weights (in the order the layer
     // reads them), STRATA_L2_PF_BLOCKS the grid size.  One-token and all-resident windows are left alone.
-    const int l2pf_env = [] { const char* e = std::getenv("STRATA_L2_PF"); return e != nullptr ? std::atoi(e) : 0; }();
+    const int l2pf_env = vr_env_l2_pf();
     std::vector<strata::kernels::L2PrefetchSet> l2pf;
-    const char* cold = std::getenv("STRATA_SWIFT_MALL_COLD");
     const bool l2pf_supported = swift_mall_
         ? swift_mall::window(T, G, batch_rec_, prof_on_, ar_on(), dev_hits, swift_topk_.enabled())
-        : (!cold || !*cold || std::strcmp(cold, "0") == 0);
+        : vr_env_swift_mall_cold_off();
     if (l2pf_supported && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
-        const long l2pf_mib_raw = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : 0L; }();
+        const long l2pf_mib_raw = vr_env_l2_pf_mib();
 #if defined(STRATA_USE_HIP)
         // Enforce <= 52 MiB safe MALL cap on gfx1101 (64 MiB Infinity Cache).
         const long l2pf_mib = (l2pf_mib_raw > 0 && l2pf_mib_raw <= 52L) ? l2pf_mib_raw : 52L;
 #else
         const long l2pf_mib = l2pf_mib_raw;
 #endif
-        l2pf.resize((size_t) g.n_layers);
-        std::vector<std::vector<std::pair<int, std::pair<const void*, uint64_t>>>> per((size_t) g.n_layers);
-        for (const auto& kv : wt.all()) {
+        struct L2PfEntry {
+            int32_t layer;
+            int32_t rank;
+            const void* ptr;
+            uint64_t bytes;
+        };
+        const auto& all_wt = wt.all();
+        std::vector<L2PfEntry> entries;
+        entries.reserve(all_wt.size());
+        for (const auto& kv : all_wt) {
             const std::string& nm = kv.first;
-            if (nm.compare(0, 4, "blk.") != 0) continue;
+            if (nm.size() <= 4 || nm.compare(0, 4, "blk.") != 0) continue;
             char* endp = nullptr;
             const long li = std::strtol(nm.c_str() + 4, &endp, 10);
             if (endp == nm.c_str() + 4 || li < 0 || li >= (long) g.n_layers) continue;
@@ -148,29 +293,35 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             else if (w.data != nullptr && w.resident) { p = w.data; b = w.bytes; }
             if (p == nullptr || b == 0) continue;
             // the order the layer reads them: the attention-side hyper-connection, the mixer / projections, the FFN side
-            const int rank = nm.find("hc_attn_") != std::string::npos ? 0
-                             : (nm.find("attn_") != std::string::npos || nm.find("ssm_") != std::string::npos || nm.find("indexer") != std::string::npos) ? 1
-                             : nm.find("hc_ffn_") != std::string::npos ? 2
-                             : nm.find("gate_inp") != std::string::npos ? 3 : 4;
-            per[(size_t) li].push_back({rank, {p, b}});
+            const int32_t rank = nm.find("hc_attn_") != std::string::npos ? 0
+                                 : (nm.find("attn_") != std::string::npos || nm.find("ssm_") != std::string::npos || nm.find("indexer") != std::string::npos) ? 1
+                                 : nm.find("hc_ffn_") != std::string::npos ? 2
+                                 : nm.find("gate_inp") != std::string::npos ? 3 : 4;
+            entries.push_back({static_cast<int32_t>(li), rank, p, b});
         }
+        std::stable_sort(entries.begin(), entries.end(), [](const L2PfEntry& a, const L2PfEntry& b) {
+            return a.layer != b.layer ? a.layer < b.layer : a.rank < b.rank;
+        });
+        l2pf.resize((size_t) g.n_layers);
+        const uint64_t cap_bytes = l2pf_mib > 0 ? ((uint64_t) l2pf_mib << 20) : 0ULL;
         uint64_t max_layer = 0;
-        for (int64_t li = 0; li < g.n_layers; ++li) {
-            auto& v = per[(size_t) li];
-            std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t idx = 0; idx < entries.size();) {
+            const int32_t li = entries[idx].layer;
+            auto& dst = l2pf[(size_t) li];
             uint64_t kept = 0;
-            for (const auto& e : v) {
-                if (l2pf_mib > 0 && kept >= (uint64_t) l2pf_mib << 20) break;
-                uint64_t b = e.second.second;
-                if (l2pf_mib > 0 && kept + b > ((uint64_t) l2pf_mib << 20)) b = ((uint64_t) l2pf_mib << 20) - kept;
-                l2pf[(size_t) li].add(e.second.first, b);
-                kept += b;
+            while (idx < entries.size() && entries[idx].layer == li) {
+                if (cap_bytes == 0ULL || kept < cap_bytes) {
+                    uint64_t b = entries[idx].bytes;
+                    if (cap_bytes > 0ULL && kept + b > cap_bytes) b = cap_bytes - kept;
+                    dst.add(entries[idx].ptr, b);
+                    kept += b;
+                }
+                ++idx;
             }
-            max_layer = std::max<uint64_t>(max_layer, (uint64_t) l2pf[(size_t) li].total_bytes);
+            max_layer = std::max<uint64_t>(max_layer, (uint64_t) dst.total_bytes);
         }
-        static bool l2pf_said = false;
-        if (!swift_mall_ && !l2pf_said) {
-            l2pf_said = true;
+        static std::atomic<bool> l2pf_said{false};
+        if (!swift_mall_ && !l2pf_said.exchange(true, std::memory_order_relaxed)) {
             std::fprintf(stderr, "strata: STRATA_L2_PF=%d: next-layer dense-weight L2 prefetch while the window waits for CPU experts (largest layer %.1f MiB%s)\n",
                          l2pf_env, (double) max_layer / 1048576.0, l2pf_mib > 0 ? ", capped" : "");
         }
@@ -273,6 +424,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         }
     }
 
+    // Window-invariant flags, strides, and device/env queries hoisted out of per-layer recording loops.
+    const bool native_expert_layout = strata::kernels::cpu::expert_layout().native;
+    const size_t q8_row_bytes = (size_t) (N / 32) * 36;
+    const int ple_batch_mode = vr_env_ple_batch_mode();
+    const bool ple_batch_env = (ple_batch_mode != 0);
+    const bool ple_batch = (ple_batch_mode == 1);
+    const bool ple_post_env = vr_env_df_ple();
+#if !defined(STRATA_USE_HIP)
+    const int qil_env = vr_env_qil();
+    const bool qil_enabled = mmvq_il && (qil_env >= 0 ? qil_env != 0 : device_is_sm75());
+#endif
+    const bool mk_window_ok = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
+                              next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit;
+    const bool fuse_ab_window = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;
+    const bool batch_qsa_stream_opt = batch_rec_ && batch_qsa_stream_opt_on();
+    const bool nat_qsa = native_qsa_enabled();
+    const bool nat_rope = native_rope_enabled();
+    const auto& rscale = rope_scaling();
+    const bool fuse_nr_hd = nat_qsa && nat_rope && native_norm_rope_usable((int) HD, (int) s.n_rot);
+    const bool fuse_nr_id = nat_qsa && nat_rope && native_norm_rope_usable((int) ID, (int) s.n_rot);
+
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l, int grp, int64_t step_idx, bool clear_pending = false) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
@@ -299,9 +471,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
-            const char* ple_setting = std::getenv("STRATA_PLE_BATCH");
-            const bool ple_batch_env = !ple_setting || ple_setting[0] != '0';
-            const bool ple_batch = ple_setting && ple_setting[0] == '1';
+            // ple_batch_env and ple_batch are hoisted to window scope via vr_env_ple_batch_mode().
             const bool ple_batch_kv = ple_batch_env && dec_batch && n > 1 && ss.ple.w.key_bf16 != nullptr &&
                                       ss.ple.w.value_bf16 != nullptr && ple_native_bf16_enabled() &&
                                       ple_native_postops_enabled();
@@ -341,10 +511,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             // below (the norms divide at run time as its norms do; the history advances token by token), which also
             // writes the commit's history snapshots.  Scratch: layer 0's expert rows, combined by now, and the
             // hyper-connection read's `lo_`, which the read below rewrites.
-            const bool ple_post_env = [] {
-                const char* e = std::getenv("STRATA_DF_PLE");
-                return e != nullptr && std::atoi(e) != 0;
-            }();
+            // ple_post_env is hoisted to window scope via vr_env_df_ple().
             const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
             const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
@@ -392,21 +559,33 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
             FusedGrArgs fa[kFusedGrWideT];
+            const auto* w_norm_p = (const float*) wn[half]->data;
+            const auto* w_down_p = (const uint16_t*) wd[half]->data;
+            const auto* w_up_p = (const uint16_t*) wu[half]->data;
+            const auto* w_inj_p = (const uint16_t*) wi[half]->data;
+            const auto* q8_down_p = (const uint8_t*) wd[half]->hc_q8;
+            const auto* q8_up_p = (const uint8_t*) wu[half]->hc_q8;
+            const auto* q8_inj_p = (const uint8_t*) wi[half]->hc_q8;
+            const float s_down_v = wd[half]->q8_scale;
+            const float s_up_v = wu[half]->q8_scale;
+            const bool write_q8 = qcnt_ != nullptr;
+            const bool write_q8_nat = write_q8 && half != 0 && native_expert_layout;
             for (int t = tb; t < te; ++t) {
                 FusedGrArgs& a = fa[t - tb];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
+                float* r_ptr = Rt(t);
+                a.R = r_ptr; a.R_out = r_ptr; a.apply = apply;
                 a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
-                a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
-                a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
-                a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
-                a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
-                a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
+                a.w_norm = w_norm_p; a.w_down = w_down_p;
+                a.w_up = w_up_p; a.w_inject = w_inj_p;
+                a.q8_down = q8_down_p; a.q8_up = q8_up_p;
+                a.q8_inject = q8_inj_p;
+                a.s_down = s_down_v; a.s_up = s_up_v;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
-                if (qcnt_ != nullptr) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                if (write_q8) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
                     a.q8_cnt = qcnt_;
-                    if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
-                    else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+                    if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * q8_row_bytes;
+                    else if (write_q8_nat) a.q8_mixed = nat_xq_ + (size_t) t * q8_row_bytes;
                 }
             }
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
@@ -432,9 +611,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
         auto quant_in = [&](const float* x, int n_in) {
 #if !defined(STRATA_USE_HIP)
-            const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
-            const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
-            if (qil && n >= 2 && n <= 4 && mmvq_il) {
+            if (qil_enabled && n >= 2 && n <= 4) {
                 strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
                 il_ready = true;
                 return;
@@ -468,15 +645,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                     return false;
                 const int64_t gi = gdn_idx[(size_t) l];
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* conv = state + gdn_state_floats;
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
-                const bool use_mk = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
-                                    next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
-                                    tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8;
+                const bool use_mk = mk_window_ok && tb == 0 && n >= 1 && n <= 8 &&
+                                    wqkv->native_type == 8 && wg->native_type == 8 && wout->native_type == 8;
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -526,7 +701,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
                 }
-                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
+                const bool fuse_ab = fuse_ab_window;   // the side mixer computes the gates on its branch
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
                 // The serial path owns both outputs until the recurrence. Neither conv nor
@@ -545,8 +720,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
-                                          (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        if (t < te) vr_prefetch_r(slots_[(size_t) brow_[t]]);
+                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats + gdn_state_floats;
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
                                           hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0,
                                           keep_rows);

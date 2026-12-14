@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -54,14 +55,60 @@ static_assert(kGfx1101WaveSize == 32, "RX 7800 XT (gfx1101) Wave32 exclusive");
 #include "kernels_gdn_hip_wmma.cuh"
 #include "kernels_moe_qsa.cuh"
 
-inline int pf_env_int(const char* name, int def = 0) {
-    const char* v = std::getenv(name);
-    return v != nullptr ? std::atoi(v) : def;
+inline int pf_parse_env_int(const char* v, int def) {
+    if (v == nullptr || v[0] == '\0') return def;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return def;
+    if (parsed > (long) INT_MAX) return INT_MAX;
+    if (parsed < (long) INT_MIN) return INT_MIN;
+    return (int) parsed;
 }
-inline bool pf_env_flag(const char* name, bool def = false) {
-    const char* v = std::getenv(name);
-    return v != nullptr ? (std::atoi(v) != 0) : def;
+inline bool pf_env_present_cached(std::atomic<int>& slot, const char* name) {
+    int c = slot.load(std::memory_order_relaxed);
+    if (c < 0) {
+        c = std::getenv(name) != nullptr ? 1 : 0;
+        slot.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
 }
+inline bool pf_env_flag_cached(std::atomic<int>& slot, const char* name, bool def) {
+    int c = slot.load(std::memory_order_relaxed);
+    if (c < 0) {
+        const char* v = std::getenv(name);
+        c = (v != nullptr ? (pf_parse_env_int(v, 0) != 0) : def) ? 1 : 0;
+        slot.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
+}
+inline int pf_env_int_cached(std::atomic<int>& slot, const char* name, int def) {
+    int c = slot.load(std::memory_order_relaxed);
+    if (c == INT_MIN) {
+        const char* v = std::getenv(name);
+        c = v != nullptr ? pf_parse_env_int(v, def) : def;
+        if (c == INT_MIN) c = INT_MIN + 1;
+        slot.store(c, std::memory_order_relaxed);
+    }
+    return c;
+}
+inline bool pf_env_gdn_conv_serial() { static std::atomic<int> c{-1}; return pf_env_present_cached(c, "STRATA_GDN_CONV_SERIAL"); }
+inline int pf_env_gdn_convl2() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_CONVL2", 0); }
+inline bool pf_env_gdn_rec_heads() { static std::atomic<int> c{-1}; return pf_env_present_cached(c, "STRATA_GDN_REC_HEADS"); }
+inline bool pf_env_gdn_pipeline() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_PIPELINE", true); }
+inline bool pf_env_gdn_head() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_HEAD", false); }
+#if defined(__HIPCC__)
+inline int pf_env_gdn_pp() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_PP", 0); }
+inline bool pf_env_gdn_noy() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_NOY", false); }
+#else
+inline bool pf_env_gdn_chunked() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_CHUNKED", false); }
+inline bool pf_env_gdn_tc() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_TC", false); }
+inline bool pf_env_gdn_tc_fuse() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_TC_FUSE", true); }
+inline int pf_env_gdn_tc_np() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_TC_NP", 3); }
+#if defined(STRATA_EXPERIMENTAL_SM60)
+inline int pf_env_gdn_chunk() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_CHUNK", -1); }
+inline int pf_env_gdn_rec_warp() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_REC_WARP", 0); }
+#endif
+#endif
 inline unsigned blocks_capped(int64_t n, int64_t cap) {
     const int64_t b = (n + 255) >> 8;
     return (unsigned) (b < cap ? b : cap);
@@ -267,12 +314,12 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
     if (T <= 0) return;
-    const bool serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
+    const bool serial = pf_env_gdn_conv_serial();   // the old walk (A/B)
     const GpuStream hs = (GpuStream) stream;
     if (serial || T <= CONV_TILE) {
         gdn_conv_kernel<<<C / 128, 128, 0, hs>>>(history, qkv, conv_w, h, T);
     } else {
-        const int fused_mode = pf_env_int("STRATA_GDN_CONVL2", 0);
+        const int fused_mode = pf_env_gdn_convl2();
         const bool fused = fused_mode != 0;
         if (fused_mode >= 2) {
             gdn_conv_w_kernel<<<dim3(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, hs>>>(
@@ -303,7 +350,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     if (T <= 0) return;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     const GpuStream hs = (GpuStream) stream;
-    const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
+    const bool serial = pf_env_gdn_rec_heads();   // the one-block-per-head kernel (A/B)
 #if defined(__HIPCC__)
     if (variant == 0 || variant == 1) {
         // STRATA_GDN_CHUNKED=1 (opt-in, FP16) or STRATA_GDN_MMA=1 / STRATA_GDN_MMA_DEFAULT=1 (opt-in, BF16->FP32):
@@ -339,14 +386,14 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     }
     if (variant == 1) {
         if (T > 0) {
-            const int pp = pf_env_int("STRATA_GDN_PP", 0);
+            const int pp = pf_env_gdn_pp();
             if (pp == 2)
                 gdn_rec_quad2c_kernel<<<HV * (S / C2CB), QTH, 0, hs>>>(state, h, gate, beta, y, T);
             else if (pp)
                 gdn_rec_quad_pp_kernel<<<HV * (S / QCB), QTH, 0, hs>>>(state, h, gate, beta, y, T);
             else
                 gdn_rec_quad_kernel<<<HV * (S / QCB), QTH, 0, hs>>>(state, h, gate, beta, y, T);
-            const bool noy = pf_env_flag("STRATA_GDN_NOY", false);
+            const bool noy = pf_env_gdn_noy();
             if (with_out && noy)
                 gdn_out_norm_loop_kernel<false><<<(unsigned) std::min<int64_t>(T * HV, 4096), S, 0, hs>>>(
                     z, gamma, eps, y, y16, T * HV, ld16);
@@ -361,12 +408,10 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     (void) variant;   // the quad recurrence kernels are AMD-only
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    const char* chunk_v = std::getenv("STRATA_GDN_CHUNK");
-    const int chunk_env = chunk_v && *chunk_v ? std::atoi(chunk_v) : -1;
+    const int chunk_env = pf_env_gdn_chunk();
     static const bool volta = gdn_chunk_available();   // runtime cc == 7.0 (the kernels are compiled for sm_70 only)
     const bool chunked = !serial && T > 0 && (chunk_env >= 0 ? chunk_env != 0 : false);
-    const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
-    const int warp_env = warp_v && *warp_v ? std::atoi(warp_v) : 0;
+    const int warp_env = pf_env_gdn_rec_warp();
     const bool warp_rec = !serial && !chunked && T > 0 && volta && warp_env != 0;
     if (chunked && T >= 64) {
         const int64_t T64 = T - T % 64;
@@ -388,18 +433,18 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     if ((serial && with_out) || T <= 0 || variant == 2) {
         gdn_rec_kernel<<<HV, dim3(S, RG), 0, hs>>>(state, h, gate, beta, z, gamma, eps, y, y16, T, ld16);
     } else {
-        const bool pipe = pf_env_flag("STRATA_GDN_PIPELINE", true);
+        const bool pipe = pf_env_gdn_pipeline();
         bool normed_any = false;   // the tensor-core scan wrote y16 (the norm kernel below is skipped)
 #if !defined(__HIPCC__)
-        const bool chunked = pf_env_flag("STRATA_GDN_CHUNKED", false);
-        const bool tc = pf_env_flag("STRATA_GDN_TC", false);
+        const bool chunked = pf_env_gdn_chunked();
+        const bool tc = pf_env_gdn_tc();
         GdnProbe* pr = gdn_probe_get();
         const int force = pr ? pr->force : (int) kGdnAuto;
         int sel = kGdnNone, wanted = force;
         bool normed = false;   // the scan wrote y16 itself
         const char* why = "";
         const cudaStream_t cs = (cudaStream_t) stream;
-        const bool tc_fuse = pf_env_flag("STRATA_GDN_TC_FUSE", true);
+        const bool tc_fuse = pf_env_gdn_tc_fuse();
         const GdnTcNorm tcn = {z, gamma, eps, y16, ld16};
         const int tcl = gdn_tc_tiles();
         const GdnTcNorm* tcnp = with_out && tc_fuse && tcl == 1 ? &tcn : nullptr;
@@ -433,7 +478,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 if (e == cudaSuccess) sel = kGdnTc;
                 else {   // the 99-KB cards (sm_86 / 89 / 120): the single-buffered v / T / P plan
                     if (pr) why = gdn_chunk_why(true, e, false);
-                    const int tc_np_raw = pf_env_int("STRATA_GDN_TC_NP", 3);
+                    const int tc_np_raw = pf_env_gdn_tc_np();
                     const int tc_np = (tc_np_raw == 1 || tc_np_raw == 2) ? tc_np_raw : 3;
                     e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, tc_np, tcnp, tcl);
                     if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = tcnp != nullptr; }
@@ -481,8 +526,8 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 }
 
 static int gdn_default_variant() {
-    const bool head = pf_env_flag("STRATA_GDN_HEAD", false);
-    const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    const bool head = pf_env_gdn_head();
+    const bool serial = pf_env_gdn_rec_heads();
     return head && !serial ? 1 : 0;
 }
 
@@ -642,9 +687,94 @@ __global__ void __launch_bounds__(256, 4) peer_gather_add_kernel(float* __restri
     *o = s;
 }
 
+template <typename PeerT>
+__global__ void __launch_bounds__(256, 4) moe_combine_peer_t4_kernel(const float4* __restrict__ Dm4, const int32_t* __restrict__ slot,
+                                          const float* __restrict__ w, const float4* __restrict__ shared4,
+                                          const float* __restrict__ sg, const PeerT* __restrict__ peer,
+                                          int64_t rows_local, float4* __restrict__ bo4, int64_t T) {
+    constexpr int64_t N4 = N / 4;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N4) return;
+    const int64_t t = i / N4, d4 = i - t * N4;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < KU; ++k) {
+        const int32_t r = slot[t * KU + k];
+        if (r < rows_local) {
+            const float wk = w[t * KU + k];
+            const float4 dm = Dm4[(int64_t) r * N4 + d4];
+            s0 = fmaf(wk, dm.x, s0);
+            s1 = fmaf(wk, dm.y, s1);
+            s2 = fmaf(wk, dm.z, s2);
+            s3 = fmaf(wk, dm.w, s3);
+        }
+    }
+    float p0, p1, p2, p3;
+    if constexpr (std::is_same_v<PeerT, uint16_t>) {
+        const uint2 pv = reinterpret_cast<const uint2*>(peer)[i];
+        p0 = __half2float(__ushort_as_half((uint16_t) (pv.x & 0xffffu)));
+        p1 = __half2float(__ushort_as_half((uint16_t) (pv.x >> 16)));
+        p2 = __half2float(__ushort_as_half((uint16_t) (pv.y & 0xffffu)));
+        p3 = __half2float(__ushort_as_half((uint16_t) (pv.y >> 16)));
+    } else {
+        const float4 pv = reinterpret_cast<const float4*>(peer)[i];
+        p0 = pv.x; p1 = pv.y; p2 = pv.z; p3 = pv.w;
+    }
+    const float g = sigm(sg[t]);
+    const float4 sh = shared4[i];
+    bo4[i] = make_float4((s0 + p0) + sh.x * g, (s1 + p1) + sh.y * g,
+                         (s2 + p2) + sh.z * g, (s3 + p3) + sh.w * g);
+}
+
+__global__ void __launch_bounds__(256, 4) peer_scatter_add4_kernel(float4* __restrict__ sum4, const float4* __restrict__ rows4,
+                                         const float* __restrict__ wk, const int32_t* __restrict__ pair, int64_t n) {
+    constexpr int64_t N4 = N / 4;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * N4) return;
+    const int64_t r = i / N4, d4 = i - r * N4;
+    const int32_t p = pair[r];
+    const float w = wk[p];
+    float4* o = sum4 + (int64_t) (p / KU) * N4 + d4;
+    const float4 cur = *o;
+    const float4 rv = rows4[i];
+    *o = make_float4(fmaf(w, rv.x, cur.x), fmaf(w, rv.y, cur.y),
+                     fmaf(w, rv.z, cur.z), fmaf(w, rv.w, cur.w));
+}
+
+__global__ void __launch_bounds__(256, 4) peer_gather_add4_kernel(float4* __restrict__ sum4, const float4* __restrict__ rows4, int64_t r0,
+                                        const float* __restrict__ wk, const int32_t* __restrict__ pair,
+                                        const int32_t* __restrict__ tok, const int32_t* __restrict__ start,
+                                        const int32_t* __restrict__ list) {
+    constexpr int64_t N4 = N / 4;
+    const int64_t d4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (d4 >= N4) return;
+    const int b = blockIdx.y;
+    float4* o = sum4 + (int64_t) tok[b] * N4 + d4;
+    float4 s = *o;
+    const int i0 = start[b], i1 = start[b + 1];
+    for (int i = i0; i < i1; ++i) {
+        const int r = list[i];
+        const float w = wk[pair[r]];
+        const float4 rv = rows4[(r - r0) * N4 + d4];
+        s.x = fmaf(w, rv.x, s.x);
+        s.y = fmaf(w, rv.y, s.y);
+        s.z = fmaf(w, rv.z, s.z);
+        s.w = fmaf(w, rv.w, s.w);
+    }
+    *o = s;
+}
+
 __global__ void __launch_bounds__(256, 4) sums_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = hf_sat(x[i]);
+}
+
+__global__ void __launch_bounds__(256, 4) sums_to_f16_f4_kernel(const float4* __restrict__ x4, uint2* __restrict__ y4, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = x4[i];
+        const uint32_t h0 = hf_sat(v.x), h1 = hf_sat(v.y), h2 = hf_sat(v.z), h3 = hf_sat(v.w);
+        y4[i] = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
+    }
 }
 
 __global__ void __launch_bounds__(256, 4) f16_to_f32_wide_kernel(float4* __restrict__ dst, const uint4* __restrict__ src, int64_t n8) {
@@ -661,6 +791,16 @@ __global__ void __launch_bounds__(256, 4) f16_to_f32_wide_kernel(float4* __restr
 void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                         const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream) {
     if (T <= 0) return;
+    if constexpr (N % 4 == 0) {
+        if ((((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) &&
+            ((reinterpret_cast<uintptr_t>(peer16) & 7) == 0)) {
+            moe_combine_peer_t4_kernel<uint16_t><<<blocks_for(T * (N / 4)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(Dm), slot, w, reinterpret_cast<const float4*>(shared), sg, peer16,
+                rows_local, reinterpret_cast<float4*>(bo), T);
+            check("moe_combine_peer16");
+            return;
+        }
+    }
     moe_combine_peer_t_kernel<uint16_t><<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(Dm, slot, w, shared, sg, peer16,
                                                                                            rows_local, bo, T);
     check("moe_combine_peer16");
@@ -669,6 +809,14 @@ void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, co
 void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok,
                      const int32_t* start, const int32_t* list, int64_t n_tok, void* stream) {
     if (n_tok <= 0) return;
+    if constexpr (N % 4 == 0) {
+        if (((reinterpret_cast<uintptr_t>(sum) | reinterpret_cast<uintptr_t>(rows)) & 15) == 0) {
+            peer_gather_add4_kernel<<<dim3((unsigned) (((N / 4) + 255) / 256), (unsigned) n_tok), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<float4*>(sum), reinterpret_cast<const float4*>(rows), r0, wk, pair, tok, start, list);
+            check("peer_gather_add");
+            return;
+        }
+    }
     peer_gather_add_kernel<<<dim3((unsigned) ((N + 255) / 256), (unsigned) n_tok), 256, 0, (GpuStream) stream>>>(
         sum, rows, r0, wk, pair, tok, start, list);
     check("peer_gather_add");
@@ -676,6 +824,14 @@ void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk,
 
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
+    const int64_t n4 = n >> 2;
+    if (n4 > 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(y) & 7) == 0) {
+        sums_to_f16_f4_kernel<<<blocks_capped(n4, 4096), 256, 0, (GpuStream) stream>>>(
+            reinterpret_cast<const float4*>(x), reinterpret_cast<uint2*>(y), n4);
+        if (n & 3) sums_to_f16_kernel<<<1, 32, 0, (GpuStream) stream>>>(x + (n4 << 2), y + (n4 << 2), n & 3);
+        check("sums_to_f16");
+        return;
+    }
     sums_to_f16_kernel<<<blocks_for(n), 256, 0, (GpuStream) stream>>>(x, y, n);
     check("sums_to_f16");
 }
@@ -691,6 +847,16 @@ void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
 void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                       const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream) {
     if (T <= 0) return;
+    if constexpr (N % 4 == 0) {
+        if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) |
+              reinterpret_cast<uintptr_t>(peer) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
+            moe_combine_peer_t4_kernel<float><<<blocks_for(T * (N / 4)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(Dm), slot, w, reinterpret_cast<const float4*>(shared), sg, peer,
+                rows_local, reinterpret_cast<float4*>(bo), T);
+            check("moe_combine_peer");
+            return;
+        }
+    }
     moe_combine_peer_t_kernel<float><<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(Dm, slot, w, shared, sg, peer,
                                                                                         rows_local, bo, T);
     check("moe_combine_peer");
@@ -698,6 +864,14 @@ void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, cons
 
 void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream) {
     if (n <= 0) return;
+    if constexpr (N % 4 == 0) {
+        if (((reinterpret_cast<uintptr_t>(sum) | reinterpret_cast<uintptr_t>(rows)) & 15) == 0) {
+            peer_scatter_add4_kernel<<<blocks_for(n * (N / 4)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<float4*>(sum), reinterpret_cast<const float4*>(rows), wk, pair, n);
+            check("peer_scatter_add");
+            return;
+        }
+    }
     peer_scatter_add_kernel<<<blocks_for(n * N), 256, 0, (GpuStream) stream>>>(sum, rows, wk, pair, n);
     check("peer_scatter_add");
 }

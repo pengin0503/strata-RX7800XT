@@ -64,11 +64,11 @@ __device__ __forceinline__ void gw_lds_barrier() {
 // that walked the key heads' slices of far-apart rows took 14 ms against 2.2 ms for 16K tokens on gfx1151) - and a wave per value head of the key head.
 // T then P, FP16 row-major (1 KB), at tp[(chunk * HV + value head) * 512].
 template<bool H16 = false>
-__global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float* __restrict__ h, const _Float16* __restrict__ h16,
+__global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const float* __restrict__ h, const _Float16* __restrict__ h16,
                                                                  const float* __restrict__ gate,
                                                                  const float* __restrict__ beta, _Float16* __restrict__ tp,
                                                                  int64_t T) {
-    __shared__ float sa[GW_VPK][GW_CK * GW_CK], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
+    __shared__ __align__(16) float sa[GW_VPK][GW_CK * GW_CK], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
     const int qh = blockIdx.x, ch = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int vh = Q4_GDN_VH(qh, w);
     const int64_t t0 = (int64_t) ch * GW_CK;
@@ -201,7 +201,7 @@ __device__ __forceinline__ unsigned gw_touch(const float* __restrict__ h, const 
 // o and the wave's sums of o^2; the state update; barrier (2); the norm.  LDS is single-buffered: an array written in
 // the staging of chunk c + 1 or after its barrier (2) was last read before that wave reached barrier (1) of c + 1.
 template<bool H16 = false>
-__global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
+__global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                    const _Float16* __restrict__ h16,
                                                                    const float* __restrict__ gate, const float* __restrict__ beta,
                                                                    const float* __restrict__ z, const float* __restrict__ gamma,
@@ -210,7 +210,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
     __shared__ __attribute__((aligned(16))) _Float16 sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
         stp[2 * GW_CK * GW_CK];
     __shared__ __attribute__((aligned(16))) float sv[GW_CK * S], so[GW_CK * S], sn[GW_CK * GW_NW];
-    __shared__ float sg[GW_CK], sb[GW_CK], sgam[S];
+    __shared__ __align__(16) float sg[GW_CK], sb[GW_CK], sgam[S];
     const _Float16 *st_ = stp, *sp_ = stp + GW_CK * GW_CK;   // T, P
     const int vh = blockIdx.x, qh = Q4_GDN_QH(vh), w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int col = 16 * w + c;                                       // this lane's column in the products
@@ -230,10 +230,14 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
     gw_f4 z0 = {}, z1 = {};   // the z slice of the chunk whose output rows are stored next
     auto store_rows = [&](int64_t c0) {   // the output rows of the chunk at c0 (its norm in so): z gate, FP16
         if (c0 + st >= T) return;
-        const float* o = &so[st * S + sr];
+        const gw_f4 o0 = *reinterpret_cast<const gw_f4*>(&so[st * S + sr]);
+        const gw_f4 o1 = *reinterpret_cast<const gw_f4*>(&so[st * S + sr + 4]);
         gw_h8 r;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) r[i] = (_Float16) (o[i] * sigm(i < 4 ? z0[i] : z1[i - 4]));
+        for (int i = 0; i < 4; ++i) {
+            r[i] = (_Float16) (o0[i] * sigm(z0[i]));
+            r[i + 4] = (_Float16) (o1[i] * sigm(z1[i]));
+        }
         *reinterpret_cast<uint4*>(y16 + (c0 + st) * ld16 + vh * S + sr) = __builtin_bit_cast(uint4, r);
     };
     for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
@@ -295,8 +299,10 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
         for (int v = 0; v < 8; ++v) {   // the wave's 16 columns of o^2 per token, then the 8 waves' through LDS
             o[v] *= out_scale;
             float p = o[v] * o[v];
-#pragma unroll
-            for (int m = 1; m < 16; m <<= 1) p += __shfl_xor(p, m);
+            p += ::strata::core::wave32_shfl_xor_f32_sum<1>(p);
+            p += ::strata::core::wave32_shfl_xor_f32_sum<2>(p);
+            p += ::strata::core::wave32_shfl_xor_f32_sum<4>(p);
+            p += ::strata::core::wave32_shfl_xor_f32_sum<8>(p);
             if (c == 0) sn[(2 * v + hi) * GW_NW + w] = p;
         }
         const float gl = sg[GW_CK - 1];

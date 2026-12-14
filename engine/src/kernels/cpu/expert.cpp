@@ -8,6 +8,11 @@
 #include "strata/kernels/zen5_expert_fastpath.hpp"
 
 #include <immintrin.h>
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -151,15 +156,23 @@ inline bool use_zmm() noexcept {
     return !(v[0] == '1' && v[1] == '\0') && std::strtol(v, nullptr, 10) == 0;
 }
 
-// Opt-in Zen 5 prefetch & L2 tile blocking controls (all default OFF -> Delta-KLD = 0).
-// Evaluated dynamically once per public entry point and passed down (no static env cache).
-inline int zen5_prefetch_mode() noexcept {
-    if (strata::kernels::zen5_nta_prefetch_enabled()) return 1;
-    if (strata::kernels::zen5_l2_tile_blocking_enabled()) return 2;
-    return 0;
-}
-inline bool zen5_l2_tile_mode() noexcept {
-    return strata::kernels::zen5_l2_tile_blocking_enabled();
+// Per-dispatch mutable snapshot (zero static env cache, zero AVX-512 static constructors).
+// Evaluated once per public entry point and threaded through inner loops.
+struct ExpertDispatchCfg {
+    bool zmm;
+    int pf_mode;
+    bool l2_tile;
+    bool vbmi;
+};
+inline ExpertDispatchCfg expert_dispatch_cfg() noexcept {
+    const bool nta = strata::kernels::zen5_nta_prefetch_enabled();
+    const bool l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+    return ExpertDispatchCfg{
+        use_zmm(),
+        nta ? 1 : (l2_tile ? 2 : 0),
+        l2_tile,
+        cpu_vbmi_ok(),
+    };
 }
 inline void zen5_prefetch_line(const void* p, int pf_mode) noexcept {
     if (pf_mode == 1) {
@@ -236,6 +249,8 @@ inline void row_dot_multi_z_impl(const uint8_t* codes, const uint8_t* scales, co
     __m512 acc[NT], corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_ps(); corr[t] = _mm512_setzero_ps(); }
     const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m512i two = _mm512_set1_epi32(2);
+    const __m512i zero_i = _mm512_setzero_si512();
     const __m512i ctrl = _mm512_set1_epi64((long long) 0x0E0C0A0806040200ULL);
     const __m512i mask3 = _mm512_set1_epi8(3);
     for (int b0 = 0; b0 < nblocks; b0 += 8) {
@@ -252,15 +267,16 @@ inline void row_dot_multi_z_impl(const uint8_t* codes, const uint8_t* scales, co
             p[t] = _mm512_mul_ps(dd, _mm512_maskz_loadu_ps(m16, a[t]->scale + 2 * b0));
             corr[t] = _mm512_fmadd_ps(dd, _mm512_maskz_loadu_ps(m16, a[t]->hx + 2 * b0), corr[t]);
         }
+        __m512i idx = base;
         for (int i = 0; i < nb; ++i) {
             const int b = b0 + i;
             const __m512i w = unpack64_q2_0_t<HasVbmi>(codes + (size_t) b * 16, ctrl, mask3);
-            const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
             for (int t = 0; t < NT; ++t) {
-                const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w,
+                const __m512i dot = _mm512_dpbusd_epi32(zero_i, w,
                                                         _mm512_load_si512((const void*) (a[t]->q + b * QK)));
                 acc[t] = _mm512_fmadd_ps(_mm512_permutexvar_ps(idx, p[t]), _mm512_cvtepi32_ps(dot), acc[t]);
             }
+            idx = _mm512_add_epi32(idx, two);
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]) - _mm512_reduce_add_ps(corr[t]);
@@ -268,10 +284,9 @@ inline void row_dot_multi_z_impl(const uint8_t* codes, const uint8_t* scales, co
 
 template<int NT>
 inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
-                            float* res, int pf_mode) {
-    static const bool vbmi = cpu_vbmi_ok();
-    if (vbmi) row_dot_multi_z_impl<NT, true>(codes, scales, a, nblocks, res, pf_mode);
-    else row_dot_multi_z_impl<NT, false>(codes, scales, a, nblocks, res, pf_mode);
+                            float* res, const ExpertDispatchCfg& cfg) {
+    if (cfg.vbmi) row_dot_multi_z_impl<NT, true>(codes, scales, a, nblocks, res, cfg.pf_mode);
+    else row_dot_multi_z_impl<NT, false>(codes, scales, a, nblocks, res, cfg.pf_mode);
 }
 
 // VNNI's integer partial sums are exact. Remove the Q2_0 code offset BEFORE
@@ -304,8 +319,8 @@ inline float row_dot_oracle(const uint8_t* codes, const uint8_t* scales, const A
 /// accumulator sees exactly the operations `row_dot` would apply to it, in the same order.
 template<int NT>
 inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
-                          float* res, bool zmm, int pf_mode) {
-    if (zmm) { row_dot_multi_z<NT>(codes, scales, a, nblocks, res, pf_mode); return; }
+                          float* res, const ExpertDispatchCfg& cfg) {
+    if (cfg.zmm) { row_dot_multi_z<NT>(codes, scales, a, nblocks, res, cfg); return; }
     __m256 acc[NT];
     float corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.f; }
@@ -327,11 +342,43 @@ inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const Act
     for (int t = 0; t < NT; ++t) res[t] = hsum_ps(acc[t]) - corr[t];
 }
 
-inline float row_dot(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks, bool zmm, int pf_mode) {
+inline float row_dot(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks,
+                     const ExpertDispatchCfg& cfg) {
     const ActQ* ap = &a;
     float r = 0.f;
-    row_dot_multi<1>(codes, scales, &ap, nblocks, &r, zmm, pf_mode);
+    row_dot_multi<1>(codes, scales, &ap, nblocks, &r, cfg);
     return r;
+}
+
+inline void act_quant_q8_1_fast(const float* x, int n, ActQ& a) {
+    a.nchunks = std::min(n / QKA, MAXC);
+    const __m512 half = _mm512_set1_ps(0.5f), mhalf = _mm512_set1_ps(-0.5f), zero = _mm512_setzero_ps();
+    const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
+    const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+    for (int k = 0; k < a.nchunks; ++k) {
+        const float* xb = x + k * QKA;
+        if (k + 2 < a.nchunks) {
+            _mm_prefetch(reinterpret_cast<const char*>(xb + 2 * QKA), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(xb + 2 * QKA + 16), _MM_HINT_T0);
+        }
+        const __m512 x0 = _mm512_loadu_ps(xb), x1 = _mm512_loadu_ps(xb + 16);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_and_ps(x0, absmask), _mm512_and_ps(x1, absmask)));
+        const float s = amax > 0.f ? amax / 127.f : 0.f;
+        const float inv = s > 0.f ? 1.f / s : 0.f;
+        const __m512 vinv = _mm512_set1_ps(inv);
+        const __m512 t0 = _mm512_mul_ps(x0, vinv), t1 = _mm512_mul_ps(x1, vinv);
+        const __m512 r0 = _mm512_add_ps(t0, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t0, zero, _CMP_GE_OQ), mhalf, half));
+        const __m512 r1 = _mm512_add_ps(t1, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t1, zero, _CMP_GE_OQ), mhalf, half));
+        __m512i v0 = _mm512_cvttps_epi32(r0), v1 = _mm512_cvttps_epi32(r1);
+        v0 = _mm512_min_epi32(_mm512_max_epi32(v0, lo), hi);
+        v1 = _mm512_min_epi32(_mm512_max_epi32(v1, lo), hi);
+        _mm_storeu_si128((__m128i*) (a.q + k * QKA), _mm512_cvtepi32_epi8(v0));
+        _mm_storeu_si128((__m128i*) (a.q + k * QKA + 16), _mm512_cvtepi32_epi8(v1));
+        const int32_t sum = _mm512_reduce_add_epi32(_mm512_add_epi32(v0, v1));
+        a.scale[k] = s;
+        a.sum[k] = sum;
+        a.hx[k] = s * (float) sum;
+    }
 }
 
 template <typename Fn>
@@ -349,26 +396,33 @@ inline void dispatch_nt8(int n_tokens, Fn&& fn) {
 }
 
 template<int NT>
-void expert_multi(const uint8_t* blob, const ActQ* const* a1, float* const* out, ExpertScratchMulti& ws) {
-    const bool zmm = use_zmm();
-    const int pf_mode = zen5_prefetch_mode();
+void expert_multi(const uint8_t* blob, const ActQ* const* a1, float* const* out, ExpertScratchMulti& ws,
+                  const ExpertDispatchCfg& cfg) {
     alignas(64) float g[NT], u[NT];
     for (int r = 0; r < FF; ++r) {
+        if (cfg.pf_mode != 0 && r + 1 < FF) {
+            zen5_prefetch_line(blob + O_GU_CODES + (size_t) (2 * (r + 1)) * ROW_GU, cfg.pf_mode);
+            zen5_prefetch_line(blob + O_GU_SCALES + (size_t) (2 * (r + 1)) * SC_GU * 2, cfg.pf_mode);
+        }
         row_dot_multi<NT>(blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU,
-                          blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, g, zmm, pf_mode);
+                          blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, g, cfg);
         row_dot_multi<NT>(blob + O_GU_CODES + (size_t) (2 * r + 1) * ROW_GU,
-                          blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU, u, zmm, pf_mode);
+                          blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU, u, cfg);
         for (int t = 0; t < NT; ++t) ws.ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
     }
     const ActQ* a2[NT];
     for (int t = 0; t < NT; ++t) {
-        act_quant_q8_1(ws.ff[t], FF, ws.a2[t]);
+        act_quant_q8_1_fast(ws.ff[t], FF, ws.a2[t]);
         a2[t] = &ws.a2[t];
     }
     alignas(64) float o[NT];
     for (int r = 0; r < H; ++r) {
+        if (cfg.pf_mode != 0 && r + 1 < H) {
+            zen5_prefetch_line(blob + O_D_CODES + (size_t) (r + 1) * ROW_D, cfg.pf_mode);
+            zen5_prefetch_line(blob + O_D_SCALES + (size_t) (r + 1) * SC_D * 2, cfg.pf_mode);
+        }
         row_dot_multi<NT>(blob + O_D_CODES + (size_t) r * ROW_D, blob + O_D_SCALES + (size_t) r * SC_D * 2, a2,
-                          SC_D, o, zmm, pf_mode);
+                          SC_D, o, cfg);
         for (int t = 0; t < NT; ++t) out[t][r] = o[t];
     }
 }
@@ -401,39 +455,9 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
         quantize_oracle_q8_0(x, n, a);
         return;
     }
-    a.nchunks = std::min(n / QKA, MAXC);
     // Plan v0.3 P6: AVX-512, the same operations per element as the scalar loop below (max of |x|, one multiply,
-    // +-0.5 away from zero, truncation, clamp), so the result is bitwise the scalar one.  The scalar loop took
-    // ~22 us per 2560 values - 3.2 ms of every speculative round.
-    {
-        const __m512 half = _mm512_set1_ps(0.5f), mhalf = _mm512_set1_ps(-0.5f), zero = _mm512_setzero_ps();
-        const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
-        const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
-        for (int k = 0; k < a.nchunks; ++k) {
-            const float* xb = x + k * QKA;
-            if (k + 2 < a.nchunks) {
-                _mm_prefetch(reinterpret_cast<const char*>(xb + 2 * QKA), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(xb + 2 * QKA + 16), _MM_HINT_T0);
-            }
-            const __m512 x0 = _mm512_loadu_ps(xb), x1 = _mm512_loadu_ps(xb + 16);
-            const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_and_ps(x0, absmask), _mm512_and_ps(x1, absmask)));
-            const float s = amax > 0.f ? amax / 127.f : 0.f;
-            const float inv = s > 0.f ? 1.f / s : 0.f;
-            const __m512 vinv = _mm512_set1_ps(inv);
-            const __m512 t0 = _mm512_mul_ps(x0, vinv), t1 = _mm512_mul_ps(x1, vinv);
-            const __m512 r0 = _mm512_add_ps(t0, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t0, zero, _CMP_GE_OQ), mhalf, half));
-            const __m512 r1 = _mm512_add_ps(t1, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t1, zero, _CMP_GE_OQ), mhalf, half));
-            __m512i v0 = _mm512_cvttps_epi32(r0), v1 = _mm512_cvttps_epi32(r1);
-            v0 = _mm512_min_epi32(_mm512_max_epi32(v0, lo), hi);
-            v1 = _mm512_min_epi32(_mm512_max_epi32(v1, lo), hi);
-            _mm_storeu_si128((__m128i*) (a.q + k * QKA), _mm512_cvtepi32_epi8(v0));
-            _mm_storeu_si128((__m128i*) (a.q + k * QKA + 16), _mm512_cvtepi32_epi8(v1));
-            const int32_t sum = _mm512_reduce_add_epi32(_mm512_add_epi32(v0, v1));
-            a.scale[k] = s;
-            a.sum[k] = sum;
-            a.hx[k] = s * (float) sum;
-        }
-    }
+    // +-0.5 away from zero, truncation, clamp), so the result is bitwise the scalar one.
+    act_quant_q8_1_fast(x, n, a);
 }
 
 void s2_expert_vnni(const uint8_t* blob, const float* x, float* out, ExpertScratch& ws) {
@@ -448,29 +472,28 @@ void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScr
         expert_oracle_q8_0(blob, a1, out, ws);
         return;
     }
-    const bool zmm = use_zmm();
-    const int pf_mode = zen5_prefetch_mode();
+    const ExpertDispatchCfg cfg = expert_dispatch_cfg();
     for (int r = 0; r < FF; ++r) {
-        if (pf_mode != 0 && r + 1 < FF) {
-            zen5_prefetch_line(blob + O_GU_CODES + (size_t) (2 * (r + 1)) * ROW_GU, pf_mode);
-            zen5_prefetch_line(blob + O_GU_SCALES + (size_t) (2 * (r + 1)) * SC_GU * 2, pf_mode);
+        if (cfg.pf_mode != 0 && r + 1 < FF) {
+            zen5_prefetch_line(blob + O_GU_CODES + (size_t) (2 * (r + 1)) * ROW_GU, cfg.pf_mode);
+            zen5_prefetch_line(blob + O_GU_SCALES + (size_t) (2 * (r + 1)) * SC_GU * 2, cfg.pf_mode);
         }
         const float g = row_dot(blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU,
-                                blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, zmm, pf_mode);
+                                blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, cfg);
         const float u = row_dot(blob + O_GU_CODES + (size_t) (2 * r + 1) * ROW_GU,
-                                blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU, zmm, pf_mode);
+                                blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU, cfg);
         // SiLU on the GATE, multiplied by up - the same reading `docs/semantics.md` records for the shared
         // expert, and the one that is wrong the other way round in a way that still produces a number.
         ws.ff[r] = (g / (1.f + std::exp(-g))) * u;
     }
-    act_quant_q8_1(ws.ff, FF, ws.a2);
+    act_quant_q8_1_fast(ws.ff, FF, ws.a2);
     for (int r = 0; r < H; ++r) {
-        if (pf_mode != 0 && r + 1 < H) {
-            zen5_prefetch_line(blob + O_D_CODES + (size_t) (r + 1) * ROW_D, pf_mode);
-            zen5_prefetch_line(blob + O_D_SCALES + (size_t) (r + 1) * SC_D * 2, pf_mode);
+        if (cfg.pf_mode != 0 && r + 1 < H) {
+            zen5_prefetch_line(blob + O_D_CODES + (size_t) (r + 1) * ROW_D, cfg.pf_mode);
+            zen5_prefetch_line(blob + O_D_SCALES + (size_t) (r + 1) * SC_D * 2, cfg.pf_mode);
         }
         out[r] = row_dot(blob + O_D_CODES + (size_t) r * ROW_D,
-                         blob + O_D_SCALES + (size_t) r * SC_D * 2, ws.a2, SC_D, zmm, pf_mode);
+                         blob + O_D_SCALES + (size_t) r * SC_D * 2, ws.a2, SC_D, cfg);
     }
 }
 
@@ -479,18 +502,24 @@ void s2_expert_gu_rows(const uint8_t* blob, const ActQ& a1, float* ff, int r0, i
     if (!blob || !ff) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
-    const bool zmm = use_zmm();
-    const int pf_mode = zen5_prefetch_mode();
-    for (int r = r0; r < r1; ++r) {
-        if (pf_mode != 0 && r + 1 < r1) {
-            zen5_prefetch_line(blob + O_GU_CODES + (size_t) (2 * (r + 1)) * ROW_GU, pf_mode);
-            zen5_prefetch_line(blob + O_GU_SCALES + (size_t) (2 * (r + 1)) * SC_GU * 2, pf_mode);
+    const ExpertDispatchCfg cfg = expert_dispatch_cfg();
+    const int step = cfg.l2_tile
+                         ? strata::kernels::plan_zen5_l2_tile((size_t) (2 * ROW_GU + 4 * SC_GU), r1 - r0, 1, sizeof(ActQ)).tile_rows
+                         : (r1 - r0);
+    const int tile = step > 0 ? step : (r1 - r0);
+    for (int rt = r0; rt < r1; rt += tile) {
+        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        for (int r = rt; r < rt1; ++r) {
+            if (cfg.pf_mode != 0 && r + 1 < rt1) {
+                zen5_prefetch_line(blob + O_GU_CODES + (size_t) (2 * (r + 1)) * ROW_GU, cfg.pf_mode);
+                zen5_prefetch_line(blob + O_GU_SCALES + (size_t) (2 * (r + 1)) * SC_GU * 2, cfg.pf_mode);
+            }
+            const float g = row_dot(blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU,
+                                    blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, cfg);
+            const float u = row_dot(blob + O_GU_CODES + (size_t) (2 * r + 1) * ROW_GU,
+                                    blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU, cfg);
+            ff[r] = (g / (1.f + std::exp(-g))) * u;
         }
-        const float g = row_dot(blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU,
-                                blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, zmm, pf_mode);
-        const float u = row_dot(blob + O_GU_CODES + (size_t) (2 * r + 1) * ROW_GU,
-                                blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU, zmm, pf_mode);
-        ff[r] = (g / (1.f + std::exp(-g))) * u;
     }
 }
 
@@ -498,62 +527,64 @@ void s2_expert_down_rows(const uint8_t* blob, const ActQ& a2, float* out, int r0
     if (!blob || !out) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
-    const bool zmm = use_zmm();
-    const int pf_mode = zen5_prefetch_mode();
-    for (int r = r0; r < r1; ++r) {
-        if (pf_mode != 0 && r + 1 < r1) {
-            zen5_prefetch_line(blob + O_D_CODES + (size_t) (r + 1) * ROW_D, pf_mode);
-            zen5_prefetch_line(blob + O_D_SCALES + (size_t) (r + 1) * SC_D * 2, pf_mode);
+    const ExpertDispatchCfg cfg = expert_dispatch_cfg();
+    const int step = cfg.l2_tile
+                         ? strata::kernels::plan_zen5_l2_tile((size_t) (ROW_D + 2 * SC_D), r1 - r0, 1, sizeof(ActQ)).tile_rows
+                         : (r1 - r0);
+    const int tile = step > 0 ? step : (r1 - r0);
+    for (int rt = r0; rt < r1; rt += tile) {
+        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        for (int r = rt; r < rt1; ++r) {
+            if (cfg.pf_mode != 0 && r + 1 < rt1) {
+                zen5_prefetch_line(blob + O_D_CODES + (size_t) (r + 1) * ROW_D, cfg.pf_mode);
+                zen5_prefetch_line(blob + O_D_SCALES + (size_t) (r + 1) * SC_D * 2, cfg.pf_mode);
+            }
+            out[r] = row_dot(blob + O_D_CODES + (size_t) r * ROW_D, blob + O_D_SCALES + (size_t) r * SC_D * 2, a2, SC_D, cfg);
         }
-        out[r] = row_dot(blob + O_D_CODES + (size_t) r * ROW_D, blob + O_D_SCALES + (size_t) r * SC_D * 2, a2, SC_D, zmm, pf_mode);
     }
 }
 
 namespace {
 template<int NT>
-void gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, float* const* ff, int r0, int r1) {
+void gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, float* const* ff, int r0, int r1,
+                   const ExpertDispatchCfg& cfg) {
     alignas(64) float g[NT], u[NT];
-    const bool zmm = use_zmm();
-    const int pf_mode = zen5_prefetch_mode();
-    const bool l2_tile = zen5_l2_tile_mode();
-    const int step = l2_tile
+    const int step = cfg.l2_tile
                          ? strata::kernels::plan_zen5_l2_tile((size_t) (2 * ROW_GU + 4 * SC_GU), r1 - r0, NT, sizeof(ActQ)).tile_rows
                          : (r1 - r0);
     const int tile = step > 0 ? step : (r1 - r0);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
-            if (pf_mode != 0 && r + 1 < rt1) {
-                zen5_prefetch_line(blob + O_GU_CODES + (size_t) (2 * (r + 1)) * ROW_GU, pf_mode);
-                zen5_prefetch_line(blob + O_GU_SCALES + (size_t) (2 * (r + 1)) * SC_GU * 2, pf_mode);
+            if (cfg.pf_mode != 0 && r + 1 < rt1) {
+                zen5_prefetch_line(blob + O_GU_CODES + (size_t) (2 * (r + 1)) * ROW_GU, cfg.pf_mode);
+                zen5_prefetch_line(blob + O_GU_SCALES + (size_t) (2 * (r + 1)) * SC_GU * 2, cfg.pf_mode);
             }
             row_dot_multi<NT>(blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU,
-                              blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, g, zmm, pf_mode);
+                              blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, g, cfg);
             row_dot_multi<NT>(blob + O_GU_CODES + (size_t) (2 * r + 1) * ROW_GU,
-                              blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU, u, zmm, pf_mode);
+                              blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU, u, cfg);
             for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
     }
 }
 template<int NT>
-void down_rows_multi(const uint8_t* blob, const ActQ* const* a2, float* const* out, int r0, int r1) {
+void down_rows_multi(const uint8_t* blob, const ActQ* const* a2, float* const* out, int r0, int r1,
+                     const ExpertDispatchCfg& cfg) {
     alignas(64) float o[NT];
-    const bool zmm = use_zmm();
-    const int pf_mode = zen5_prefetch_mode();
-    const bool l2_tile = zen5_l2_tile_mode();
-    const int step = l2_tile
+    const int step = cfg.l2_tile
                          ? strata::kernels::plan_zen5_l2_tile((size_t) (ROW_D + 2 * SC_D), r1 - r0, NT, sizeof(ActQ)).tile_rows
                          : (r1 - r0);
     const int tile = step > 0 ? step : (r1 - r0);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
-            if (pf_mode != 0 && r + 1 < rt1) {
-                zen5_prefetch_line(blob + O_D_CODES + (size_t) (r + 1) * ROW_D, pf_mode);
-                zen5_prefetch_line(blob + O_D_SCALES + (size_t) (r + 1) * SC_D * 2, pf_mode);
+            if (cfg.pf_mode != 0 && r + 1 < rt1) {
+                zen5_prefetch_line(blob + O_D_CODES + (size_t) (r + 1) * ROW_D, cfg.pf_mode);
+                zen5_prefetch_line(blob + O_D_SCALES + (size_t) (r + 1) * SC_D * 2, cfg.pf_mode);
             }
             row_dot_multi<NT>(blob + O_D_CODES + (size_t) r * ROW_D, blob + O_D_SCALES + (size_t) r * SC_D * 2, a2,
-                              SC_D, o, zmm, pf_mode);
+                              SC_D, o, cfg);
             for (int t = 0; t < NT; ++t) out[t][r] = o[t];
         }
     }
@@ -565,9 +596,10 @@ void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_t
     if (!blob || !a1 || !ff || n_tokens <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
+    const ExpertDispatchCfg cfg = expert_dispatch_cfg();
     for (int t0 = 0; t0 < n_tokens; t0 += MAXT) {
         const int k = std::min(MAXT, n_tokens - t0);
-        dispatch_nt8(k, [&]<int NT>() { gu_rows_multi<NT>(blob, a1 + t0, ff + t0, r0, r1); });
+        dispatch_nt8(k, [&]<int NT>() { gu_rows_multi<NT>(blob, a1 + t0, ff + t0, r0, r1, cfg); });
     }
 }
 
@@ -576,9 +608,10 @@ void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n
     if (!blob || !a2 || !out || n_tokens <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
+    const ExpertDispatchCfg cfg = expert_dispatch_cfg();
     for (int t0 = 0; t0 < n_tokens; t0 += MAXT) {
         const int k = std::min(MAXT, n_tokens - t0);
-        dispatch_nt8(k, [&]<int NT>() { down_rows_multi<NT>(blob, a2 + t0, out + t0, r0, r1); });
+        dispatch_nt8(k, [&]<int NT>() { down_rows_multi<NT>(blob, a2 + t0, out + t0, r0, r1, cfg); });
     }
 }
 
@@ -593,6 +626,8 @@ inline void q2g_row_multi_impl(const uint8_t* row, const ActQ* const* a, int nbl
     __m512 acc[NT], corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_ps(); corr[t] = _mm512_setzero_ps(); }
     const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m512i two = _mm512_set1_epi32(2);
+    const __m512i zero_i = _mm512_setzero_si512();
     const __m512i dup = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     const __m512i ctrl = _mm512_set1_epi64((long long) 0x0E0C0A0806040200ULL);
     const __m512i mask3 = _mm512_set1_epi8(3);
@@ -606,52 +641,71 @@ inline void q2g_row_multi_impl(const uint8_t* row, const ActQ* const* a, int nbl
         }
         const int nb = nblocks - b0 < 8 ? nblocks - b0 : 8;
         const __mmask16 m16 = nb >= 8 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (2 * nb)) - 1u);
-        alignas(16) uint16_t sc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int i = 0; i < nb; ++i) std::memcpy(&sc[i], row + (size_t) (b0 + i) * 18, 2);
-        const __m512 d8 = _mm512_castps256_ps512(_mm256_cvtph_ps(_mm_load_si128((const __m128i*) sc)));
+        __m128i sc_v;
+        if (nb == 8) {
+            // Pack 8 fp16 scales in two 64-bit GPRs to avoid stack store-to-load forwarding stalls on Zen 5.
+            const uint8_t* rb = row + (size_t) b0 * 18;
+            uint16_t s0, s1, s2, s3, s4, s5, s6, s7;
+            std::memcpy(&s0, rb + 0 * 18, 2);
+            std::memcpy(&s1, rb + 1 * 18, 2);
+            std::memcpy(&s2, rb + 2 * 18, 2);
+            std::memcpy(&s3, rb + 3 * 18, 2);
+            std::memcpy(&s4, rb + 4 * 18, 2);
+            std::memcpy(&s5, rb + 5 * 18, 2);
+            std::memcpy(&s6, rb + 6 * 18, 2);
+            std::memcpy(&s7, rb + 7 * 18, 2);
+            const uint64_t lo = (uint64_t) s0 | ((uint64_t) s1 << 16) | ((uint64_t) s2 << 32) | ((uint64_t) s3 << 48);
+            const uint64_t hi = (uint64_t) s4 | ((uint64_t) s5 << 16) | ((uint64_t) s6 << 32) | ((uint64_t) s7 << 48);
+            sc_v = _mm_set_epi64x((long long) hi, (long long) lo);
+        } else {
+            alignas(16) uint16_t sc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int i = 0; i < nb; ++i) std::memcpy(&sc[i], row + (size_t) (b0 + i) * 18, 2);
+            sc_v = _mm_load_si128((const __m128i*) sc);
+        }
+        const __m512 d8 = _mm512_castps256_ps512(_mm256_cvtph_ps(sc_v));
         const __m512 dd = _mm512_maskz_mov_ps(m16, _mm512_permutexvar_ps(dup, d8));
         __m512 p[NT];
         for (int t = 0; t < NT; ++t) {
             p[t] = _mm512_mul_ps(dd, _mm512_maskz_loadu_ps(m16, a[t]->scale + 2 * b0));
             corr[t] = _mm512_fmadd_ps(dd, _mm512_maskz_loadu_ps(m16, a[t]->hx + 2 * b0), corr[t]);
         }
+        __m512i idx = base;
         for (int i = 0; i < nb; ++i) {
             const int b = b0 + i;
             const __m512i w = unpack64_q2_0_t<HasVbmi>(row + (size_t) b * 18 + 2, ctrl, mask3);
-            const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
             for (int t = 0; t < NT; ++t) {
-                const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w,
+                const __m512i dot = _mm512_dpbusd_epi32(zero_i, w,
                                                         _mm512_load_si512((const void*) (a[t]->q + b * QK)));
                 acc[t] = _mm512_fmadd_ps(_mm512_permutexvar_ps(idx, p[t]), _mm512_cvtepi32_ps(dot), acc[t]);
             }
+            idx = _mm512_add_epi32(idx, two);
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]) - _mm512_reduce_add_ps(corr[t]);
 }
 
 template<int NT>
-inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, float* res, int pf_mode) {
-    static const bool vbmi = cpu_vbmi_ok();
-    if (vbmi) q2g_row_multi_impl<NT, true>(row, a, nblocks, res, pf_mode);
-    else q2g_row_multi_impl<NT, false>(row, a, nblocks, res, pf_mode);
+inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, float* res,
+                          const ExpertDispatchCfg& cfg) {
+    if (cfg.vbmi) q2g_row_multi_impl<NT, true>(row, a, nblocks, res, cfg.pf_mode);
+    else q2g_row_multi_impl<NT, false>(row, a, nblocks, res, cfg.pf_mode);
 }
 template<int NT>
-void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1) {
+void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1,
+              const ExpertDispatchCfg& cfg) {
     alignas(64) float res[NT];
-    const int pf_mode = zen5_prefetch_mode();
-    const bool l2_tile = zen5_l2_tile_mode();
-    const int step = l2_tile
+    const int step = cfg.l2_tile
                          ? strata::kernels::plan_zen5_l2_tile(row_bytes, r1 - r0, NT, sizeof(ActQ)).tile_rows
                          : (r1 - r0);
     const int tile = step > 0 ? step : (r1 - r0);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
-            if (pf_mode != 0 && r + 1 < rt1) {
-                zen5_prefetch_line(w + (size_t) (r + 1) * row_bytes, pf_mode);
-                if (row_bytes > 64) zen5_prefetch_line(w + (size_t) (r + 1) * row_bytes + 64, pf_mode);
+            if (cfg.pf_mode != 0 && r + 1 < rt1) {
+                zen5_prefetch_line(w + (size_t) (r + 1) * row_bytes, cfg.pf_mode);
+                if (row_bytes > 64) zen5_prefetch_line(w + (size_t) (r + 1) * row_bytes + 64, cfg.pf_mode);
             }
-            q2g_row_multi<NT>(w + (size_t) r * row_bytes, a, nblocks, res, pf_mode);
+            q2g_row_multi<NT>(w + (size_t) r * row_bytes, a, nblocks, res, cfg);
             for (int t = 0; t < NT; ++t) out[t][r] = res[t];
         }
     }
@@ -663,20 +717,25 @@ void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const
     if (!w || !a || !out || nt <= 0 || nblocks <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
+    const ExpertDispatchCfg cfg = expert_dispatch_cfg();
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int k = std::min(MAXT, nt - t0);
-        dispatch_nt8(k, [&]<int NT>() { q2g_rows<NT>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); });
+        dispatch_nt8(k, [&]<int NT>() { q2g_rows<NT>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1, cfg); });
     }
 }
 
 void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* out,
                           ExpertScratchMulti& ws) {
     if (!blob || !a1 || !out || n_tokens <= 0) return;
-    if (expert_oracle_q8_0_enabled() || n_tokens > MAXT) {
-        for (int t = 0; t < n_tokens; ++t) s2_expert_vnni_q(blob, *a1[t], out[t], ws.single);
+    if (expert_oracle_q8_0_enabled()) {
+        for (int t = 0; t < n_tokens; ++t) expert_oracle_q8_0(blob, *a1[t], out[t], ws.single);
         return;
     }
-    dispatch_nt8(n_tokens, [&]<int NT>() { expert_multi<NT>(blob, a1, out, ws); });
+    const ExpertDispatchCfg cfg = expert_dispatch_cfg();
+    for (int t0 = 0; t0 < n_tokens; t0 += MAXT) {
+        const int k = std::min(MAXT, n_tokens - t0);
+        dispatch_nt8(k, [&]<int NT>() { expert_multi<NT>(blob, a1 + t0, out + t0, ws, cfg); });
+    }
 }
 
 void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool quant_acts) {
@@ -739,3 +798,6 @@ bool q2_rows_512_ok() {
 }
 
 }  // namespace strata::kernels::cpu
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic pop
+#endif

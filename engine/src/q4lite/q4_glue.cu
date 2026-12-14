@@ -22,7 +22,11 @@ inline bool dev_is_warp32(int dev) {
         if (c != 0) return c == 2;
     }
     cudaDeviceProp prop{};
-    const bool ok = cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.warpSize == 32;
+    if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool ok = prop.warpSize == 32;
     if (d < 64) cache[d].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }
@@ -43,53 +47,18 @@ __device__ __forceinline__ void glue_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-template <int M>
-__device__ __forceinline__ float w32_shfl_xor_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
-#endif
-}
-
-template <int M>
-__device__ __forceinline__ int w32_shfl_xor_i32(int v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
-    if constexpr (M == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | M, 0xF, 0xF, false);
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
-#endif
-}
-
 __device__ __forceinline__ float w32_reduce_sum(float v) {
-    v += w32_shfl_xor_f32<16>(v);
-    v += w32_shfl_xor_f32<8>(v);
-    v += w32_shfl_xor_f32<4>(v);
-    v += w32_shfl_xor_f32<2>(v);
-    v += w32_shfl_xor_f32<1>(v);
-    return v;
+    return ::strata::core::wave32_reduce_sum_f32(v);
 }
 
 __device__ __forceinline__ float w32_reduce_max(float v) {
-    v = fmaxf(v, w32_shfl_xor_f32<16>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<8>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<4>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<2>(v));
-    v = fmaxf(v, w32_shfl_xor_f32<1>(v));
-    return v;
+    return ::strata::core::wave32_reduce_max_f32(v);
 }
 
 template <int M>
 __device__ __forceinline__ void w32_argmax_step(float& mv, int& mi) {
-    const float ov = w32_shfl_xor_f32<M>(mv);
-    const int oi = w32_shfl_xor_i32<M>(mi);
+    const float ov = ::strata::core::wave32_shfl_xor_f32<M>(mv);
+    const int oi = ::strata::core::wave32_shfl_xor_i32<M>(mi);
     if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
 }
 
@@ -323,7 +292,7 @@ __global__ void __launch_bounds__(1024, 1) route_topk_kernel(const float* __rest
 
 // Opt-in Wave32 route_topk (STRATA_Q4_SPEC_WAVE32=1): __launch_bounds__, LDS s_outv (no private-memory spills), Wave32 two-stage shuffle reductions
 template <int MAX_THR>
-__global__ void __launch_bounds__(MAX_THR, MAX_THR <= 256 ? 4 : 1) route_topk_w32_kernel(const float* __restrict__ logits, int E, int top_k, int norm_topk, int* __restrict__ idx, float* __restrict__ w) {
+__global__ void __launch_bounds__(MAX_THR, MAX_THR <= 256 ? 4 : (MAX_THR <= 512 ? 2 : 1)) route_topk_w32_kernel(const float* __restrict__ logits, int E, int top_k, int norm_topk, int* __restrict__ idx, float* __restrict__ w) {
     extern __shared__ __align__(16) float sm[];   // [E] probabilities, then 2 x 32 reduction scratch
     __shared__ __align__(16) float s_outv[16];
     float* p = sm;
@@ -550,7 +519,7 @@ __global__ void __launch_bounds__(256, 4) ple_norm_gate_norm_fused_w32_kernel(
     const float* __restrict__ h, const float* __restrict__ norm_query,
     const float* __restrict__ value, const float* __restrict__ norm_conv,
     int hc, int D, float eps, float* __restrict__ gv, float* __restrict__ gvn) {
-    __shared__ __align__(16) float sh[8];
+    __shared__ __align__(16) float sh[16];
     const int c = blockIdx.x, t = blockIdx.y;
     const int D4 = D >> 2;
     const size_t base4 = (static_cast<size_t>(t) * hc + c) * D4;
@@ -578,7 +547,7 @@ __global__ void __launch_bounds__(256, 4) ple_norm_gate_norm_fused_w32_kernel(
 
         float ssq = q0.x * q0.x + q0.y * q0.y + q0.z * q0.z + q0.w * q0.w
                   + q1.x * q1.x + q1.y * q1.y + q1.z * q1.z + q1.w * q1.w;
-        ssq = block_sum_w32(ssq, sh);
+        ssq = block_sum_w32(ssq, sh + 8);
         const float rq = rsqrtf(ssq * inv_d + eps);
 
         const float4 wk0 = wk4[threadIdx.x];
@@ -610,7 +579,7 @@ __global__ void __launch_bounds__(256, 4) ple_norm_gate_norm_fused_w32_kernel(
 
         float ssg = g0.x * g0.x + g0.y * g0.y + g0.z * g0.z + g0.w * g0.w
                   + g1.x * g1.x + g1.y * g1.y + g1.z * g1.z + g1.w * g1.w;
-        ssg = block_sum_w32(ssg, sh);
+        ssg = block_sum_w32(ssg, sh + 8);
         const float rg = rsqrtf(ssg * inv_d + eps);
 
         const float4 wc0 = wc4[threadIdx.x];
@@ -630,7 +599,7 @@ __global__ void __launch_bounds__(256, 4) ple_norm_gate_norm_fused_w32_kernel(
         ssq += qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
     }
     ssk = block_sum_w32(ssk, sh);
-    ssq = block_sum_w32(ssq, sh);
+    ssq = block_sum_w32(ssq, sh + 8);
     const float rk = rsqrtf(ssk * inv_d + eps);
     const float rq = rsqrtf(ssq * inv_d + eps);
 
@@ -658,7 +627,7 @@ __global__ void __launch_bounds__(256, 4) ple_norm_gate_norm_fused_w32_kernel(
         gv4[i] = gvv;
         ssg += gvv.x * gvv.x + gvv.y * gvv.y + gvv.z * gvv.z + gvv.w * gvv.w;
     }
-    ssg = block_sum_w32(ssg, sh);
+    ssg = block_sum_w32(ssg, sh + 8);
     const float rg = rsqrtf(ssg * inv_d + eps);
     for (int i = threadIdx.x; i < D4; i += 256) {
         const float4 gvv = gv4[i];
@@ -671,9 +640,10 @@ __global__ void __launch_bounds__(256, 4) ple_norm_gate_norm_fused_w32_kernel(
 bool ple_norm_gate_norm_fused(const float* ple_key, const float* norm_key, const float* h, const float* norm_query,
                               const float* value, const float* norm_conv, int N, int hc, int D, float eps,
                               float* gv, float* gvn, cudaStream_t s) {
-    if (!spec_wave32_enabled() || N <= 0 || hc <= 0 || D <= 0 || (D & 3) != 0) return false;
+    if (N <= 0 || hc <= 0 || D <= 0 || (D & 3) != 0) return false;
     if (!is_aligned16(ple_key) || !is_aligned16(norm_key) || !is_aligned16(h) || !is_aligned16(norm_query) ||
-        !is_aligned16(value) || !is_aligned16(norm_conv) || !is_aligned16(gv) || !is_aligned16(gvn)) {
+        !is_aligned16(value) || !is_aligned16(norm_conv) || !is_aligned16(gv) || !is_aligned16(gvn) ||
+        !spec_wave32_enabled()) {
         return false;
     }
     ple_norm_gate_norm_fused_w32_kernel<<<dim3(hc, N), 256, 0, s>>>(
@@ -682,7 +652,7 @@ bool ple_norm_gate_norm_fused(const float* ple_key, const float* norm_key, const
 }
 
 void ple_gate(const float* key_n, const float* q_n, const float* value, int N, int hc, int D, float* gv, cudaStream_t s) {
-    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(key_n) && is_aligned16(q_n) && is_aligned16(value) && is_aligned16(gv)) {
+    if ((D & 3) == 0 && is_aligned16(key_n) && is_aligned16(q_n) && is_aligned16(value) && is_aligned16(gv) && spec_wave32_enabled()) {
         ple_gate_w32_kernel<<<dim3(hc, N), 256, 0, s>>>(key_n, q_n, value, hc, D, gv);
         return;
     }
@@ -737,12 +707,12 @@ __global__ void __launch_bounds__(256, 4) ple_conv_hist_n1_w32_kernel(
 void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
     const bool legacy_hist = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
-    if (N == 1 && !legacy_hist && H > 0 && H <= 16 && spec_wave32_enabled() && (ch & 3) == 0 &&
-        is_aligned16(h) && is_aligned16(gv) && is_aligned16(gvn)) {
+    const bool vec4_w32 = (ch & 3) == 0 && is_aligned16(h) && is_aligned16(gv) && is_aligned16(gvn) && spec_wave32_enabled();
+    if (N == 1 && !legacy_hist && H > 0 && H <= 16 && vec4_w32) {
         ple_conv_hist_n1_w32_kernel<<<((ch >> 2) + 255) / 256, 256, 0, s>>>(h, gv, gvn, w, hist, ch, K, dil);
         return;
     }
-    if (spec_wave32_enabled() && (ch & 3) == 0 && is_aligned16(h) && is_aligned16(gv) && is_aligned16(gvn)) {
+    if (vec4_w32) {
         ple_conv_w32_kernel<<<dim3(((ch >> 2) + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
     } else {
         ple_conv_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
@@ -761,7 +731,7 @@ void ple_hist_advance(const float* gvn, const float* hist_in, float* hist_out, i
 }
 
 void hc_norm(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, cudaStream_t s) {
-    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(h) && is_aligned16(w) && is_aligned16(hn)) {
+    if ((D & 3) == 0 && is_aligned16(h) && is_aligned16(w) && is_aligned16(hn) && spec_wave32_enabled()) {
         hc_norm_w32_kernel<<<dim3(N, hc), 256, 0, s>>>(h, w, hc, D, eps, hn);
         return;
     }
@@ -769,7 +739,7 @@ void hc_norm(const float* h, const float* w, int N, int hc, int D, float eps, fl
 }
 void hc_down_act(float* t, int N, int rank, int hc, cudaStream_t s) {
     const int total = N * rank;
-    if (spec_wave32_enabled() && (total & 3) == 0 && is_aligned16(t)) {
+    if ((total & 3) == 0 && is_aligned16(t) && spec_wave32_enabled()) {
         const int total4 = total >> 2;
         hc_down_act_w32_kernel<<<(total4 + 255) / 256, 256, 0, s>>>(t, total4, 1.0f / static_cast<float>(hc));
         return;
@@ -777,21 +747,21 @@ void hc_down_act(float* t, int N, int rank, int hc, cudaStream_t s) {
     hc_down_act_kernel<<<(total + 255) / 256, 256, 0, s>>>(t, total, 1.0f / static_cast<float>(hc));
 }
 void hc_mix(const float* u, const float* hn, int N, int hc, int D, float* x, cudaStream_t s) {
-    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(u) && is_aligned16(hn) && is_aligned16(x)) {
+    if ((D & 3) == 0 && is_aligned16(u) && is_aligned16(hn) && is_aligned16(x) && spec_wave32_enabled()) {
         hc_mix_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(u, hn, hc, D, x);
         return;
     }
     hc_mix_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(u, hn, hc, D, x);
 }
 void hc_inject(float* h, const float* y, const float* raw, int N, int hc, int D, cudaStream_t s) {
-    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(h) && is_aligned16(y)) {
+    if ((D & 3) == 0 && is_aligned16(h) && is_aligned16(y) && spec_wave32_enabled()) {
         hc_inject_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(h, y, raw, hc, D);
         return;
     }
     hc_inject_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(h, y, raw, hc, D);
 }
 void hc_repeat(const float* x, int N, int hc, int D, float* h, cudaStream_t s) {
-    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(x) && is_aligned16(h)) {
+    if ((D & 3) == 0 && is_aligned16(x) && is_aligned16(h) && spec_wave32_enabled()) {
         hc_repeat_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(x, hc, D, h);
         return;
     }
@@ -799,9 +769,11 @@ void hc_repeat(const float* x, int N, int hc, int D, float* h, cudaStream_t s) {
 }
 void route_topk(const float* logits, int N, int E, int top_k, bool norm_topk, int* idx, float* w, cudaStream_t s) {
     const int thr = ((E + 31) / 32) * 32;
-    if (spec_wave32_enabled() && E > 0 && E <= 1024 && top_k <= 16) {
+    if (E > 0 && E <= 1024 && top_k <= 16 && spec_wave32_enabled()) {
         if (thr <= 256) {
             route_topk_w32_kernel<256><<<N, thr, (E + 64) * sizeof(float), s>>>(logits, E, top_k, norm_topk ? 1 : 0, idx, w);
+        } else if (thr <= 512) {
+            route_topk_w32_kernel<512><<<N, thr, (E + 64) * sizeof(float), s>>>(logits, E, top_k, norm_topk ? 1 : 0, idx, w);
         } else {
             route_topk_w32_kernel<1024><<<N, thr, (E + 64) * sizeof(float), s>>>(logits, E, top_k, norm_topk ? 1 : 0, idx, w);
         }
@@ -810,7 +782,7 @@ void route_topk(const float* logits, int N, int E, int top_k, bool norm_topk, in
     route_topk_kernel<<<N, thr, (E + 64) * sizeof(float), s>>>(logits, E, top_k, norm_topk ? 1 : 0, idx, w);
 }
 void moe_merge(const float* ye, const float* w, const float* sh, const float* sg, int N, int top_k, int D, float* y, cudaStream_t s) {
-    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(ye) && is_aligned16(sh) && is_aligned16(y)) {
+    if ((D & 3) == 0 && is_aligned16(ye) && is_aligned16(sh) && is_aligned16(y) && spec_wave32_enabled()) {
         moe_merge_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, top_k, D, y);
         return;
     }
@@ -871,7 +843,7 @@ __global__ void __launch_bounds__(256, 4) moe_merge_inject_w32_kernel(const floa
 }
 }  // namespace
 void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s) {
-    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(ye) && is_aligned16(sh) && is_aligned16(h)) {
+    if ((D & 3) == 0 && is_aligned16(ye) && is_aligned16(sh) && is_aligned16(h) && spec_wave32_enabled()) {
         moe_merge_inject_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
         return;
     }
@@ -973,7 +945,7 @@ void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cuda
         return;
     }
     const int nb = min(kArgNb, max(1, (V + 4095) / 4096));
-    if (spec_wave32_enabled() && (V & 3) == 0 && is_aligned16(logits)) {
+    if ((V & 3) == 0 && is_aligned16(logits) && spec_wave32_enabled()) {
         const int V4 = V >> 2;
         const int per_block4 = (V4 + nb - 1) / nb;
         k_argmax_par_w32<<<dim3(nb, N), kArgThr, 0, s>>>(logits, V4, per_block4, out, slot);

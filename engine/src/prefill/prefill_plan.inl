@@ -39,7 +39,10 @@
 namespace {
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
 // STRATA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots
-bool stage_own() { return std::getenv("STRATA_KV_STAGE_OWN") != nullptr; }
+bool stage_own() {
+    static std::atomic<int> cached{-1};
+    return pf_env::cached_set(cached, "STRATA_KV_STAGE_OWN");
+}
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
@@ -207,8 +210,8 @@ static_assert(strata::prefill::i8grp::kGroupMax == strata::prefill::mmq::kGather
 
 // STRATA_I8_COUNT=1 (diagnostic, off by default)
 bool i8_count_on() {
-    const char* v = std::getenv("STRATA_I8_COUNT");
-    return v != nullptr && std::atoi(v) != 0;
+    static std::atomic<int> cached{-1};
+    return pf_env::cached_bool(cached, "STRATA_I8_COUNT", false);
 }
 struct I8Count {
     int64_t layers = 0, layers_i8 = 0, ent = 0, ent_i8 = 0, groups_i8 = 0, min_avg = INT64_MAX, layers_few = 0, ent_few = 0;
@@ -237,8 +240,8 @@ bool pf_wmma() {
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    const char* e = std::getenv("STRATA_PF_WMMA");
-    if (e == nullptr || e[0] != '1') return false;
+    static std::atomic<int> wmma_env_cache{-1};
+    if (!pf_env::cached_eq1(wmma_env_cache, "STRATA_PF_WMMA")) return false;
     static const bool dev_ok = [] {
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
@@ -288,10 +291,10 @@ const MmqPlan& mmq_plan() {
         const char* env = env_cfg::prefill_mmq_raw();
 #if defined(STRATA_PF_OWN_ONLY)
         const bool gp100 = false;
-        const bool on = fused::built() && (env == nullptr || std::atoi(env) != 0);
+        const bool on = fused::built() && (env == nullptr || pf_env::parse_int(env, 1) != 0);
 #else
         const bool gp100 = mmq::built() && gp100_fp16_default(env);
-        const bool on = mmq::built() && !gp100 && (env == nullptr || std::atoi(env) != 0);
+        const bool on = mmq::built() && !gp100 && (env == nullptr || pf_env::parse_int(env, 1) != 0);
 #endif
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
@@ -458,8 +461,8 @@ bool i8_wants_identity() {
 }
 
 bool pf_group_scratch() {
-    const bool on = [] { const char* v = std::getenv("STRATA_PF_GROUP_SCRATCH"); return v != nullptr && std::atoi(v) != 0; }();
-    if (!on) return false;
+    static std::atomic<int> gs_env_cache{-1};
+    if (!pf_env::cached_bool(gs_env_cache, "STRATA_PF_GROUP_SCRATCH", false)) return false;
     static const bool ok = [] {
         const MmqPlan& mp = mmq_plan();
         const char* why = nullptr;
@@ -476,7 +479,13 @@ bool pf_group_scratch() {
 struct MoeRange { int32_t a, b, rel; };
 
 int64_t group_cap_rows(size_t T, int64_t n_expert) {
-    const int64_t forced = [] { const char* v = std::getenv("STRATA_PF_GROUP_CAP"); return v ? (int64_t) std::atoll(v) : 0; }();
+    static std::atomic<int64_t> gc_cache{-1};
+    int64_t forced = gc_cache.load(std::memory_order_acquire);
+    if (forced < 0) {
+        const int64_t raw = pf_env::parse_i64(std::getenv("STRATA_PF_GROUP_CAP"), 0);
+        forced = raw > 0 ? raw : 0;
+        gc_cache.store(forced, std::memory_order_release);
+    }
     if (forced > 0) return std::max<int64_t>(forced, (int64_t) T);
     const int64_t avg = (int64_t) T * K * MMQ_GROUP / std::max<int64_t>(n_expert, 1);
     return ((int64_t) T + 3 * avg + 63) / 64 * 64;
@@ -487,8 +496,8 @@ size_t bounds_ints(int64_t n_expert) {
 }
 
 bool pf_hc_region() {
-    const bool on = [] { const char* v = std::getenv("STRATA_PF_HC_REGION"); return v != nullptr && std::atoi(v) != 0; }();
-    return on && !gr_unfused();
+    static std::atomic<int> hc_env_cache{-1};
+    return pf_env::cached_bool(hc_env_cache, "STRATA_PF_HC_REGION", false) && !gr_unfused();
 }
 
 uint64_t hc_set_bytes(size_t T, bool f16_io) {

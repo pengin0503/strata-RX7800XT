@@ -17,6 +17,7 @@
 #include <intrin.h>   // __cpuidex, __rdtsc (STRATA_POOL_UMWAIT)
 #endif
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,78 +49,149 @@ namespace {
 // after the cycles, in the light C0.1 state; on a laptop the CPU then gives back the power the spin took, which the
 // GPU's share of the budget gets.  0 or unset (or no WAITPKG): the spin, unchanged.  STRATA_POOL_UMWAIT_C02=1: the
 // deeper C0.2 state (slower wake).  MSVC x64 only for now (the intrinsics need no target flag there); other builds spin.
-bool parse_nonneg_ll(const char* e, long long& out) noexcept {
+bool parse_nonneg_long(const char* e, long& out, long max_val) noexcept {
     if (e == nullptr || *e == '\0') return false;
     char* end = nullptr;
-    const long long v = std::strtoll(e, &end, 10);
+    errno = 0;
+    const long v = std::strtol(e, &end, 10);
     if (end == e || *end != '\0' || v < 0) return false;
+    if (errno == ERANGE || v > max_val) {
+        out = max_val;
+        return true;
+    }
+    out = v;
+    return true;
+}
+
+[[maybe_unused]] bool parse_nonneg_ll(const char* e, long long& out) noexcept {
+    if (e == nullptr || *e == '\0') return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(e, &end, 10);
+    if (end == e || *end != '\0' || v < 0 || errno == ERANGE) return false;
     out = v;
     return true;
 }
 
 std::chrono::microseconds dynamic_pool_spin_us(std::chrono::microseconds fallback) noexcept {
-    long long v = 0;
-    if (parse_nonneg_ll(std::getenv("STRATA_CPU_POOL_SPIN_US"), v)) {
-        if (v > 60000000LL) v = 60000000LL;
+    long v = 0;
+    if (parse_nonneg_long(std::getenv("STRATA_CPU_POOL_SPIN_US"), v, 60000000L)) {
         return std::chrono::microseconds(v);
     }
-    if (parse_nonneg_ll(std::getenv("STRATA_POOL_SPIN_US"), v)) {
-        if (v > 60000000LL) v = 60000000LL;
+    if (parse_nonneg_long(std::getenv("STRATA_POOL_SPIN_US"), v, 60000000L)) {
         return std::chrono::microseconds(v);
     }
     return fallback;
 }
 
-[[maybe_unused]] uint64_t umwait_cycles() {
-    long long v = 0;
-    if (!parse_nonneg_ll(std::getenv("STRATA_POOL_UMWAIT"), v) || v <= 0) return (uint64_t) 0;
+// Lock-free, constant-initialized env cache isolated on its own cache line (zero static constructors,
+// zero false sharing with g_host_core / pool atomics).
+struct alignas(64) PoolEnvCache {
+    std::atomic<int> zen5_adaptive_spin{-1};
+    std::atomic<int> zen5_fast_pool{-1};
+    std::atomic<int> zen5_phys_cap{-1};
+    std::atomic<int> zen5_l2_tile_blocking{-1};
+    std::atomic<int> umwait_state_val{-1};
+    std::atomic<int64_t> umwait_cycles_val{-1};
+    std::atomic<int64_t> umwait_escalate_val{-1};
+};
+PoolEnvCache g_env_cache{};
+
+[[maybe_unused]] uint64_t umwait_cycles() noexcept {
+    const int64_t cached = g_env_cache.umwait_cycles_val.load(std::memory_order_relaxed);
+    if (cached >= 0) return static_cast<uint64_t>(cached);
+    int64_t resolved = 0;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
-    static const bool has_waitpkg = [] {
+    long long v = 0;
+    if (parse_nonneg_ll(std::getenv("STRATA_POOL_UMWAIT"), v) && v > 0) {
         int r[4] = {0, 0, 0, 0};
         __cpuidex(r, 7, 0);
-        return ((r[2] >> 5) & 1) != 0;
-    }();
-    if (!has_waitpkg) return (uint64_t) 0;
-    return (uint64_t) v;
-#else
-    return (uint64_t) 0;
+        if (((r[2] >> 5) & 1) != 0) resolved = static_cast<int64_t>(v);
+    }
 #endif
+    g_env_cache.umwait_cycles_val.store(resolved, std::memory_order_relaxed);
+    return static_cast<uint64_t>(resolved);
 }
-[[maybe_unused]] unsigned umwait_state() {
+[[maybe_unused]] unsigned umwait_state() noexcept {
+    const int cached = g_env_cache.umwait_state_val.load(std::memory_order_relaxed);
+    if (cached >= 0) return static_cast<unsigned>(cached);
     const char* e = std::getenv("STRATA_POOL_UMWAIT_C02");
-    return (e != nullptr && e[0] == '1' && e[1] == '\0') ? 0u : 1u;   // 1 = C0.1 (light), 0 = C0.2
+    const int resolved = (e != nullptr && e[0] == '1' && e[1] == '\0') ? 0 : 1;   // 1 = C0.1 (light), 0 = C0.2
+    g_env_cache.umwait_state_val.store(resolved, std::memory_order_relaxed);
+    return static_cast<unsigned>(resolved);
 }
 // STRATA_POOL_UMWAIT_ESC=<TSC cycles> (experimental): an escalating wait - C0.1 for the first cycles of a park, C0.2 after
 // (a wait that has lasted that long is a GPU phase, a draft or a prompt read, where a slower wake costs little).
-[[maybe_unused]] uint64_t umwait_escalate() {
+[[maybe_unused]] uint64_t umwait_escalate() noexcept {
+    const int64_t cached = g_env_cache.umwait_escalate_val.load(std::memory_order_relaxed);
+    if (cached >= 0) return static_cast<uint64_t>(cached);
     long long v = 0;
-    return parse_nonneg_ll(std::getenv("STRATA_POOL_UMWAIT_ESC"), v) ? (uint64_t) v : (uint64_t) 0;
+    const int64_t resolved = parse_nonneg_ll(std::getenv("STRATA_POOL_UMWAIT_ESC"), v) ? static_cast<int64_t>(v) : 0;
+    g_env_cache.umwait_escalate_val.store(resolved, std::memory_order_relaxed);
+    return static_cast<uint64_t>(resolved);
 }
 
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
 
+inline void pool_thread_yield() noexcept {
+#if defined(_WIN32)
+    SwitchToThread();
+#elif defined(__linux__)
+    ::sched_yield();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+inline void pool_backoff_pause(uint32_t spins, uint32_t hot_iters, uint32_t warm_iters, uint32_t warm_burst) noexcept {
+    if (spins < hot_iters) {
+        strata_cpu_pause();
+    } else if (spins < warm_iters) {
+        for (uint32_t p = 0; p < warm_burst; ++p) strata_cpu_pause();
+    } else {
+        for (uint32_t p = 0; p < 16u; ++p) strata_cpu_pause();
+    }
+}
+
 alignas(64) std::atomic<int> g_host_core{(int) HostCore::First};
 
 bool zen5_adaptive_spin_on() noexcept {
-    return strata::kernels::zen5_adaptive_spin_enabled();
+    const int cached = g_env_cache.zen5_adaptive_spin.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+    const int resolved = strata::kernels::zen5_adaptive_spin_enabled() ? 1 : 0;
+    g_env_cache.zen5_adaptive_spin.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
 }
 bool zen5_fast_pool_on() noexcept {
+    const int cached = g_env_cache.zen5_fast_pool.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
     const char* v = std::getenv("STRATA_ZEN5_FAST_POOL");
-    if (v != nullptr && v[0] == '0' && v[1] == '\0') return false;
-    if (v != nullptr && v[0] == '1' && v[1] == '\0') return true;
+    int resolved = 0;
+    if (v != nullptr && v[0] == '0' && v[1] == '\0') {
+        resolved = 0;
+    } else if (v != nullptr && v[0] == '1' && v[1] == '\0') {
+        resolved = 1;
+    } else {
 #if defined(__linux__)
-    // Default ON on Linux: direct FUTEX_WAIT_PRIVATE/WAKE_PRIVATE + 64B-isolated per-worker park flags
-    // eliminate sleep_mu_ contention and shared parked_ cache-line bouncing on 8C/16T Zen 5 bursts.
-    return true;
+        // Default ON on Linux: direct FUTEX_WAIT_PRIVATE/WAKE_PRIVATE + 64B-isolated per-worker park flags
+        // eliminate sleep_mu_ contention and shared parked_ cache-line bouncing on 8C/16T Zen 5 bursts.
+        resolved = 1;
 #else
-    return zen5_adaptive_spin_on();
+        resolved = zen5_adaptive_spin_on() ? 1 : 0;
 #endif
+    }
+    g_env_cache.zen5_fast_pool.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
 }
 bool zen5_phys_cap_on() noexcept {
+    const int cached = g_env_cache.zen5_phys_cap.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
     const char* v = std::getenv("STRATA_ZEN5_PHYS_CAP");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    const int resolved = (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+    g_env_cache.zen5_phys_cap.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
 }
 #if defined(_WIN32)
 struct WinAddrSync {
@@ -154,7 +226,11 @@ inline void linux_futex_wake(std::atomic<uint32_t>* addr, int count) noexcept {
 }
 #endif
 bool zen5_l2_tile_blocking_on() noexcept {
-    return strata::kernels::zen5_l2_tile_blocking_enabled();
+    const int cached = g_env_cache.zen5_l2_tile_blocking.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+    const int resolved = strata::kernels::zen5_l2_tile_blocking_enabled() ? 1 : 0;
+    g_env_cache.zen5_l2_tile_blocking.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
 }
 
 }  // namespace
@@ -176,8 +252,9 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         spin_before_sleep_ = std::chrono::microseconds(1500);
     }
 #endif
-    // Note: keep spin_before_sleep_ as the default fallback; worker() re-reads STRATA_CPU_POOL_SPIN_US /
-    // STRATA_POOL_SPIN_US dynamically per park cycle via dynamic_pool_spin_us(spin_before_sleep_).
+    // Resolve STRATA_CPU_POOL_SPIN_US / STRATA_POOL_SPIN_US once per pool construction so worker() never
+    // calls std::getenv() on every park cycle while still honoring per-pool overrides (e.g. spin=0 tests).
+    spin_before_sleep_ = dynamic_pool_spin_us(spin_before_sleep_);
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -480,7 +557,20 @@ void ExpertPool::worker(int id) {
 #endif
     const strata::kernels::Zen5SpinConfig spin_cfg =
         strata::kernels::plan_zen5_adaptive_spin(n_ + (host_works_ ? 1 : 0), kIsWin);
-    const auto yield_after = std::chrono::microseconds(spin_cfg.yield_after_us);
+    const auto spin_budget = spin_before_sleep_;
+    const bool park_adaptive = zen5_adaptive_spin_on();
+    const uint32_t hot_iters = park_adaptive ? (std::min)(spin_cfg.hot_spin_iters, 512u) : 256u;
+    const uint32_t warm_iters = hot_iters + 768u;
+    const uint32_t warm_burst = spin_cfg.warm_pause_burst >= 2u ? spin_cfg.warm_pause_burst : 4u;
+    const uint32_t poll_mask_fast = spin_budget.count() < 500 ? 63u : 255u;
+    const auto yield_after =
+        spin_budget >= std::chrono::microseconds(200)
+            ? (std::min)(std::chrono::microseconds(spin_cfg.yield_after_us), spin_budget / 2)
+            : spin_budget;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
+    const uint64_t um_cur = umwait_cycles();
+    const uint64_t um_esc = umwait_escalate();
+#endif
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction.  Counting only
     // on the RETURN from a drain leaves `parked_` at 0 until each worker has finished one batch, and the first
     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
@@ -502,13 +592,7 @@ void ExpertPool::worker(int id) {
         bool have_parked_at = false;
         std::chrono::steady_clock::time_point parked_at{};
         uint32_t spins = 0;
-        // Re-read STRATA_CPU_POOL_SPIN_US / STRATA_POOL_SPIN_US dynamically per park cycle (never static-cached).
-        const auto spin_budget = dynamic_pool_spin_us(spin_before_sleep_);
-        const bool park_adaptive = zen5_adaptive_spin_on();
-        const uint32_t poll_mask = spin_budget.count() < 500 ? 127u : 1023u;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
-        const uint64_t um_cur = umwait_cycles();
-        const uint64_t um_esc = umwait_escalate();
         const uint64_t um_t0 = um_cur != 0 && um_esc != 0 ? __rdtsc() : 0;
 #endif
         while (epoch_.load(std::memory_order_acquire) == seen) {
@@ -524,27 +608,20 @@ void ExpertPool::worker(int id) {
                     if ((++spins & 15u) != 0) continue;   // each wait is ~um_cur cycles: look at the clock more often
                 } else
 #endif
-                if (park_adaptive && spins >= spin_cfg.hot_spin_iters) {
-                    // Stage 2: progressive PAUSE burst lowers bus/L2 coherency pressure during short burst waits.
-                    for (uint32_t p = 0; p < spin_cfg.warm_pause_burst; ++p) strata_cpu_pause();
-                    if ((++spins & poll_mask) != 0) continue;
-                } else {
-                    strata_cpu_pause();
+                {
+                    // Progressive 3-stage PAUSE backoff (1x -> 4x -> 16x) cuts core power and L1/L2 snoop
+                    // traffic across GPU/idle gaps while keeping <1 us wake latency for active decode bursts.
+                    pool_backoff_pause(spins, hot_iters, warm_iters, warm_burst);
+                    const uint32_t poll_mask = spins >= warm_iters ? 63u : poll_mask_fast;
                     if ((++spins & poll_mask) != 0) continue;
                 }
                 const auto now_t = std::chrono::steady_clock::now();
                 if (!have_parked_at) { parked_at = now_t; have_parked_at = true; continue; }
                 const auto elapsed = now_t - parked_at;
                 if (elapsed < spin_budget) {
-#if defined(_WIN32)
-                    if (park_adaptive && elapsed >= yield_after) {
-                        SwitchToThread();
+                    if (elapsed >= yield_after) {
+                        pool_thread_yield();
                     }
-#elif defined(__linux__)
-                    if (park_adaptive && elapsed >= yield_after) {
-                        ::sched_yield();
-                    }
-#endif
                     continue;
                 }
             }
@@ -599,13 +676,15 @@ void ExpertPool::worker(int id) {
 
 int ExpertPool::claim(uint32_t epoch) {
     uint64_t h = head_.load(std::memory_order_acquire);
+    uint32_t backoff = 1u;
     for (;;) {
         if ((uint32_t) (h >> 32) != epoch) return -1;               // not the batch this thread woke for
         const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
         if (i >= n) return -1;                                       // exhausted
         if (head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return (int) i;
-        strata_cpu_pause();
+        for (uint32_t p = 0; p < backoff; ++p) strata_cpu_pause();
+        if (backoff < 16u) backoff <<= 1;
     }
 }
 
@@ -613,13 +692,15 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
     if (slice < 0 || slice >= numa_n_ || !nsync_) return -1;
     NodeSync& ns = nsync_[(size_t) slice];
     uint64_t h = ns.head.load(std::memory_order_acquire);
+    uint32_t backoff = 1u;
     for (;;) {
         if ((uint32_t) (h >> 32) != epoch) return -1;               // not this batch, or not a mode-5/6 batch
         const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
         if (i >= n) return -1;                                       // the slice is exhausted
         if (ns.head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return ns.base + (int) i;                                // the description is stable from here
-        strata_cpu_pause();
+        for (uint32_t p = 0; p < backoff; ++p) strata_cpu_pause();
+        if (backoff < 16u) backoff <<= 1;
     }
 }
 
@@ -705,8 +786,8 @@ void ExpertPool::wait_parked(const char* what) {
         }
     } pf_end{this};
     uint32_t spins = 0;
+    bool have_t0 = false;
     std::chrono::steady_clock::time_point t0{};
-    bool adaptive_spin = false;
     int first_busy = 0;
     for (;;) {
         if (fast_park_) {
@@ -729,23 +810,22 @@ void ExpertPool::wait_parked(const char* what) {
         } else if (parked_count() == (uint32_t) n_) {
             break;
         }
-        strata_cpu_pause();
-        if (spins == 256u) adaptive_spin = zen5_adaptive_spin_on();
-        if (adaptive_spin && spins >= 256u) {
-            strata_cpu_pause();
-            strata_cpu_pause();
-            strata_cpu_pause();
-        }
-        if ((++spins & 1023u) != 0) continue;
+        pool_backoff_pause(spins, 64u, 512u, 4u);
+        const uint32_t poll_mask = spins >= 512u ? 63u : 255u;
+        if ((++spins & poll_mask) != 0) continue;
         const auto now = std::chrono::steady_clock::now();
-        if (spins == 1024u) t0 = now;
-        else if (now - t0 > kStall) {
+        if (!have_t0) {
+            t0 = now;
+            have_t0 = true;
+        } else if (now - t0 > kStall) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled %s (%u of %d workers parked)%s - stopping the engine "
                                  "so the server can start it again (issue #29)\n",
                          what, parked_count(), n_, numa_counters().c_str());
             strata::core::release_gpu_waits(stderr);   // #267: the GPU may be spinning on this layer's flag
             std::fflush(stderr);
             std::abort();
+        } else if (now - t0 >= std::chrono::milliseconds(2)) {
+            pool_thread_yield();
         }
     }
 }
@@ -755,8 +835,8 @@ void ExpertPool::wait_done(int n) {
     hstate_.store(kWaitDone, std::memory_order_relaxed);
     if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0, seen = 0;
+    bool have_t0 = false;
     std::chrono::steady_clock::time_point t0{};
-    bool adaptive_spin = false;
     for (;;) {
         uint32_t d = 0;
         if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
@@ -764,23 +844,23 @@ void ExpertPool::wait_done(int n) {
         else
             d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
-        strata_cpu_pause();
-        if (spins == 256u) adaptive_spin = zen5_adaptive_spin_on();
-        if (adaptive_spin && spins >= 256u) {
-            strata_cpu_pause();
-            strata_cpu_pause();
-            strata_cpu_pause();
-        }
-        if ((++spins & 1023u) != 0) continue;
+        pool_backoff_pause(spins, 64u, 512u, 4u);
+        const uint32_t poll_mask = spins >= 512u ? 63u : 255u;
+        if ((++spins & poll_mask) != 0) continue;
         const auto now = std::chrono::steady_clock::now();
-        if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
-        else if (now - t0 > kStall) {
+        if (!have_t0 || d != seen) {
+            t0 = now;
+            seen = d;
+            have_t0 = true;
+        } else if (now - t0 > kStall) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked%s - "
                                  "stopping the engine so the server can start it again (issue #29)\n",
                          d, n, parked_count(), n_, numa_counters().c_str());
             strata::core::release_gpu_waits(stderr);   // #267
             std::fflush(stderr);
             std::abort();
+        } else if (now - t0 >= std::chrono::milliseconds(2)) {
+            pool_thread_yield();
         }
     }
 }

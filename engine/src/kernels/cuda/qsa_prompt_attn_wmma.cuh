@@ -96,7 +96,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                                                       const float* __restrict__ qf,
                                                       uint16_t* __restrict__ o16, int64_t ld16) {
     constexpr int R = TR ? G : 16;
-    __shared__ SmemWT<R> S;
+    __shared__ __align__(16) SmemWT<R> S;
     static_assert(sizeof(S) <= 65536u, "prompt_attn_wmma_body LDS exceeds gfx1101 64 KB/CU");
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
@@ -143,7 +143,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             } else {
                 const _Float16 hi = (_Float16) v;
                 qh[kk][i] = hi;
-                ql[kk][i] = (_Float16) (v - (float) hi);
+                if constexpr (SPLIT) ql[kk][i] = (_Float16) (v - (float) hi);
             }
         }
     }
@@ -153,6 +153,14 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     for (int j = 0; j < 4; ++j) acc[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     const int n_chunks = (n + WCH - 1) / WCH;
+    const bool ps_pow2 = (page_size > 0) && ((page_size & (page_size - 1)) == 0);
+    const int ps_shift = ps_pow2 ? (__ffs(page_size) - 1) : 0;
+    const int ps_mask = page_size - 1;
+    // Hoist wave-invariant Q8 K/V and scale base pointers out of the chunk loop.
+    const uint16_t* const k_scale_base = p.k_scale + warp;
+    const uint16_t* const v_scale_base = p.v_scale + warp;
+    const int8_t* const k_q_base = p.k_q + dim0;
+    const int8_t* const v_q_base = p.v_q + dim0;
     // chunk ci's cell for this lane (lane = cell index): its pool row, or -1 (past the selection, or non-resident page)
     auto row_of = [&](int ci) -> long long {
         const int c0 = ci * WCH;
@@ -160,9 +168,8 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
             if (cell >= 0) {
-                const bool ps4 = (page_size == 4);
-                const int blk = ps4 ? (cell >> 2) : (cell / page_size);
-                const int off = ps4 ? (cell & 3)  : (cell % page_size);
+                const int blk = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
+                const int off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
                 const long long page = (long long) __ldg(p.page_table + blk);
                 if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + off;
             }
@@ -172,38 +179,38 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     // a chunk's global reads: this wave's V slice (64 bytes of each row) and V scale, and the K fragments (16
     // consecutive codes per lane via uint4) and K scales of its two 16-cell tiles
     // R28: Each lane loads only its own cell's K (1x instead of 2x) and exchanges B-fragments across half-waves via permlanex16.
-    // Issue K loads before V loads so V gathers stay in flight across q.k WMMA + online softmax.
+    // R35: Store raw u16 k_scale/v_scale bits in Chunk so all K/V/scale global loads issue back-to-back without
+    //      intermediate FP16->FP32 waitcnt stalls; defer ksc/vsc conversion to their exact consumption points.
     struct Chunk {
         long long row;
         uint4 v[4];
-        float vsc, ksc;
+        uint16_t ksc_bits, vsc_bits;
         uint32_t kx[4][PA_KL / 4];
     };
     auto fetch = [&](long long row, Chunk& d) {
         d.row = row;
-        d.ksc = 0.0f;
+        d.ksc_bits = 0u;
+        d.vsc_bits = 0u;
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
 #pragma unroll
             for (int i = 0; i < PA_KL / 4; ++i) d.kx[kk][i] = 0;
         }
+        d.v[0] = d.v[1] = d.v[2] = d.v[3] = make_uint4(0, 0, 0, 0);
         if (row >= 0) {
-            const float ks_raw = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.k_scale + row * (HD / KV_Q8_GROUP) + warp)));
-            d.ksc = isfinite(ks_raw) ? ks_raw : 0.0f;
+            const long long row_scale_off = row * (HD / KV_Q8_GROUP);
+            const long long row_kv_off = row * HD;
+            d.ksc_bits = kv_load_u16<NT_KV>(k_scale_base + row_scale_off);
+            const uint4* ksrc = reinterpret_cast<const uint4*>(k_q_base + row_kv_off);
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
-                const uint4 v = kv_load_u4<NT_KV>(reinterpret_cast<const uint4*>(p.k_q + row * HD + dim0 + kk * 16));
+                const uint4 v = kv_load_u4<NT_KV>(ksrc + kk);
                 d.kx[kk][0] = v.x; d.kx[kk][1] = v.y; d.kx[kk][2] = v.z; d.kx[kk][3] = v.w;
             }
-        }
-        d.v[0] = d.v[1] = d.v[2] = d.v[3] = make_uint4(0, 0, 0, 0);
-        d.vsc = 0.0f;
-        if (row >= 0) {
-            const uint4* src = reinterpret_cast<const uint4*>(p.v_q + row * HD + dim0);
-            d.v[0] = kv_load_u4<NT_KV>(src);     d.v[1] = kv_load_u4<NT_KV>(src + 1);
-            d.v[2] = kv_load_u4<NT_KV>(src + 2); d.v[3] = kv_load_u4<NT_KV>(src + 3);
-            const float vs_raw = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
-            d.vsc = isfinite(vs_raw) ? vs_raw : 0.0f;
+            const uint4* vsrc = reinterpret_cast<const uint4*>(v_q_base + row_kv_off);
+            d.v[0] = kv_load_u4<NT_KV>(vsrc);     d.v[1] = kv_load_u4<NT_KV>(vsrc + 1);
+            d.v[2] = kv_load_u4<NT_KV>(vsrc + 2); d.v[3] = kv_load_u4<NT_KV>(vsrc + 3);
+            d.vsc_bits = kv_load_u16<NT_KV>(v_scale_base + row_scale_off);
         }
     };
     auto chunk = [&](const Chunk& cd, int ci) {
@@ -211,11 +218,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             const uint32_t vm = static_cast<uint32_t>(__ballot(cd.row >= 0));
             if (lane == 0) S.valid_mask = vm;
         }
-        // q.k over this wave's 64 dims for two 16-cell tiles, exchanging converted B-fragments & ksc across half-waves.
-        const float ksc_other = __int_as_float(__builtin_amdgcn_permlanex16(
-            __float_as_int(cd.ksc), __float_as_int(cd.ksc), 0x76543210u, 0xfedcba98u, false, false));
-        const float ksc0 = (half == 0) ? cd.ksc : ksc_other;
-        const float ksc1 = (half == 1) ? cd.ksc : ksc_other;
+        // q.k over this wave's 64 dims for two 16-cell tiles, exchanging converted B-fragments across half-waves.
         wf8 s0 = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         wf8 s1 = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -248,6 +251,13 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                 if constexpr (SPLIT) s1 = wmma_f16(ql[kk], b1, s1);
             }
         }
+        // Deferred k_scale conversion & half-wave exchange: k_scale latency stays hidden behind q.k WMMA.
+        const float ks_raw = __half2float(__ushort_as_half(cd.ksc_bits));
+        const float ksc = isfinite(ks_raw) ? ks_raw : 0.0f;
+        const float ksc_other = __int_as_float(__builtin_amdgcn_permlanex16(
+            __float_as_int(ksc), __float_as_int(ksc), 0x76543210u, 0xfedcba98u, false, false));
+        const float ksc0 = (half == 0) ? ksc : ksc_other;
+        const float ksc1 = (half == 1) ? ksc : ksc_other;
         // Uniform cross-chunk barrier: ensure all waves finished reading S.p from chunk ci - 1 before overwriting S.part[0].
         if (ci > 0) hip_lds_barrier();
 #pragma unroll
@@ -289,8 +299,10 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                 S.mrow[r] = m_new;
             }
         }
-        // R28: Delayed wave-private S.v / S.vs staging after softmax so V gathers overlap with q.k WMMA + softmax.
-        float vmax = qsa_pa_warp_max_desc(cd.vsc);
+        // R28/R35: Delayed wave-private S.v / S.vs staging after softmax so V + v_scale gathers overlap with q.k WMMA + softmax.
+        const float vs_raw = __half2float(__ushort_as_half(cd.vsc_bits));
+        const float vsc = isfinite(vs_raw) ? vs_raw : 0.0f;
+        float vmax = qsa_pa_warp_max_desc(vsc);
         const bool vmax_ok = (vmax > 0.0f && isfinite(vmax));
         const float vup = vmax_ok ? 16384.0f / vmax : 0.0f;
         const float vdown = vmax_ok ? vmax * (1.0f / 16384.0f) : 0.0f;
@@ -318,7 +330,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #endif
                 S.v4[warp][cg][(4 * g + ql) ^ (cg << 2)] = z;
             }
-            S.vs[warp][lane] = cd.vsc * vup;
+            S.vs[warp][lane] = vsc * vup;
         }
         hip_lds_barrier();
         // p.v over this wave's 64 dims: 4 tiles of 16 dims, 2 k-steps of 16 cells (4x fewer ds_read_b32 via S.v4)
@@ -354,7 +366,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                         const float pv = (!TR || col < G ? S.p[col][cb + i] : 0.0f) * S.vs[warp][cb + i];
                         const _Float16 hi = (_Float16) pv;
                         ah[i] = hi;
-                        al[i] = (_Float16) (pv - (float) hi);
+                        if constexpr (SPLIT) al[i] = (_Float16) (pv - (float) hi);
                     }
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
@@ -437,11 +449,17 @@ __global__ void __launch_bounds__(THREADS, TR ? (G <= 8 ? 5 : 4) : 3) prompt_att
 }
 
 int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 auto
-    const char* e = std::getenv("STRATA_HIP_WMMA");
-    if (e == nullptr || e[0] == '\0') return -1;
-    if (e[0] == '1') return 1;
-    if (!std::strcmp(e, "auto")) return 2;
-    return 0;
+    static std::atomic<int> cached{-2};
+    int v = cached.load(std::memory_order_acquire);
+    if (v == -2) {
+        const char* e = std::getenv("STRATA_HIP_WMMA");
+        if (e == nullptr || e[0] == '\0') v = -1;
+        else if (e[0] == '1') v = 1;
+        else if (!std::strcmp(e, "auto")) v = 2;
+        else v = 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v;
 }
 std::atomic<bool> g_wmma_failed{false};
 
@@ -461,31 +479,63 @@ int hip_wmma_arch(int dev) {
     }
     if (arch != 1) return 3;
     static std::atomic<bool> told{false};
-    const int mode = hip_wmma_mode_env();
-    if (mode >= 1 && !told.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "strata: STRATA_HIP_WMMA: the prompt attention on matrix cores %s (gfx11)\n",
-                     mode == 2 ? "chosen per call" : "on");
+    if (!told.load(std::memory_order_relaxed)) {
+        const int mode = hip_wmma_mode_env();
+        if (mode >= 1 && !told.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "strata: STRATA_HIP_WMMA: the prompt attention on matrix cores %s (gfx11)\n",
+                         mode == 2 ? "chosen per call" : "on");
+        }
     }
     return 1;
 }
 
 bool qsa_prefill_fuse_gfx11_on() {
-    const char* e = std::getenv("STRATA_QSA_PREFILL_FUSE_GFX11");
-    return !(e != nullptr && e[0] == '0');
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_QSA_PREFILL_FUSE_GFX11");
+        v = !(e != nullptr && e[0] == '0') ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
 }
 
 // Phase B2 (opt-in STRATA_RDNA3_BF16_FA=1, default OFF): native RDNA3 BF16 Wave32 16x16x16 WMMA QSA Flash Attention.
 bool rdna3_bf16_fa_on() {
-    return strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled();
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled() ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+int64_t hip_wmma_min_q_env() {
+    static std::atomic<int64_t> cached{std::numeric_limits<int64_t>::min()};
+    int64_t v = cached.load(std::memory_order_acquire);
+    if (v == std::numeric_limits<int64_t>::min()) {
+        const char* eq = std::getenv("STRATA_HIP_WMMA_MIN_Q");
+        v = eq ? (int64_t) std::atoll(eq) : (int64_t) 64;
+        cached.store(v, std::memory_order_release);
+    }
+    return v;
+}
+
+int64_t hip_wmma_min_cap_env() {
+    static std::atomic<int64_t> cached{std::numeric_limits<int64_t>::min()};
+    int64_t v = cached.load(std::memory_order_acquire);
+    if (v == std::numeric_limits<int64_t>::min()) {
+        const char* ec = std::getenv("STRATA_HIP_WMMA_MIN_CAP");
+        v = ec ? (int64_t) std::atoll(ec) : (int64_t) 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v;
 }
 
 bool hip_wmma_auto_pick(int arch, int64_t n_q, int64_t cap) {
     if (arch != 1 || !qsa_prefill_fuse_gfx11_on()) return false;
-    const char* eq = std::getenv("STRATA_HIP_WMMA_MIN_Q");
-    const char* ec = std::getenv("STRATA_HIP_WMMA_MIN_CAP");
-    const int64_t min_q = eq ? (int64_t) std::atoll(eq) : (int64_t) 64;
-    const int64_t min_cap = ec ? (int64_t) std::atoll(ec) : (int64_t) 0;
-    return n_q >= min_q && cap >= min_cap;
+    return n_q >= hip_wmma_min_q_env() && cap >= hip_wmma_min_cap_env();
 }
 
 bool hip_wmma_usable(int64_t n_q, int64_t cap) {
@@ -504,13 +554,65 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
 
 // STRATA_PA_TRIM (0 off, 1 padding rows out of LDS, 2 also 72-byte V rows; default PA_TRIM_DEFAULT) and STRATA_PA_RPF (0/1; default on).
 constexpr int PA_TRIM_DEFAULT = 2;
+int pa_trim_env() {
+    static std::atomic<int> cached{std::numeric_limits<int>::min()};
+    int v = cached.load(std::memory_order_acquire);
+    if (v == std::numeric_limits<int>::min()) {
+        const char* e = std::getenv("STRATA_PA_TRIM");
+        v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : PA_TRIM_DEFAULT;
+        cached.store(v, std::memory_order_release);
+    }
+    return v;
+}
+
+bool pa_rpf_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_PA_RPF");
+        v = !(e != nullptr && e[0] == '0') ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+bool pa_stat_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = std::getenv("STRATA_QSA_STAT") != nullptr ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+bool pa_fast_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_PA_FAST");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+int64_t pa_switch_min_t_env() {
+    static std::atomic<int64_t> cached{std::numeric_limits<int64_t>::min()};
+    int64_t v = cached.load(std::memory_order_acquire);
+    if (v == std::numeric_limits<int64_t>::min()) {
+        const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T");
+        v = e ? (int64_t) std::atoll(e) : (int64_t) 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v;
+}
+
 template <bool SPLIT, bool GATE, bool NT_KV>
 void pa_launch_nt(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                   int n_kv_heads, int page_size, float scale_log2, float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
-    const char* e_trim = std::getenv("STRATA_PA_TRIM");
-    const int trim = (e_trim != nullptr && e_trim[0] != '\0') ? std::atoi(e_trim) : PA_TRIM_DEFAULT;
-    const char* e_rpf = std::getenv("STRATA_PA_RPF");
-    const bool rpf = !(e_rpf != nullptr && e_rpf[0] == '0');
+    const int trim = pa_trim_env();
+    const bool rpf = pa_rpf_env();
     if (rdna3_bf16_fa_on()) {
 #define STRATA_PA_BF16(R, T) prompt_attn_wmma_kernel<false, GATE, R, T, true, NT_KV><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
         if (trim >= 1) { if (rpf) STRATA_PA_BF16(true, 1); else STRATA_PA_BF16(false, 1); }
@@ -540,7 +642,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
                  uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
     {   // STRATA_QSA_STAT=1 (diagnostic): how much consecutive queries' selections overlap
-        const bool stat_on = std::getenv("STRATA_QSA_STAT") != nullptr;
+        const bool stat_on = pa_stat_env();
         static std::atomic<int> stat_calls{0};
         const int call_no = stat_on && n_q >= 2048 ? stat_calls.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
         if (call_no >= 1 && call_no <= 4) {
@@ -568,10 +670,8 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         }
     }
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
-    const char* e_fast = std::getenv("STRATA_PA_FAST");
-    const bool fast = e_fast != nullptr && e_fast[0] == '1';
-    const char* e_min_t = std::getenv("STRATA_PF_SWITCH_MIN_T");
-    const int64_t min_t = e_min_t ? (int64_t) std::atoll(e_min_t) : (int64_t) 0;
+    const bool fast = pa_fast_env();
+    const int64_t min_t = pa_switch_min_t_env();
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
         const dim3 grid((unsigned) nb, (unsigned) s.n_head_kv);

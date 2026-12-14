@@ -164,8 +164,8 @@ constexpr IqPrefetchProxy prefetch_ahead{};
 constexpr IqZen5NtaProxy zen5_nta_pf{};
 constexpr IqZen5L2TileProxy zen5_l2_tile{};
 
-inline void iq_prefetch_2lines(const uint8_t* addr) noexcept {
-    if (zen5_nta_pf) {
+inline void iq_prefetch_2lines(const uint8_t* addr, bool nta) noexcept {
+    if (nta) {
         strata::kernels::prefetch_nta(addr);
         strata::kernels::prefetch_nta(addr + 64);
     } else {
@@ -173,16 +173,25 @@ inline void iq_prefetch_2lines(const uint8_t* addr) noexcept {
         _mm_prefetch((const char*) addr + 64, _MM_HINT_T0);
     }
 }
-
-inline void iq_prefetch_1line(const uint8_t* addr) noexcept {
-    if (zen5_nta_pf) strata::kernels::prefetch_nta(addr);
-    else _mm_prefetch((const char*) addr, _MM_HINT_T0);
+inline void iq_prefetch_2lines(const uint8_t* addr) noexcept {
+    iq_prefetch_2lines(addr, tl_iq_cfg.zen5_nta_pf);
 }
 
-inline int iq_tile_rows(size_t row_bytes, int nrows, int nt, size_t act_bytes) noexcept {
-    if (!zen5_l2_tile || nrows <= 0) return nrows > 0 ? nrows : 1;
+inline void iq_prefetch_1line(const uint8_t* addr, bool nta) noexcept {
+    if (nta) strata::kernels::prefetch_nta(addr);
+    else _mm_prefetch((const char*) addr, _MM_HINT_T0);
+}
+inline void iq_prefetch_1line(const uint8_t* addr) noexcept {
+    iq_prefetch_1line(addr, tl_iq_cfg.zen5_nta_pf);
+}
+
+inline int iq_tile_rows(size_t row_bytes, int nrows, int nt, size_t act_bytes, bool l2_tile) noexcept {
+    if (!l2_tile || nrows <= 0) return nrows > 0 ? nrows : 1;
     const int step = strata::kernels::plan_zen5_l2_tile(row_bytes, nrows, nt, act_bytes).tile_rows;
     return step > 0 ? step : nrows;
+}
+inline int iq_tile_rows(size_t row_bytes, int nrows, int nt, size_t act_bytes) noexcept {
+    return iq_tile_rows(row_bytes, nrows, nt, act_bytes, tl_iq_cfg.zen5_l2_tile);
 }
 
 // Zen 5 fast 2-scale broadcast: lanes 0-15 -> sa, 16-31 -> sb (2x vpbroadcastw, avoids vpermw + 64-bit pack)
@@ -252,12 +261,12 @@ template <int TY> using FmtX = Fmt<TY, true>;
 template <bool VP> struct Fmt<16, VP> {   // IQ2_XXS: d, qs[32] u16
     static constexpr int bytes = 66;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, bool use_gather) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t a0 = u32(q), a1 = u32(q + 4), b0 = u32(q + 8), b1 = u32(q + 12);
-        g = gather ? gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid)
-                   : tab8_u64(iq2xxs_grid, a0 & 255, (a0 >> 8) & 255, (a0 >> 16) & 255, a0 >> 24,
-                              b0 & 255, (b0 >> 8) & 255, (b0 >> 16) & 255, b0 >> 24);
+        g = use_gather ? gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid)
+                       : tab8_u64(iq2xxs_grid, a0 & 255, (a0 >> 8) & 255, (a0 >> 16) & 255, a0 >> 24,
+                                  b0 & 255, (b0 >> 8) & 255, (b0 >> 16) & 255, b0 >> 24);
         if constexpr (VP) m = sign_mask_from_idx(sign_idx_xxs(a1, b1));
         else m = sign_mask_xxs_tbl(a1, b1);
         sc = scales2(2 * (int) (a1 >> 28) + 1, 2 * (int) (b1 >> 28) + 1);
@@ -267,16 +276,20 @@ template <bool VP> struct Fmt<16, VP> {   // IQ2_XXS: d, qs[32] u16
 template <bool VP> struct Fmt<17, VP> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, bool use_gather) {
         const uint8_t* q = b + 2 + 16 * j;
         uint16_t v[8];
         std::memcpy(v, q, 16);
-        g = gather ? gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid)
-                   : tab8_u64(iq2xs_grid, v[0] & 511, v[1] & 511, v[2] & 511, v[3] & 511,
-                              v[4] & 511, v[5] & 511, v[6] & 511, v[7] & 511);
         if constexpr (VP) {
-            m = sign_mask_from_idx(_mm256_srli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), 9));
+            const __m256i q32 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q));
+            g = use_gather ? gather64(_mm256_and_si256(q32, _mm256_set1_epi32(511)), iq2xs_grid)
+                           : tab8_u64(iq2xs_grid, v[0] & 511, v[1] & 511, v[2] & 511, v[3] & 511,
+                                      v[4] & 511, v[5] & 511, v[6] & 511, v[7] & 511);
+            m = sign_mask_from_idx(_mm256_srli_epi32(q32, 9));
         } else {
+            g = use_gather ? gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid)
+                           : tab8_u64(iq2xs_grid, v[0] & 511, v[1] & 511, v[2] & 511, v[3] & 511,
+                                      v[4] & 511, v[5] & 511, v[6] & 511, v[7] & 511);
             uint64_t s = 0;
             for (int l = 0; l < 8; ++l) s |= (uint64_t) ksigns_iq2xs[v[l] >> 9] << (8 * l);
             m = _cvtu64_mask64(s);
@@ -289,10 +302,10 @@ template <bool VP> struct Fmt<17, VP> {   // IQ2_XS: d, qs[32] u16 (9-bit grid i
 template <bool VP> struct Fmt<22, VP> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, bool use_gather) {
         const uint8_t* qs = b + 2 + 8 * j;
         const uint8_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
-        if (gather) {
+        if (use_gather) {
             const __m256i hi = _mm256_and_si256(_mm256_sllv_epi32(_mm256_setr_epi32(h0, h0, h0, h0, h1, h1, h1, h1),
                                                                    _mm256_setr_epi32(8, 6, 4, 2, 8, 6, 4, 2)), _mm256_set1_epi32(0x300));
             g = gather64(_mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs)), hi), iq2s_grid);
@@ -311,11 +324,11 @@ template <bool VP> struct Fmt<22, VP> {   // IQ2_S: d, qs[64] (32 grid bytes, 32
 template <bool VP> struct Fmt<18, VP> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, bool use_gather) {
         const uint8_t* q = b + 2 + 16 * j;
-        g = gather ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4)
-                   : tab16_u32(iq3xxs_grid, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
-                               q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
+        g = use_gather ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4)
+                       : tab16_u32(iq3xxs_grid, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
+                                   q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
         const uint32_t a = u32(b + 2 + 64 + 8 * j), c = u32(b + 2 + 64 + 8 * j + 4);
         if constexpr (VP) m = sign_mask_from_idx(sign_idx_xxs(a, c));
         else m = sign_mask_xxs_tbl(a, c);
@@ -326,10 +339,10 @@ template <bool VP> struct Fmt<18, VP> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x 
 template <bool VP> struct Fmt<21, VP> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, bool use_gather) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
-        if (gather) {
+        if (use_gather) {
             __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q));
             idx = _mm512_mask_add_epi32(idx, (__mmask16) (h0 | (h1 << 8)), idx, _mm512_set1_epi32(256));
             g = _mm512_i32gather_epi32(idx, iq3s_grid, 4);
@@ -363,14 +376,11 @@ template <bool VP> struct Fmt<21, VP> {   // IQ3_S: d, qs[64], qh[8], signs[32],
 template <bool VP> struct Fmt<23, VP> {
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, bool /*use_gather*/) {
+        // Zen 5 512-bit nibble unpack: [p0, p1, p0>>4, p1>>4] -> shufi64x2(0xD8) -> [p0, p0>>4, p1, p1>>4] & 0x0f
         const __m256i b01 = _mm256_loadu_si256((const __m256i*) (b + 8 + 32 * j));
-        const __m256i m4 = _mm256_set1_epi8(0x0f);
-        const __m256i lo = _mm256_and_si256(b01, m4);
-        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(b01, 4), m4);
-        const __m256i n0 = _mm256_permute2x128_si256(lo, hi, 0x20);
-        const __m256i n1 = _mm256_permute2x128_si256(lo, hi, 0x31);
-        const __m512i nib = _mm512_inserti64x4(_mm512_castsi256_si512(n0), n1, 1);
+        const __m512i lh = _mm512_inserti64x4(_mm512_castsi256_si512(b01), _mm256_srli_epi16(b01, 4), 1);
+        const __m512i nib = _mm512_and_si512(_mm512_shuffle_i64x2(lh, lh, 0xD8), _mm512_set1_epi8(0x0f));
         const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
         const __m512i q4 = _mm512_shuffle_epi8(lut, nib);
         g = _mm512_abs_epi8(q4);
@@ -385,7 +395,8 @@ template <bool Singleton> struct IqAccVec { using type = __m512; };
 template <> struct IqAccVec<true> { using type = __m256; };
 
 template <int TY, int NT, bool Singleton = false, typename Dec = Fmt<TY>>
-inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res,
+                    const IqRuntimeCfg& cfg) {
     // Decode weights once for the group; select the accumulation order at compile time.
     using Acc = typename IqAccVec<Singleton>::type;
     Acc accf[NT];
@@ -394,25 +405,30 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         else accf[t] = _mm512_setzero_ps();
     }
     const __m512i zero = _mm512_setzero_si512();
-    const int pf = prefetch_ahead;
+    const int pf = cfg.prefetch_ahead;
+    const bool nta = cfg.zen5_nta_pf;
+    const bool use_gather = cfg.gather;
     const size_t row_len = (size_t) nblocks * Dec::bytes;
     for (int i = 0; i < nblocks; ++i) {
         const size_t boff = (size_t) i * Dec::bytes;
         const uint8_t* blk = row + boff;
         if (pf > 0 && boff + (size_t) pf + 64 < row_len) {
-            iq_prefetch_2lines(blk + (size_t) pf);
+            iq_prefetch_2lines(blk + (size_t) pf, nta);
         } else if (pf > 0 && boff + (size_t) pf < row_len) {
-            iq_prefetch_1line(blk + (size_t) pf);
+            iq_prefetch_1line(blk + (size_t) pf, nta);
         }
         if (i + 1 < nblocks) {
-            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+            for (int t = 0; t < NT; ++t) {
+                _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+                _mm_prefetch((const char*) (y[t][i + 1].qs + 128), _MM_HINT_T0);
+            }
         }
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = zero;
         for (int j = 0; j < 4; ++j) {
             __m512i g, sc;
             __mmask64 m;
-            Dec::decode(blk, j, g, m, sc);
+            Dec::decode(blk, j, g, m, sc, use_gather);
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
@@ -439,20 +455,21 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
 template <int TY, int NT, bool Singleton = false, typename Dec = Fmt<TY>>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
+    const IqRuntimeCfg cfg = tl_iq_cfg;
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     float g[NT], u[NT];
-    const int tile = iq_tile_rows(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K));
+    const int tile = iq_tile_rows(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
-            if (zen5_l2_tile && r + 1 < rt1) {
-                iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row);
-                iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row);
+            if (cfg.zen5_l2_tile && r + 1 < rt1) {
+                iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
+                iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
             }
-            row_dot<TY, NT, Singleton, Dec>(blob + (size_t) r * gu_row, nb, y, g);
-            row_dot<TY, NT, Singleton, Dec>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+            row_dot<TY, NT, Singleton, Dec>(blob + (size_t) r * gu_row, nb, y, g, cfg);
+            row_dot<TY, NT, Singleton, Dec>(blob + up_off + (size_t) r * gu_row, nb, y, u, cfg);
             for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
     }
@@ -460,16 +477,17 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
 
 template <int TY, int NT, typename Dec = Fmt<TY>>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+    const IqRuntimeCfg cfg = tl_iq_cfg;
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     const int nb = n / QK_K;
-    const int tile = iq_tile_rows(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K));
+    const int tile = iq_tile_rows(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
-            if (zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes);
-            row_dot<TY, NT, false, Dec>(w + (size_t) r * row_bytes, nb, y, res);
+            if (cfg.zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes, cfg.zen5_nta_pf);
+            row_dot<TY, NT, false, Dec>(w + (size_t) r * row_bytes, nb, y, res, cfg);
             for (int t = 0; t < NT; ++t) out[t][r] = res[t];
         }
     }
@@ -509,30 +527,35 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 
 template <int TY, int NT>
 inline void row_dot_x2(const uint8_t* row0, const uint8_t* row1, int nblocks, const block_q8_K* const* y,
-                       float* res0, float* res1) {
+                       float* res0, float* res1, const IqRuntimeCfg& cfg) {
     __m256 accf0[NT], accf1[NT];
     for (int t = 0; t < NT; ++t) { accf0[t] = _mm256_setzero_ps(); accf1[t] = _mm256_setzero_ps(); }
     const __m512i zero = _mm512_setzero_si512();
-    const int pf = prefetch_ahead;
+    const int pf = cfg.prefetch_ahead;
+    const bool nta = cfg.zen5_nta_pf;
+    const bool use_gather = cfg.gather;
     const size_t row_len = (size_t) nblocks * FmtX<TY>::bytes;
     for (int i = 0; i < nblocks; ++i) {
         const size_t boff = (size_t) i * FmtX<TY>::bytes;
         const uint8_t* blk0 = row0 + boff;
         const uint8_t* blk1 = row1 + boff;
         if (pf > 0 && boff + (size_t) pf < row_len) {
-            iq_prefetch_1line(blk0 + (size_t) pf);
-            iq_prefetch_1line(blk1 + (size_t) pf);
+            iq_prefetch_1line(blk0 + (size_t) pf, nta);
+            iq_prefetch_1line(blk1 + (size_t) pf, nta);
         }
         if (i + 1 < nblocks) {
-            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+            for (int t = 0; t < NT; ++t) {
+                _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+                _mm_prefetch((const char*) (y[t][i + 1].qs + 128), _MM_HINT_T0);
+            }
         }
         __m512i acci0[NT], acci1[NT];
-        for (int t = 0; t < NT; ++t) { acci0[t] = _mm512_setzero_si512(); acci1[t] = _mm512_setzero_si512(); }
+        for (int t = 0; t < NT; ++t) { acci0[t] = zero; acci1[t] = zero; }
         for (int j = 0; j < 4; ++j) {
             __m512i g0, sc0, g1, sc1;
             __mmask64 m0, m1;
-            FmtX<TY>::decode(blk0, j, g0, m0, sc0);
-            FmtX<TY>::decode(blk1, j, g1, m1, sc1);
+            FmtX<TY>::decode(blk0, j, g0, m0, sc0, use_gather);
+            FmtX<TY>::decode(blk1, j, g1, m1, sc1, use_gather);
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                 const __m512i ys0 = _mm512_mask_sub_epi8(yv, m0, zero, yv);
@@ -558,11 +581,14 @@ inline void row_dot_x2(const uint8_t* row0, const uint8_t* row1, int nblocks, co
 // and feeds four independent vpdpwssd/vfmadd231ps chains (bit-exact with row_dot<Singleton=true> and ggml AVX2).
 template <int TY, int NT = 1>
 inline void row_dot_x4(const uint8_t* row0, const uint8_t* row1, const uint8_t* row2, const uint8_t* row3,
-                       int nblocks, const block_q8_K* const* y, float* res0, float* res1, float* res2, float* res3) {
+                       int nblocks, const block_q8_K* const* y, float* res0, float* res1, float* res2, float* res3,
+                       const IqRuntimeCfg& cfg) {
     __m256 accf0[NT], accf1[NT], accf2[NT], accf3[NT];
     for (int t = 0; t < NT; ++t) accf0[t] = accf1[t] = accf2[t] = accf3[t] = _mm256_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
-    const int pf = prefetch_ahead;
+    const int pf = cfg.prefetch_ahead;
+    const bool nta = cfg.zen5_nta_pf;
+    const bool use_gather = cfg.gather;
     const size_t row_len = (size_t) nblocks * FmtX<TY>::bytes;
     for (int i = 0; i < nblocks; ++i) {
         const size_t boff = (size_t) i * FmtX<TY>::bytes;
@@ -571,10 +597,10 @@ inline void row_dot_x4(const uint8_t* row0, const uint8_t* row1, const uint8_t* 
         const uint8_t* blk2 = row2 + boff;
         const uint8_t* blk3 = row3 + boff;
         if (pf > 0 && boff + (size_t) pf < row_len) {
-            iq_prefetch_1line(blk0 + (size_t) pf);
-            iq_prefetch_1line(blk1 + (size_t) pf);
-            iq_prefetch_1line(blk2 + (size_t) pf);
-            iq_prefetch_1line(blk3 + (size_t) pf);
+            iq_prefetch_1line(blk0 + (size_t) pf, nta);
+            iq_prefetch_1line(blk1 + (size_t) pf, nta);
+            iq_prefetch_1line(blk2 + (size_t) pf, nta);
+            iq_prefetch_1line(blk3 + (size_t) pf, nta);
         }
         if (i + 1 < nblocks) {
             for (int t = 0; t < NT; ++t) {
@@ -590,13 +616,13 @@ inline void row_dot_x4(const uint8_t* row0, const uint8_t* row1, const uint8_t* 
             for (int t = 0; t < NT; ++t) yv[t] = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
             __m512i g, sc;
             __mmask64 m;
-            FmtX<TY>::decode(blk0, j, g, m, sc);
+            FmtX<TY>::decode(blk0, j, g, m, sc, use_gather);
             for (int t = 0; t < NT; ++t) a0[t] = _mm512_dpwssd_epi32(a0[t], _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(yv[t], m, zero, yv[t])), sc);
-            FmtX<TY>::decode(blk1, j, g, m, sc);
+            FmtX<TY>::decode(blk1, j, g, m, sc, use_gather);
             for (int t = 0; t < NT; ++t) a1[t] = _mm512_dpwssd_epi32(a1[t], _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(yv[t], m, zero, yv[t])), sc);
-            FmtX<TY>::decode(blk2, j, g, m, sc);
+            FmtX<TY>::decode(blk2, j, g, m, sc, use_gather);
             for (int t = 0; t < NT; ++t) a2[t] = _mm512_dpwssd_epi32(a2[t], _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(yv[t], m, zero, yv[t])), sc);
-            FmtX<TY>::decode(blk3, j, g, m, sc);
+            FmtX<TY>::decode(blk3, j, g, m, sc, use_gather);
             for (int t = 0; t < NT; ++t) a3[t] = _mm512_dpwssd_epi32(a3[t], _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(yv[t], m, zero, yv[t])), sc);
         }
         const float d0 = h2f(u16(blk0)), d1 = h2f(u16(blk1)), d2 = h2f(u16(blk2)), d3 = h2f(u16(blk3));
@@ -618,33 +644,34 @@ inline void row_dot_x4(const uint8_t* row0, const uint8_t* row1, const uint8_t* 
 
 template <int TY, int NT>
 void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+    const IqRuntimeCfg cfg = tl_iq_cfg;
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
-    const int tile = iq_tile_rows(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K));
+    const int tile = iq_tile_rows(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         int r = rt;
         if constexpr (NT == 1) {
             for (; r + 3 < rt1; r += 4) {
-                if (zen5_l2_tile && r + 4 < rt1) iq_prefetch_2lines(w + (size_t) (r + 4) * row_bytes);
+                if (cfg.zen5_l2_tile && r + 4 < rt1) iq_prefetch_2lines(w + (size_t) (r + 4) * row_bytes, cfg.zen5_nta_pf);
                 row_dot_x4<TY, 1>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes,
                                   w + (size_t) (r + 2) * row_bytes, w + (size_t) (r + 3) * row_bytes,
-                                  nb, y, &out[0][r], &out[0][r + 1], &out[0][r + 2], &out[0][r + 3]);
+                                  nb, y, &out[0][r], &out[0][r + 1], &out[0][r + 2], &out[0][r + 3], cfg);
             }
         }
         if constexpr (NT <= 2) {
             float res0[NT], res1[NT];
             for (; r + 1 < rt1; r += 2) {
-                if (zen5_l2_tile && r + 2 < rt1) iq_prefetch_2lines(w + (size_t) (r + 2) * row_bytes);
-                row_dot_x2<TY, NT>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes, nb, y, res0, res1);
+                if (cfg.zen5_l2_tile && r + 2 < rt1) iq_prefetch_2lines(w + (size_t) (r + 2) * row_bytes, cfg.zen5_nta_pf);
+                row_dot_x2<TY, NT>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes, nb, y, res0, res1, cfg);
                 for (int t = 0; t < NT; ++t) { out[t][r] = res0[t]; out[t][r + 1] = res1[t]; }
             }
         }
         float res[NT];
         for (; r < rt1; ++r) {
-            if (zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes);
-            row_dot<TY, NT, true, FmtX<TY>>(w + (size_t) r * row_bytes, nb, y, res);
+            if (cfg.zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes, cfg.zen5_nta_pf);
+            row_dot<TY, NT, true, FmtX<TY>>(w + (size_t) r * row_bytes, nb, y, res, cfg);
             for (int t = 0; t < NT; ++t) out[t][r] = res[t];
         }
     }
@@ -656,8 +683,13 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
 template <int TY>
 void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
     if (T <= 0 || r0 >= r1 || n < 0) return;
+    const IqRuntimeCfg cfg = tl_iq_cfg;
+    const int pf = cfg.prefetch_ahead;
+    const bool nta = cfg.zen5_nta_pf;
+    const bool use_gather = cfg.gather;
     constexpr int kTile = 16, kRows = 8;
     const int nb = n / QK_K;
+    const size_t row_len = (size_t) nb * FmtX<TY>::bytes;
     const size_t u_stride = (size_t) nb * 256u;
     static thread_local AlignedScratch512<uint8_t> ubuf;
     alignas(64) float accb[kRows * kTile * 8];
@@ -681,15 +713,15 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                 for (int q = 0; q < rr; ++q) {
                     const size_t boff = (size_t) i * FmtX<TY>::bytes;
                     const uint8_t* blk = w + (size_t) (rg + q) * row_bytes + boff;
-                    if (prefetch_ahead > 0 && boff + (size_t) prefetch_ahead + 64 < (size_t) nb * FmtX<TY>::bytes) {
-                        iq_prefetch_2lines(blk + (size_t) prefetch_ahead);
+                    if (pf > 0 && boff + (size_t) pf + 64 < row_len) {
+                        iq_prefetch_2lines(blk + (size_t) pf, nta);
                     }
                     __m512i w8[4], sc[4];
                     __m512i corr = zero;
                     for (int j = 0; j < 4; ++j) {
                         __m512i g, s;
                         __mmask64 m;
-                        FmtX<TY>::decode(blk, j, g, m, s);
+                        FmtX<TY>::decode(blk, j, g, m, s, use_gather);
                         w8[j] = _mm512_mask_sub_epi8(g, m, zero, g);
                         sc[j] = s;
                         corr = _mm512_dpwssd_epi32(corr, _mm512_maddubs_epi16(one8, w8[j]), s);
@@ -833,23 +865,24 @@ namespace {
 
 template <int TY, int NT>
 void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff, int r0, int r1) {
+    const IqRuntimeCfg cfg = tl_iq_cfg;
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
-    const int tile = iq_tile_rows(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K));
+    const int tile = iq_tile_rows(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         int r = rt;
         if constexpr (NT <= 2) {
             float g0[NT], u0[NT], g1[NT], u1[NT];
             for (; r + 1 < rt1; r += 2) {
-                if (zen5_l2_tile && r + 2 < rt1) {
-                    iq_prefetch_2lines(blob + (size_t) (r + 2) * gu_row);
-                    iq_prefetch_2lines(blob + up_off + (size_t) (r + 2) * gu_row);
+                if (cfg.zen5_l2_tile && r + 2 < rt1) {
+                    iq_prefetch_2lines(blob + (size_t) (r + 2) * gu_row, cfg.zen5_nta_pf);
+                    iq_prefetch_2lines(blob + up_off + (size_t) (r + 2) * gu_row, cfg.zen5_nta_pf);
                 }
                 const uint8_t* gr0 = blob + (size_t) r * gu_row;
                 const uint8_t* ur0 = blob + up_off + (size_t) r * gu_row;
-                row_dot_x4<TY, NT>(gr0, ur0, gr0 + gu_row, ur0 + gu_row, nb, y, g0, u0, g1, u1);
+                row_dot_x4<TY, NT>(gr0, ur0, gr0 + gu_row, ur0 + gu_row, nb, y, g0, u0, g1, u1, cfg);
                 for (int t = 0; t < NT; ++t) {
                     ff[t][r] = (g0[t] / (1.f + std::exp(-g0[t]))) * u0[t];
                     ff[t][r + 1] = (g1[t] / (1.f + std::exp(-g1[t]))) * u1[t];
@@ -858,11 +891,11 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
         }
         float g[NT], u[NT];
         for (; r < rt1; ++r) {
-            if (zen5_l2_tile && r + 1 < rt1) {
-                iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row);
-                iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row);
+            if (cfg.zen5_l2_tile && r + 1 < rt1) {
+                iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
+                iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
             }
-            row_dot_x2<TY, NT>(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row, nb, y, g, u);
+            row_dot_x2<TY, NT>(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row, nb, y, g, u, cfg);
             for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
     }

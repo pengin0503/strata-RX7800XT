@@ -41,7 +41,16 @@ inline bool mmvq_env_flag(const char* name, bool default_val = false) {
 }
 
 inline bool mmvq_nt_weights_enabled(std::size_t weight_bytes) {
-    return mmvq_env_flag("STRATA_MMVQ_NT_WEIGHTS", weight_bytes >= kMmvqNtLargeWeightBytes);
+    static std::atomic<int8_t> cached{-1};  // -1 unknown, 0 forced off, 1 forced on, 2 unset (use threshold)
+    int8_t v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* env = std::getenv("STRATA_MMVQ_NT_WEIGHTS");
+        if (!env || env[0] == '\0') v = 2;
+        else v = mmvq_env_enabled(env) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    if (v == 2) return weight_bytes >= kMmvqNtLargeWeightBytes;
+    return v == 1;
 }
 
 struct Q5KBlock {
@@ -145,18 +154,13 @@ __device__ __forceinline__ float warp_sum(float x) {
 }
 
 __device__ __forceinline__ float warp_max(float x) {
-    x = fmaxf(x, mmvq_shfl_xor_f32<16>(x));
-    x = fmaxf(x, mmvq_shfl_xor_f32<8>(x));
-    x = fmaxf(x, mmvq_shfl_xor_f32<4>(x));
-    x = fmaxf(x, mmvq_shfl_xor_f32<2>(x));
-    x = fmaxf(x, mmvq_shfl_xor_f32<1>(x));
-    return x;
+    return strata::core::wave32_reduce_max_f32(x);
 }
 
 __device__ __forceinline__ float warp_sum_sub8(float x) {
-    x += mmvq_shfl_xor_f32<4>(x);
-    x += mmvq_shfl_xor_f32<2>(x);
-    x += mmvq_shfl_xor_f32<1>(x);
+    x += strata::core::wave32_shfl_xor_f32_sum<4>(x);
+    x += strata::core::wave32_shfl_xor_f32_sum<2>(x);
+    x += strata::core::wave32_shfl_xor_f32_sum<1>(x);
     return x;
 }
 
@@ -298,6 +302,91 @@ __global__ void native_swiglu_quantize_q8_1_vec4_kernel(const float* __restrict_
     if (sub == 0) y[blk].ds = q8_1_ds(d, sum);
 }
 
+// Q3_K/Q6_K/small-block align-2 and non-temporal weight payload loaders (gfx11/gfx12 RDNA3/4).
+// Keeps activation vectors and small shared scales cached while streaming cold weight payloads NT.
+__device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
+#if defined(__HIPCC__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    int value;
+    __builtin_memcpy(&value, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
+    return value;
+#else
+    const auto* x = static_cast<const uint16_t*>(ptr);
+    int value = x[2 * i32] << 0;
+    value |= x[2 * i32 + 1] << 16;
+    return value;
+#endif
+}
+
+__device__ __forceinline__ uint64_t load_u64_b2(const void* ptr, int i32) {
+#if defined(__HIPCC__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    uint64_t v;
+    __builtin_memcpy(&v, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(uint64_t));
+    return v;
+#else
+    const uint32_t lo = static_cast<uint32_t>(load_int_b2(ptr, i32));
+    const uint32_t hi = static_cast<uint32_t>(load_int_b2(ptr, i32 + 1));
+    return uint64_t(lo) | (uint64_t(hi) << 32);
+#endif
+}
+
+template <bool NT>
+__device__ __forceinline__ int load_int_b2_nt(const void* ptr, int i32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    if constexpr (NT) {
+        using i32_a2 = int __attribute__((aligned(2)));
+        return __builtin_nontemporal_load(
+            reinterpret_cast<const i32_a2*>(static_cast<const uint8_t*>(ptr) + 4 * i32));
+    }
+#endif
+    return load_int_b2(ptr, i32);
+}
+
+template <bool NT>
+__device__ __forceinline__ uint64_t load_u64_b2_nt(const void* ptr, int i32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    if constexpr (NT) {
+        using u64_a2 = uint64_t __attribute__((aligned(2)));
+        return __builtin_nontemporal_load(
+            reinterpret_cast<const u64_a2*>(static_cast<const uint8_t*>(ptr) + 4 * i32));
+    }
+#endif
+    return load_u64_b2(ptr, i32);
+}
+
+template <bool NT>
+__device__ __forceinline__ float load_half_nt(const half* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    if constexpr (NT) {
+        return __half2float(__ushort_as_half(
+            __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(ptr))));
+    }
+#endif
+    return __half2float(*ptr);
+}
+
+template <bool NT>
+__device__ __forceinline__ half2 load_half2_nt(const half2* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    if constexpr (NT) {
+        const uint32_t bits = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(ptr));
+        half2 h;
+        __builtin_memcpy(&h, &bits, sizeof(half2));
+        return h;
+    }
+#endif
+    return *ptr;
+}
+
+template <bool NT>
+__device__ __forceinline__ int load_int_aligned_nt(const int* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    if constexpr (NT) {
+        return __builtin_nontemporal_load(ptr);
+    }
+#endif
+    return *ptr;
+}
+
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
 __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
@@ -322,6 +411,7 @@ __device__ __forceinline__ float q5_q8_dot_impl(
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
 }
 
+template<bool NT = false>
 __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
                                           const Q81Block* __restrict__ bq8, int iqs) {
     int vl[2];
@@ -331,8 +421,8 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
     const int bq8_offset = 2 * ((iqs / 2) / 4);
     const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
     const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * ((iqs / 2) % 4));
-    vl[0] = ql[0];
-    vl[1] = ql[4];
+    vl[0] = load_int_aligned_nt<NT>(ql);
+    vl[1] = load_int_aligned_nt<NT>(ql + 4);
     vh[0] = qh[0] >> bq8_offset;
     vh[1] = qh[4] >> bq8_offset;
 
@@ -381,7 +471,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += q5_q8_dot(w + block, x + kby, kqs);
+                tmp[i] += q5_q8_dot<!SmallK>(w + block, x + kby, kqs);
             }
         }
     }
@@ -402,18 +492,19 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
 }
 
 // Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.
+template<bool NT = false>
 __device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const float d2 = w->d;
-    const int16_t* qs = reinterpret_cast<const int16_t*>(w->qs) + iqs * 4;
+    const uint64_t qs64 = load_u64_b2_nt<NT>(w->qs, iqs * 2);
     const Q81Block* chunk = x + iqs;
-    const int* q8 = reinterpret_cast<const int*>(chunk->qs);
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int q = qs[j];
-        const int u = q8[j * 2];
-        const int v = q8[j * 2 + 1];
+        const int q = static_cast<int>(static_cast<int16_t>(qs64 >> (16 * j)));
+        const uint64_t uv64 = load_u64_b2(chunk->qs, j * 2);
+        const int u = static_cast<int>(static_cast<uint32_t>(uv64));
+        const int v = static_cast<int>(static_cast<uint32_t>(uv64 >> 32));
         const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
         const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
         const int qx = __byte_perm(qe, qo, 0x5140);
@@ -444,7 +535,7 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += q2_q8_dot(w + block, x + kby, kqs);
+                tmp[i] += q2_q8_dot<!SmallK>(w + block, x + kby, kqs);
             }
         }
     }
@@ -462,97 +553,6 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
         tmp[i] = warp_sum(tmp[i]);
         if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
     }
-}
-
-// Q3_K's 110-byte stride gives alternate blocks only two-byte alignment.
-// On RDNA3/RDNA4 (gfx11/gfx12), __builtin_memcpy preserves align-2 semantics while letting AMDGPU lower
-// unaligned 32-bit global loads directly instead of two 16-bit loads + shift + OR. Older targets and CUDA keep
-// the pinned pair of 16-bit loads and little-endian combine.
-__device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
-#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-                           defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-                           defined(__gfx1200__) || defined(__gfx1201__))
-    int value;
-    __builtin_memcpy(&value, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
-    return value;
-#else
-    const auto* x = static_cast<const uint16_t*>(ptr);
-    int value = x[2 * i32] << 0;
-    value |= x[2 * i32 + 1] << 16;
-    return value;
-#endif
-}
-
-__device__ __forceinline__ uint64_t load_u64_b2(const void* ptr, int i32) {
-#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-                           defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-                           defined(__gfx1200__) || defined(__gfx1201__))
-    uint64_t v;
-    __builtin_memcpy(&v, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(uint64_t));
-    return v;
-#else
-    const uint32_t lo = static_cast<uint32_t>(load_int_b2(ptr, i32));
-    const uint32_t hi = static_cast<uint32_t>(load_int_b2(ptr, i32 + 1));
-    return uint64_t(lo) | (uint64_t(hi) << 32);
-#endif
-}
-
-template <bool NT>
-__device__ __forceinline__ int load_int_b2_nt(const void* ptr, int i32) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-    if constexpr (NT) {
-        using i32_a2 = int __attribute__((aligned(2)));
-        return __builtin_nontemporal_load(
-            reinterpret_cast<const i32_a2*>(static_cast<const uint8_t*>(ptr) + 4 * i32));
-    }
-#endif
-    return load_int_b2(ptr, i32);
-}
-
-template <bool NT>
-__device__ __forceinline__ uint64_t load_u64_b2_nt(const void* ptr, int i32) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-    if constexpr (NT) {
-        using u64_a2 = uint64_t __attribute__((aligned(2)));
-        return __builtin_nontemporal_load(
-            reinterpret_cast<const u64_a2*>(static_cast<const uint8_t*>(ptr) + 4 * i32));
-    }
-#endif
-    return load_u64_b2(ptr, i32);
-}
-
-template <bool NT>
-__device__ __forceinline__ float load_half_nt(const half* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-    if constexpr (NT) {
-        return __half2float(__ushort_as_half(
-            __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(ptr))));
-    }
-#endif
-    return __half2float(*ptr);
-}
-
-template <bool NT>
-__device__ __forceinline__ half2 load_half2_nt(const half2* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-    if constexpr (NT) {
-        const uint32_t bits = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(ptr));
-        half2 h;
-        __builtin_memcpy(&h, &bits, sizeof(half2));
-        return h;
-    }
-#endif
-    return *ptr;
-}
-
-template <bool NT>
-__device__ __forceinline__ int load_int_aligned_nt(const int* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-    if constexpr (NT) {
-        return __builtin_nontemporal_load(ptr);
-    }
-#endif
-    return *ptr;
 }
 
 __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
@@ -578,12 +578,13 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
     return d3 * sumf;
 }
 
+template<bool NT = false>
 __device__ __forceinline__ float q3_q8_dot(const Q3KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const int bq8_offset = 4 * (iqs / 8);
     const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
     const float d = w->d;
-    const int vl = load_int_b2(w->qs, iqs);
+    const int vl = load_int_b2_nt<NT>(w->qs, iqs);
     const int vh = ~load_int_b2(w->hmask, iqs % 8) >> bq8_offset;
     int u[4];
     float d8[4];
@@ -614,7 +615,7 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += q3_q8_dot(w + block, x + kby, kqs);
+                tmp[i] += q3_q8_dot<!SmallK>(w + block, x + kby, kqs);
             }
         }
     }
@@ -641,14 +642,17 @@ __device__ __align__(4) int8_t iq4nl_values[16] = {
 
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 #if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
-    // AMD: llama.cpp's HIP lookup (see iq_kernels.cu get_int_from_table_16): 4 v_perm_b32 per 8 values
-    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
+    // AMD: compile-time SGPR literals of iq4nl_values (zero global/constant memory loads per lookup)
+    constexpr uint32_t kV0 = 0xBFAD9881u;
+    constexpr uint32_t kV1 = 0xF6EADDCFu;
+    constexpr uint32_t kV2 = 0x26190D01u;
+    constexpr uint32_t kV3 = 0x71594535u;
     const uint32_t q_even = static_cast<uint32_t>(q4);
     const uint32_t q_odd = static_cast<uint32_t>(q4) >> 4;
-    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
-    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
-    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
-    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
+    const uint32_t el = __builtin_amdgcn_perm(kV1, kV0, q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(kV1, kV0, q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(kV3, kV2, q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(kV3, kV2, q_odd & 0x07070707u);
     return make_int2(static_cast<int>(__builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1))),
                      static_cast<int>(__builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1))));
 #else
@@ -667,12 +671,17 @@ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 }
 
 // Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock.
+template<bool NT = false>
 __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
                                               const Q81Block* __restrict__ x, int iqs) {
+    const uint64_t q64[2] = {
+        load_u64_b2_nt<NT>(w->qs, iqs),
+        load_u64_b2_nt<NT>(w->qs, iqs + 2),
+    };
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int aux_q4 = reinterpret_cast<const int*>(w->qs)[iqs + j];
+        const int aux_q4 = static_cast<int>(static_cast<uint32_t>(q64[j >> 1] >> (32 * (j & 1))));
         const int2 v = iq4_table_lookup(aux_q4);
         const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
         const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
@@ -705,7 +714,7 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += iq4_xs_q8_dot(w + block, x + kby, kqs);
+                tmp[i] += iq4_xs_q8_dot<!SmallK>(w + block, x + kby, kqs);
             }
         }
     }
@@ -745,6 +754,7 @@ __device__ __forceinline__ float q4_q8_dot_impl(
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
 }
 
+template<bool NT = false>
 __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
                                           const Q81Block* __restrict__ bq8, int iqs) {
     int v[2];
@@ -752,8 +762,8 @@ __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
     float d8[2];
     const int bq8_offset = 2 * ((iqs / 2) / 4);
     const int* ql = reinterpret_cast<const int*>(bq4->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-    v[0] = ql[0];
-    v[1] = ql[4];
+    v[0] = load_int_aligned_nt<NT>(ql);
+    v[1] = load_int_aligned_nt<NT>(ql + 4);
 
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq4->scales);
     const int j = bq8_offset / 2;
@@ -799,7 +809,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += q4_q8_dot(w + block, x + kby, kqs);
+                tmp[i] += q4_q8_dot<!SmallK>(w + block, x + kby, kqs);
             }
         }
     }
@@ -895,12 +905,13 @@ __device__ __forceinline__ float q6_q8_dot_fast(int vl, int vh, const int* __res
 }
 #endif  // !__HIPCC__
 
+template<bool NT = false>
 __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
-    const int vl = load_int_b2(w->ql, iqs);
+    const int vl = load_int_b2_nt<NT>(w->ql, iqs);
     const int vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
     int u[2];
     float d8[2];
@@ -931,7 +942,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += q6_q8_dot(w + block, x + kby, kqs);
+                tmp[i] += q6_q8_dot<!SmallK>(w + block, x + kby, kqs);
             }
         }
     }
@@ -951,13 +962,15 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     }
 }
 
-// The four 32-element formats use native align-2 loads and VDR=2.
+// The four 32-element formats use native align-2 64-bit loads and VDR=2.
+template<bool NT = false>
 __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
+    const uint64_t v64 = load_u64_b2_nt<NT>(w->qs, iqs);
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int v = load_int_b2(w->qs, iqs + i);
+        const int v = static_cast<int>(static_cast<uint32_t>(v64 >> (32 * i)));
         const int vi0 = (v >> 0) & 0x0f0f0f0f;
         const int vi1 = (v >> 4) & 0x0f0f0f0f;
         sumi = mmvq_dp4a(vi0, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
@@ -968,13 +981,15 @@ __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
     return d * (sumi * ds.x - 4 * ds.y);
 }
 
+template<bool NT = false>
 __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
     const int qh = load_int_b2(w->qh, 0);
+    const uint64_t vl64 = load_u64_b2_nt<NT>(w->qs, iqs);
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int vl = load_int_b2(w->qs, iqs + i);
+        const int vl = static_cast<int>(static_cast<uint32_t>(vl64 >> (32 * i)));
         const int vh = qh >> (4 * (iqs + i));
         int vi0 = (vl >> 0) & 0x0f0f0f0f;
         vi0 |= (vh << 4) & 0x00000010;
@@ -1008,13 +1023,15 @@ __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
     return d0 * d1 * float(sumi);
 }
 
+template<bool NT = false>
 __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
+    const uint64_t v64 = load_u64_b2_nt<NT>(w->qs, iqs);
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int2 v = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
+        const int2 v = iq4_table_lookup(static_cast<int>(static_cast<uint32_t>(v64 >> (32 * i))));
         sumi = mmvq_dp4a(v.x, q8[i], sumi);
         sumi = mmvq_dp4a(v.y, q8[i + 4], sumi);
     }
@@ -1041,11 +1058,7 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (!SmallK || row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                if constexpr (std::is_same_v<Weight, Q80Block>) {
-                    tmp[i] += small_q8_dot<NT>(w + block, x + kbx, kqs);
-                } else {
-                    tmp[i] += small_q8_dot(w + block, x + kbx, kqs);
-                }
+                tmp[i] += small_q8_dot<NT>(w + block, x + kbx, kqs);
             }
         }
     }

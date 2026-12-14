@@ -62,3 +62,24 @@ python3 -m unittest discover -s tests -p 'test_swift_campaign.py' -v
 
 The phase-one unit tests use synthetic report fixtures, not GPU evidence.
 The existing Hardware-Free CI discovers tests under tests/.
+
+## Kernel timeline analysis
+
+The new read-only tool `tools/rocm_timeline_summary.py` consumes a rocprofv3
+kernel dispatch CSV with Agent_Id, Kernel_Name, Start_Timestamp and
+End_Timestamp columns (integer nanoseconds). Choose the GPU agent and a
+measured verify window in the trace clock domain, excluding initialization.
+
+```sh
+python3 tools/rocm_timeline_summary.py --csv trace_kernel_trace.csv \
+  --agent 1 --start-ns 1000000000 --end-ns 1020000000
+```
+
+The numbers and agent ID above are examples, not actual trace coordinates.
+The interval union is kernel-covered wall time, overlap counts intervals with
+at least two live dispatches, and exclusive time identifies each kernel's
+sole-dispatch contribution. Sum of durations is retained separately. The
+uncovered time is NOT proven host stall or GPU idle (copies and untraced work
+may occur). This is a coverage diagnostic, not a full dependency critical path
+or hardware utilization metric. Actual ROCm 10.2 trace ingestion remains to be
+verified on the target machine. Four synthetic timeline unit tests are included.

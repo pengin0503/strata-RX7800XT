@@ -1,0 +1,41 @@
+import io
+import sys
+import unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from rocm_timeline_summary import summarize
+
+
+class TimelineTest(unittest.TestCase):
+    def test_overlap_and_clipping(self):
+        result = summarize(io.StringIO('Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp\n'
+                            '1,A,90,120\n1,B,110,130\n1,A,140,170\n2,C,100,160\n'), '1', 100, 160)
+        self.assertEqual(result['kernel_busy_ns'], 50)
+        self.assertEqual(result['kernel_overlap_ns'], 10)
+        self.assertEqual(result['uncovered_ns'], 10)
+        self.assertEqual(result['summed_kernel_ns'], 60)
+        self.assertEqual(result['kernels']['A']['exclusive_ns'], 30)
+        self.assertEqual(result['kernels']['B']['exclusive_ns'], 10)
+
+    def test_same_kernel_overlapping(self):
+        r = summarize(io.StringIO('Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp\n'
+                                  '1,A,0,20\n1,A,10,30\n'), '1', 0, 30)
+        self.assertEqual(r['kernel_overlap_ns'], 10)
+        self.assertEqual(r['kernels']['A']['exclusive_ns'], 20)
+        self.assertEqual(r['kernels']['A']['summed_ns'], 40)
+
+    def test_invalid_evidence(self):
+        header = 'Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp\n'
+        for row in ('1,A,9,3\n', '1,A,NaN,4\n', '1,A,2,2\n', '2,A,1,2\n', '1,A,20,30\n'):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                summarize(io.StringIO(header+row), '1', 0, 10)
+        with self.assertRaises(ValueError):
+            summarize(io.StringIO('Name,DurationNs\nA,4\n'), '1', 0, 10)
+
+    def test_touching_endpoints(self):
+        r = summarize(io.StringIO('Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp\n'
+                                  '1,A,0,10\n1,B,10,20\n'), '1', 0, 20)
+        self.assertEqual(r['kernel_overlap_ns'], 0)
+        self.assertEqual(r['uncovered_ns'], 0)
+
+if __name__ == '__main__': unittest.main()

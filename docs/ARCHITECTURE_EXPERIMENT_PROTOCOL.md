@@ -11,6 +11,14 @@ AGENTS.md is authoritative. This protocol applies to any coding agent, not just 
 5. Apply KLD <= 0.006, Needle at least 3/3, stability and zero unintended spill gates. Missing evidence is not a pass. A faster kernel alone is not grounds for adoption. Document tradeoffs and retain rollback.
 6. Record the result in the existing measured ledger and update NEXT_ACTION with the next highest-value experiment. Avoid creating duplicate status documents.
 
+## Reusable runtime acceptance
+
+- Prefer removing work on the common dispatch, execution, allocator, transfer or cache path over model-specific switches. Reuse existing infrastructure; separate model/format adapters from hardware policy.
+- A shared optimization may use operation, shape, stride, type, alignment, backend capabilities and measured costs. Never infer compatibility from a filename. Unknown or incompatible inputs must take a validated fallback or report unsupported, not silently select an inappropriate kernel.
+- For each claimed supported path, validate correctness with a nontrivial set of shapes/types, including boundaries, and check quality, memory and end-to-end latency on at least two actually supported model/quantization combinations before broad default adoption. Prefer different architecture families and quantization layouts when available; if only one fixture is available, state the limitation and do not claim universal performance.
+- Within each A/B pair keep identical model bytes, quantization, context, sampling/draft policy, workload and device placement. Do not compare cross-model tok/s as the gain of an optimization. Report results per combination (including regressions and unsupported cases).
+- Keep caches keyed by all relevant layout/shape/device/state identities. Test eviction, rehash, invalidation, concurrency and errors when applicable. Extra RAM/VRAM consumption and transfer synchronization are part of the cost. Never weaken the no-unintended-spill or quality gate.
+
 ## Handoff
 
 Record baseline and candidate SHA, exact commands, artifact paths, measured results or explicit UNMEASURED status, failure mechanism, and the next executable action. Remote agents may implement and test hardware-free changes but must not fabricate hardware results. Continue independent work while hardware validation is pending.

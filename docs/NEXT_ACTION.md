@@ -9,6 +9,146 @@
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
+## Shared runtime candidates — 2026-12-14 (target GPU UNMEASURED)
+
+Owner priority: reusable model/quantization-independent improvements. Continue common runtime profiling and implementation instead of adding more Swift-only switches. The current Swift assets remain a convenient within-model baseline.
+
+- Experiment branch `chatgpt/universal-runtime-hotpaths-20261214` based on `2f8db4d6`: dispatch full-shape hash and optional thread-local counter cache (`30266df5`), bounded H2D staging growth (`ce9c81b6`). Both are actual common runtime code changes, not a new model format.
+- Dispatch: compare original binary with candidate hash fix, with dispatch stats enabled in both; separately compare candidate with `STRATA_DISPATCH_FAST_COUNT=0/1`. The cache is default OFF: single-thread synthetic measurements did not favor it. Include `STRATA_DISPATCH_STATS=0` as a diagnostic arm, not as an equivalent telemetry baseline.
+- H2D: use existing `STRATA_UNIVERSAL_ASYNC_PREFETCH=1` in both arms; compare `STRATA_UNIVERSAL_H2D_GROWTH=0/1` while exercising variable-sized pageable transfers (a fully resident or pinned-only path may never hit growth). The flag is default OFF. Inspect peak pinned/RSS, allocator/fence cost and verify copied bytes. The 52 MiB staging cap, ownership and drain rules remain unchanged; exact-size retry on OOM.
+- Verify each change on target Linux with the existing universal A/B harness or a supported native runner, identical model assets per arm, at least three alternating pairs. Record actual selected path, prompt/decode latency, KLD <= 0.006, Needle >=3/3, stability, no unintended SSD spill. Repeat on another supported model/quant combination before broad default adoption. Do not stack arms until individually measured.
+- Host checks: `python3 -m unittest discover -s tests -p test_dispatch_stats_cache.py -v`; build `cmake -S engine -B build-host -DSTRATA_CHECKS_ONLY=HOST -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_KV_FP8=OFF`, then `cmake --build build-host --target universal_h2d_test` and `ctest --test-dir build-host -R '^universal_h2d_test
+
+The [measured ledger](RX7800XT_MEASURED_LEDGER.md) records the Swift baseline at `ee5cd1799`: stock `auto` power, `15360 MiB` display cap, `--spec 3 --kv int8 --resident-experts`, direct PLE Q8_0, no OS swap or unintended spill. Use the same model artifacts, prompts and settings in both arms.
+
+- **16K prefill**: 4,278.3 tok/s for the prefill chunk; 4,046.9 tok/s including overhead.
+- **32K Needle**: 4,211.6 tok/s prefill chunk, 150.97 tok/s after prefill, 3/3 needles.
+- **Short JA / Code**: 113.13 / 154.77 tok/s with the 95K draft vocabulary. Code 156.20 tok/s used a separate 64K vocabulary; don't compare it as if the vocabulary were unchanged.
+
+### Historical Linux display reference — mix-s, 2026-12-13
+
+- **Historical pair**: `~/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix` with `Qwen4-35B-A3B-PLE-Q8_0.gguf` in the same directory.
+- **Historical executable**: `build-mix-router/strata-mix`.
+- **32K Determinism Fixed + Zero-`ds_bpermute` Decode + Bucketed WMMA Prefill Gains** (`rx7800xt-opt`, stock `auto` profile, MTP e45bb952, spec 3, int8 KV, no LoRA, `0-SSD PASS`):
+  - **Priority 1 RESOLVED**: Making `STRATA_MIX_PF_HIPBLASLT_AUTOTUNE` opt-in (default OFF) restored **100% byte-exact 32K Needle repeatability (`KLD = 0.000000`, `max_abs_diff = 0.0`)**. Fixed double-sigmoid bug in `mix_router_topk_sg_kernel`. Merged `dot/correctness-pass` (PLE lifecycle wait fix) and `dot/inference-review` (PLE spec-mismatch prefetch reuse + QSA MALL fix).
+  - **Decode (3-run median, 100% bit-exact `KLD = 0.000000`)**: JA **`91.09 → 96.88 tok/s` (+6.36%; `--spec 2` = `103.92 tok/s`, +14.1%)**, Code **`149.66 → 158.87 tok/s` (+6.15%, peak `160.03`)** via zero-`ds_bpermute` direct unaligned `load_raw_word<3>/<5>`, reduced-VGPR `moe_dedup` (`cnt==2` split + `__launch_bounds__`), fused `router+dedup_plan`, fused PLE `key+value`, and balanced dual-stream HIP-Graph overlap.
+  - **Out-of-the-Box Prefill**: Default `prefill_chunk = -1` + `STRATA_QSA_PREFILL_FUSE_GFX11=1` + `STRATA_MIX_PF_WMMA_ROUTER=1` + `STRATA_MIX_PF_HC_FUSE=1` + GPU bit-bucket compaction & low-VGPR `bm64` WMMA (`mix_mad1_bm64_split.cuh`) jumps 16K prefill from **`1,064.0 → 2,878.6–2,881.3 tok/s` (+171% vs 1,064 / +36.2% vs 2,115)** and 32K Needle to **`2,672.3 tok/s`** (**+32.5% vs 2,017.5**, post-32K decode **`90.17 tok/s`**, Needle **`3/3` PASS**: `AMBER-7419` / `Morimoto` / `418.75`, `0-SSD PASS`).
+  - **Opt-in Accelerators**: `STRATA_MIX_SHORT_BATCH_PF=1` (opt-in; faster 29-tok TTFT but lowers JA MTP accept `30.1% → 24.5%`, keep default OFF), `--spec 2` (`103.92 tok/s` JA), `--spec auto` (tuned `k2`/`k3` hysteresis).
+
+## 1. Strictly Separated OS VRAM Profiles (Never Mix Across OSes)
+
+Every benchmark, build, and runtime check MUST declare its OS profile explicitly. Never reuse a Linux VRAM cap on Windows WDDM, and never benchmark Linux under the conservative Windows WDDM cap unless running a controlled A/B comparison.
+
+| OS Profile | Driver / Runtime | Display Output | `STRATA_HIP_SAFE_CAP_MIB` | Effective Cap | `STRATA_HIP_GRAPH` | Status |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| **Windows 11 (WDDM)** | TheRock ROCm 10.2 | RX 7800 XT (dGPU) | **`14848`** | `14.50 GiB` | `0` (WDDM blocked) | Verified baseline (`2026-12-07`) |
+| **Ubuntu 24.04.5 LTS (KFD, Headless dGPU)** | apt ROCm 10.2 (`gfx1101`) | Ryzen 7 9700X iGPU | **`15872`** | `15.50 GiB` | `0` (baseline) → **`1` (A/B target)** | **Preferred Active Day-1 Target (`2026-12-09`)** |
+| **Ubuntu 24.04.5 LTS (KFD, dGPU Display)** | apt ROCm 10.2 (`gfx1101`) | RX 7800 XT (dGPU) | **`15360`** | `15.00 GiB` | `0` (baseline) → `1` (opt-in) | Fallback if display remains on dGPU |
+
+## 2. Historical Windows 11 measurements (`2026-12-07` — Authoritative Win11 Baseline)
+
+All Windows 11 numbers below remain the authoritative WDDM reference for Linux A/B delta evaluation. Do not overwrite or discard these records when adding Linux measurements.
+
+### Local Windows Paths (Preserved)
+- **Repository Root**: `K:\Strata`
+- **Qwen 4 PR20 Model Directory**: `D:\Models\Qwen4-35B-A3B-PR20`
+- **Qwen 4 Strata IQ3_S Directory**: `K:\Qwen4-35B-A3B\strata-iq3s`
+
+### Historical throughput (`STRATA_HIP_SAFE_CAP_MIB=14848`, `STRATA_HIP_GRAPH=0`, `0-SSD`)
+
+- **`IQ3_XXS` 32K decode**: `ja 126.42 tok/s` (no LoRA) / `109.73 tok/s` (GPU LoRA) | `code 161.03 tok/s` (GPU LoRA)
+- **`IQ3_XXS` + GPU LoRA 16K prefill**: `3,904.19 tok/s` (chunk `4,092.4`), post-prefill decode `87.21 tok/s`
+- **`UD-IQ3_S` 32K/96K/192K**: `ja 118.00 / code 143.47`, `p16k 4,152`, `96K 3,732 (needle 3/3)`, `192K 3,271 (needle 3/3)`
+- **40-layer verify window anchor (Win11)**: `~11.86–12.01 ms/round` (GDN / QSA / MoE / `lm_head` / MTP `3.0 ms/round`)
+
+| Quant / Configuration | Context / Workload | Measured Result | Notes |
+| :--- | :--- | :--- | :--- |
+| **`IQ3_XXS`** (no LoRA) | 32K decode (`ja`) | **`126.42 tok/s`** | Peak Win11 Japanese decode baseline |
+| **`IQ3_XXS`** + GPU LoRA | 32K decode (`ja`) | **`109.73 tok/s`** | GPU-resident LoRA active |
+| **`IQ3_XXS`** + GPU LoRA | 32K decode (`code`) | **`161.03 tok/s`** | Peak Win11 code decode baseline |
+| **`IQ3_XXS`** + GPU LoRA | 16K prefill (`p16k`) | **`3,904.19 tok/s`** (chunk **`4,092.4`**) | Post-prefill decode: **`87.21 tok/s`** |
+| **`UD-IQ3_S`** | 32K decode (`ja` / `code`) | **`ja 118.00 tok/s` / `code 143.47 tok/s`** | Full 32K reference |
+| **`UD-IQ3_S`** | 16K prefill (`p16k`) | **`4,152 tok/s`** | Win11 WDDM reference |
+| **`UD-IQ3_S`** | 96K prefill + needle | **`3,732 tok/s`** (**needle `3/3`**) | 0-SSD verified |
+| **`UD-IQ3_S`** | 192K prefill + needle | **`3,271 tok/s`** (**needle `3/3`**) | 0-SSD verified |
+
+Full historical detail: [`RX7800XT_2026-12-07_SUMMARY.md`](RX7800XT_2026-12-07_SUMMARY.md) and [`RX7800XT_MEASURED_LEDGER.md`](RX7800XT_MEASURED_LEDGER.md).
+
+## 3. Ubuntu 24.04.5 LTS + apt ROCm 10.2 Environment (`2026-12-09`)
+
+### Verified Stack
+- **OS**: Ubuntu 24.04.5 LTS (Dual-boot alongside Windows 11, default repo path `~/Strata`)
+- **ROCm Distribution**: apt ROCm 10.2 packages (`amdrocm10.2-gfx1101`, `amdrocm-core-sdk10.2-gfx1101`; never run `amdgpu-install`)
+- **GPU Detection**: `rocminfo` confirms **`Agent 2 = gfx1101`** (AMD Radeon RX 7800 XT)
+- **Preferred Display Topology**: Monitor permanently connected to **ASUS TUF GAMING B650-PLUS WIFI** rear DisplayPort 1.4 (Ryzen 7 9700X iGPU, `UMA Frame Buffer Size = 512M`) so RX 7800 XT runs **headless** at `15872 MiB` (`15.50 GiB`, `+512 MiB` over dGPU display / `+1,024 MiB` over Win11 WDDM)
+- **Shared Model Storage (Read-Only NTFS)**:
+  - Windows `K:\Models` (`nvme1n1`) mounted **read-only** at `/mnt/win-k-models`
+  - Mount script: `tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh`
+  - **Safety Rule**: Never mount the Windows NTFS volume read-write while Windows Fast Startup / hibernation could exist; always use the read-only helper script.
+
+### Pre-Flight Verification Commands (Linux `~/Strata`)
+```bash
+# 1. Check telemetry/build deps (amd-smi, sensors, rocprofv3, cmake, ninja, ccache) & apply 0-SSD sysctl
+bash tools/CHECK-TELEMETRY-DEPS-LINUX.sh
+sudo bash tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh --apply
+
+# 2. Build the Swift native GGUF executable from source
+cmake -S engine -B build-swift-gfx1101 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_GEOMETRY=q4_lite \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1101 -DGPU_TARGETS=gfx1101 \
+  -DCMAKE_PREFIX_PATH=/opt/rocm/core-10.2 -DSTRATA_ENABLE_KV_FP8=OFF \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.2/lib/llvm/bin/clang++
+cmake --build build-swift-gfx1101 --target strata -j 6
+
+# 3. Verify 9700X iGPU display + headless RX 7800 XT (15872 MiB) & 0-SSD
+bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh
+bash tools/ZERO-SPILL-AUDIT-LINUX.sh --json
+python3 tools/agy_pr24_readiness_report.py
+```
+
+Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md), [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md), [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md), [`WIN11_TO_LINUX_TOOL_MATRIX.md`](WIN11_TO_LINUX_TOOL_MATRIX.md), [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md), [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md), and [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md).
+
+## 4. Next Action Queue — Swift + PLE Q8_0
+
+The [2026-12-14 Swift review follow-up](research/STRATA_SWIFT_POST_REVIEW_FIXES_2026_12_14.md) records the host-verified fixes and the remaining hardware run order. First compare the unchanged Q8_0 Direct default against the prior binary, then isolate streamed KV and PLE cases. Do not reuse historical throughput as a result for this revision.
+
+1. **Reachable Swift paths, first**: A/B the existing GDN commit, verify/sampler guard, mapped commit/PLE wait and stream overlap options individually. Run the native GGUF executable, not `strata-mix`; reject an arm that produces a flag banner but does not take the expected kernel on the Swift workload.
+2. **Swift-only ports**: Prioritize exact dense projection fusion and draft head execution, then measure suffix-assisted speculation separately. Verify target logits/accepted tokens and measure accepted tokens per second, not just launch or acceptance counts. Keep experiments off by default.
+3. **Quality-sensitive and long-context paths**: Gate adaptive routing and cold KV changes separately against baseline hashes, 32K Needle, memory pressure, and longer contexts before considering adoption. Existing single-format host/GPU paging alone does not prove mixed-format cold KV.
+4. **Model assets**: Build a Swift expert-frequency profile from Swift JA and code runs; do not reuse the older `UD-IQ3_S` frequency table as a candidate. Keep training and hardware changes separate from code A/B.
+
+See the [Swift cross-port design](research/STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md) and [measured ledger](RX7800XT_MEASURED_LEDGER.md). Verify the Swift GGUF artifact and `PLE LOADED` with `format=Q8_0`; a `MIX1 LOADED` run is not a Swift measurement. Use matched host, VRAM cap, binary source, prompts, MTP/vocabulary and PLE I/O. Require KLD ≤ 0.006, Needle 3/3, repeatability and no unintended spill before enabling a new default.
+
+### Swift experiment branch handoff
+
+Use [the Swift-only A/B runner](SWIFT_Q4LITE_AB.md) on the same GGUF and MTP assets in both arms. It compares individual switches and keeps a separate short logits check. It does not certify dispatch, full-context quality or a performance gain by itself.
+
+| Design | Implemented path | What remains |
+|---|---|---|
+| T2-1 | [Packed draft-only Q4_0 head](research/SWIFT_MTP_Q4_PACKED.md), `--mtp-q4 head` + `STRATA_MTP_Q4_PACKED=1` | Measure both generic-Q4 vs packed-Q4 and original-Q6 vs packed-Q4. |
+| T2-2 | [Same-input dense MMVQ](research/SWIFT_DENSE_MMVQ_T2_2.md), `STRATA_FUSE_DENSE_PROJ=1` | Confirm the fused dispatch on Swift; flags that select other kernels can bypass it. |
+| T2-3 | Native Swift bounded suffix lookup, `STRATA_MTP_AUTOSAM=1` | Compare memory, JA/code acceptance and end-to-end speed. Smaller host working set does not imply higher throughput. |
+| T2-4 | [Adaptive middle-layer Top-K](research/SWIFT_MID_TOPK.md) on the partial-residency device-hit path | Run a separate quality A/B. Fully resident and batched paths are unchanged. |
+| T2-5 | [INT8 QSA hot-window residency](research/SWIFT_KV_HOT_WINDOW.md) | A/B residency separately. Single-request fixed cold prompt pages can use Q4_64; rolling demotion, GGML Q4_0 and serving snapshots are not implemented. |
+
+T1-6 remains opt-in: the [Swift HIP experiment](research/STRATA_SWIFT_GFX1101_NIBBLE_MIRROR.md) mirrors one 2048×512 gate/up layer and keeps the existing prefill and CPU/PCIe path. It is not an all-layer replacement. T4-4 already reaches Swift's generic FP32 upload path with `STRATA_PLE_COPY_STREAM_GENERIC=1` when the prompt uses chunk-major prefill and the copy buffers are pinned. The compact path is for memory-backed IQ4_NL, not Swift's direct Q8_0 PLE. T4-6 defaults remain off; the new cold-wait-only MALL path needs a fresh controlled A/B against off, not a replay of the previously rejected unrestricted mode. A new Swift expert profile (T4-7) and distilled MTP asset (T4-8) must be produced separately on a suitable machine.
+
+## 5. Authoritative References (Verified Links)
+
+- [`AGENTS.md`](../AGENTS.md) — Repo-wide agent contract, invariants, and workflow rules
+- [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md) — 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode) specification
+- [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md) — Wave 5 `~/Strata` bring-up, `sysctl`/HugePages/`mlock`, & Priority 1→5 auto-pipeline
+- [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md) — Zero-history Japanese/English cold-start prompts
+- [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md) — Exact ASUS TUF GAMING B650-PLUS WIFI BIOS & permanent DP 1.4 guide
+- [`WIN11_TO_LINUX_TOOL_MATRIX.md`](WIN11_TO_LINUX_TOOL_MATRIX.md) — Win11-to-Linux tool reuse matrix (98 `.py` + Wave 1–4 `.sh` ports)
+- [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md) — Ryzen 7 9700X iGPU display + headless RX 7800 XT (`15872 MiB`) guide
+- [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md) — Day-1→Priority 5 operations & `31 JPY/kWh` telemetry runbook
+- [`RX7800XT_MEASURED_LEDGER.md`](RX7800XT_MEASURED_LEDGER.md) — Canonical Win11 & Linux benchmark ledger
+- [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md) — Ubuntu 24.04.5 LTS + apt ROCm 10.2 setup & dual-OS guide
+- [`RX7800XT_2026-12-07_SUMMARY.md`](RX7800XT_2026-12-07_SUMMARY.md) — Preserved Win11 `2026-12-07` milestone summary
+ --output-on-failure`.
+- Next after profiling: prioritize verified common buffer lifetime/reuse, GPU graph dispatch and transfer-overlap bottlenecks; keep model-specific optimizations only when evidence justifies them.
+
 ## Current Records — Swift, Linux display, 2026-12-13
 
 The [measured ledger](RX7800XT_MEASURED_LEDGER.md) records the Swift baseline at `ee5cd1799`: stock `auto` power, `15360 MiB` display cap, `--spec 3 --kv int8 --resident-experts`, direct PLE Q8_0, no OS swap or unintended spill. Use the same model artifacts, prompts and settings in both arms.

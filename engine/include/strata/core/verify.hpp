@@ -26,6 +26,7 @@
 #include "strata/core/batch_graph_key.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/verify_replay.hpp"
+#include "strata/core/host_graph_launch.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/swift_mid_topk.hpp"
 #include "strata/core/flag_order.hpp"
@@ -472,6 +473,7 @@ public:
     std::string route_stats_report();
 
 private:
+    HostGraphLaunchWorker launch_worker_;  ///< lazy, owned by this verifier; no thread until opt-in launch
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)

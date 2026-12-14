@@ -266,8 +266,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
+        HostGraphLaunchWorker* reuse_worker = threaded_launch && env_on("STRATA_VERIFY_REUSE_LAUNCH_THREAD")
+            ? &launch_worker_ : nullptr;
         launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
-                         [this] { if (!released_.load()) (void) release_gpu_waits(5000); });
+                         [this] { if (!released_.load()) (void) release_gpu_waits(5000); }, reuse_worker);
         const cudaError_t le = launch_o->status();
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);

@@ -13,6 +13,12 @@ from pathlib import Path
 CASES = ('ja', 'code', 'needle')
 METRICS = ('prefill_ms', 'decode_ms', 'ttft_ms')
 KLD_LIMIT = 0.006
+DRAFT_VOCAB_TOKENS = 95324
+OUTPUT_TOKENS = 256
+VALID_VRAM_CAPS = (15360, 15872)
+NEEDLE_MIN_TOKENS = 32511
+SHORT_MAX_TOKENS = 2048
+QUALITY_TOKENS = 8
 
 
 def require(ok, message):
@@ -36,15 +42,15 @@ def inspect(report, case, *, require_needle=True):
     repeats = report['repeats']
     require(type(repeats) is int and repeats >= 3, 'need at least three pairs')
     prompt = report['prompt_tokens']
-    require(type(prompt) is int and (prompt >= 32511 if case == 'needle' else 1 < prompt <= 2048),
+    require(type(prompt) is int and (prompt >= NEEDLE_MIN_TOKENS if case == 'needle' else 1 < prompt <= SHORT_MAX_TOKENS),
             'wrong prompt length for case')
-    require(report['draft_tokens'] == 95324, 'wrong draft vocabulary')
+    require(report['draft_tokens'] == DRAFT_VOCAB_TOKENS, 'wrong draft vocabulary')
     cap = report['vram']['cap_mib']
-    require(cap in (15360, 15872), 'invalid VRAM cap')
+    require(cap in VALID_VRAM_CAPS, 'invalid VRAM cap')
     gates = report['gates']
     kld = gates['kld']
     values = report['quality_kl']
-    require(kld['pass'] is True and len(values) == 8 and
+    require(kld['pass'] is True and len(values) == QUALITY_TOKENS and
             max(number(x) for x in values) == number(kld['max']) <=
             number(kld['limit']) <= KLD_LIMIT, 'KLD gate failed')
     require(gates['zero_ssd']['pass'] is True and
@@ -75,7 +81,7 @@ def inspect(report, case, *, require_needle=True):
         require(digest_ok(digest), 'missing prompt digest')
         hashes.append((path, digest))
         cmd[i] = '<prompt>'
-        require(cmd[cmd.index('--max-new') + 1] == '256', 'expected 256 output tokens')
+        require(cmd[cmd.index('--max-new') + 1] == str(OUTPUT_TOKENS), 'unexpected output token count')
         normalized[side] = cmd
         require(report['env'][side]['STRATA_HIP_SAFE_CAP_MIB'] == str(cap), 'cap/env mismatch')
     require(hashes[0] == hashes[1], 'A/B prompt mismatch')
@@ -134,7 +140,7 @@ def main(argv=None):
     parser.add_argument('--max-regression', type=float, default=0.03)
     args = parser.parse_args(argv)
     try:
-        result = evaluate({c: json.loads(getattr(args, c).read_text()) for c in CASES},
+        result = evaluate({c: json.loads(getattr(args, c).read_text(encoding='utf-8')) for c in CASES},
                           args.min_gain, args.max_regression)
     except (OSError, ValueError) as exc:
         result = dict(verdict='blocked', reason=str(exc))

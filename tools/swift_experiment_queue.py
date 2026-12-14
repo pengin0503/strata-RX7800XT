@@ -13,9 +13,11 @@ import sys
 import tempfile
 
 if __package__:
-    from .swift_campaign import CASES, digest_ok, evaluate, inspect, require
+    from .swift_campaign import (CASES, DRAFT_VOCAB_TOKENS, OUTPUT_TOKENS, VALID_VRAM_CAPS,
+                                 NEEDLE_MIN_TOKENS, SHORT_MAX_TOKENS, digest_ok, evaluate, inspect, require)
 else:
-    from swift_campaign import CASES, digest_ok, evaluate, inspect, require
+    from swift_campaign import (CASES, DRAFT_VOCAB_TOKENS, OUTPUT_TOKENS, VALID_VRAM_CAPS,
+                                NEEDLE_MIN_TOKENS, SHORT_MAX_TOKENS, digest_ok, evaluate, inspect, require)
 
 RUNNER = Path(__file__).with_name('bench_swift_q4lite.py').resolve()
 ASSETS = ('binary', 'pack', 'native', 'ple', 'profile', 'mtp', 'vocab')
@@ -55,9 +57,9 @@ def check_plans(plans):
         require(r['status'] == 'dry-run', 'expected dry-run plan')
         require(type(r['repeats']) is int and 3 <= r['repeats'] <= 9, 'invalid repeats')
         n = r['prompt_tokens']
-        require(type(n) is int and (n >= 32511 if case == 'needle' else 1 < n <= 2048),
+        require(type(n) is int and (n >= NEEDLE_MIN_TOKENS if case == 'needle' else 1 < n <= SHORT_MAX_TOKENS),
                 'wrong case prompt length')
-        require(r['draft_tokens'] == 95324 and r['vram']['cap_mib'] in (15360, 15872),
+        require(r['draft_tokens'] == DRAFT_VOCAB_TOKENS and r['vram']['cap_mib'] in VALID_VRAM_CAPS,
                 'wrong draft vocabulary or VRAM cap')
         normalized = snapshot(r)
         normalized.pop('prompt_tokens')
@@ -69,7 +71,7 @@ def check_plans(plans):
                     'ambiguous command')
             i = cmd.index('--tokens-file') + 1
             paths.append(cmd[i]); cmd[i] = '<prompt>'
-            require(cmd[cmd.index('--max-new')+1] == '256', 'expected 256 generated tokens')
+            require(cmd[cmd.index('--max-new')+1] == str(OUTPUT_TOKENS), 'unexpected output token count')
             require(r['env'][side]['STRATA_HIP_SAFE_CAP_MIB'] == str(r['vram']['cap_mib']),
                     'VRAM cap mismatch')
             commands[side] = cmd
@@ -201,7 +203,7 @@ def manifest(path):
 
 def command(m, arm, case, out):
     return [sys.executable, str(RUNNER), *(v for k in ASSETS for v in ('--'+k, m['assets'][k])),
-            '--arm', arm, '--tokens', m['prompts'][case], '--out', str(out), '--max-new', '256',
+            '--arm', arm, '--tokens', m['prompts'][case], '--out', str(out), '--max-new', str(OUTPUT_TOKENS),
             '--max-context', str(m['max_context']), '--repeats', str(m['repeats']),
             '--vram-profile', m['vram_profile']]
 

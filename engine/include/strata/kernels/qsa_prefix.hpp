@@ -11,6 +11,21 @@
 
 namespace strata::kernels {
 
+// First digit only: choose a three-byte window from the high bits of two
+// register keys. Its position affects contention only, never which keys count.
+// Each field holds <= 32 * 11 full blocks, so neither carry nor signed
+// overflow is possible at any level of the wave sum. Tails go directly to LDS.
+struct QsaWave {
+    STRATA_QSA_HD static constexpr unsigned base(uint32_t a, uint32_t b) {
+        const unsigned center = (a > b ? a : b) >> 24;
+        return center > 254 ? 253 : center > 0 ? center - 1 : 0;
+    }
+    STRATA_QSA_HD static constexpr int hit(unsigned slot) { return 1 << (10 * slot); }  // slot in [0, 3)
+    STRATA_QSA_HD static constexpr int cells(int packed, unsigned slot) {
+        return ((packed >> (10 * slot)) & 1023) * 4;
+    }
+};
+
 struct QsaPrefix {
     static constexpr int stop = 256;
     uint32_t low = 0;

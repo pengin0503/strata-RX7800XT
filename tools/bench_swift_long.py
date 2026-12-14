@@ -205,9 +205,9 @@ def prepare(a, cache):
         "status": "dry-run" if a.dry_run else "incomplete", "adoption": False,
         "binary_sha256": hashes["A"], "binary_sha256_by_side": hashes,
         "input_sha256": {str(f): digests[f] for f in stamps if f in digests},
-        # Allow a separately profiled qsa-prefix replay on the same host.
+        # Allow a separately profiled QSA replay on the same host.
         # File identity is not a content digest for un-hashed PLE / MTP files.
-        **({"input_stamps": {str(f): list(s) for f, s in stamps.items()}} if a.arm == "qsa-prefix" else {}),
+        **({"input_stamps": {str(f): list(s) for f, s in stamps.items()}} if a.arm in {"qsa-prefix", "shelf-qsa-wave"} else {}),
         "native_sha256": digests[a.native],
         "arm": a.arm, "workload": a.workload, "repeats": a.repeats, "plan": plan,
         "vram": vram, "env": env,

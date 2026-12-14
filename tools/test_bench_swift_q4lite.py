@@ -138,6 +138,25 @@ class SwiftBench(SwiftFiles):
         for n in (16384, 45052):
             self.assertEqual(self.run_bench("--arm", "qsa-prefix", "--dry-run", "--max-context", str(n)), 1)
 
+    def test_shelf_wave_isolated_from_prefix_and_requires_both_dispatches(self):
+        path = self.paths["binary"]
+        original = path.read_text()
+        args = ("--arm", "shelf-qsa-wave", "--max-context", "40960")
+        with patch.object(bench, "swap_used_kib", return_value=0):
+            for mode in ("silent", "both-prefix", "good"):
+                path.write_text(original + f"""
+assert os.environ['STRATA_QSA_PREFIX'] == '1'
+wave = os.environ['STRATA_SHELF_QSA_WAVE'] == '1'
+kind = "shelf-wave" if wave and {mode!r} != 'both-prefix' else "prefix"
+if wave or {mode!r} != 'silent':
+    print("qsa topk: gfx1101", kind, "register<11> selected stride=10242", file=sys.stderr)
+""")
+                out = path.parent / mode
+                self.assertEqual(self.run_bench(*args, "--out", str(out)), int(mode != "good"))
+        a, b = bench.arm_env("shelf-qsa-wave")
+        self.assertEqual(a | {"STRATA_SHELF_QSA_WAVE": "1"}, b)
+        self.assertEqual(a["STRATA_SHELF_QSA_WAVE"], "0")
+
     def test_real_subprocess_and_alternating_order(self):
         blocked = {"STRATA_SH_STREAM": "1", "GPU_MAX_HW_QUEUES": "2", "HSA_OVERRIDE_GFX_VERSION": "11.0.0"}
         with patch.dict("os.environ", blocked):

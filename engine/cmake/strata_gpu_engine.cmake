@@ -1259,6 +1259,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_HIP)
     # Also exercise the optional uncounted Swift-window selector on gfx1101.
     set_property(TEST qsa_topk_parity_reg_always APPEND PROPERTY ENVIRONMENT "STRATA_QSA_PREFIX=1")
+    add_test(NAME qsa_topk_shelf_wave COMMAND qsa_topk_parity 40960 8 3 40960 0)
+    set_tests_properties(qsa_topk_shelf_wave PROPERTIES ENVIRONMENT "STRATA_QSA_PREFIX=1;STRATA_SHELF_QSA_WAVE=1")
   endif()
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----

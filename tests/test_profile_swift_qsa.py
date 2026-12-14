@@ -134,6 +134,16 @@ class Profile(unittest.TestCase):
         for side, word in (("A", "false"), ("B", "true")):
             self.assertEqual(prof.classify(f"void strata::kernels::block_topk_reg_kernel<11, {word}>()", side), "topk")
 
+    def test_wave_profile_rejects_baseline_and_wrong_side(self):
+        wave = "void strata::kernels::block_topk_shelf_wave_kernel(float*, int*)"
+        prefix = "void strata::kernels::block_topk_reg_kernel<11, true>()"
+        self.assertEqual(prof.classify(prefix, "A", "shelf-qsa-wave"), "topk")
+        self.assertEqual(prof.classify(wave, "B", "shelf-qsa-wave"), "topk")
+        for fn, side, arm in ((wave, "A", "shelf-qsa-wave"), (wave, "B", "qsa-prefix"),
+                              (prefix, "B", "shelf-qsa-wave")):
+            with self.assertRaises(ValueError):
+                prof.classify(fn, side, arm)
+
     def test_matched_profile_separate_from_suite(self):
         import json
         import subprocess

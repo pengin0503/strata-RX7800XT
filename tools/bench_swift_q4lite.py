@@ -61,6 +61,7 @@ ARMS = {
     "shelf-ngram": ("SHELF_NGRAM", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
     "shelf-periodic": ("SHELF_PERIODIC", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
     "qsa-prefix": ("QSA_PREFIX", "0", "1", {}),
+    "shelf-qsa-wave": ("SHELF_QSA_WAVE", "0", "1", {"QSA_PREFIX": "1"}),
     "guard": ("VERIFY_FUSED_GUARD", "0", "1", {"ARGMAX_ROWS": "1", "NAN_GUARD": "1"}),
     "commit-batch": ("COMMIT_BATCH", "0", "1", {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1"}),
     "mtp-copy": ("MTP_MULTI_COPY", "0", "1", {}),
@@ -278,8 +279,8 @@ def input_hash(path, stamp, cache):
 
 
 def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
-    if arm == "qsa-prefix":
-        require(8192 <= a.max_context // 4 + 2 <= 11264, "qsa-prefix needs register<11> stride 8192..11264")
+    if arm in {"qsa-prefix", "shelf-qsa-wave"}:
+        require(8192 <= a.max_context // 4 + 2 <= 11264, f"{arm} needs register<11> stride 8192..11264")
     pack, mtp = a.pack, a.mtp
     candidate_binary = getattr(a, "candidate_binary", None)
     require((arm == "binary") == bool(candidate_binary), "binary comparison requires exactly two executables")
@@ -844,14 +845,15 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         if side == "B" and a.arm == "resident-router":
             require("experimental Swift resident routing ranks 7..8" in diagnostic,
                     "Swift resident routing not active (requires partial residency and device-hit plan)")
-        if a.arm == "qsa-prefix":
-            # Host-side selection (including graph capture), not a count of
-            # executed kernels or of rows which terminated early.
-            marker = "qsa topk: gfx1101 prefix register<11> selected stride="
-            lines = [line for line in diagnostic.splitlines() if line.startswith(marker)]
-            expected = marker + str(a.max_context // 4 + 2)
-            require(not lines if side == "A" else bool(lines) and all(line == expected for line in lines),
-                    "qsa-prefix: missing or unexpected register<11> dispatch")
+        if a.arm in {"qsa-prefix", "shelf-qsa-wave"}:
+            # Selection at launch/capture, not evidence of sparse work or GPU execution.
+            wave = a.arm == "shelf-qsa-wave"
+            kind = "shelf-wave" if wave and side == "B" else "prefix"
+            lines = [line for line in diagnostic.splitlines()
+                     if line.startswith("qsa topk: gfx1101 ") and " register<11>" in line]
+            expected = f"qsa topk: gfx1101 {kind} register<11> selected stride={a.max_context // 4 + 2}"
+            require(not lines if not wave and side == "A" else bool(lines) and all(line == expected for line in lines),
+                    f"{a.arm}: missing or unexpected register<11> dispatch")
         if side == "B" and a.arm == "nibble-layer":
             require(f"Swift mirror layer {a.nibble_layer}: 276 MiB, 256 GGUF round trips" in diagnostic,
                     "Swift one-layer nibble mirror not initialized (requires the optional HIP build)")
@@ -936,7 +938,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         require(ids == reference, "quality pair output mismatch")
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
-    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense"}
+    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave"}
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.

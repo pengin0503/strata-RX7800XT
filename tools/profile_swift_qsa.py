@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separate synchronized ROCm diagnostic for a completed Swift qsa-prefix suite."""
+"""Separate synchronized ROCm diagnostic for a completed Swift qsa-prefix or shelf-qsa-wave suite."""
 from array import array
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -136,12 +136,17 @@ def anchors(path, pid, tag, rows, bins):
 
 
 @lru_cache(maxsize=2048)
-def classify(name, side):
+def classify(name, side, arm="qsa-prefix"):
     # Match the kernel identifier, never argument types such as QsaAttnPools.
     match = re.search(r"(?:^|::|\s)(\w+)(?:<([^()]*)>)?\s*(?:\(|$)", name.replace("(anonymous namespace)::", ""))
     fn = match[1] if match else ""
+    wave = arm == "shelf-qsa-wave" and side == "B"
+    if fn == "block_topk_shelf_wave_kernel":
+        require(wave and match[2] is None, "unexpected Shelf wave selector")
+        return "topk"
     if fn == "block_topk_reg_kernel":
-        expected = "11,true" if side == "B" else "11,false"
+        require(not wave, "missing Shelf wave selector")
+        expected = "11,true" if arm == "shelf-qsa-wave" or side == "B" else "11,false"
         require((match[2] or "").replace(" ", "") == expected, "wrong or truncated register selector")
         return "topk"
     if fn == "block_scores_multi_kernel":
@@ -181,7 +186,7 @@ def verify_event(v, kind, seen):
     return "qsa_attn"
 
 
-def analyze(folder, pid, tag, side, rows, bins):
+def analyze(folder, pid, tag, side, rows, bins, arm="qsa-prefix"):
     paths = {}
     for domain in ("marker_api", "kernel", "memory_copy"):
         found = list(folder.rglob(f"*_{domain}_trace.csv"))
@@ -210,7 +215,7 @@ def analyze(folder, pid, tag, side, rows, bins):
                 if not gpu:
                     gpu = v["Agent_Id"]
                 require(gpu and gpu == v["Agent_Id"] and v["Kernel_Name"], "missing or mixed GPU dispatches")
-                kind = classify(v["Kernel_Name"], side)
+                kind = classify(v["Kernel_Name"], side, arm)
                 category = "other"
                 if kind != "other":
                     page, bit = divmod(number(v["Dispatch_Id"]), 1024)
@@ -257,8 +262,8 @@ def analyze(folder, pid, tag, side, rows, bins):
 
 
 def run(a):
-    require(a.arm == "qsa-prefix" and not a.require_plan and a.max_context == 40960,
-            "profile requires --arm qsa-prefix at --max-context 40960")
+    require(a.arm in {"qsa-prefix", "shelf-qsa-wave"} and not a.require_plan and a.max_context == 40960,
+            "profile requires --arm qsa-prefix or shelf-qsa-wave at --max-context 40960")
     stamps, _, plan = suite.prepare(a, {})
     # A reference is data, never executable input. Recreate the commands and
     # controlled environment locally (same binary and on-disk file identities).
@@ -266,7 +271,7 @@ def run(a):
     keys = ("arm", "workload", "plan", "input_sha256", "input_stamps", "binary_sha256_by_side",
             "vram", "device_filters", "env", "repeats")
     require(reference["status"] == "measured; timing screen only" and all(
-        plan[k] == reference[k] for k in keys), "requires matching completed local qsa-prefix suite")
+        plan[k] == reference[k] for k in keys), f"requires matching completed local {a.arm} suite")
     for c in plan["plan"]:
         quality = reference["quality_kl"][c["name"]]
         require(len(quality) == 8, "missing reference quality pair")
@@ -281,7 +286,7 @@ def run(a):
             "csv", "-d", str(folder), "--", *cmd]
     env = {**plan["env"][a.side], "STRATA_VERIFY_ROCTX": "1", "STRATA_SWIFT_PHASE_ID": tag,
            "STRATA_SPEC_TRACE": str(trace)}
-    result = dict(status="dry-run", adoption=False, side=a.side, command=argv, env=env,
+    result = dict(status="dry-run", adoption=False, arm=a.arm, side=a.side, command=argv, env=env,
                   binary_sha256=plan["binary_sha256"], reference_suite=str(a.reference_suite))
     if a.dry_run:
         return result
@@ -321,7 +326,7 @@ def run(a):
     native = bench.counter(output, r"suffix drafts +(\d+) windows, drafts accepted (\d+) of (\d+)$")
     require(tuple(map(int, native)) == (len(suffix), sum(a for _, a in suffix), sum(t for t, _ in suffix)),
             "suffix counters disagree with trace")
-    phases = analyze(folder, pid, tag, a.side, rows, bins)
+    phases = analyze(folder, pid, tag, a.side, rows, bins, a.arm)
     after = bench.swap()
     require(before[:2] == after[:2] and after[2] >= before[2] and bench.swap_used_kib() == 0, "swap activity")
     result.update(status="synchronized diagnostic only", pid=pid, gpu=gpu,

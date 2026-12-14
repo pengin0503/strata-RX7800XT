@@ -31,6 +31,9 @@ python3 tools/bench_swift_long.py "${args[@]}"
 For gfx1101 at the same 40,960-cell cap, [`--arm qsa-prefix`](research/swift_qsa_prefix_2026_12_14.md)
 compares the normal register selector with exact early exit. A matching host
 dispatch marker is required in B only; confirm device execution separately.
+[`--arm shelf-qsa-wave`](research/shelf_qsa_wave_2026_12_15.md) instead
+keeps prefix enabled for A and B. Both markers are required, with the
+new first-byte wave aggregation on B only.
 The [Swift QSA phase diagnostic](research/swift_qsa_phases_2026_12_14.md)
 matches a separate synchronized ROCm capture against this completed suite.
 It also describes the independent scorer parity check and two-build test.

@@ -43,7 +43,7 @@ cmake --build build-swift-gfx1101 --target qsa_select_bench
 
 ## 2. 別プロセスで、どこで時間が増えたか調べる
 
-[計測ツール](../../tools/profile_swift_qsa.py) は Linux / HIP、単一 gfx1101、Swift native、`--max-context 40960`、`--arm qsa-prefix` 専用。**同じ**スコアラーのまま A=通常 top-k、B=早期終了を比較する。[長文手順](../SWIFT_LONG_AB.md#run) の `common` を設定し、変更後の同一ビルド・同一ファイル・同一環境で完走した `suite.json` を使う。出力先は毎回新規。古い suite や別ホストのコピー、未測定の plan は不可。
+[計測ツール](../../tools/profile_swift_qsa.py) は Linux / HIP、単一 gfx1101、Swift native、`--max-context 40960` が条件。`--arm qsa-prefix` では **同じ**スコアラーのまま A=通常 top-k、B=早期終了を比較する。[別の `--arm shelf-qsa-wave`](shelf_qsa_wave_2026_12_15.md) では A=早期終了、B=早期終了＋先頭桁集約。[長文手順](../SWIFT_LONG_AB.md#run) の `common` を設定し、変更後の同一ビルド・同一ファイル・同一環境で完走した `suite.json` を使う。出力先は毎回新規。古い suite や別ホストのコピー、未測定の plan は不可。
 
 ```bash
 base=("${common[@]}" --binary "$PWD/build-swift-gfx1101/strata" --arm qsa-prefix --repeats 4)

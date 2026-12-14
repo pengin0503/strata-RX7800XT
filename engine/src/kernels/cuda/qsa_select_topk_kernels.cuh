@@ -92,10 +92,10 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     return r;
 }
 
-template <int PER, bool Early = false>
-__global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __restrict__ scores,
-                                                                 const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                                 int64_t cap, int32_t* __restrict__ ids) {
+template <int PER, bool Early, bool Wave>
+__device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ scores,
+                                                    const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                    int64_t cap, int32_t* __restrict__ ids) {
     __shared__ __align__(16) int hist[TK_T / 32][256];
     __shared__ __align__(16) int s_warp[33];
     __shared__ int s_digit, s_above;
@@ -123,17 +123,45 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
     static_assert(R == 4, "only the final block can be shorter than four");
     QsaPrefix rank;
     int above = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    if constexpr (Wave) {
+        // Adapt Shelf's identical-bin wave aggregation. Unlike a per-key
+        // unanimous ballot, combine partial matches across all PER keys too.
+        // Both reads are from initialized registers, even in a wholly idle wave.
+        static_assert(Early && PER == 11 && 32 * PER < 1024);
+        const unsigned base = qsa_readlane((int) QsaWave::base(key[0], key[1]), 0);
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         qsa_wave_barrier();
-        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        int packed = 0;
 #pragma unroll
         for (int j = 0; j < PER; ++j) {
-            const Local b = b0 + j;
-            if (b >= b1) break;
-            const int w = weight(b);
-            if (w == 0) continue;
-            if ((key[j] & hi_mask) == (rank.low & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], w);
+            const int b = b0 + j;
+            const unsigned bin = key[j] >> 24;
+            const unsigned slot = bin - base;
+            const bool hot = b < n_bid && slot < 3;
+            if (b < b1 && hot) packed += QsaWave::hit(slot);
+            if (b < b1 && !hot && weight(b)) atomicAdd(&hist[warp][bin], weight(b));
+        }
+        // Every lane participates, including zero contributions. A partial
+        // tail can share a hot bin, hence this flush is atomic as well.
+        const int sum = qsa_warp_sum_i32(packed);
+        if (lane < 3) {
+            const int cells = QsaWave::cells(sum, lane);
+            if (cells) atomicAdd(&hist[warp][base + lane], cells);
+        }
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (!Wave || shift != 24) {
+            for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+            qsa_wave_barrier();
+            const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+#pragma unroll
+            for (int j = 0; j < PER; ++j) {
+                const Local b = b0 + j;
+                if (b >= b1) break;
+                const int w = weight(b);
+                if (w == 0) continue;
+                if ((key[j] & hi_mask) == (rank.low & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], w);
+            }
         }
         STRATA_HIP_LDS_BARRIER();
         // FoldRelay: threads 0-255 fold the 32 per-warp histograms in descending bin order directly into `v`
@@ -219,6 +247,21 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
         }
     }
 }
+
+template <int PER, bool Early = false>
+__global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __restrict__ scores,
+                                                                 const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                 int64_t cap, int32_t* __restrict__ ids) {
+    block_topk_reg_body<PER, Early, false>(scores, steps, max_blocks, cap, ids);
+}
+
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP)
+__global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave_kernel(const float* __restrict__ scores,
+                                                                       const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                       int64_t cap, int32_t* __restrict__ ids) {
+    block_topk_reg_body<11, true, true>(scores, steps, max_blocks, cap, ids);
+}
+#endif
 
 // ---- a query with more blocks than the register kernel holds (or deep contexts): the register kernel's threads,
 // per-warp histograms and Wave32 DPP scans, with each key read coalesced from memory on every pass.
